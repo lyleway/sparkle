@@ -80,8 +80,15 @@ export async function mihomoChangeProxy(
   )
 }
 
-export async function mihomoUnfixedProxy(group: string): Promise<ControllerProxiesDetail> {
-  return ipcErrorWrapper(await window.electron.ipcRenderer.invoke('mihomoUnfixedProxy', group))
+export async function mihomoUnfixedProxy(
+  group: string,
+  options?: { source?: 'auto' | 'manual' }
+): Promise<ControllerProxiesDetail> {
+  return ipcErrorWrapper(
+    await window.electron.ipcRenderer.invoke('mihomoUnfixedProxy', group, {
+      source: options?.source ?? 'manual'
+    })
+  )
 }
 
 export async function getProbeWarmupActive(): Promise<boolean> {

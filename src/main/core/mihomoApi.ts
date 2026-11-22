@@ -138,23 +138,25 @@ export const mihomoFlushFakeIpCache = async (): Promise<void> => {
 
 /**
  * 不带参数关闭全部连接；带 name 关闭链路经过该组或节点的连接。
- * 再带 via 时还要求链路同时经过该组：按节点清理时不波及其他组对同一节点的显式选择。
+ * 再带 via 时要求同时经过该组；再带 exclude 时排除链路已包含该目标（如刚切过去的新节点）的连接。
  */
-export const mihomoCloseConnections = async (name?: string, via?: string): Promise<void> => {
+export const mihomoCloseConnections = async (
+  name?: string,
+  via?: string,
+  exclude?: string
+): Promise<void> => {
   const instance = await getAxios()
   if (name) {
     const connectionsInfo = await mihomoGetConnections()
     const targetConnections =
       connectionsInfo?.connections?.filter(
-        (conn) => conn.chains && conn.chains.includes(name) && (!via || conn.chains.includes(via))
+        (conn) =>
+          conn.chains &&
+          conn.chains.includes(name) &&
+          (!via || conn.chains.includes(via)) &&
+          (!exclude || !conn.chains.includes(exclude))
       ) || []
-    for (const conn of targetConnections) {
-      try {
-        await mihomoCloseConnection(conn.id)
-      } catch (error) {
-        // ignore
-      }
-    }
+    await Promise.allSettled(targetConnections.map((conn) => mihomoCloseConnection(conn.id)))
   } else {
     return await instance.delete('/connections')
   }
@@ -240,6 +242,24 @@ export const mihomoUpdateRuleProviders = async (name: string): Promise<void> => 
   return await instance.put(`/providers/rules/${encodeURIComponent(name)}`)
 }
 
+async function closeConnectionsForMode(
+  group: string,
+  closeMode: 'all' | 'group',
+  excludeTarget?: string
+): Promise<void> {
+  if (closeMode === 'all') {
+    await mihomoCloseConnections().catch(() => undefined)
+    return
+  }
+  await mihomoCloseConnections(group, undefined, excludeTarget).catch(() => undefined)
+}
+
+async function closeConnectionsOnManualSwitch(group: string, proxy: string): Promise<void> {
+  const { autoCloseConnection = false, closeMode = 'group' } = await getAppConfig()
+  if (!autoCloseConnection) return
+  await closeConnectionsForMode(group, closeMode, proxy)
+}
+
 export const mihomoChangeProxy = async (
   group: string,
   proxy: string,
@@ -285,14 +305,47 @@ export const mihomoChangeProxy = async (
     await writeCursorDedicatedManualSelection(proxy)
   }
 
+  // 仅手选切组时按配置清理旧连接；自动探测通道与专用守卫各自管理断连范围
+  if (source === 'manual') {
+    await closeConnectionsOnManualSwitch(group, proxy)
+  }
+
   return true
 }
 
-export const mihomoUnfixedProxy = async (group: string): Promise<ControllerProxiesDetail> => {
+export interface MihomoUnfixedProxyOptions {
+  /** 仅手动取消固定时按配置清理旧连接；后台解除固定默认不触发。Default: auto. */
+  source?: 'auto' | 'manual'
+}
+
+export const mihomoUnfixedProxy = async (
+  group: string,
+  options: MihomoUnfixedProxyOptions = {}
+): Promise<ControllerProxiesDetail> => {
   const { notifyAutoSelectUnfixed } = await import('./autoSelectStickyPin')
   notifyAutoSelectUnfixed(group)
   const instance = await getAxios()
-  return await instance.delete(`/proxies/${encodeURIComponent(group)}`)
+  const result: ControllerProxiesDetail = await instance.delete(
+    `/proxies/${encodeURIComponent(group)}`
+  )
+  if (options.source === 'manual') {
+    const { autoCloseConnection = false, closeMode = 'group' } = await getAppConfig()
+    if (autoCloseConnection) {
+      // mihomo DELETE /proxies/{group} 返回 204 空体，按组清理时需反查新 now 以避开当前出口
+      const resultNow =
+        result && typeof result === 'object' && 'now' in result && typeof result.now === 'string'
+          ? result.now.trim()
+          : ''
+      const nextTarget =
+        closeMode === 'group'
+          ? resultNow ||
+            (await mihomoGroupDetail(group).catch(() => undefined))?.now?.trim() ||
+            undefined
+          : undefined
+      await closeConnectionsForMode(group, closeMode, nextTarget)
+    }
+  }
+  return result
 }
 
 /** 单个代理组的当前状态（now / fixed / all），比 `/proxies` 全量轻。 */

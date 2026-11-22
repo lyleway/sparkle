@@ -207,13 +207,24 @@ async function handleTrayClick(): Promise<void> {
   }
 }
 
+async function switchTrayOutboundMode(targetMode: OutboundMode): Promise<void> {
+  await patchControledMihomoConfig({ mode: targetMode })
+  await patchMihomoConfig({ mode: targetMode })
+  const { autoCloseConnection = true } = await getAppConfig()
+  if (autoCloseConnection) {
+    await mihomoCloseConnections().catch(() => undefined)
+  }
+  mainWindow?.webContents.send('controledMihomoConfigUpdated')
+  mainWindow?.webContents.send('groupsUpdated')
+  ipcMain.emit('updateTrayMenu')
+}
+
 export const buildContextMenu = async (): Promise<Menu> => {
   const { mode, tun } = await getControledMihomoConfig()
   const {
     sysProxy,
     onlyActiveDevice = false,
     envType = process.platform === 'win32' ? ['powershell'] : ['bash'],
-    autoCloseConnection,
     proxyInTray = true,
     trayProxyDelayLayout = 'new-line',
     delayTestUrl,
@@ -236,7 +247,9 @@ export const buildContextMenu = async (): Promise<Menu> => {
         // 与「重新测试」同一探测地址（回退链同 mihomoApi）：测出什么、显示什么
         const probeUrl = group.testUrl || delayTestUrl || DEFAULT_GENERAL_DELAY_TEST_URL
         const currentProxy = group.all.find((proxy) => proxy.name === group.now)
-        const delay = currentProxy ? effectiveProxyDelay(judgeProxyForUrl(currentProxy, probeUrl)) : -1
+        const delay = currentProxy
+          ? effectiveProxyDelay(judgeProxyForUrl(currentProxy, probeUrl))
+          : -1
         const displayDelay = formatDelayText(delay)
 
         const isNewLine = trayProxyDelayLayout === 'new-line'
@@ -272,10 +285,8 @@ export const buildContextMenu = async (): Promise<Menu> => {
                 type: 'radio' as const,
                 checked: proxy.name === group.now,
                 click: async (): Promise<void> => {
+                  if (proxy.name === group.now) return
                   await mihomoChangeProxy(group.name, proxy.name, { source: 'manual' })
-                  if (autoCloseConnection) {
-                    await mihomoCloseConnections()
-                  }
                 }
               }
             })
@@ -373,13 +384,7 @@ export const buildContextMenu = async (): Promise<Menu> => {
           accelerator: ruleModeShortcut,
           type: 'radio',
           checked: mode === 'rule',
-          click: async (): Promise<void> => {
-            await patchControledMihomoConfig({ mode: 'rule' })
-            await patchMihomoConfig({ mode: 'rule' })
-            mainWindow?.webContents.send('controledMihomoConfigUpdated')
-            mainWindow?.webContents.send('groupsUpdated')
-            ipcMain.emit('updateTrayMenu')
-          }
+          click: (): Promise<void> => switchTrayOutboundMode('rule')
         },
         {
           id: 'global',
@@ -387,13 +392,7 @@ export const buildContextMenu = async (): Promise<Menu> => {
           accelerator: globalModeShortcut,
           type: 'radio',
           checked: mode === 'global',
-          click: async (): Promise<void> => {
-            await patchControledMihomoConfig({ mode: 'global' })
-            await patchMihomoConfig({ mode: 'global' })
-            mainWindow?.webContents.send('controledMihomoConfigUpdated')
-            mainWindow?.webContents.send('groupsUpdated')
-            ipcMain.emit('updateTrayMenu')
-          }
+          click: (): Promise<void> => switchTrayOutboundMode('global')
         },
         {
           id: 'direct',
@@ -401,13 +400,7 @@ export const buildContextMenu = async (): Promise<Menu> => {
           accelerator: directModeShortcut,
           type: 'radio',
           checked: mode === 'direct',
-          click: async (): Promise<void> => {
-            await patchControledMihomoConfig({ mode: 'direct' })
-            await patchMihomoConfig({ mode: 'direct' })
-            mainWindow?.webContents.send('controledMihomoConfigUpdated')
-            mainWindow?.webContents.send('groupsUpdated')
-            ipcMain.emit('updateTrayMenu')
-          }
+          click: (): Promise<void> => switchTrayOutboundMode('direct')
         }
       ]
     },

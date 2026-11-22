@@ -282,7 +282,9 @@ export function registerIpcMainHandlers(): void {
   ipcMain.handle('mihomoChangeProxy', (_e, group, proxy, options) =>
     ipcErrorWrapper(mihomoChangeProxy)(group, proxy, options)
   )
-  ipcMain.handle('mihomoUnfixedProxy', (_e, group) => ipcErrorWrapper(mihomoUnfixedProxy)(group))
+  ipcMain.handle('mihomoUnfixedProxy', (_e, group, options) =>
+    ipcErrorWrapper(mihomoUnfixedProxy)(group, options)
+  )
   ipcMain.handle('getProbeWarmupActive', () => isProbeWarmupActive())
   ipcMain.handle('mihomoUpgradeGeo', ipcErrorWrapper(mihomoUpgradeGeo))
   ipcMain.handle('mihomoUpgradeUI', ipcErrorWrapper(mihomoUpgradeUI))

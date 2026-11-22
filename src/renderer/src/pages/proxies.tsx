@@ -19,7 +19,7 @@ import { Button, Chip } from '@heroui/react'
 import { buildStamp } from '@renderer/utils/init'
 import BasePage from '@renderer/components/base/base-page'
 import { useAppConfig } from '@renderer/hooks/use-app-config'
-import { getImageDataURL, mihomoChangeProxy, mihomoCloseConnections } from '@renderer/utils/ipc'
+import { getImageDataURL, mihomoChangeProxy } from '@renderer/utils/ipc'
 import { useEffect, useMemo, useRef, useState, useCallback, type ReactNode } from 'react'
 import { GroupedVirtuoso, GroupedVirtuosoHandle } from 'react-virtuoso'
 import { DisabledGroupHeader } from '@renderer/components/proxies/disabled-group-header'
@@ -62,8 +62,6 @@ const Proxies: React.FC = () => {
     showGroupSelectedProxy = false,
     showProxyDetailTooltip = true,
     proxyDisplayOrder = 'delay',
-    autoCloseConnection = false,
-    closeMode = 'all',
     proxyCols = 'auto',
     delayTestUrlScope = 'group',
     delayTestUseGroupApi = false,
@@ -117,16 +115,9 @@ const Proxies: React.FC = () => {
   const executeProxySwitch = useCallback(
     async (group: string, proxy: string): Promise<void> => {
       await mihomoChangeProxy(group, proxy)
-      if (autoCloseConnection) {
-        if (closeMode === 'all') {
-          await mihomoCloseConnections()
-        } else if (closeMode === 'group') {
-          await mihomoCloseConnections(group)
-        }
-      }
       mutate()
     },
-    [autoCloseConnection, closeMode, mutate]
+    [mutate]
   )
 
   const onChangeProxy = useCallback(

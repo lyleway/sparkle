@@ -318,6 +318,29 @@ describe('mihomoApi', () => {
       )
     })
 
+    it('spares connections already routed through the excluded target', async () => {
+      rig.reply = ({ method }) => {
+        if (method === 'get') {
+          return {
+            connections: [
+              { id: 'old', chains: ['节点A', '🔍 Google'] },
+              { id: 'nested-old', chains: ['节点A', 'Sparkle-日本', '🔍 Google'] },
+              { id: 'already-new', chains: ['节点B', '🔍 Google'] },
+              { id: 'other-group', chains: ['节点A', '📺 YouTube'] }
+            ]
+          }
+        }
+        return {}
+      }
+
+      await api.mihomoCloseConnections('🔍 Google', undefined, '节点B')
+
+      assert.deepEqual(
+        rig.calls.map(({ method, url }) => `${method} ${url}`),
+        ['get /connections', 'delete /connections/old', 'delete /connections/nested-old']
+      )
+    })
+
     it('closes nothing when the core reports no connections', async () => {
       rig.reply = () => ({})
 
@@ -343,6 +366,50 @@ describe('mihomoApi', () => {
       assert.deepEqual(rig.calls, [
         callOf('delete', '/proxies/%F0%9F%8E%AF%20Cursor%20%E4%B8%93%E7%94%A8')
       ])
+    })
+
+    it('closes stale group connections on manual unfix using group detail when delete returns 204', async () => {
+      rig.appConfig = { autoCloseConnection: true, closeMode: 'group' }
+      const group = 'Sparkle-日本'
+      const encoded = encodeURIComponent(group)
+      rig.reply = ({ method, url }) => {
+        if (method === 'delete' && url === `/proxies/${encoded}`) return undefined
+        if (method === 'get' && url === `/proxies/${encoded}`) return { now: '🇯🇵 日本 02' }
+        if (method === 'get' && url === '/connections') {
+          return {
+            connections: [
+              { id: 'old-pinned', chains: ['日本-优化', 'Sparkle-日本', '🔍 Google'] },
+              { id: 'already-new', chains: ['🇯🇵 日本 02', 'Sparkle-日本', '🔍 Google'] },
+              { id: 'other', chains: ['🇺🇸 美国 01', '📺 YouTube'] }
+            ]
+          }
+        }
+        return {}
+      }
+
+      await api.mihomoUnfixedProxy(group, { source: 'manual' })
+
+      assert.deepEqual(
+        rig.calls.map(({ method, url }) => `${method} ${url}`),
+        [
+          `delete /proxies/${encoded}`,
+          `get /proxies/${encoded}`,
+          'get /connections',
+          'delete /connections/old-pinned'
+        ]
+      )
+    })
+
+    it('keeps existing connections untouched when autoCloseConnection is on but unfix is automatic', async () => {
+      rig.appConfig = { autoCloseConnection: true, closeMode: 'all' }
+      rig.reply = () => undefined
+
+      await api.mihomoUnfixedProxy('自动选择')
+
+      assert.deepEqual(
+        rig.calls.map(({ method, url }) => `${method} ${url}`),
+        ['delete /proxies/%E8%87%AA%E5%8A%A8%E9%80%89%E6%8B%A9']
+      )
     })
   })
 })

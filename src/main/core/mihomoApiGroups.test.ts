@@ -312,5 +312,76 @@ describe('mihomoApi groups and selection', () => {
 
       assert.throws(() => readFileSync(selectionFile, 'utf8'), { code: 'ENOENT' })
     })
+
+    it('closes stale connections in the switched group on manual switch when closeMode is group', async () => {
+      rig.appConfig = { autoCloseConnection: true, closeMode: 'group' }
+      rig.reply = ({ method }) => {
+        if (method === 'get') {
+          return {
+            connections: [
+              { id: 'old-google', chains: ['🇺🇸 美国 02', '🔍 Google'] },
+              { id: 'new-google', chains: ['🇯🇵 日本 02', 'Sparkle-日本', '🔍 Google'] },
+              { id: 'unrelated', chains: ['🇺🇸 美国 02', '📺 YouTube'] }
+            ]
+          }
+        }
+        return {}
+      }
+
+      assert.equal(
+        await api.mihomoChangeProxy('🔍 Google', 'Sparkle-日本', { source: 'manual' }),
+        true
+      )
+
+      assert.deepEqual(
+        rig.calls.map(({ method, url }) => `${method} ${url}`),
+        [
+          `put /proxies/${encodeURIComponent('🔍 Google')}`,
+          'get /connections',
+          'delete /connections/old-google'
+        ]
+      )
+    })
+
+    it('closes all connections on manual switch when closeMode is all', async () => {
+      rig.appConfig = { autoCloseConnection: true, closeMode: 'all' }
+
+      assert.equal(
+        await api.mihomoChangeProxy('🔍 Google', '🇯🇵 日本 02', { source: 'manual' }),
+        true
+      )
+
+      assert.deepEqual(
+        rig.calls.map(({ method, url }) => `${method} ${url}`),
+        [`put /proxies/${encodeURIComponent('🔍 Google')}`, 'delete /connections']
+      )
+    })
+
+    it('keeps connections untouched on automatic switches and when autoCloseConnection is disabled', async () => {
+      rig.appConfig = { autoCloseConnection: true, closeMode: 'all' }
+      await api.mihomoChangeProxy('🔍 Google', '🇯🇵 日本 02', { source: 'auto' })
+
+      rig.appConfig = { autoCloseConnection: false, closeMode: 'all' }
+      await api.mihomoChangeProxy('🔍 Google', '🇺🇸 美国 02', { source: 'manual' })
+
+      assert.deepEqual(
+        rig.calls.map(({ method, url }) => `${method} ${url}`),
+        [
+          `put /proxies/${encodeURIComponent('🔍 Google')}`,
+          `put /proxies/${encodeURIComponent('🔍 Google')}`
+        ]
+      )
+    })
+
+    it('does not close connections when a Cursor switch is blocked', async () => {
+      rig.appConfig = { autoCloseConnection: true, closeMode: 'all' }
+      cursorGroupIs('A')
+
+      assert.equal(await api.mihomoChangeProxy(CURSOR, 'B', { source: 'auto' }), false)
+      assert.equal(
+        rig.calls.some(({ method }) => method === 'delete'),
+        false
+      )
+    })
   })
 })

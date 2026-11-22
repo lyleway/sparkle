@@ -66,6 +66,8 @@ export const rig = {
     corePermissionMode?: 'elevated' | 'service'
     delayTestUrl?: string
     delayTestTimeout?: number
+    autoCloseConnection?: boolean
+    closeMode?: 'all' | 'group'
   },
   mode: 'rule',
   runtime: undefined as RuntimeStub | undefined,

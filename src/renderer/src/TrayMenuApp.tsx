@@ -2,7 +2,7 @@ import { useEffect, useState, useMemo } from 'react'
 import { Button, ScrollShadow, Chip, Accordion, AccordionItem } from '@heroui/react'
 import { IoRefresh, IoClose, IoCheckmarkCircle } from 'react-icons/io5'
 import { useGroups } from './hooks/use-groups'
-import { mihomoChangeProxy, mihomoGroupDelay, mihomoCloseConnections } from './utils/ipc'
+import { mihomoChangeProxy, mihomoGroupDelay } from './utils/ipc'
 import { useAppConfig } from './hooks/use-app-config'
 import { calcTraffic } from './utils/calc'
 import { effectiveProxyDelay, judgeProxyForUrl } from '@sparkle-core/proxyDelayVerdictCore'
@@ -16,7 +16,7 @@ interface TrafficData {
 const TrayMenuApp: React.FC = () => {
   const { groups, mutate } = useGroups()
   const { appConfig } = useAppConfig()
-  const { autoCloseConnection, delayTestUrl } = appConfig || {}
+  const { delayTestUrl } = appConfig || {}
 
   const [traffic, setTraffic] = useState<TrafficData>({ up: 0, down: 0 })
   const [testingGroup, setTestingGroup] = useState<string | null>(null)
@@ -58,9 +58,6 @@ const TrayMenuApp: React.FC = () => {
         return
       }
       await mihomoChangeProxy(groupName, proxyName)
-      if (autoCloseConnection) {
-        await mihomoCloseConnections()
-      }
       mutate()
     } catch {
       // ignore
