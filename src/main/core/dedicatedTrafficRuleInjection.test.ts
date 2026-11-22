@@ -2,7 +2,10 @@ import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import { GEMINI_DEDICATED_GROUP_NAME, GROK_DEDICATED_GROUP_NAME } from './cursorProxyGroup'
 import { HONG_KONG_FILTER_GROUP_NAME } from './customProxyGroups'
-import { injectDedicatedTrafficRules } from './dedicatedTrafficRuleInjection'
+import {
+  GEMINI_TRAFFIC_RULE_BASES,
+  injectDedicatedTrafficRules
+} from './dedicatedTrafficRuleInjection'
 
 describe('dedicatedTrafficRuleInjection', () => {
   it('prepends Grok rule to Grok group and X/Stripe rules to HK group', () => {
@@ -47,6 +50,15 @@ describe('dedicatedTrafficRuleInjection', () => {
     const rules = (profile.rules as string[]) ?? []
     assert.equal(rules[0], `DOMAIN-SUFFIX,gemini.google.com,${GEMINI_DEDICATED_GROUP_NAME}`)
     assert.ok(rules.includes(`DOMAIN-SUFFIX,aistudio.google.com,${GEMINI_DEDICATED_GROUP_NAME}`))
+    assert.ok(rules.includes(`DOMAIN-KEYWORD,geminiweb-pa,${GEMINI_DEDICATED_GROUP_NAME}`))
+    assert.ok(rules.includes(`DOMAIN-KEYWORD,appsgenaiserver-pa,${GEMINI_DEDICATED_GROUP_NAME}`))
+    assert.ok(rules.includes(`DOMAIN-SUFFIX,gemini.gstatic.com,${GEMINI_DEDICATED_GROUP_NAME}`))
+    for (const base of GEMINI_TRAFFIC_RULE_BASES) {
+      assert.ok(
+        rules.includes(`${base},${GEMINI_DEDICATED_GROUP_NAME}`),
+        `expected rule ${base},${GEMINI_DEDICATED_GROUP_NAME} to be injected`
+      )
+    }
     assert.ok(
       !rules.some((rule) => rule.startsWith('DOMAIN-SUFFIX,generativelanguage.googleapis.com')),
       'Gemini API stays with the agy group, never shadowed by a dead rule here'

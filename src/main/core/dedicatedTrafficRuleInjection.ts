@@ -1,6 +1,7 @@
 // [INPUT] cursorProxyGroup::GEMINI_DEDICATED_GROUP_NAME/GROK_DEDICATED_GROUP_NAME (POS: Sparkle 分组名常量与判定谓词) ·
 //         customProxyGroups::HONG_KONG_FILTER_GROUP_NAME (POS: Sparkle 自有分组注入)
-// [OUTPUT] injectDedicatedTrafficRules: X / Twitter / Stripe → Sparkle-香港，grok.com → grok 专用，Gemini 域名 → gemini专用
+// [OUTPUT] injectDedicatedTrafficRules: X / Twitter / Stripe → Sparkle-香港，grok.com → grok 专用，Gemini 域名 → gemini专用 ·
+//          GEMINI_TRAFFIC_RULE_BASES: Gemini 专用流量规则基准清单
 // [POS] 香港、grok 与 Gemini 专用流量的前置规则：对应分组存在才注入，已有同文规则不重复，排在订阅的节点选择 / OpenAI 规则之前。
 
 import { GEMINI_DEDICATED_GROUP_NAME, GROK_DEDICATED_GROUP_NAME } from './cursorProxyGroup'
@@ -22,13 +23,33 @@ const HONG_KONG_TRAFFIC_RULE_BASES = [
 const GROK_TRAFFIC_RULE_BASES = ['DOMAIN-SUFFIX,grok.com'] as const
 
 /**
- * Gemini 网页端与 AI Studio 网页端 — routed to the region-verified Gemini group.
+ * Gemini 网页端、AI Studio 及其全套会话/生成后端与静态资源 — routed to the region-verified Gemini group.
  * `generativelanguage.googleapis.com`（Gemini API）不在此列：它已由 antigravityRuleInjection
  * 指向经真实 Google AI 请求验证的 `🎯 agy 专用`，两处同时抢同一域名只会留下一条被遮蔽的死规则。
  */
-const GEMINI_TRAFFIC_RULE_BASES = [
+export const GEMINI_TRAFFIC_RULE_BASES = [
   'DOMAIN-SUFFIX,gemini.google.com',
-  'DOMAIN-SUFFIX,aistudio.google.com'
+  'DOMAIN-SUFFIX,gemini.google',
+  'DOMAIN-SUFFIX,bard.google.com',
+  'DOMAIN-SUFFIX,aistudio.google.com',
+  'DOMAIN-SUFFIX,ai.studio',
+  'DOMAIN-SUFFIX,makersuite.google.com',
+  'DOMAIN,ai.google.dev',
+  'DOMAIN-SUFFIX,generativeai.google',
+  'DOMAIN-KEYWORD,geminiweb-pa',
+  'DOMAIN-KEYWORD,appsgenaiserver-pa',
+  'DOMAIN-KEYWORD,alkalimakersuite-pa',
+  'DOMAIN-KEYWORD,alkalicore-pa',
+  'DOMAIN-SUFFIX,geller-pa.googleapis.com',
+  'DOMAIN-SUFFIX,proactivebackend-pa.googleapis.com',
+  'DOMAIN-SUFFIX,robinfrontend-pa.googleapis.com',
+  'DOMAIN-SUFFIX,aisandbox-pa.googleapis.com',
+  'DOMAIN-SUFFIX,gemini.gstatic.com',
+  'DOMAIN-SUFFIX,notebooklm.google.com',
+  'DOMAIN-SUFFIX,notebooklm.google',
+  'DOMAIN-SUFFIX,deepmind.google',
+  'DOMAIN-SUFFIX,deepmind.com',
+  'DOMAIN-SUFFIX,jules.google'
 ] as const
 
 function hasProxyGroup(profile: MihomoConfig, name: string): boolean {
