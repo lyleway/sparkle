@@ -52,7 +52,8 @@ describe('cleanProfile: DNS and sniffer', () => {
       'proxy-server-nameserver': ['223.5.5.5'],
       nameserver: ['8.8.8.8'],
       'nameserver-policy': { 'geosite:cn': '223.5.5.5' },
-      'proxy-server-nameserver-policy': { 'geosite:cn': '223.5.5.5' }
+      'proxy-server-nameserver-policy': { 'geosite:cn': '223.5.5.5' },
+      ipv6: false
     })
   })
 
@@ -61,7 +62,7 @@ describe('cleanProfile: DNS and sniffer', () => {
       dns: { enable: true, 'respect-rules': true, nameserver: ['8.8.8.8'] }
     })
 
-    assert.deepEqual(result.dns, { enable: true, nameserver: ['8.8.8.8'] })
+    assert.deepEqual(result.dns, { enable: true, nameserver: ['8.8.8.8'], ipv6: false })
   })
 
   it('drops respect-rules when it is switched off', async () => {

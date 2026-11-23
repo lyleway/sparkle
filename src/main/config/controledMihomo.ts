@@ -24,6 +24,9 @@ export async function getControledMihomoConfig(force = false): Promise<Partial<M
   }
   if (typeof controledMihomoConfig !== 'object')
     controledMihomoConfig = defaultControledMihomoConfig
+  if (controledMihomoConfig.ipv6 !== false) {
+    controledMihomoConfig.ipv6 = false
+  }
   return controledMihomoConfig
 }
 
@@ -64,6 +67,7 @@ async function applyControledMihomoPatch(patch: Partial<MihomoConfig>): Promise<
     controledMihomoConfig.hosts = patch.hosts
   }
   controledMihomoConfig = deepMerge(controledMihomoConfig, patch)
+  controledMihomoConfig.ipv6 = false
   await generateProfile()
   await writeFile(controledMihomoConfigPath(), stringifyYaml(controledMihomoConfig), 'utf-8')
 }

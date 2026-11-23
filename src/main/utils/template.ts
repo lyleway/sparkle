@@ -81,7 +81,7 @@ export const defaultControledMihomoConfig: Partial<MihomoConfig> = {
     'allow-private-network': false
   },
   secret: '',
-  ipv6: true,
+  ipv6: false,
   mode: 'rule',
   'mixed-port': 7890,
   'socks-port': 0,
@@ -115,7 +115,7 @@ export const defaultControledMihomoConfig: Partial<MihomoConfig> = {
   },
   dns: {
     enable: true,
-    ipv6: true,
+    ipv6: false,
     'respect-rules': false,
     'enhanced-mode': 'fake-ip',
     'fake-ip-range': '198.18.0.1/16',

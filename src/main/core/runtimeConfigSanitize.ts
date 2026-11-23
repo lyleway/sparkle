@@ -40,9 +40,8 @@ export function dedupeProxyGroupProviderUse(profile: MihomoConfig): void {
 }
 
 function cleanBooleanConfigs(profile: MihomoConfig): void {
-  if (profile.ipv6 !== false) {
-    delete (profile as Partial<MihomoConfig>).ipv6
-  }
+  // 架构强不变量：强制关闭根级 IPv6，杜绝 sing-tun 广播全网单播路由与 IPv6 路由黑洞
+  profile.ipv6 = false
 
   const booleanConfigs = [
     'unified-delay',
@@ -183,6 +182,9 @@ function cleanDnsConfig(profile: MihomoConfig, controlDns: boolean): void {
   }
 
   const dnsConfig = profile.dns as MihomoDNSConfig
+  // mihomo TUN 在 macOS system stack 下不路由部分 IPv6 段（如阿里 2400::/4），
+  // DNS 返回 AAAA 会导致 "no route to host"。强制 IPv4 解析，避免整类 IPv6 路由黑洞。
+  dnsConfig.ipv6 = false
   const dnsArrayConfigs = [
     'fake-ip-range',
     'fake-ip-range6',

@@ -26,9 +26,9 @@ describe('cleanProfile: log level', () => {
 })
 
 describe('cleanProfile: scalar options', () => {
-  it('drops ipv6 unless it is explicitly off', async () => {
-    assert.equal('ipv6' in (await clean({ ipv6: true })), false)
-    assert.equal('ipv6' in (await clean({})), false)
+  it('strictly enforces ipv6 to false to prevent IPv6 routing blackhole', async () => {
+    assert.equal((await clean({ ipv6: true })).ipv6, false)
+    assert.equal((await clean({})).ipv6, false)
     assert.equal((await clean({ ipv6: false })).ipv6, false)
   })
 
