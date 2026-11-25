@@ -1,6 +1,33 @@
 // [INPUT] MihomoConfig（全局类型）
-// [OUTPUT] cleanProfile · dedupeProxyGroupProviderUse: 生成配置的清理与规范化
-// [POS] runtime 配置生成流水线的清理层：删除空值/默认值字段，规范 LAN/TUN/DNS/sniffer 与 provider 引用。
+// [OUTPUT] cleanProfile · dedupeProxyGroupProviderUse · stripEmptyControlledDnsPlaceholders: 生成配置的清理与规范化
+// [POS] runtime 配置生成流水线的清理层：删除空值/默认值字段，避免受控配置空占位覆盖订阅私有 DNS，规范 LAN/TUN/DNS/sniffer 与 provider 引用。
+
+function isEmptyPlainObject(value: unknown): boolean {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    !Array.isArray(value) &&
+    Object.keys(value as Record<string, unknown>).length === 0
+  )
+}
+
+/** 未在设置页显式配置自定义策略时，去掉空占位字段，避免 deepMerge 抹掉订阅自带的私有节点 DNS。 */
+export function stripEmptyControlledDnsPlaceholders(configToMerge: Partial<MihomoConfig>): void {
+  const dns = configToMerge.dns as Record<string, unknown> | undefined
+  if (!dns || typeof dns !== 'object') {
+    return
+  }
+  for (const arrayKey of ['proxy-server-nameserver', 'direct-nameserver'] as const) {
+    if (Array.isArray(dns[arrayKey]) && dns[arrayKey].length === 0) {
+      delete dns[arrayKey]
+    }
+  }
+  for (const mapKey of ['proxy-server-nameserver-policy', 'nameserver-policy'] as const) {
+    if (isEmptyPlainObject(dns[mapKey])) {
+      delete dns[mapKey]
+    }
+  }
+}
 
 export async function cleanProfile(
   profile: MihomoConfig,

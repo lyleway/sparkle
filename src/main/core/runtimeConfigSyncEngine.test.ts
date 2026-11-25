@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
+import { fingerprintRuntimeConfig } from './runtimeConfigSyncCore'
 import { createRuntimeConfigSync } from './runtimeConfigSyncEngine'
 
 function flush(): Promise<void> {
@@ -20,6 +21,7 @@ interface Behavior {
   runtime: MihomoConfig | undefined
   /** 内核当前规则数；Error 表示控制器不可用。 */
   live: number | Error
+  persistedFingerprint: string | undefined
   reloadError: Error | undefined
   generateError: Error | undefined
   runtimeError: Error | undefined
@@ -28,10 +30,15 @@ interface Behavior {
 }
 
 /** 内存里模拟内核：整配置重载后内核规则数追平磁盘配置。 */
-function createHarness(runtime: MihomoConfig | undefined, live: number | Error) {
+function createHarness(
+  runtime: MihomoConfig | undefined,
+  live: number | Error,
+  options?: { persistedFingerprint?: string }
+) {
   const behavior: Behavior = {
     runtime,
     live,
+    persistedFingerprint: options?.persistedFingerprint,
     reloadError: undefined,
     generateError: undefined,
     runtimeError: undefined,
@@ -57,6 +64,11 @@ function createHarness(runtime: MihomoConfig | undefined, live: number | Error) 
         throw error
       }
       return behavior.runtime
+    },
+    readAppliedFingerprint: async () => behavior.persistedFingerprint,
+    writeAppliedFingerprint: async (fingerprint) => {
+      behavior.persistedFingerprint = fingerprint
+      events.push('persist')
     },
     liveRuleCount: async () => {
       events.push('live')
@@ -102,7 +114,10 @@ describe('runtime config sync: sync', () => {
   })
 
   it('leaves a kernel that already matches disk alone and stays quiet', async () => {
-    const h = createHarness(configWith(RULES_A), RULES_A.length)
+    const cfg = configWith(RULES_A)
+    const h = createHarness(cfg, RULES_A.length, {
+      persistedFingerprint: fingerprintRuntimeConfig(cfg)
+    })
 
     assert.equal(await h.sync(), false)
     assert.deepEqual(h.events, ['live'])
@@ -113,17 +128,62 @@ describe('runtime config sync: sync', () => {
     const h = createHarness(configWith(MORE_RULES), 2)
 
     assert.equal(await h.sync(), true)
-    assert.deepEqual(h.events, ['live', 'reload', 'release'])
+    assert.deepEqual(h.events, ['live', 'reload', 'persist', 'release'])
     assert.deepEqual(h.logs, [
       '[RuntimeConfigSync]: reloaded reason=live-rule-count-mismatch rules=2->4\n'
     ])
   })
 
-  it('reloads when the config changed inside this process even if the rule count is the same', async () => {
+  it('reloads once when no persisted fingerprint baseline exists, persists it, and stays quiet afterwards', async () => {
     const h = createHarness(configWith(RULES_A), RULES_A.length)
+
+    assert.equal(await h.sync(), true)
+    assert.deepEqual(h.events, ['live', 'reload', 'persist', 'release'])
+    assert.deepEqual(h.logs, [
+      '[RuntimeConfigSync]: reloaded reason=unverified-live-config rules=3->3\n'
+    ])
+
+    h.events.length = 0
+    assert.equal(await h.sync(), false)
+    assert.deepEqual(h.events, ['live'])
+  })
+
+  it('reloads when the config changed inside this process even if the rule count is the same', async () => {
+    const cfgA = configWith(RULES_A)
+    const h = createHarness(cfgA, RULES_A.length, {
+      persistedFingerprint: fingerprintRuntimeConfig(cfgA)
+    })
     assert.equal(await h.sync(), false)
 
     h.behavior.runtime = configWith(RULES_B)
+    assert.equal(await h.sync(), true)
+    assert.deepEqual(h.logs, ['[RuntimeConfigSync]: reloaded reason=config-changed rules=3->3\n'])
+  })
+
+  it('reloads when dns proxy-server-nameserver-policy changes even if rules and groups stay identical', async () => {
+    const cfgA = {
+      ...configWith(RULES_A),
+      dns: {
+        enable: true,
+        'proxy-server-nameserver-policy': {
+          'hk.old.yytls.top': ['https://47.116.35.116:8446/dns-query/t']
+        }
+      }
+    } as unknown as MihomoConfig
+    const h = createHarness(cfgA, RULES_A.length, {
+      persistedFingerprint: fingerprintRuntimeConfig(cfgA)
+    })
+    assert.equal(await h.sync(), false)
+
+    h.behavior.runtime = {
+      ...configWith(RULES_A),
+      dns: {
+        enable: true,
+        'proxy-server-nameserver-policy': {
+          'hk.8e2df2.tls.yytls.top': ['https://47.116.35.116:8446/dns-query/t']
+        }
+      }
+    } as unknown as MihomoConfig
     assert.equal(await h.sync(), true)
     assert.deepEqual(h.logs, ['[RuntimeConfigSync]: reloaded reason=config-changed rules=3->3\n'])
   })
@@ -138,7 +198,10 @@ describe('runtime config sync: sync', () => {
   })
 
   it('reloads once per config change, not on every later sync', async () => {
-    const h = createHarness(configWith(RULES_A), RULES_A.length)
+    const cfgA = configWith(RULES_A)
+    const h = createHarness(cfgA, RULES_A.length, {
+      persistedFingerprint: fingerprintRuntimeConfig(cfgA)
+    })
     assert.equal(await h.sync(), false)
 
     h.behavior.runtime = configWith(RULES_B)
@@ -150,7 +213,10 @@ describe('runtime config sync: sync', () => {
   })
 
   it('counts a config without rules as zero rules', async () => {
-    const h = createHarness({} as unknown as MihomoConfig, 0)
+    const emptyCfg = {} as unknown as MihomoConfig
+    const h = createHarness(emptyCfg, 0, {
+      persistedFingerprint: fingerprintRuntimeConfig(emptyCfg)
+    })
 
     assert.equal(await h.sync(), false)
     assert.deepEqual(h.events, ['live'])
@@ -166,10 +232,13 @@ describe('runtime config sync: sync', () => {
   })
 
   it('reloads without comparing when forced, even though disk and kernel agree', async () => {
-    const h = createHarness(configWith(RULES_A), RULES_A.length)
+    const cfgA = configWith(RULES_A)
+    const h = createHarness(cfgA, RULES_A.length, {
+      persistedFingerprint: fingerprintRuntimeConfig(cfgA)
+    })
 
     assert.equal(await h.sync({ force: true }), true)
-    assert.deepEqual(h.events, ['live', 'reload', 'release'])
+    assert.deepEqual(h.events, ['live', 'reload', 'persist', 'release'])
     assert.deepEqual(h.logs, ['[RuntimeConfigSync]: reloaded reason=forced rules=3->3\n'])
   })
 
@@ -184,22 +253,30 @@ describe('runtime config sync: sync', () => {
     assert.deepEqual(h.logs, ['[RuntimeConfigSync]: reloaded reason=forced rules=unknown->3\n'])
   })
 
-  it('only trusts a config as applied after the kernel could be asked about it', async () => {
+  it('reloads across unreachable-then-reachable transition even when rule counts match', async () => {
     const h = createHarness(configWith(RULES_A), new Error('controller down'))
     assert.equal(await h.sync(), false)
 
     h.behavior.runtime = configWith(RULES_B)
     h.behavior.live = RULES_B.length
-    assert.equal(await h.sync(), false)
-    assert.deepEqual(h.logs, [])
+    assert.equal(await h.sync(), true)
+    assert.deepEqual(h.logs, [
+      '[RuntimeConfigSync]: reloaded reason=unverified-live-config rules=3->3\n'
+    ])
 
     h.behavior.runtime = configWith(RULES_A)
     assert.equal(await h.sync(), true)
-    assert.deepEqual(h.logs, ['[RuntimeConfigSync]: reloaded reason=config-changed rules=3->3\n'])
+    assert.deepEqual(
+      h.logs.at(-1),
+      '[RuntimeConfigSync]: reloaded reason=config-changed rules=3->3\n'
+    )
   })
 
   it('records a failed reload, keeps the old fingerprint and retries on the next call', async () => {
-    const h = createHarness(configWith(RULES_A), RULES_A.length)
+    const cfgA = configWith(RULES_A)
+    const h = createHarness(cfgA, RULES_A.length, {
+      persistedFingerprint: fingerprintRuntimeConfig(cfgA)
+    })
     assert.equal(await h.sync(), false)
 
     h.behavior.runtime = configWith(RULES_B)
@@ -221,7 +298,7 @@ describe('runtime config sync: sync', () => {
     h.behavior.logError = new Error('disk full')
 
     assert.equal(await h.sync(), true)
-    assert.deepEqual(h.events, ['live', 'reload', 'release'])
+    assert.deepEqual(h.events, ['live', 'reload', 'persist', 'release'])
     assert.equal(await h.sync(), false)
   })
 
@@ -244,7 +321,10 @@ describe('runtime config sync: sync', () => {
   })
 
   it('keeps serving later requests after one request fails', async () => {
-    const h = createHarness(configWith(RULES_A), RULES_A.length)
+    const cfgA = configWith(RULES_A)
+    const h = createHarness(cfgA, RULES_A.length, {
+      persistedFingerprint: fingerprintRuntimeConfig(cfgA)
+    })
     h.behavior.runtimeError = new Error('config unavailable')
     const failing = h.sync()
     const following = h.sync({ force: true })
@@ -259,21 +339,30 @@ describe('runtime config sync: regenerateAndSync', () => {
     const h = createHarness(configWith(MORE_RULES), 2)
 
     assert.equal(await h.regenerateAndSync('p1'), true)
-    assert.deepEqual(h.events, ['generate', 'live', 'reload', 'release'])
+    assert.deepEqual(h.events, ['generate', 'live', 'reload', 'persist', 'release'])
   })
 
   it('only refreshes provider nodes when nothing needs a full reload', async () => {
-    const h = createHarness(configWith(RULES_A, { 'vps-p1': { type: 'file' } }), RULES_A.length)
+    const cfg = configWith(RULES_A, { 'vps-p1': { type: 'file' } })
+    const h = createHarness(cfg, RULES_A.length, {
+      persistedFingerprint: fingerprintRuntimeConfig(cfg)
+    })
 
     assert.equal(await h.regenerateAndSync('p1'), false)
     assert.deepEqual(h.events, ['generate', 'live', 'providers:p1:true'])
   })
 
   it('tells the refresh when the profile has no VPS provider', async () => {
-    const h = createHarness(configWith(RULES_A, { other: { type: 'file' } }), RULES_A.length)
+    const cfgOther = configWith(RULES_A, { other: { type: 'file' } })
+    const h = createHarness(cfgOther, RULES_A.length, {
+      persistedFingerprint: fingerprintRuntimeConfig(cfgOther)
+    })
     assert.equal(await h.regenerateAndSync('p1'), false)
 
-    const bare = createHarness(configWith(RULES_A), RULES_A.length)
+    const cfgBare = configWith(RULES_A)
+    const bare = createHarness(cfgBare, RULES_A.length, {
+      persistedFingerprint: fingerprintRuntimeConfig(cfgBare)
+    })
     assert.equal(await bare.regenerateAndSync('p2'), false)
 
     assert.equal(h.events.at(-1), 'providers:p1:false')
@@ -288,7 +377,10 @@ describe('runtime config sync: regenerateAndSync', () => {
   })
 
   it('stops at a failed regeneration and keeps working afterwards', async () => {
-    const h = createHarness(configWith(RULES_A), RULES_A.length)
+    const cfgA = configWith(RULES_A)
+    const h = createHarness(cfgA, RULES_A.length, {
+      persistedFingerprint: fingerprintRuntimeConfig(cfgA)
+    })
     h.behavior.generateError = new Error('generate failed')
 
     await assert.rejects(h.regenerateAndSync('p1'), /generate failed/)

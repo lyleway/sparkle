@@ -358,7 +358,18 @@ describe('profile sanitising (random profiles)', () => {
 })
 
 describe('runtime config fingerprint (random sections)', () => {
-  const SECTIONS = ['rules', 'sub-rules', 'rule-providers', 'proxy-groups', 'proxy-providers']
+  const SECTIONS = [
+    'rules',
+    'sub-rules',
+    'rule-providers',
+    'proxy-groups',
+    'proxy-providers',
+    'dns',
+    'hosts',
+    'sniffer',
+    'tun',
+    'proxies'
+  ]
 
   function randomSections(random: Random): Fields {
     return Object.fromEntries(
@@ -370,16 +381,13 @@ describe('runtime config fingerprint (random sections)', () => {
     )
   }
 
-  it('depends on the reload-sensitive sections and on nothing else', () => {
+  it('detects changes across all runtime config sections and ignores key insertion order', () => {
     forSeeds(RUNS, (random, seed) => {
       const sections = randomSections(random)
       const fingerprint = fingerprintRuntimeConfig(sections)
 
-      // 运行时传入的是整份配置，端口 / DNS 等其余字段不得影响指纹。
-      const wholeConfig: Fields = { ...sections, port: seed, dns: { enable: true }, mode: 'global' }
-
-      assert.equal(fingerprintRuntimeConfig(structuredClone(sections)), fingerprint)
-      assert.equal(fingerprintRuntimeConfig(wholeConfig), fingerprint)
+      const reversed = Object.fromEntries(Object.entries(structuredClone(sections)).reverse())
+      assert.equal(fingerprintRuntimeConfig(reversed), fingerprint)
       for (const key of SECTIONS) {
         assert.notEqual(
           fingerprintRuntimeConfig({ ...sections, [key]: { changed: seed } }),
@@ -390,10 +398,10 @@ describe('runtime config fingerprint (random sections)', () => {
     })
   })
 
-  it('treats a missing section like an explicit null', () => {
+  it('treats a missing section like an explicit undefined property', () => {
     assert.equal(
       fingerprintRuntimeConfig({}),
-      fingerprintRuntimeConfig({ rules: undefined, 'proxy-groups': null })
+      fingerprintRuntimeConfig({ rules: undefined, 'proxy-groups': undefined })
     )
   })
 })

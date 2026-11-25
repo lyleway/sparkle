@@ -53,11 +53,37 @@ describe('fingerprintRuntimeConfig', () => {
     )
   })
 
-  it('ignores sections that have their own update path', () => {
-    assert.equal(
-      fingerprintRuntimeConfig(config()),
-      fingerprintRuntimeConfig(config({ dns: { enable: false }, 'mixed-port': 7891 }))
+  it('changes when dns, hosts, tun, port or proxies change, while ignoring object key order', () => {
+    const base = fingerprintRuntimeConfig(config())
+
+    assert.notEqual(
+      base,
+      fingerprintRuntimeConfig(
+        config({
+          dns: {
+            enable: true,
+            'proxy-server-nameserver-policy': {
+              'hk.8e2df2.tls.yytls.top': ['https://47.116.35.116:8446/dns-query/token']
+            }
+          }
+        })
+      )
     )
+    assert.notEqual(base, fingerprintRuntimeConfig(config({ hosts: { 'a.example': '1.2.3.4' } })))
+    assert.notEqual(base, fingerprintRuntimeConfig(config({ tun: { enable: true } })))
+    assert.notEqual(base, fingerprintRuntimeConfig(config({ 'mixed-port': 7891 })))
+    assert.notEqual(
+      base,
+      fingerprintRuntimeConfig(config({ proxies: [{ name: 'n1', server: 'a.example' }] }))
+    )
+
+    const reordered = fingerprintRuntimeConfig({
+      dns: { enable: true },
+      'proxy-providers': { main: { path: './main.yaml', type: 'file' } },
+      'proxy-groups': [{ proxies: ['DIRECT'], type: 'select', name: '🚀 节点选择' }],
+      rules: ['GEOIP,CN,DIRECT', 'MATCH,🚀 节点选择']
+    })
+    assert.equal(base, reordered)
   })
 })
 
@@ -96,7 +122,10 @@ describe('decideRuntimeConfigReload', () => {
     )
   })
 
-  it('adopts an unknown but count-matching core without reloading', () => {
-    assert.equal(decideRuntimeConfigReload(facts({ appliedFingerprint: undefined })), null)
+  it('reloads an unverified count-matching core once when no applied fingerprint baseline exists', () => {
+    assert.equal(
+      decideRuntimeConfigReload(facts({ appliedFingerprint: undefined })),
+      'unverified-live-config'
+    )
   })
 })

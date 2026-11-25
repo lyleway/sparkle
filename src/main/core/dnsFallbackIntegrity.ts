@@ -127,11 +127,10 @@ export function ensureDnsBootstrapResilience(profile: MihomoConfig): void {
     )
   }
 
-  if (isDoHOnly(dns['proxy-server-nameserver'])) {
-    dns['proxy-server-nameserver'] = prependStringList(
-      [...UDP_BOOTSTRAP_NAMESERVERS, 'tls://223.5.5.5'],
-      dns['proxy-server-nameserver']
-    )
+  // 仅在订阅未配置 proxy-server-nameserver 时补全默认解析器；
+  // 若订阅已自带私有 DoH（如 IP-literal DoH），绝不混入 223.5.5.5 / 1.1.1.1 并发抢答毒化节点解析。
+  if (!dns['proxy-server-nameserver']?.length) {
+    dns['proxy-server-nameserver'] = [...UDP_BOOTSTRAP_NAMESERVERS, 'tls://223.5.5.5']
   }
 }
 

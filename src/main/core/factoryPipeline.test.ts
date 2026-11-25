@@ -314,6 +314,32 @@ describe('factory: runtime config pipeline', () => {
       assert.equal(released.sniffer, undefined)
     })
 
+    it('preserves subscription private DoH when controlled dns has empty placeholders', async () => {
+      const privateDoh = ['https://47.116.35.116:8446/dns-query/token-1']
+      state.appConfig = { controlDns: true }
+      state.controlled = {
+        dns: {
+          enable: true,
+          nameserver: ['https://doh.pub/dns-query'],
+          'proxy-server-nameserver': [],
+          'proxy-server-nameserver-policy': {},
+          'direct-nameserver': [],
+          'nameserver-policy': {}
+        }
+      }
+      state.profile = subscription({
+        dns: {
+          enable: true,
+          'proxy-server-nameserver': privateDoh
+        }
+      })
+
+      const config = await rig.generate()
+      const dns = config.dns as Json
+
+      assert.deepEqual(dns['proxy-server-nameserver'], privateDoh)
+    })
+
     it('adds the Cursor domain rules unless Cursor optimisation is off', async () => {
       const optimised = rulesOf(await rig.generate())
 

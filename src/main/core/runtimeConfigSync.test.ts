@@ -8,7 +8,8 @@ const providerReloads: [string, boolean][] = []
 const state: {
   runtime: MihomoConfig | undefined
   liveRules: number | Error
-} = { runtime: undefined, liveRules: 0 }
+  persistedFingerprint: string | undefined
+} = { runtime: undefined, liveRules: 0, persistedFingerprint: undefined }
 
 function runtimeWith(ruleCount: number, providers: string[] = []): MihomoConfig {
   return {
@@ -69,6 +70,15 @@ describe('runtimeConfigSync wiring', () => {
         resolveVpsProviderId: (profileId: string): string => `vps-${profileId}`
       }
     })
+    mock.module('./runtimeFingerprintStore', {
+      exports: {
+        readAppliedRuntimeFingerprint: async (): Promise<string | undefined> =>
+          state.persistedFingerprint,
+        writeAppliedRuntimeFingerprint: async (fp: string): Promise<void> => {
+          state.persistedFingerprint = fp
+        }
+      }
+    })
     const loaded = await import('./runtimeConfigSync')
     sync = loaded.syncRuntimeConfigToCore
     regenerate = loaded.regenerateAndSyncProfile
@@ -103,8 +113,11 @@ describe('runtimeConfigSync wiring', () => {
     assert.match(logs[0], /reloaded reason=live-rule-count-mismatch rules=3->5/)
   })
 
-  it('leaves a kernel alone when it already runs the generated rules', async () => {
+  it('leaves a kernel alone when it already runs the generated config', async () => {
+    state.runtime = runtimeWith(5)
     state.liveRules = 5
+    await sync({ force: true })
+    calls.length = 0
 
     assert.equal(await sync(), false)
 
@@ -112,6 +125,7 @@ describe('runtimeConfigSync wiring', () => {
   })
 
   it('treats an unreachable controller as unknown rather than as a mismatch', async () => {
+    state.persistedFingerprint = undefined
     state.liveRules = new Error('controller down')
 
     assert.equal(await sync(), false)
@@ -128,7 +142,7 @@ describe('runtimeConfigSync wiring', () => {
     assert.match(logs[0], /reloaded reason=forced/)
   })
 
-  it('only refreshes provider nodes after regenerating when rules and groups are unchanged', async () => {
+  it('only refreshes provider nodes after regenerating when config is unchanged', async () => {
     state.runtime = runtimeWith(5, ['vps-p1'])
     state.liveRules = 5
     await sync({ force: true })
@@ -138,6 +152,36 @@ describe('runtimeConfigSync wiring', () => {
 
     assert.deepEqual(calls, ['generate'])
     assert.deepEqual(providerReloads, [['p1', true]])
+  })
+
+  it('reloads the whole config instead of refreshing providers when dns policy changed', async () => {
+    state.runtime = {
+      ...runtimeWith(5, ['vps-p1']),
+      dns: {
+        enable: true,
+        'proxy-server-nameserver-policy': {
+          'hk.old.yytls.top': ['https://47.116.35.116:8446/dns-query/t']
+        }
+      }
+    } as unknown as MihomoConfig
+    state.liveRules = 5
+    await sync({ force: true })
+    calls.length = 0
+
+    state.runtime = {
+      ...runtimeWith(5, ['vps-p1']),
+      dns: {
+        enable: true,
+        'proxy-server-nameserver-policy': {
+          'hk.8e2df2.tls.yytls.top': ['https://47.116.35.116:8446/dns-query/t']
+        }
+      }
+    } as unknown as MihomoConfig
+
+    assert.equal(await regenerate('p1'), true)
+
+    assert.deepEqual(calls, ['generate', 'reload', 'release:all'])
+    assert.deepEqual(providerReloads, [])
   })
 
   it('reports that no VPS provider exists when the generated config has none', async () => {

@@ -18,6 +18,10 @@ export interface RuntimeConfigSyncDeps {
   generateProfile: () => Promise<void>
   /** 磁盘上最新生成的运行时配置；尚未生成时为 undefined。 */
   getRuntimeConfig: () => Promise<MihomoConfig | undefined>
+  /** 读取持久化的已应用配置指纹；缺省时不跨进程持久化（单测默认行为）。 */
+  readAppliedFingerprint?: () => Promise<string | undefined>
+  /** 写入已确认由运行内核采用的配置指纹。 */
+  writeAppliedFingerprint?: (fingerprint: string) => Promise<void>
   /** 运行内核当前载入的规则条数；控制器不可用时 reject。 */
   liveRuleCount: () => Promise<number>
   reloadFromDisk: () => Promise<void>
@@ -37,9 +41,15 @@ export interface RuntimeConfigSync {
 
 export function createRuntimeConfigSync(deps: RuntimeConfigSyncDeps): RuntimeConfigSync {
   const writeLog = bestEffortLog(deps.log)
-  /** 本进程最近一次确认内核已采用的配置指纹；进程重启后为未知，由规则数对账兜底。 */
+  /** 本进程最近一次确认内核已采用的配置指纹；进程重启后先尝试从持久化基线恢复。 */
   let appliedFingerprint: string | undefined
   let syncChain: Promise<void> = Promise.resolve()
+
+  async function ensureAppliedFingerprintLoaded(): Promise<void> {
+    if (appliedFingerprint === undefined && deps.readAppliedFingerprint) {
+      appliedFingerprint = await deps.readAppliedFingerprint().catch(() => undefined)
+    }
+  }
 
   async function syncOnce({ force = false }: RuntimeConfigSyncOptions): Promise<boolean> {
     const runtime = await deps.getRuntimeConfig()
@@ -48,6 +58,7 @@ export function createRuntimeConfigSync(deps: RuntimeConfigSyncDeps): RuntimeCon
       return false
     }
 
+    await ensureAppliedFingerprintLoaded()
     const diskFingerprint = fingerprintRuntimeConfig(runtime)
     const diskRuleCount = runtime.rules?.length ?? 0
     const liveRuleCount = await deps.liveRuleCount().catch(() => undefined)
@@ -61,9 +72,6 @@ export function createRuntimeConfigSync(deps: RuntimeConfigSyncDeps): RuntimeCon
         })
 
     if (!reason) {
-      if (liveRuleCount !== undefined) {
-        appliedFingerprint = diskFingerprint
-      }
       return false
     }
 
@@ -76,6 +84,7 @@ export function createRuntimeConfigSync(deps: RuntimeConfigSyncDeps): RuntimeCon
       return false
     }
     appliedFingerprint = diskFingerprint
+    await deps.writeAppliedFingerprint?.(diskFingerprint)
     await writeLog(
       `[RuntimeConfigSync]: reloaded reason=${reason} rules=${liveRuleCount ?? 'unknown'}->${diskRuleCount}\n`
     )

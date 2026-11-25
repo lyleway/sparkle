@@ -113,12 +113,34 @@ describe('mergeProfileCore', () => {
     assert.deepEqual(merged.rules, ['DOMAIN-SUFFIX,example.com,🚀 节点选择', 'MATCH,🎯 全球直连'])
   })
 
-  it('来源订阅的 proxy-server-nameserver 按节点域名合并，只影响来源自己的 server', async () => {
-    const merged = parse(await buildMergedProfileStr(spec(), readSource))
+  it('来源订阅的 proxy-server-nameserver 与显式 policy 合并，只影响来源自己的 server', async () => {
+    sources.otherPolicy = {
+      label: '多DoH订阅',
+      yaml: `
+dns:
+  enable: true
+  proxy-server-nameserver:
+    - https://doh.example/dns-query
+  proxy-server-nameserver-policy:
+    special.example:
+      - https://special.example/dns-query
+proxies:
+  - { name: "🇺🇸 美国 01", type: vless, server: f.example, port: 443 }
+  - { name: "🇯🇵 日本 01", type: vless, server: special.example, port: 443 }
+proxy-groups:
+  - { name: G, type: select, proxies: ["🇺🇸 美国 01", "🇯🇵 日本 01"] }
+rules:
+  - MATCH,G
+`,
+      derived: false
+    }
+    const merged = parse(
+      await buildMergedProfileStr(spec({ sources: ['base', 'otherPolicy'] }), readSource)
+    )
     const policy = merged.dns['proxy-server-nameserver-policy']
     assert.deepEqual(policy['existing.example'], ['9.9.9.9'])
     assert.deepEqual(policy['f.example'], ['https://doh.example/dns-query'])
-    assert.deepEqual(policy['h.example'], ['https://doh.example/dns-query'])
+    assert.deepEqual(policy['special.example'], ['https://special.example/dns-query'])
     assert.equal(policy['a.example'], undefined)
   })
 

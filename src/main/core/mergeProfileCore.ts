@@ -130,20 +130,30 @@ function isIpAddress(value: string): boolean {
   return /^\d{1,3}(?:\.\d{1,3}){3}$/.test(value) || value.includes(':')
 }
 
-/** 来源订阅自己的 proxy-server-nameserver 只对来源节点域名生效，不能污染 base 的其他节点。 */
+/** 来源订阅自己的 proxy-server-nameserver / policy 只对来源自身域名生效，不能污染 base 的其他节点。 */
 function collectSourceProxyServerPolicy(source: MergeSource): Record<string, string[]> | undefined {
   const sourceDns = isRecord(source.document.dns) ? source.document.dns : undefined
   const nameservers = asStringList(sourceDns?.['proxy-server-nameserver'])
-  if (nameservers.length === 0) {
-    return undefined
-  }
+  const sourcePolicy = isRecord(sourceDns?.['proxy-server-nameserver-policy'])
+    ? sourceDns['proxy-server-nameserver-policy']
+    : undefined
   const policy: Record<string, string[]> = {}
-  for (const proxy of source.document.proxies ?? []) {
-    const server = typeof proxy.server === 'string' ? proxy.server.trim() : ''
-    if (!server || isIpAddress(server)) {
-      continue
+  if (sourcePolicy) {
+    for (const [domain, value] of Object.entries(sourcePolicy)) {
+      const list = asStringList(value)
+      if (list.length > 0) {
+        policy[domain] = list
+      }
     }
-    policy[server] = nameservers
+  }
+  if (nameservers.length > 0) {
+    for (const proxy of source.document.proxies ?? []) {
+      const server = typeof proxy.server === 'string' ? proxy.server.trim() : ''
+      if (!server || isIpAddress(server) || policy[server]) {
+        continue
+      }
+      policy[server] = nameservers
+    }
   }
   return Object.keys(policy).length > 0 ? policy : undefined
 }

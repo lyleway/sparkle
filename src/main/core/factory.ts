@@ -56,7 +56,11 @@ import {
 import { ensureCustomProxyGroups } from './customProxyGroups'
 import { resolveDedicatedGroupSwitches } from './dedicatedGroups'
 import { ensureCnDirectBaseline } from './cnDirectBaseline'
-import { cleanProfile, dedupeProxyGroupProviderUse } from './runtimeConfigSanitize'
+import {
+  cleanProfile,
+  dedupeProxyGroupProviderUse,
+  stripEmptyControlledDnsPlaceholders
+} from './runtimeConfigSanitize'
 import { overrideProfile } from './overrideProfile'
 import { writeSparkleProviderFiles } from './sparkleProviderFiles'
 import type { ProxyCatalogEntry } from './regionalAutoSelectGroupsCore'
@@ -185,6 +189,8 @@ async function generateProfileImpl(): Promise<void> {
   if (!controlDns) {
     delete configToMerge.dns
     delete configToMerge.hosts
+  } else {
+    stripEmptyControlledDnsPlaceholders(configToMerge)
   }
   if (!controlSniff) {
     delete configToMerge.sniffer
