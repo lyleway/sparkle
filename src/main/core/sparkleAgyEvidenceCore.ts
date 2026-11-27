@@ -1,5 +1,5 @@
 // [INPUT] 官方 agy CLI 的运行日志文本（glog 格式）· agy 进程命令行文本 · 当前时间 · pin 上任时间
-// [OUTPUT] AGY_EVIDENCE_* · extractAgyRejections · parseAgyLogFilePaths · isAgySessionActive · judgeAgyPinByProduction · recentEvidenceRepairs · canRepairOnEvidence · AgyRejections · AgyProductionVerdict · AgyProductionJudgement
+// [OUTPUT] AGY_EVIDENCE_* · extractAgyRejections · parseAgyLogFilePaths · judgeAgyPinByProduction · recentEvidenceRepairs · canRepairOnEvidence · AgyRejections · AgyProductionVerdict · AgyProductionJudgement
 // [POS] agy 出口的生产证据（纯函数，无 I/O）：用户真实 agy 会话自己的日志逐条记着 Google 对出口地区的每一次拒绝，
 // 这比任何探测都直接 —— 探测是对节点抽样，日志是用户流量本身。
 // 判定是无状态的（只看最近一个窗口），不依赖进程内记忆：GUI 重启、无头调度进程每次从头判定，结论一致。
@@ -109,14 +109,6 @@ export interface AgyProductionJudgement {
   records: number
 }
 
-/** 最近一个活跃窗口内还有 agy 会话在写日志，说明有会话正经过出口干活。 */
-export function isAgySessionActive(
-  lastActivityMs: number | null,
-  nowMs: number
-): lastActivityMs is number {
-  return lastActivityMs !== null && nowMs - lastActivityMs <= AGY_EVIDENCE_ACTIVITY_MS
-}
-
 export function judgeAgyPinByProduction(input: {
   rejections: AgyRejections
   /** 最近一次有 agy 会话写日志的时间；没有任何会话日志为 null。 */
@@ -136,8 +128,9 @@ export function judgeAgyPinByProduction(input: {
     return { verdict: 'rejected', records }
   }
   const observedSincePin =
-    isAgySessionActive(lastActivityMs, nowMs) &&
-    lastActivityMs >= pinSinceMs + AGY_EVIDENCE_GRACE_MS
+    lastActivityMs !== null &&
+    lastActivityMs >= pinSinceMs + AGY_EVIDENCE_GRACE_MS &&
+    nowMs - lastActivityMs <= AGY_EVIDENCE_ACTIVITY_MS
   const tenuredLongEnough = nowMs - pinSinceMs >= AGY_EVIDENCE_MIN_TENURE_MS
   return {
     verdict: observedSincePin && tenuredLongEnough && records === 0 ? 'healthy' : 'unobserved',

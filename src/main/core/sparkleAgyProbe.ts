@@ -3,7 +3,7 @@
 //         dedicatedGroups::runWhenEnabled (POS: 可开关专用组注册表与开关解析) ·
 //         mihomoApi::subscribeMihomoAlerts (POS: mihomo 控制器访问层) ·
 //         sparkleAgyEvidence::collectAgyProductionEvidence (POS: agy 出口生产证据采集) ·
-//         sparkleAgyEvidenceCore::canRepairOnEvidence/isAgySessionActive/judgeAgyPinByProduction/recentEvidenceRepairs (POS: agy 出口生产证据) ·
+//         sparkleAgyEvidenceCore::canRepairOnEvidence/judgeAgyPinByProduction/recentEvidenceRepairs (POS: agy 出口生产证据) ·
 //         sparkleAgyPinCheck::checkPin/keepPin (POS: agy pin 就地复测) ·
 //         sparkleAgyProbeCore::AGY_DUTY_TICK_MS/createAgyDialFailureWatch/isPinCheckDue/shouldRepairAgyPin (POS: agy 巡检状态机) ·
 //         sparkleAgyRepair::repairPin (POS: agy 修复扫描) · sparkleAgyRound::openRound/flagPin/AgyRound (POS: agy 一轮巡检上下文) ·
@@ -30,7 +30,6 @@ import {
   AGY_EVIDENCE_REPAIR_LIMIT,
   AGY_EVIDENCE_REPAIR_WINDOW_MS,
   canRepairOnEvidence,
-  isAgySessionActive,
   judgeAgyPinByProduction,
   recentEvidenceRepairs,
   type AgyProductionJudgement,
@@ -112,8 +111,7 @@ async function repairOnEvidence(
 async function checkAndRepair(
   round: AgyRound,
   production: AgyProductionVerdict,
-  deadlineAtMs: number,
-  sessionActive: boolean
+  deadlineAtMs: number
 ): Promise<void> {
   const { state } = round
   const checkedBeforeMs = state.lastPinCheckMs
@@ -130,7 +128,7 @@ async function checkAndRepair(
   if (!shouldRepairAgyPin({ pinVerdict: pin.verdict, unknownStreak: state.pinUnknownStreak })) {
     await keepPin(round, pin.verdict)
     if (pin.verdict === 'usable') {
-      await upgradePinToPreferredRegion(round, { deadlineAtMs, sessionActive })
+      await upgradePinToPreferredRegion(round, deadlineAtMs)
     }
     return
   }
@@ -181,12 +179,7 @@ async function runDuty(state: AgyState, mode: DutyMode): Promise<void> {
   if (repairableOnEvidence(production)) {
     await repairOnEvidence(round, production.records, mode.deadlineAtMs)
   } else if (due) {
-    await checkAndRepair(
-      round,
-      production.verdict,
-      mode.deadlineAtMs,
-      isAgySessionActive(evidence.lastActivityMs, nowMs)
-    )
+    await checkAndRepair(round, production.verdict, mode.deadlineAtMs)
   }
 }
 

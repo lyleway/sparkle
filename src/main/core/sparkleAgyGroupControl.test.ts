@@ -293,6 +293,14 @@ describe('selectAgyNode：切换选择', () => {
     assert.deepEqual(world.calls, [DETAIL, 'change:日本-1', CLOSE])
   })
 
+  it('旧出口没坏、只是换到更优节点（closeStale: false）：切过去，但不断旧连接', async () => {
+    const node = await groupControl().selectAgyNode(['日本-1'], null, { closeStale: false })
+
+    assert.equal(node, '日本-1')
+    assert.equal(world.selection, '日本-1')
+    assert.deepEqual(world.calls, [DETAIL, 'change:日本-1'])
+  })
+
   it('偏好的节点在池里就选它，不在池里选第一个', async () => {
     assert.equal(await groupControl().selectAgyNode(['台湾-2', '日本-1'], '日本-1'), '日本-1')
     assert.equal(await groupControl().selectAgyNode(['台湾-2', '日本-1'], '韩国-1'), '台湾-2')

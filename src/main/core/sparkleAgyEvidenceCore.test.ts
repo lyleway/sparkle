@@ -10,7 +10,6 @@ import {
   AGY_EVIDENCE_WINDOW_MS,
   canRepairOnEvidence,
   extractAgyRejections,
-  isAgySessionActive,
   judgeAgyPinByProduction,
   parseAgyLogFilePaths,
   recentEvidenceRepairs,
@@ -239,18 +238,6 @@ describe('judgeAgyPinByProduction', () => {
     const records = [recent(MINUTE_MS), recent(MINUTE_MS), recent(MINUTE_MS)]
 
     assert.equal(judge({ aicode: records }, { lastActivityMs: null }).verdict, 'rejected')
-  })
-})
-
-describe('isAgySessionActive', () => {
-  it('counts a session as active until the activity window has fully passed', () => {
-    assert.equal(isAgySessionActive(NOW, NOW), true)
-    assert.equal(isAgySessionActive(NOW - AGY_EVIDENCE_ACTIVITY_MS, NOW), true)
-    assert.equal(isAgySessionActive(NOW - AGY_EVIDENCE_ACTIVITY_MS - 1, NOW), false)
-  })
-
-  it('is not active when no session activity was ever seen', () => {
-    assert.equal(isAgySessionActive(null, NOW), false)
   })
 })
 

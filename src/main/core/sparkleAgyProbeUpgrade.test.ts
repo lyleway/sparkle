@@ -1,14 +1,12 @@
-// [INPUT] sparkleAgyProbe（经 sparkleAgyProbeRig 装配：假 agy CLI / mihomo / 配置 / 生产证据，真实临时文件）· sparkleAgyProbeScenes · sparkleAgyProbeCore / sparkleAgyEvidenceCore 的阈值常量
+// [INPUT] sparkleAgyProbe（经 sparkleAgyProbeRig 装配：假 agy CLI / mihomo / 配置 / 生产证据，真实临时文件）· sparkleAgyProbeScenes · sparkleAgyProbeCore 的阈值常量
 // [OUTPUT] 首选地区（日本）升级扫描的行为断言：何时扫、何时不扫、扫完怎么落地
 // [POS] pin 是粘性的，健康的 pin 不会自己换到日本；升级扫描是它唯一的机会，所以处处克制：
-// 限频、有 agy 会话在用出口时不动、只试没出过问题的日本节点、没有通过的节点就什么都不改。
+// 限频、切换不断旧连接（任何客户端的在途请求都不受影响）、只试没出过问题的日本节点、没有通过的节点就什么都不改。
 
 import assert from 'node:assert/strict'
 import { describe, it, mock } from 'node:test'
-import { AGY_EVIDENCE_ACTIVITY_MS } from './sparkleAgyEvidenceCore'
 import { AGY_PIN_CHECK_INTERVAL_MS, AGY_UPGRADE_SCAN_INTERVAL_MS } from './sparkleAgyProbeCore'
 import {
-  AGY_GROUP,
   HANG,
   JP1,
   JP2,
@@ -41,7 +39,7 @@ const flagsOnDisk = (): Record<string, number> =>
   (readState()?.flags ?? {}) as Record<string, number>
 
 describe('首选地区升级：扫描并落地', () => {
-  it('pin 健康、日本节点实测通过：切到日本，provider 日本排首位，旧连接被清掉', async () => {
+  it('pin 健康、日本节点实测通过：切到日本，provider 日本排首位，旧连接一条都不断', async () => {
     addJapanNodes()
     writeState(DUE)
 
@@ -51,7 +49,7 @@ describe('首选地区升级：扫描并落地', () => {
     assert.equal(world.selection, '日本-1')
     assert.deepEqual(readProviderMembers(), ['日本-1', '台湾-1'])
     assert.deepEqual(callsStarting('change:'), ['change:日本-1'])
-    assert.deepEqual(callsStarting('close:'), [`close:${AGY_GROUP}`])
+    assert.deepEqual(callsStarting('close:'), [], '台湾-1 没坏：在途请求不能被一次偏好升级打断')
     assertLog('upgraded pin 台湾-1 -> 日本-1 probed=1 pool=2')
     const state = readState()
     assert.deepEqual(state?.pin, { name: '日本-1', sinceMs: NOW })
@@ -217,22 +215,16 @@ describe('首选地区升级：不扫的情形', () => {
   })
 })
 
-describe('首选地区升级：不打断 agy 会话，不超截止时间', () => {
-  it('agy 会话刚在用出口：不动，也不占名额；会话结束后的下一次复测补上', async () => {
+describe('首选地区升级：不打断任何客户端，不超截止时间', () => {
+  it('agy 会话正经过出口干活：照常升级，不必等会话结束，旧连接一条都不断', async () => {
     addJapanNodes()
     writeState(DUE)
     showPinWorkingInProduction()
 
     await runBootstrap(agy())
 
-    assert.deepEqual(world.probedVia, ['台湾-1'])
-    assert.equal(readState()?.lastUpgradeScanMs, 0)
-    assert.deepEqual(callsStarting('close:'), [])
-
-    mock.timers.tick(AGY_EVIDENCE_ACTIVITY_MS)
-    await runBootstrap(agy())
-
     assert.equal(world.selection, '日本-1')
+    assert.deepEqual(callsStarting('close:'), [])
     assertLog('upgraded pin 台湾-1 -> 日本-1')
   })
 

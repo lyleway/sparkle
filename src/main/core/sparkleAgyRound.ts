@@ -2,7 +2,7 @@
 //         config::getAppConfig/getProfile/getProfileConfig (POS: 应用 / 内核 / 订阅 / 覆写配置读写) ·
 //         cursorProxyGroup::AGY_DEDICATED_GROUP_NAME (POS: Sparkle 分组名常量与判定谓词) ·
 //         mihomoApi::mihomoGroupDetail (POS: mihomo 控制器访问层) ·
-//         sparkleAgyGroupControl::selectAgyNode (POS: agy 组操作) ·
+//         sparkleAgyGroupControl::selectAgyNode/SelectAgyNodeOptions (POS: agy 组操作) ·
 //         provider::extractProxies (POS: 订阅节点 → provider 文件) ·
 //         proxyNodeFingerprintCore::computeProxyNodeFingerprint (POS: 节点指纹) ·
 //         regionPriority::resolveAiDedicatedRegionPriority (POS: 地区优先级与地区匹配) ·
@@ -22,7 +22,7 @@ import { mihomoGroupDetail } from './mihomoApi'
 import { extractProxies } from './provider'
 import { computeProxyNodeFingerprint } from './proxyNodeFingerprintCore'
 import { resolveAiDedicatedRegionPriority } from './regionPriority'
-import { selectAgyNode } from './sparkleAgyGroupControl'
+import { selectAgyNode, type SelectAgyNodeOptions } from './sparkleAgyGroupControl'
 import { loadSparkleAgyProbeCache } from './sparkleAgyProbeCache'
 import { syncAgyProbeSnapshot } from './sparkleAgyProbeSnapshot'
 import {
@@ -103,9 +103,10 @@ export function flagPin(round: AgyRound, nowMs: number): void {
 export async function selectPin(
   round: AgyRound,
   ordered: readonly string[],
-  preferred: string | null
+  preferred: string | null,
+  options?: SelectAgyNodeOptions
 ): Promise<string | null> {
-  const selected = await selectAgyNode(ordered, preferred)
+  const selected = await selectAgyNode(ordered, preferred, options)
   if (selected !== null) {
     trackPin(round.state, selected, Date.now())
   }

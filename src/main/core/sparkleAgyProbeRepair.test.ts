@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { describe, it, mock } from 'node:test'
 import {
+  AGY_GROUP,
   HANG,
   HK1,
   KR1,
@@ -40,6 +41,7 @@ describe('sparkleAgyProbe repair: choosing a replacement', () => {
     assert.equal(readCache()[cacheKey(TW1)].usable, false)
     assert.equal(readCache()[cacheKey(TW2)].usable, true)
     assert.deepEqual(readProviderMembers(), ['台湾-2'])
+    assert.deepEqual(callsStarting('close:'), [`close:${AGY_GROUP}`], '旧出口坏了：必须断旧连接')
     assertLog(
       'pin 台湾-1 verdict=unusable streak=0 verified=0 model=gemini-3.8-flash-low, repair start'
     )

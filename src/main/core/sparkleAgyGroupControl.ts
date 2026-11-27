@@ -8,10 +8,10 @@
 //         sparkleAgyProviderCore::AGY_NODE_PROVIDER_FILENAME/AGY_NODE_PROVIDER_ID/agyProxyName/buildSparkleAgyProviderDocument… (POS: agy provider 与分组配置) ·
 //         utils/dirs::profilesDir (POS: 应用目录与路径常量) ·
 //         utils/yaml::stringifyYaml (POS: YAML 解析与序列化)
-// [OUTPUT] probeSingleNode · convergeAgyProvider · selectAgyNode
+// [OUTPUT] probeSingleNode · convergeAgyProvider · selectAgyNode · SelectAgyNodeOptions
 // [POS] 对 agy 的全部操作：归因安全且不碰线上出口的单节点探测、provider 收敛、切换选择。
 // 探测只走本地隐藏探测通道，`🎯 agy 专用` 组与用户的连接在探测期间纹丝不动；只有 provider 收敛与切换选择才会改动线上出口，
-// 改动后立即断掉旧连接，否则新请求可能复用旧出口。
+// 出口改动后默认立即断掉旧连接，否则新请求可能复用旧出口；旧出口没坏、只是换到更优节点时可以不断（`selectAgyNode` 的 `closeStale`）。
 
 import { performance } from 'node:perf_hooks'
 import { writeFile } from 'fs/promises'
@@ -49,7 +49,7 @@ async function currentAgySelection(): Promise<string | null> {
   }
 }
 
-/** 切组之前的连接全部走旧出口，切完必须清掉，否则新请求可能复用旧出口。 */
+/** 切组之前的连接全部走旧出口；旧出口不可信时切完必须清掉，否则新请求可能复用旧出口。 */
 async function closeAgyConnections(): Promise<void> {
   await mihomoCloseConnections(AGY_DEDICATED_GROUP_NAME)
 }
@@ -144,13 +144,23 @@ export async function convergeAgyProvider(
   return names
 }
 
+export interface SelectAgyNodeOptions {
+  /**
+   * 切换后断掉组上的旧连接，让后续请求立刻走新出口。默认 true：旧出口坏了必须这样。
+   * 旧出口没坏、只是换到更优节点时传 false：在途请求不受影响，已有长连接继续走旧出口直到自然结束，
+   * 新建连接走新出口（select 组只影响新建连接）。
+   */
+  closeStale?: boolean
+}
+
 /**
- * 切换选择并让旧出口立即失效；当前已经是目标节点时不做任何动作。
+ * 切换选择；当前已经是目标节点时不做任何动作。默认同时断掉旧连接，让旧出口立即失效。
  * 返回组最终所处的节点：切换失败时是原来的节点，候选池为空时是 null。
  */
 export async function selectAgyNode(
   ordered: readonly string[],
-  preferred?: string | null
+  preferred?: string | null,
+  { closeStale = true }: SelectAgyNodeOptions = {}
 ): Promise<string | null> {
   if (ordered.length === 0) {
     return null
@@ -164,6 +174,8 @@ export async function selectAgyNode(
   if (!switched) {
     return before
   }
-  await closeAgyConnections().catch(() => undefined)
+  if (closeStale) {
+    await closeAgyConnections().catch(() => undefined)
+  }
   return target
 }
