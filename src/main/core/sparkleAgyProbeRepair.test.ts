@@ -3,7 +3,6 @@ import { describe, it, mock } from 'node:test'
 import {
   HANG,
   HK1,
-  JP1,
   KR1,
   LOCATION,
   MINUTE_MS,
@@ -14,6 +13,7 @@ import {
   TW1,
   TW2,
   US1,
+  addJapanNodes,
   assertLog,
   assertNoLog,
   cacheKey,
@@ -58,12 +58,37 @@ describe('sparkleAgyProbe repair: choosing a replacement', () => {
   })
 
   it('follows the region order configured in the app', async () => {
-    world.appConfig = { proxySwitchPriority: ['日本'] }
+    world.appConfig = { proxySwitchPriority: ['韩国'] }
+    outcomesByNode({ '台湾-1': LOCATION })
+
+    await runBootstrap(agy())
+
+    assert.deepEqual(world.probedVia, ['台湾-1', '台湾-1', '韩国-1'])
+  })
+
+  it('tries a Japan node first, ahead of the configured region order', async () => {
+    addJapanNodes()
+    world.appConfig = { proxySwitchPriority: ['韩国', '台湾'] }
     outcomesByNode({ '台湾-1': LOCATION })
 
     await runBootstrap(agy())
 
     assert.deepEqual(world.probedVia, ['台湾-1', '台湾-1', '日本-1'])
+    assert.equal(world.selection, '日本-1')
+    assert.deepEqual(readProviderMembers(), ['日本-1'])
+    assertLog('repaired pin 台湾-1 -> 日本-1 probed=1 usable=1 pool=1')
+  })
+
+  it('falls back to the other regions in their order when the Japan node is rejected', async () => {
+    addJapanNodes()
+    outcomesByNode({ '台湾-1': LOCATION, '日本-1': LOCATION })
+
+    await runBootstrap(agy())
+
+    assert.deepEqual(world.probedVia, ['台湾-1', '台湾-1', '日本-1', '台湾-2'])
+    assert.equal(world.selection, '台湾-2')
+    assert.deepEqual(readProviderMembers(), ['台湾-2'])
+    assertLog('repaired pin 台湾-1 -> 台湾-2 probed=2 usable=1 pool=1')
   })
 
   it('skips a candidate that the probe channel cannot be pinned to', async () => {
@@ -92,26 +117,26 @@ describe('sparkleAgyProbe repair: choosing a replacement', () => {
     await runBootstrap(agy())
 
     assert.deepEqual(world.probedVia.slice(2), [
-      '台湾-2',
-      '台湾-AnyTLS',
-      '日本-1',
       '日本-2',
       '日本-3',
-      '韩国-1'
+      '台湾-2',
+      '台湾-AnyTLS',
+      '韩国-1',
+      '韩国-2'
     ])
     assertLog('(probed=6)')
   })
 
   it('tries nodes that timed out last time only after the untried ones', async () => {
-    outcomesByNode({ '台湾-1': LOCATION, '台湾-2': HANG, '台湾-AnyTLS': LOCATION, '日本-1': OK })
+    outcomesByNode({ '台湾-1': LOCATION, '台湾-2': HANG, '台湾-AnyTLS': LOCATION, '韩国-1': OK })
     await runBootstrap(agy())
-    assert.deepEqual(world.probedVia, ['台湾-1', '台湾-1', '台湾-2', '台湾-AnyTLS', '日本-1'])
+    assert.deepEqual(world.probedVia, ['台湾-1', '台湾-1', '台湾-2', '台湾-AnyTLS', '韩国-1'])
 
-    outcomesByNode({ '台湾-1': LOCATION, '台湾-2': HANG, '日本-1': LOCATION, '韩国-1': OK })
+    outcomesByNode({ '台湾-1': LOCATION, '台湾-2': HANG, '韩国-1': LOCATION, '新加坡-1': OK })
     await runBootstrap(agy())
 
-    assert.deepEqual(world.probedVia.slice(5), ['日本-1', '日本-1', '韩国-1'])
-    assert.equal(world.selection, '韩国-1')
+    assert.deepEqual(world.probedVia.slice(5), ['韩国-1', '韩国-1', '新加坡-1'])
+    assert.equal(world.selection, '新加坡-1')
   })
 
   it('repairs at once when the pinned node left the subscription', async () => {
@@ -154,17 +179,16 @@ describe('sparkleAgyProbe repair: when nothing works', () => {
       '台湾-1',
       '台湾-2',
       '台湾-AnyTLS',
-      '日本-1',
       '韩国-1',
       '新加坡-1',
       '美国-1'
     ])
     assert.equal(world.selection, '台湾-1')
     assert.equal(readProviderMembers(), undefined, 'no verified node, so the pool stays whole')
-    for (const proxy of [TW1, TW2, JP1, KR1, SG1, US1]) {
+    for (const proxy of [TW1, TW2, KR1, SG1, US1]) {
       assert.equal(readCache()[cacheKey(proxy)].usable, false)
     }
-    assertLog('WARN no node passed the real agy check (probed=6); keep 台湾-1 empty_rounds=1')
+    assertLog('WARN no node passed the real agy check (probed=5); keep 台湾-1 empty_rounds=1')
   })
 
   it('backs off 1x, 2x, 3x and then stays at 3x between scans', async () => {
@@ -212,7 +236,7 @@ describe('sparkleAgyProbe repair: when nothing works', () => {
     assertNoLog('healthy again')
     assert.equal(world.logs.filter((line) => line.includes('repair start')).length, 1)
     assert.equal(world.logs.filter((line) => line.includes('WARN')).length, warnings)
-    assert.equal(world.probedVia.length, 8 + 2, 'only the pin was probed while backing off')
+    assert.equal(world.probedVia.length, 7 + 2, 'only the pin was probed while backing off')
   })
 
   it('names the node it stays on when the rejected pin left the pool', async () => {

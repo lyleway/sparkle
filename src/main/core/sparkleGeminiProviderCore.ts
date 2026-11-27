@@ -7,8 +7,9 @@
 // [OUTPUT] GEMINI_NODE_PROVIDER_ID · GEMINI_NODE_PROVIDER_FILENAME · GEMINI_POOL_MAX_SIZE · GeminiStabilityView · orderGeminiProxies ·
 //          buildSparkleGeminiProviderDocument · buildGeminiGroupConfig · geminiProviderMembershipChanged · geminiHeadUpgradeAvailable
 // [POS] `gemini专用` 的专属 provider 与组配置生成逻辑：
-// 只保留经 vXmutd 流式探测明确判定「地区已解锁」的节点；稳定档（台账里累计足够多次明确判定、近期没被判过封锁）排在前面，
-// 因为单次「合格」只是一次抽样、不是节点的属性；档内按地区优先级分段、段内延迟升序，最多 12 个；
+// 只保留经 vXmutd 流式探测明确判定「地区已解锁」的节点；调用方指定首选地区时，该地区的合格节点排在最前，
+// 各部分内稳定档（台账里累计足够多次明确判定、近期没被判过封锁）排在前面，因为单次「合格」只是一次抽样、不是节点的属性；
+// 档内按地区优先级分段、段内延迟升序，最多 12 个；
 // 组为 `fallback`（按 provider 顺序取首个存活节点），健康检查只用轻量 204 量存活，不拿 Gemini 首页测速；
 // 冷启动尚无已验证节点时排除已确认锁区的节点兜底，绝不返回空 provider（空 provider 会让整组退化为 COMPATIBLE 直连）。
 
@@ -91,14 +92,18 @@ function orderByRegionThenDelay(
  * 2. 冷启动尚无合格样本时，排除已确认锁区/送中（`eligible === false`）的节点，未知节点按序兜底；
  * 3. 极端兜底：绝不返回空数组（除非输入本身为空），防止空 provider 让整组退化为 COMPATIBLE 直连；
  * 4. 稳定档（见 {@link GeminiStabilityView}）整体排在未证明档之前，各档内按地区优先级分段、段内延迟升序，
- *    最多保留 {@link GEMINI_POOL_MAX_SIZE} 个；不传台账时所有节点同属一档。
+ *    最多保留 {@link GEMINI_POOL_MAX_SIZE} 个；不传台账时所有节点同属一档；
+ * 5. 传入 `preferredRegion` 时，该地区的节点（仍须通过第 1～3 条的资格筛选）整体排在其余节点之前，
+ *    两部分各自按第 4 条排序；该地区没有合格节点时，结果与不传时完全一致。
+ *    这一步必须发生在截断之前：稳定档里其它地区的节点本就能占满名额，否则首选地区的节点会被整体挤出池外。
  */
 export function orderGeminiProxies(
   proxies: readonly GeminiProxyRecord[],
   regionPriority: readonly string[],
   regionCache?: GeminiRegionProbeCache,
   delayMs?: ReadonlyMap<string, number>,
-  stability?: GeminiStabilityView
+  stability?: GeminiStabilityView,
+  preferredRegion?: string
 ): GeminiProxyRecord[] {
   const seenNames = new Set<string>()
   const unique: GeminiProxyRecord[] = []
@@ -123,13 +128,19 @@ export function orderGeminiProxies(
 
   const isStable = (proxy: GeminiProxyRecord): boolean =>
     stability !== undefined && isNodeStable(stability.ledger.get(proxyName(proxy)), stability.nowMs)
-  return [
-    ...orderByRegionThenDelay(pool.filter(isStable), regionPriority, delayMs),
+  const orderByTier = (nodes: GeminiProxyRecord[]): GeminiProxyRecord[] => [
+    ...orderByRegionThenDelay(nodes.filter(isStable), regionPriority, delayMs),
     ...orderByRegionThenDelay(
-      pool.filter((proxy) => !isStable(proxy)),
+      nodes.filter((proxy) => !isStable(proxy)),
       regionPriority,
       delayMs
     )
+  ]
+  const inPreferredRegion = (proxy: GeminiProxyRecord): boolean =>
+    preferredRegion !== undefined && nodeMatchesRegion(proxyName(proxy), preferredRegion)
+  return [
+    ...orderByTier(pool.filter(inPreferredRegion)),
+    ...orderByTier(pool.filter((proxy) => !inPreferredRegion(proxy)))
   ].slice(0, GEMINI_POOL_MAX_SIZE)
 }
 
@@ -139,6 +150,7 @@ export function buildSparkleGeminiProviderDocument(input: {
   regionCache?: GeminiRegionProbeCache
   delayMs?: ReadonlyMap<string, number>
   stability?: GeminiStabilityView
+  preferredRegion?: string
 }): { proxies: GeminiProxyRecord[] } {
   return {
     proxies: orderGeminiProxies(
@@ -146,7 +158,8 @@ export function buildSparkleGeminiProviderDocument(input: {
       input.regionPriority,
       input.regionCache,
       input.delayMs,
-      input.stability
+      input.stability,
+      input.preferredRegion
     )
   }
 }
@@ -170,22 +183,23 @@ export function geminiProviderMembershipChanged(
 }
 
 /**
- * 成员不变时唯一值得重载的顺序变化：当前队首不稳定、而新队首是稳定节点。
- * 稳定档内换队首只是延迟抖动，却等于换出口 IP，不值得为它打断。
+ * 成员不变时唯一值得重载的顺序变化：新队首所处的档次严格优于当前队首。
+ * 档次由高到低：首选地区的稳定节点、首选地区的其余节点、其它地区的稳定节点、其余节点（排序见 {@link orderGeminiProxies}）。
+ * 同一档次内换队首只是延迟抖动，却等于换出口 IP，不值得为它打断。
  */
 export function geminiHeadUpgradeAvailable(
   previousNames: readonly string[],
   nextNames: readonly string[],
-  isStable: (name: string) => boolean
+  isStable: (name: string) => boolean,
+  isPreferred: (name: string) => boolean
 ): boolean {
   const [previousHead] = previousNames
   const [nextHead] = nextNames
-  return (
-    previousHead !== undefined &&
-    nextHead !== undefined &&
-    isStable(nextHead) &&
-    !isStable(previousHead)
-  )
+  if (previousHead === undefined || nextHead === undefined) {
+    return false
+  }
+  const tierOf = (name: string): number => (isPreferred(name) ? 0 : 2) + (isStable(name) ? 0 : 1)
+  return tierOf(nextHead) < tierOf(previousHead)
 }
 
 export interface GeminiProxyGroupShape {

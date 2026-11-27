@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import { GEMINI_DEDICATED_GROUP_NAME } from './cursorProxyGroup'
-import { computeProxyNodeFingerprint } from './proxyNodeFingerprintCore'
-import type { GeminiRegionProbeCache, GeminiRegionProbeRecord } from './sparkleGeminiProbeCore'
+import type { GeminiRegionProbeCache } from './sparkleGeminiProbeCore'
+import { NOW, STABLE, cacheOf, namesOf, node, stabilityOf } from './sparkleGeminiProviderFixtures'
 import {
   buildGeminiGroupConfig,
   buildSparkleGeminiProviderDocument,
@@ -11,44 +11,9 @@ import {
   GEMINI_NODE_PROVIDER_ID,
   GEMINI_POOL_MAX_SIZE,
   orderGeminiProxies,
-  type GeminiProxyRecord,
-  type GeminiStabilityView
+  type GeminiProxyRecord
 } from './sparkleGeminiProviderCore'
-import {
-  STABLE_CLEAN_WINDOW_MS,
-  STABLE_MIN_SAMPLES,
-  type GeminiStabilityEntry
-} from './sparkleGeminiStabilityCore'
-
-const NOW = 1_700_000_000_000
-const STABLE: GeminiStabilityEntry = { samples: STABLE_MIN_SAMPLES }
-
-function node(name: string, server = 'example.com'): GeminiProxyRecord {
-  return { name, type: 'vless', server, port: 443 }
-}
-
-function stabilityOf(
-  entries: Array<[name: string, entry: GeminiStabilityEntry]>
-): GeminiStabilityView {
-  return { ledger: new Map(entries), nowMs: NOW }
-}
-
-function cacheOf(
-  entries: Array<{ proxy: GeminiProxyRecord; eligible: boolean; countryCode: string }>
-): GeminiRegionProbeCache {
-  const map = new Map<string, GeminiRegionProbeRecord>()
-  for (const entry of entries) {
-    map.set(computeProxyNodeFingerprint(entry.proxy), {
-      eligible: entry.eligible,
-      countryCode: entry.countryCode,
-      checkedAt: Date.now()
-    })
-  }
-  return map
-}
-
-const namesOf = (proxies: readonly GeminiProxyRecord[]): string[] =>
-  proxies.map((proxy) => String(proxy.name))
+import { STABLE_CLEAN_WINDOW_MS } from './sparkleGeminiStabilityCore'
 
 describe('sparkleGeminiProviderCore', () => {
   it('keeps only region-verified nodes once any node is verified', () => {
@@ -309,18 +274,21 @@ describe('sparkleGeminiProviderCore', () => {
 
   it('upgrades the head only from an unstable node to a stable one', () => {
     const stable = (name: string): boolean => name.startsWith('稳')
+    const nobodyPreferred = (): boolean => false
+    const upgrade = (previous: string[], next: string[]): boolean =>
+      geminiHeadUpgradeAvailable(previous, next, stable, nobodyPreferred)
 
-    assert.equal(geminiHeadUpgradeAvailable(['台湾', '稳日'], ['稳日', '台湾'], stable), true)
+    assert.equal(upgrade(['台湾', '稳日'], ['稳日', '台湾']), true)
     assert.equal(
-      geminiHeadUpgradeAvailable(['稳日', '稳韩'], ['稳韩', '稳日'], stable),
+      upgrade(['稳日', '稳韩'], ['稳韩', '稳日']),
       false,
       'stable to stable is delay jitter'
     )
-    assert.equal(geminiHeadUpgradeAvailable(['稳日', '台湾'], ['台湾', '稳日'], stable), false)
-    assert.equal(geminiHeadUpgradeAvailable(['台湾', '美国'], ['美国', '台湾'], stable), false)
-    assert.equal(geminiHeadUpgradeAvailable(['台湾', '稳日'], ['台湾', '稳日'], stable), false)
-    assert.equal(geminiHeadUpgradeAvailable([], ['稳日'], stable), false)
-    assert.equal(geminiHeadUpgradeAvailable(['台湾'], [], stable), false)
+    assert.equal(upgrade(['稳日', '台湾'], ['台湾', '稳日']), false)
+    assert.equal(upgrade(['台湾', '美国'], ['美国', '台湾']), false)
+    assert.equal(upgrade(['台湾', '稳日'], ['台湾', '稳日']), false)
+    assert.equal(upgrade([], ['稳日']), false)
+    assert.equal(upgrade(['台湾'], []), false)
   })
 
   it('builds a fallback group over the gemini provider in provider mode', () => {

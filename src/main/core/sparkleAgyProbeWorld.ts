@@ -1,5 +1,5 @@
 // [INPUT] node:assert · proxyNodeFingerprintCore::computeProxyNodeFingerprint (POS: 节点指纹) · sparkleAgyEvidence::AgyProductionEvidence (POS: agy 出口生产证据采集)
-// [OUTPUT] NOW · 时间常量 · AGY_GROUP · Proxy · 节点夹具（TW1…US1/HK1/ANYTLS/NODES/POOL）· cacheKey/cacheRecord · CliOutcome 及常用结局（含只有 CLI 日志里才有 aicode 拒绝 / 超时记录的两种日志与结局）· dialFailureLine · productionEvidence · world · Spawned（假 CLI 的一次启动记录）· resetWorld · callsStarting · outcomesByNode · assertLog/assertNoLog
+// [OUTPUT] NOW · 时间常量 · AGY_GROUP · Proxy · 节点夹具（TW1…US1/HK1/ANYTLS/JP1/JP2/NODES/POOL，默认订阅没有日本节点，日本节点经 addJapanNodes 加入）· cacheKey/cacheRecord · CliOutcome 及常用结局（含只有 CLI 日志里才有 aicode 拒绝 / 超时记录的两种日志与结局）· dialFailureLine · productionEvidence · world · Spawned（假 CLI 的一次启动记录）· resetWorld · addJapanNodes · callsStarting · outcomesByNode · assertLog/assertNoLog
 // [POS] sparkleAgyProbe 行为测试的共享状态与夹具数据：world 是替身（配置、mihomo 控制器、假 agy CLI）读写的唯一状态，
 // 用例通过它编排场景、读取观察结果。仅供测试使用。
 
@@ -23,6 +23,7 @@ const ss = (name: string, host: string): Proxy => ({
 export const TW1 = ss('台湾-1', 'tw1')
 export const TW2 = ss('台湾-2', 'tw2')
 export const JP1 = ss('日本-1', 'jp1')
+export const JP2 = ss('日本-2', 'jp2')
 export const KR1 = ss('韩国-1', 'kr1')
 export const SG1 = ss('新加坡-1', 'sg1')
 export const US1 = ss('美国-1', 'us1')
@@ -33,9 +34,13 @@ export const ANYTLS: Proxy = {
   server: 'anytls.example.com',
   port: 443
 }
-export const NODES: Proxy[] = [TW1, TW2, JP1, KR1, SG1, US1, HK1, ANYTLS]
+/**
+ * 默认订阅里没有日本节点：agy 的首选地区是日本，没有日本节点时行为必须与没有这条偏好时完全一致，
+ * 多数用例借此验证修复 / 复测的机制本身；日本相关的用例用 `addJapanNodes` 把它加进来。
+ */
+export const NODES: Proxy[] = [TW1, TW2, KR1, SG1, US1, HK1, ANYTLS]
 /** 进得了 agy 池的节点，顺序同默认地区优先级。 */
-export const POOL = ['台湾-1', '台湾-2', '台湾-AnyTLS', '日本-1', '韩国-1', '新加坡-1', '美国-1']
+export const POOL = ['台湾-1', '台湾-2', '台湾-AnyTLS', '韩国-1', '新加坡-1', '美国-1']
 
 export const cacheKey = (proxy: Proxy): string => computeProxyNodeFingerprint(proxy)
 
@@ -178,6 +183,12 @@ export function resetWorld(): void {
   world.calls = []
   world.logs = []
   world.logFailure = false
+}
+
+/** 订阅里多几个日本节点（默认只有 JP1），它们同时是组里的成员，仿佛 provider 已经收录了它们。 */
+export function addJapanNodes(nodes: Proxy[] = [JP1]): void {
+  world.profileProxies = [...world.profileProxies, ...nodes]
+  world.members = [...world.members, ...nodes.map((node) => String(node.name))]
 }
 
 export const callsStarting = (prefix: string): string[] =>

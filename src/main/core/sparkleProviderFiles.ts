@@ -1,4 +1,4 @@
-// [INPUT] provider::extractProxies · regionPriority · sparkle-fast/mail/agy/grok/gemini provider 文档构建与探测缓存 ·
+// [INPUT] provider::extractProxies · regionPriority::AI_DEDICATED_PREFERRED_REGION/resolveAiDedicatedRegionPriority/resolveEffectiveRegionPriority (POS: 地区优先级与地区匹配) · sparkle-fast/mail/agy/grok/gemini provider 文档构建与探测缓存 ·
 //         sparkleAgyProbeCache::loadSparkleAgyProbeCache (POS: agy 探测缓存读写) ·
 //         sparkleAgyProviderCore::buildSparkleAgyProviderDocument/AGY_NODE_PROVIDER_FILENAME (POS: agy provider 与分组配置) ·
 //         dedicatedGroups::DEDICATED_GROUP_IDS (POS: 可开关专用组注册表与开关解析) ·
@@ -23,13 +23,20 @@ import { profilesDir } from '../utils/dirs'
 import { stringifyYaml } from '../utils/yaml'
 import { DEDICATED_GROUP_IDS, type DedicatedGroupId } from './dedicatedGroups'
 import { extractProxies } from './provider'
-import { resolveEffectiveRegionPriority } from './regionPriority'
+import {
+  AI_DEDICATED_PREFERRED_REGION,
+  resolveAiDedicatedRegionPriority,
+  resolveEffectiveRegionPriority
+} from './regionPriority'
 
 type ProxyRecord = Record<string, unknown>
 
 interface ProviderInput {
   proxies: ProxyRecord[]
+  /** fast / mail 沿用的全局地区优先级。 */
   regionPriority: string[]
+  /** agy / gemini 专用组的地区优先级：在全局优先级之上把首选地区提到最前。 */
+  aiRegionPriority: string[]
 }
 
 interface ProviderFile {
@@ -79,7 +86,7 @@ const buildMailProviderFile: ProviderFileBuilder = async ({ proxies, regionPrior
   }
 }
 
-const buildAgyProviderFile: ProviderFileBuilder = async ({ proxies, regionPriority }) => {
+const buildAgyProviderFile: ProviderFileBuilder = async ({ proxies, aiRegionPriority }) => {
   const { buildSparkleAgyProviderDocument, AGY_NODE_PROVIDER_FILENAME } =
     await import('./sparkleAgyProviderCore')
   const { loadSparkleAgyProbeCache } = await import('./sparkleAgyProbeCache')
@@ -88,7 +95,7 @@ const buildAgyProviderFile: ProviderFileBuilder = async ({ proxies, regionPriori
     filename: AGY_NODE_PROVIDER_FILENAME,
     document: buildSparkleAgyProviderDocument({
       proxies,
-      regionPriority,
+      regionPriority: aiRegionPriority,
       probeCache
     })
   }
@@ -108,7 +115,7 @@ const buildGrokProviderFile: ProviderFileBuilder = async ({ proxies }) => {
   }
 }
 
-const buildGeminiProviderFile: ProviderFileBuilder = async ({ proxies, regionPriority }) => {
+const buildGeminiProviderFile: ProviderFileBuilder = async ({ proxies, aiRegionPriority }) => {
   const { buildSparkleGeminiProviderDocument, GEMINI_NODE_PROVIDER_FILENAME } =
     await import('./sparkleGeminiProviderCore')
   const { loadSparkleGeminiRegionCache } = await import('./sparkleGeminiRegionCache')
@@ -123,7 +130,8 @@ const buildGeminiProviderFile: ProviderFileBuilder = async ({ proxies, regionPri
     filename: GEMINI_NODE_PROVIDER_FILENAME,
     document: buildSparkleGeminiProviderDocument({
       proxies,
-      regionPriority,
+      regionPriority: aiRegionPriority,
+      preferredRegion: AI_DEDICATED_PREFERRED_REGION,
       regionCache,
       delayMs: delaySnapshot,
       stability: { ledger, nowMs: Date.now() }
@@ -161,7 +169,8 @@ export async function writeSparkleProviderFiles(
   try {
     input = {
       proxies: extractProxies(currentProfile) as unknown as ProxyRecord[],
-      regionPriority: resolveEffectiveRegionPriority(proxySwitchPriority)
+      regionPriority: resolveEffectiveRegionPriority(proxySwitchPriority),
+      aiRegionPriority: resolveAiDedicatedRegionPriority(proxySwitchPriority)
     }
   } catch {
     // 读不到订阅节点：所有 provider 都沿用上一份

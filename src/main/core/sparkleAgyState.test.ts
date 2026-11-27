@@ -37,6 +37,7 @@ describe('sparkleAgyState', () => {
     assert.deepEqual(state, {
       pin: null,
       lastPinCheckMs: 0,
+      lastUpgradeScanMs: 0,
       phase: 'healthy',
       emptyRounds: 0,
       repairSkipUntilMs: 0,
@@ -69,6 +70,7 @@ describe('sparkleAgyState', () => {
     first.state.flags.set('node-b', NOW - 3 * HOUR_MS)
     first.state.pin = { name: 'node-a', sinceMs: NOW - 20 * MINUTE_MS }
     first.state.lastPinCheckMs = NOW - 10 * MINUTE_MS
+    first.state.lastUpgradeScanMs = NOW - 2 * HOUR_MS
     first.state.evidenceRepairs = [NOW - 30 * MINUTE_MS]
     await first.commit()
 
@@ -89,6 +91,7 @@ describe('sparkleAgyState', () => {
         flags: ['not', 'a', 'map'],
         pin: { name: '', sinceMs: NOW },
         lastPinCheckMs: -5,
+        lastUpgradeScanMs: 'yesterday',
         evidenceRepairs: [NOW - MINUTE_MS, 'recently', null, Number.NaN]
       }),
       'utf8'
@@ -104,6 +107,7 @@ describe('sparkleAgyState', () => {
     assert.equal(state.flags.size, 0)
     assert.equal(state.pin, null)
     assert.equal(state.lastPinCheckMs, 0)
+    assert.equal(state.lastUpgradeScanMs, 0)
     assert.deepEqual(state.evidenceRepairs, [NOW - MINUTE_MS])
   })
 

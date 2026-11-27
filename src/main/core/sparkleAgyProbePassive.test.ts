@@ -59,7 +59,7 @@ describe('sparkleAgyProbe 被动入口：修复路径', () => {
     await runDialFailureRepair(agy())
 
     assert.equal(world.selection, '台湾-1')
-    assertLog('WARN no node passed the real agy check (probed=6); keep 台湾-1 empty_rounds=1')
+    assertLog('WARN no node passed the real agy check (probed=5); keep 台湾-1 empty_rounds=1')
   })
 
   it('全灭退避照常生效：紧接着的第二次风暴不产生任何探测，退避期满后才再扫', async () => {

@@ -1,8 +1,14 @@
 // [INPUT] 无本地依赖
-// [OUTPUT] DEFAULT_REGION_PRIORITY · normalizeRegionPriority · resolveEffectiveRegionPriority · nodeMatchesRegion · buildRegionProviderFilter · buildAutoSelectCountryFilter · isBlockedRegionNodeName
-// [POS] 地区优先级与节点地区匹配的唯一出处：默认地区序、节点名按标题与旗帜归属地区、`自动选择` 的国家白名单与香港屏蔽、地区 provider 的内核过滤正则。
+// [OUTPUT] DEFAULT_REGION_PRIORITY · AI_DEDICATED_PREFERRED_REGION · normalizeRegionPriority · resolveEffectiveRegionPriority · resolveAiDedicatedRegionPriority · nodeMatchesRegion · buildRegionProviderFilter · buildAutoSelectCountryFilter · isBlockedRegionNodeName
+// [POS] 地区优先级与节点地区匹配的唯一出处：默认地区序、agy / gemini 专用组的首选地区、节点名按标题与旗帜归属地区、`自动选择` 的国家白名单与香港屏蔽、地区 provider 的内核过滤正则。
 
 export const DEFAULT_REGION_PRIORITY = ['台湾', '日本', '韩国', '新加坡', '美国'] as const
+
+/**
+ * agy / gemini 专用组的首选出口地区，排在全局地区序之前。
+ * 它只决定排序；成员资格仍由各组自己的真实探测把关，日本没有合格节点时自然落到后面的地区。
+ */
+export const AI_DEDICATED_PREFERRED_REGION = '日本'
 
 /** `自动选择` 的额外国家白名单（五个优先地区之外）；香港不含任何关键词 → 天然排除。 */
 const EXTRA_COUNTRY_PATTERNS: readonly string[] = [
@@ -183,6 +189,18 @@ export function resolveEffectiveRegionPriority(priorityList: string[]): string[]
     }
   }
   return merged
+}
+
+/** 把 `preferred` 提到最前，其余保持原有相对顺序；以别名写出的同地区条目（JP / Japan）一并去重。 */
+function preferRegion(regionPriority: readonly string[], preferred: string): string[] {
+  const keyOf = (region: string): string => resolveCanonicalRegionKey(region) ?? region
+  const preferredKey = keyOf(preferred)
+  return [preferred, ...regionPriority.filter((region) => keyOf(region) !== preferredKey)]
+}
+
+/** agy / gemini 专用组的地区优先级：全局优先级（含用户自定义）之上，把首选地区提到最前。 */
+export function resolveAiDedicatedRegionPriority(priorityList: string[]): string[] {
+  return preferRegion(resolveEffectiveRegionPriority(priorityList), AI_DEDICATED_PREFERRED_REGION)
 }
 
 export function extractRegionKeywords(region: string): string[] {

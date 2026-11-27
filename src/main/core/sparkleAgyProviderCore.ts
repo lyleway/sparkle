@@ -220,7 +220,7 @@ function prioritizeFreshWithinRegion(
   return [...sortByRtt(fresh), ...sortByRtt(verified), ...others]
 }
 
-/** 严格按地区优先级分段（台湾 → 日本 → 韩国 → 新加坡 → 美国 → 其余）。 */
+/** 严格按地区优先级分段，不属于任何优先地区的节点排在最后。 */
 function orderWithinRegions(
   candidates: readonly AgyProxyRecord[],
   regionPriority: readonly string[],
@@ -245,7 +245,7 @@ function orderWithinRegions(
 }
 
 /**
- * 修复巡检顺序：**严格按地区优先级**（台湾 → 日本 → 韩国 → 新加坡 → 美国 → 其余），
+ * 修复巡检顺序：**严格按地区优先级**（不属于任何优先地区的节点在最后），
  * 最近被判定出口不可用的节点（探测缓存里的「不可用」结论或 24 小时被拒记忆，见 sparkleAgyReputation）
  * 统一排到最后、最久远被拒的在前；地区内的次序见 `prioritizeFreshWithinRegion`。
  *

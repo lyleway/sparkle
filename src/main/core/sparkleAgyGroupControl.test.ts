@@ -4,7 +4,7 @@
 // 上层巡检编排（sparkleAgyProbe）只通过这三个函数碰组，这里把它们各自的分支钉死。
 
 import assert from 'node:assert/strict'
-import { describe, it } from 'node:test'
+import { beforeEach, describe, it } from 'node:test'
 import {
   AGY_GROUP,
   HANG,
@@ -14,6 +14,7 @@ import {
   NOW,
   POOL,
   TW1,
+  addJapanNodes,
   cacheKey,
   cacheRecord,
   callsStarting,
@@ -38,6 +39,8 @@ useAgyRig()
 const CHANNEL_PROXY = 'http://127.0.0.1:17899'
 
 describe('probeSingleNode：只走隐藏探测通道，结论只归属通道上的节点', () => {
+  beforeEach(() => addJapanNodes())
+
   it('把通道固定到目标节点再跑 agy，线上组一概不碰', async () => {
     await groupControl().probeSingleNode('日本-1', 90_000)
 
@@ -273,6 +276,8 @@ describe('convergeAgyProvider：provider 收敛到目标集合', () => {
 })
 
 describe('selectAgyNode：切换选择', () => {
+  beforeEach(() => addJapanNodes())
+
   it('候选池为空：什么都不做，返回 null', async () => {
     const node = await groupControl().selectAgyNode([], '台湾-1')
 

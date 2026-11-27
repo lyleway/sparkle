@@ -2,7 +2,7 @@
 //         proxyNodeFingerprintCore::computeProxyNodeFingerprint (POS: 节点指纹) ·
 //         sparkleAgyProviderCore::agyProxyName/AgyNodeProbeRecord/AgyProbeVerdict/AgyProxyRecord (POS: agy provider 与分组配置) ·
 //         sparkleAgyReputation::flagAgyNode/AgyFlags (POS: agy 节点被拒记忆)
-// [OUTPUT] runAgyAudit · shouldRepairAgyPin · isPinCheckDue · resolveAgyAuditBackoffMs · resolveProbeTimeoutMs · AGY_PIN_CHECK_INTERVAL_MS · AGY_DUTY_TICK_MS · AGY_HEADLESS_DEADLINE_MS · AGY_MIN_PROBE_TIMEOUT_MS · AGY_PIN_UNKNOWN_STREAK_LIMIT · AgyAuditOutcome · AgyAuditDeps · AgyAuditInput · AgyAuditResult ·
+// [OUTPUT] runAgyAudit · shouldRepairAgyPin · isPinCheckDue · isUpgradeScanDue · resolveAgyAuditBackoffMs · resolveProbeTimeoutMs · AGY_PIN_CHECK_INTERVAL_MS · AGY_UPGRADE_SCAN_INTERVAL_MS · AGY_DUTY_TICK_MS · AGY_HEADLESS_DEADLINE_MS · AGY_MIN_PROBE_TIMEOUT_MS · AGY_PIN_UNKNOWN_STREAK_LIMIT · AgyAuditOutcome · AgyAuditDeps · AgyAuditInput · AgyAuditResult ·
 //          parseTcpDialFailureGroup · createAgyDialFailureWatch · AGY_DIAL_STORM_* · AGY_DIAL_OUTAGE_THRESHOLD
 // [POS] agy 巡检状态机（纯编排，无 I/O）：决定哪些节点被测、何时中止、缓存如何演进，以及何时不等定时复测、
 // 由生产流量的拨号失败风暴直接触发修复。
@@ -92,6 +92,14 @@ export function resolveProbeTimeoutMs(
 /** 距上次复测已满一个周期；系统时钟被回拨时按到期处理，不能因此永远不复测。 */
 export function isPinCheckDue(lastCheckMs: number, nowMs: number): boolean {
   return nowMs < lastCheckMs || nowMs - lastCheckMs >= AGY_PIN_CHECK_INTERVAL_MS
+}
+
+/** 首选地区升级扫描的最小间隔：pin 健康时没有换出口的紧迫性，而每次扫描都让官方 agy CLI 真实发请求、耗官方账号配额。 */
+export const AGY_UPGRADE_SCAN_INTERVAL_MS = 6 * 60 * 60 * 1000
+
+/** 距上次升级扫描已满一个周期；时钟被回拨或从未扫描过（0）都按到期处理。 */
+export function isUpgradeScanDue(lastScanMs: number, nowMs: number): boolean {
+  return nowMs < lastScanMs || nowMs - lastScanMs >= AGY_UPGRADE_SCAN_INTERVAL_MS
 }
 
 /** pin 连续超时的容忍轮数：一次超时可能只是模型排队 / 上游整体变慢，连续两轮才认为出口不能用。 */

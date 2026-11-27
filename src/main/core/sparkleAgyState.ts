@@ -2,7 +2,7 @@
 //         sparkleAgyEvidenceCore::recentEvidenceRepairs (POS: agy 出口生产证据) ·
 //         sparkleAgyReputation::AGY_FLAG_MEMORY_MS/AgyFlags (POS: agy 节点被拒记忆)
 // [OUTPUT] openAgyState · clearAgyRepairBackoff · AgyState · AgyPin · AgyStateHandle · AgyPhase
-// [POS] agy 巡检编排状态的唯一读写入口：pin 的上任时间、上次复测时间、退避、超时累计、修复扫描的「已试」记录、
+// [POS] agy 巡检编排状态的唯一读写入口：pin 的上任时间、上次复测与上次升级扫描时间、退避、超时累计、修复扫描的「已试」记录、
 // 生产证据修复的限速记录与节点被拒记忆都落盘。
 // 为什么落盘：无头调度任务每次都是新进程，内存里的状态活不过一轮；状态一丢，退避失效、同一批坏节点被反复重试。
 // 状态只是巡检的辅助记忆，不是真相：文件缺失、损坏或字段不合法都退回默认值，最坏结果是多做一轮探测，不会卡住巡检。
@@ -30,6 +30,8 @@ export interface AgyState {
   pin: AgyPin | null
   /** 上一次复测 pin 并处理完结论的时间：判定下一次复测何时到期。 */
   lastPinCheckMs: number
+  /** 上一次首选地区升级扫描的时间（0 = 从未扫描）：判定下一次扫描何时到期。 */
+  lastUpgradeScanMs: number
   /** 巡检所处阶段：只用来让「开始修复 / 恢复健康」这类日志每次状态变化只记一条。 */
   phase: AgyPhase
   /** 连续全灭的修复轮次：下一次修复间隔的倍数来源。 */
@@ -55,6 +57,7 @@ export interface AgyStateHandle {
 interface SerializedAgyState {
   pin: AgyPin | null
   lastPinCheckMs: number
+  lastUpgradeScanMs: number
   phase: AgyPhase
   emptyRounds: number
   repairSkipUntilMs: number
@@ -111,6 +114,7 @@ function parseState(raw: unknown, nowMs: number): AgyState {
   return {
     pin: parsePin(source.pin),
     lastPinCheckMs: nonNegativeNumber(source.lastPinCheckMs),
+    lastUpgradeScanMs: nonNegativeNumber(source.lastUpgradeScanMs),
     phase: PHASES.find((phase) => phase === source.phase) ?? 'healthy',
     emptyRounds: nonNegativeNumber(source.emptyRounds),
     repairSkipUntilMs: nonNegativeNumber(source.repairSkipUntilMs),
@@ -127,6 +131,7 @@ function serialize(state: AgyState): string {
   const document: SerializedAgyState = {
     pin: state.pin,
     lastPinCheckMs: state.lastPinCheckMs,
+    lastUpgradeScanMs: state.lastUpgradeScanMs,
     phase: state.phase,
     emptyRounds: state.emptyRounds,
     repairSkipUntilMs: state.repairSkipUntilMs,

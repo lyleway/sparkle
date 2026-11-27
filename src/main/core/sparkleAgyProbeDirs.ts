@@ -1,6 +1,6 @@
 // [INPUT] node:fs 临时目录 · utils/yaml::parseYaml (POS: YAML 解析与序列化) ·
 //         sparkleAgyProviderCore::AGY_NODE_PROVIDER_FILENAME (POS: agy provider 与分组配置) ·
-//         sparkleAgyProbeWorld::Proxy (POS: sparkleAgyProbe 行为测试的共享状态与夹具数据)
+//         sparkleAgyProbeWorld::NOW/Proxy (POS: sparkleAgyProbe 行为测试的共享状态与夹具数据)
 // [OUTPUT] homeDir/dataDirPath/profilesDirPath/probeDir/probeCliDir · resetAgyDirs · writeCache/readCache/cacheFileExists · readState/writeState/blockStateWrites · readProviderMembers
 // [POS] sparkleAgy 行为测试的临时文件系统：整个测试进程共用一个临时根目录，用例之间各自重建 home / data / profiles；
 // 探测缓存、provider 文件与探测目录都是这里的真实文件。仅供测试使用。
@@ -9,7 +9,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { parseYaml } from '../utils/yaml'
-import type { Proxy } from './sparkleAgyProbeWorld'
+import { NOW, type Proxy } from './sparkleAgyProbeWorld'
 import { AGY_NODE_PROVIDER_FILENAME } from './sparkleAgyProviderCore'
 
 const CACHE_FILENAME = 'sparkle-agy-nodes.json'
@@ -60,13 +60,20 @@ export function readState(): Record<string, unknown> | undefined {
   }
 }
 
+/**
+ * 默认视为刚做过首选地区升级扫描：多数用例观察的是 pin 复测与修复，不该被升级扫描的额外探测打扰；
+ * 要观察升级扫描的用例自己预置 `lastUpgradeScanMs`。
+ */
+const QUIET_STATE = { lastUpgradeScanMs: NOW }
+
 /** 预置磁盘上的巡检状态：模拟之前的进程留下的记忆。 */
 export function writeState(state: Record<string, unknown>): void {
-  writeFileSync(stateFile(), JSON.stringify(state), 'utf8')
+  writeFileSync(stateFile(), JSON.stringify({ ...QUIET_STATE, ...state }), 'utf8')
 }
 
-/** 让状态文件写不进去（原位置是个目录），模拟磁盘写失败。 */
+/** 让状态文件写不进去（原位置是个目录），模拟磁盘写失败；此时读出的状态是默认值，升级扫描随时到期。 */
 export function blockStateWrites(): void {
+  rmSync(stateFile(), { force: true })
   mkdirSync(stateFile(), { recursive: true })
 }
 
@@ -79,11 +86,12 @@ export function readProviderMembers(): string[] | undefined {
   }
 }
 
-/** 每个用例从空目录开始，并让真实 HOME 指向其中的 home。 */
+/** 每个用例从空目录开始（巡检状态只有「不做升级扫描」的默认值），并让真实 HOME 指向其中的 home。 */
 export function resetAgyDirs(): void {
   for (const dir of Object.values(dirs)) {
     rmSync(dir, { recursive: true, force: true })
     mkdirSync(dir, { recursive: true })
   }
   process.env.HOME = dirs.home
+  writeState({})
 }

@@ -3,6 +3,8 @@ import { describe, it } from 'node:test'
 import { computeProxyNodeFingerprint } from './proxyNodeFingerprintCore'
 import {
   AGY_PIN_UNKNOWN_STREAK_LIMIT,
+  AGY_UPGRADE_SCAN_INTERVAL_MS,
+  isUpgradeScanDue,
   resolveAgyAuditBackoffMs,
   runAgyAudit,
   shouldRepairAgyPin,
@@ -265,6 +267,24 @@ describe('resolveAgyAuditBackoffMs', () => {
 
   it('never produces a negative window', () => {
     assert.equal(resolveAgyAuditBackoffMs(INTERVAL, -1), 0)
+  })
+})
+
+describe('isUpgradeScanDue', () => {
+  const NOW = 1_700_000_000_000
+
+  it('waits for a whole interval since the last scan', () => {
+    assert.equal(isUpgradeScanDue(NOW - AGY_UPGRADE_SCAN_INTERVAL_MS + 1, NOW), false)
+    assert.equal(isUpgradeScanDue(NOW - AGY_UPGRADE_SCAN_INTERVAL_MS, NOW), true)
+    assert.equal(isUpgradeScanDue(NOW, NOW), false)
+  })
+
+  it('is due at once when nothing was ever scanned', () => {
+    assert.equal(isUpgradeScanDue(0, NOW), true)
+  })
+
+  it('is due again when the system clock was set back past the last scan', () => {
+    assert.equal(isUpgradeScanDue(NOW + 1, NOW), true)
   })
 })
 

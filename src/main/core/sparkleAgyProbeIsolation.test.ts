@@ -45,7 +45,7 @@ describe('sparkleAgyProbe isolation from production traffic', () => {
 
     await runBootstrap(agy())
 
-    assert.equal(world.spawns.length, 8)
+    assert.equal(world.spawns.length, 7, '1 pin（两次确认）+ 5 个候选')
     assert.deepEqual(liveGroupWrites(), [])
     assert.equal(world.selection, '台湾-1')
   })

@@ -91,7 +91,9 @@ const AGY_MODULES = [
   './sparkleAgyGroupControl',
   './sparkleAgyRound',
   './sparkleAgyPinCheck',
+  './sparkleAgyScan',
   './sparkleAgyRepair',
+  './sparkleAgyUpgrade',
   './sparkleAgyProbe'
 ] as const
 

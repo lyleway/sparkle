@@ -11,9 +11,10 @@ import {
   LOCATION,
   MINUTE_MS,
   NOW,
-  JP1,
+  KR1,
   TW1,
   TW2,
+  addJapanNodes,
   assertLog,
   assertNoLog,
   cacheKey,
@@ -93,11 +94,21 @@ describe('sparkleAgyProbe 被拒记忆：谁被回避', () => {
     assert.equal(world.selection, '台湾-AnyTLS')
   })
 
+  it('被记过的日本节点不享受日本优先：没出过问题的其他地区节点排在它前面', async () => {
+    addJapanNodes()
+    flaggedBefore({ '日本-1': HOUR_MS })
+    outcomesByNode({ '台湾-1': LOCATION })
+
+    await runBootstrap(agy())
+
+    assert.deepEqual(world.probedVia, ['台湾-1', '台湾-1', '台湾-2'])
+    assert.equal(world.selection, '台湾-2')
+  })
+
   it('pin 被证明不可用、候选全被记过：照常探测，最久远被拒的最先试，实测通过就用它', async () => {
     flaggedBefore({
       '台湾-2': HOUR_MS,
       '台湾-AnyTLS': 2 * HOUR_MS,
-      '日本-1': 3 * HOUR_MS,
       '韩国-1': 4 * HOUR_MS,
       '新加坡-1': 5 * HOUR_MS,
       '美国-1': 23 * HOUR_MS
@@ -114,7 +125,6 @@ describe('sparkleAgyProbe 被拒记忆：谁被回避', () => {
     flaggedBefore({
       '台湾-2': HOUR_MS,
       '台湾-AnyTLS': HOUR_MS,
-      '日本-1': HOUR_MS,
       '韩国-1': HOUR_MS,
       '新加坡-1': HOUR_MS,
       '美国-1': HOUR_MS
@@ -155,11 +165,11 @@ describe('sparkleAgyProbe 被拒记忆：谁被回避', () => {
 })
 
 describe('sparkleAgyProbe 被拒记忆：组选择落点', () => {
-  /** 台湾-2 最快且在首选地区，但出过问题；日本-1 慢一些，没出过问题。 */
+  /** 台湾-2 最快且在首选地区，但出过问题；韩国-1 慢一些，没出过问题。 */
   function seedVerifiedWithFlaggedFastest(): void {
     writeCache({
       [cacheKey(TW2)]: cacheRecord(true, 100),
-      [cacheKey(JP1)]: cacheRecord(true, 300)
+      [cacheKey(KR1)]: cacheRecord(true, 300)
     })
     flaggedBefore({ '台湾-2': HOUR_MS })
   }
@@ -170,7 +180,6 @@ describe('sparkleAgyProbe 被拒记忆：组选择落点', () => {
       '台湾-1': LOCATION,
       '台湾-2': HANG,
       '台湾-AnyTLS': HANG,
-      '日本-1': HANG,
       '韩国-1': HANG,
       '新加坡-1': HANG,
       '美国-1': HANG
@@ -178,7 +187,7 @@ describe('sparkleAgyProbe 被拒记忆：组选择落点', () => {
 
     await runBootstrap(agy())
 
-    assert.equal(world.selection, '日本-1')
+    assert.equal(world.selection, '韩国-1')
   })
 
   it('pin 没有验证记录、只超时一轮：组选择落到没出过问题的已验证节点', async () => {
@@ -187,7 +196,7 @@ describe('sparkleAgyProbe 被拒记忆：组选择落点', () => {
 
     await runBootstrap(agy())
 
-    assert.equal(world.selection, '日本-1')
+    assert.equal(world.selection, '韩国-1')
     assertNoLog('repair start')
   })
 })
@@ -215,7 +224,7 @@ describe('sparkleAgyProbe 被拒记忆：跨进程', () => {
 
     await runBootstrap(agy())
 
-    assert.equal(world.selection, '日本-1')
-    assert.deepEqual(world.probedVia, ['美国-1', '美国-1', '日本-1'])
+    assert.equal(world.selection, '韩国-1')
+    assert.deepEqual(world.probedVia, ['美国-1', '美国-1', '韩国-1'])
   })
 })

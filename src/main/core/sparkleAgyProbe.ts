@@ -1,12 +1,13 @@
-// [INPUT] 当前订阅节点 · 巡检状态（sparkleAgyState）· 生产证据（sparkleAgyEvidence）· pin 复测（sparkleAgyPinCheck）· 修复扫描（sparkleAgyRepair）·
+// [INPUT] 当前订阅节点 · 巡检状态（sparkleAgyState）· 生产证据（sparkleAgyEvidence）· pin 复测（sparkleAgyPinCheck）· 修复扫描（sparkleAgyRepair）· 首选地区升级（sparkleAgyUpgrade）·
 //         cursorProxyGroup::AGY_DEDICATED_GROUP_NAME (POS: Sparkle 分组名常量与判定谓词) ·
 //         dedicatedGroups::runWhenEnabled (POS: 可开关专用组注册表与开关解析) ·
 //         mihomoApi::subscribeMihomoAlerts (POS: mihomo 控制器访问层) ·
 //         sparkleAgyEvidence::collectAgyProductionEvidence (POS: agy 出口生产证据采集) ·
-//         sparkleAgyEvidenceCore::canRepairOnEvidence/judgeAgyPinByProduction/recentEvidenceRepairs (POS: agy 出口生产证据) ·
+//         sparkleAgyEvidenceCore::canRepairOnEvidence/isAgySessionActive/judgeAgyPinByProduction/recentEvidenceRepairs (POS: agy 出口生产证据) ·
 //         sparkleAgyPinCheck::checkPin/keepPin (POS: agy pin 就地复测) ·
 //         sparkleAgyProbeCore::AGY_DUTY_TICK_MS/createAgyDialFailureWatch/isPinCheckDue/shouldRepairAgyPin (POS: agy 巡检状态机) ·
 //         sparkleAgyRepair::repairPin (POS: agy 修复扫描) · sparkleAgyRound::openRound/flagPin/AgyRound (POS: agy 一轮巡检上下文) ·
+//         sparkleAgyUpgrade::upgradePinToPreferredRegion (POS: agy 首选地区升级) ·
 //         utils/errorMessage::describeError (POS: 失败路径上的异常文本化) ·
 //         utils/log::appendAppLog (POS: 应用日志与内核日志)
 // [OUTPUT] bootstrapSparkleAgyProvider · runSparkleAgyDueDuty · repairSparkleAgyPinOnDialFailures · startSparkleAgyProbeLoop
@@ -17,6 +18,7 @@
 // 生产流量自己证明 pin 被拒就直接修复；否则只在 pin 复测到期时发探测 → 必要时修复扫描（sparkleAgyRepair）→ 收敛 provider。
 // 修复扫描有三个入口：证据判决被拒、复测判定 pin 不可用、拨号失败风暴（被动触发，越过 pin 复测）。
 // 三个入口都经开关门控：`🎯 agy 专用` 关闭则整轮跳过、不发任何请求。
+// pin 复测可用且不在首选地区时，限频尝试把出口迁到首选地区（sparkleAgyUpgrade）：粘性的 pin 不会自己换过去。
 
 import { appendAppLog } from '../utils/log'
 import { describeError } from '../utils/errorMessage'
@@ -28,6 +30,7 @@ import {
   AGY_EVIDENCE_REPAIR_LIMIT,
   AGY_EVIDENCE_REPAIR_WINDOW_MS,
   canRepairOnEvidence,
+  isAgySessionActive,
   judgeAgyPinByProduction,
   recentEvidenceRepairs,
   type AgyProductionJudgement,
@@ -43,6 +46,7 @@ import {
 import { repairPin } from './sparkleAgyRepair'
 import { flagPin, openRound, type AgyRound } from './sparkleAgyRound'
 import { openAgyState, type AgyState } from './sparkleAgyState'
+import { upgradePinToPreferredRegion } from './sparkleAgyUpgrade'
 
 const NO_DEADLINE = Number.POSITIVE_INFINITY
 
@@ -104,11 +108,12 @@ async function repairOnEvidence(
   }
 }
 
-/** 复测 pin，判定不可用（或连续超时）才进入修复扫描。 */
+/** 复测 pin，判定不可用（或连续超时）才进入修复扫描；pin 实测可用则顺带看看能不能迁到首选地区。 */
 async function checkAndRepair(
   round: AgyRound,
   production: AgyProductionVerdict,
-  deadlineAtMs: number
+  deadlineAtMs: number,
+  sessionActive: boolean
 ): Promise<void> {
   const { state } = round
   const checkedBeforeMs = state.lastPinCheckMs
@@ -124,6 +129,9 @@ async function checkAndRepair(
 
   if (!shouldRepairAgyPin({ pinVerdict: pin.verdict, unknownStreak: state.pinUnknownStreak })) {
     await keepPin(round, pin.verdict)
+    if (pin.verdict === 'usable') {
+      await upgradePinToPreferredRegion(round, { deadlineAtMs, sessionActive })
+    }
     return
   }
   const outcome = await repairPin(round, {
@@ -173,7 +181,12 @@ async function runDuty(state: AgyState, mode: DutyMode): Promise<void> {
   if (repairableOnEvidence(production)) {
     await repairOnEvidence(round, production.records, mode.deadlineAtMs)
   } else if (due) {
-    await checkAndRepair(round, production.verdict, mode.deadlineAtMs)
+    await checkAndRepair(
+      round,
+      production.verdict,
+      mode.deadlineAtMs,
+      isAgySessionActive(evidence.lastActivityMs, nowMs)
+    )
   }
 }
 

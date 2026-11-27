@@ -194,12 +194,12 @@ describe('runSparkleAgyDueDuty: pin tenure', () => {
 
   it('starts a new tenure when someone else moved the pin', async () => {
     await runBootstrap(agy())
-    world.selection = '日本-1'
+    world.selection = '韩国-1'
     mock.timers.tick(HOUR_MS)
 
     await runBootstrap(agy())
 
-    assert.deepEqual(readState()?.pin, { name: '日本-1', sinceMs: NOW + HOUR_MS })
+    assert.deepEqual(readState()?.pin, { name: '韩国-1', sinceMs: NOW + HOUR_MS })
   })
 
   it('records where its own switch landed, at the moment of the switch', async () => {

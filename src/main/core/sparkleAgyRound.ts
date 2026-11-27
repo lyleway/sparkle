@@ -5,13 +5,13 @@
 //         sparkleAgyGroupControl::selectAgyNode (POS: agy 组操作) ·
 //         provider::extractProxies (POS: 订阅节点 → provider 文件) ·
 //         proxyNodeFingerprintCore::computeProxyNodeFingerprint (POS: 节点指纹) ·
-//         regionPriority::resolveEffectiveRegionPriority (POS: 地区优先级与地区匹配) ·
+//         regionPriority::resolveAiDedicatedRegionPriority (POS: 地区优先级与地区匹配) ·
 //         sparkleAgyProbeCache::loadSparkleAgyProbeCache (POS: agy 探测缓存读写) ·
 //         sparkleAgyProbeSnapshot::syncAgyProbeSnapshot (POS: agy 展示快照) ·
 //         sparkleAgyProviderCore::agyProxyName/AgyNodeProbeRecord/AgyProxyRecord (POS: agy provider 与分组配置) ·
 //         sparkleAgyReputation::flagAgyNode (POS: agy 节点被拒记忆) ·
 //         sparkleAgyState::AgyState (POS: agy 巡检状态持久化)
-// [OUTPUT] AgyRound · openRound · countUsable · flagPin · selectPin
+// [OUTPUT] AgyRound · openRound · isRoundCurrent · countUsable · flagPin · selectPin
 // [POS] 一轮巡检的共用上下文：订阅里的候选节点、探测缓存、巡检状态与当前 pin；
 // 没有可巡检的对象（未选订阅 / 订阅无节点 / 组未生成）时没有上下文，整轮跳过。
 // pin 的上任时间在这里维护：每轮开头对齐观察到的选择，自己切换时记下落点；节点一变就重新计时。
@@ -21,7 +21,7 @@ import { AGY_DEDICATED_GROUP_NAME } from './cursorProxyGroup'
 import { mihomoGroupDetail } from './mihomoApi'
 import { extractProxies } from './provider'
 import { computeProxyNodeFingerprint } from './proxyNodeFingerprintCore'
-import { resolveEffectiveRegionPriority } from './regionPriority'
+import { resolveAiDedicatedRegionPriority } from './regionPriority'
 import { selectAgyNode } from './sparkleAgyGroupControl'
 import { loadSparkleAgyProbeCache } from './sparkleAgyProbeCache'
 import { syncAgyProbeSnapshot } from './sparkleAgyProbeSnapshot'
@@ -64,7 +64,7 @@ export async function openRound(state: AgyState): Promise<AgyRound | undefined> 
   }
 
   const { proxySwitchPriority = [] } = await getAppConfig()
-  const regionPriority = resolveEffectiveRegionPriority(proxySwitchPriority)
+  const regionPriority = resolveAiDedicatedRegionPriority(proxySwitchPriority)
   const cache = await loadSparkleAgyProbeCache()
   syncAgyProbeSnapshot(cache, proxies)
 
@@ -78,6 +78,12 @@ export async function openRound(state: AgyState): Promise<AgyRound | undefined> 
   trackPin(state, pinName, Date.now())
   const pinProxy = proxies.find((proxy) => agyProxyName(proxy) === pinName)
   return { profileName: current, proxies, regionPriority, cache, pinName, pinProxy, state }
+}
+
+/** 扫描跨了几分钟，期间可能已经切订阅：用旧订阅的节点写 provider 会污染新配置，落地前必须确认。 */
+export async function isRoundCurrent(round: AgyRound): Promise<boolean> {
+  const { current } = await getProfileConfig()
+  return current === round.profileName
 }
 
 export function countUsable(round: AgyRound): number {

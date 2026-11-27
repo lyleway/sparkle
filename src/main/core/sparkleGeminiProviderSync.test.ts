@@ -26,7 +26,10 @@ import {
 const TW1 = NODES[0]
 const TW2 = NODES[1]
 const JP1 = NODES[2]
+/** 当前在跑的 provider（队首是台湾-1）。 */
 const ALL_NAMES = ['台湾-1', '台湾-2', '日本-1']
+/** 没有任何判定、延迟与台账时重建出的顺序：首选地区（日本）在最前，其余按订阅顺序。 */
+const DEFAULT_ORDER = ['日本-1', '台湾-1', '台湾-2']
 
 describe('sparkleGeminiProviderSync gating', () => {
   useGeminiRig()
@@ -55,7 +58,7 @@ describe('sparkleGeminiProviderSync gating', () => {
   it('writes the file but reloads nothing while mihomo does not know the provider yet', async () => {
     await providerSync().rebuildAndReloadGeminiProvider()
 
-    assert.deepEqual(readGeminiProviderOrder(), ALL_NAMES)
+    assert.deepEqual(readGeminiProviderOrder(), DEFAULT_ORDER)
     assert.deepEqual(world.calls, [])
     assert.deepEqual(world.logs, [])
   })
@@ -109,34 +112,60 @@ describe('sparkleGeminiProviderSync stability', () => {
       [cacheKey(JP1)]: cacheRecord(true)
     })
 
+  /** 日本没有合格判定：地区之间的先后与稳定度无关，只剩两个台湾节点。 */
+  const verifiedInTaiwanOnly = (): void =>
+    writeCache({ [cacheKey(TW1)]: cacheRecord(true), [cacheKey(TW2)]: cacheRecord(true) })
+
   it('puts the stable nodes first and reports how many there are', async () => {
+    verifiedInTaiwanOnly()
+    writeLedger({ '台湾-2': { samples: 10 } })
+    world.geminiProvider = ['台湾-1']
+
+    await providerSync().rebuildAndReloadGeminiProvider()
+
+    assert.deepEqual(readGeminiProviderOrder(), ['台湾-2', '台湾-1'])
+    assertLog('gemini provider reloaded members=2 stable=1 first=台湾-2')
+    assertNoLog('degraded')
+  })
+
+  it('keeps the preferred region ahead of stable nodes from other regions', async () => {
     verifiedEverywhere()
     writeLedger({ '台湾-2': { samples: 10 } })
     world.geminiProvider = ['台湾-1']
 
     await providerSync().rebuildAndReloadGeminiProvider()
 
-    assert.deepEqual(readGeminiProviderOrder(), ['台湾-2', '台湾-1', '日本-1'])
-    assertLog('gemini provider reloaded members=3 stable=1 first=台湾-2')
-    assertNoLog('degraded')
+    assert.deepEqual(readGeminiProviderOrder(), ['日本-1', '台湾-2', '台湾-1'])
+    assertLog('gemini provider reloaded members=3 stable=1 first=日本-1')
   })
 
   it('reloads for a stable head even though the members did not change', async () => {
+    verifiedInTaiwanOnly()
+    writeLedger({ '台湾-2': { samples: 10 } })
+    world.geminiProvider = ['台湾-1', '台湾-2']
+
+    await providerSync().rebuildAndReloadGeminiProvider()
+
+    assert.deepEqual(readGeminiProviderOrder(), ['台湾-2', '台湾-1'])
+    assert.deepEqual(world.calls, ['update:gemini专用'])
+    assertLog('gemini provider reloaded members=2 stable=1 first=台湾-2')
+  })
+
+  it('reloads when the preferred region should lead even though the members did not change', async () => {
     verifiedEverywhere()
-    writeLedger({ '日本-1': { samples: 10 } })
     world.geminiProvider = ALL_NAMES
 
     await providerSync().rebuildAndReloadGeminiProvider()
 
-    assert.deepEqual(readGeminiProviderOrder(), ['日本-1', '台湾-1', '台湾-2'])
+    assert.deepEqual(readGeminiProviderOrder(), DEFAULT_ORDER)
     assert.deepEqual(world.calls, ['update:gemini专用'])
-    assertLog('gemini provider reloaded members=3 stable=1 first=日本-1')
+    assertLog('gemini provider reloaded members=3 stable=0 first=日本-1 degraded=no-stable-node')
   })
 
   it('keeps a stable head where it is when another stable node would only sort ahead of it', async () => {
-    verifiedEverywhere()
-    writeLedger({ '台湾-1': { samples: 10 }, '日本-1': { samples: 10 } })
-    world.geminiProvider = ['日本-1', '台湾-1', '台湾-2']
+    verifiedInTaiwanOnly()
+    writeLedger({ '台湾-1': { samples: 10 }, '台湾-2': { samples: 10 } })
+    world.geminiProvider = ['台湾-2', '台湾-1']
 
     await providerSync().rebuildAndReloadGeminiProvider()
 
@@ -151,8 +180,8 @@ describe('sparkleGeminiProviderSync stability', () => {
 
     await providerSync().rebuildAndReloadGeminiProvider()
 
-    assert.deepEqual(readGeminiProviderOrder(), ALL_NAMES)
-    assertLog('members=3 stable=0 first=台湾-1 degraded=no-stable-node')
+    assert.deepEqual(readGeminiProviderOrder(), DEFAULT_ORDER)
+    assertLog('members=3 stable=0 first=日本-1 degraded=no-stable-node')
   })
 
   it('treats an unreadable ledger as no history and still builds the provider', async () => {
@@ -162,9 +191,9 @@ describe('sparkleGeminiProviderSync stability', () => {
 
     await providerSync().rebuildAndReloadGeminiProvider()
 
-    assert.deepEqual(readGeminiProviderOrder(), ALL_NAMES)
+    assert.deepEqual(readGeminiProviderOrder(), DEFAULT_ORDER)
     assertLog('ledger unreadable, starting empty')
-    assertLog('members=3 stable=0 first=台湾-1 degraded=no-stable-node')
+    assertLog('members=3 stable=0 first=日本-1 degraded=no-stable-node')
   })
 })
 

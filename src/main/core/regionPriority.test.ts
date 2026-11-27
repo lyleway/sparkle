@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import {
+  AI_DEDICATED_PREFERRED_REGION,
   DEFAULT_REGION_PRIORITY,
   buildAutoSelectCountryFilter,
   buildRegionProviderFilter,
@@ -8,11 +9,12 @@ import {
   isBlockedRegionNodeName,
   nodeMatchesRegion,
   normalizeRegionPriority,
+  resolveAiDedicatedRegionPriority,
   resolveEffectiveRegionPriority
 } from './regionPriority'
 
 describe('regionPriority', () => {
-  it('defaults to JP → TW → KR → SG → US (实测日本节点最稳)', () => {
+  it('defaults to TW → JP → KR → SG → US', () => {
     assert.deepEqual(DEFAULT_REGION_PRIORITY, ['台湾', '日本', '韩国', '新加坡', '美国'])
   })
 
@@ -169,5 +171,81 @@ describe('regionPriority: priority list fallback and node name matching details'
     assert.equal(nodeMatchesRegion('jp-01', '日本'), true)
     assert.equal(nodeMatchesRegion('node us', '美国'), true)
     assert.equal(nodeMatchesRegion('usage', '美国'), false)
+  })
+})
+
+describe('regionPriority: agy / gemini preferred region', () => {
+  it('prefers Japan', () => {
+    assert.equal(AI_DEDICATED_PREFERRED_REGION, '日本')
+  })
+
+  it('moves Japan to the front and keeps the other regions in the global order', () => {
+    assert.deepEqual(resolveAiDedicatedRegionPriority([]), [
+      '日本',
+      '台湾',
+      '韩国',
+      '新加坡',
+      '美国'
+    ])
+  })
+
+  it('keeps the order the user configured for everything but Japan', () => {
+    assert.deepEqual(resolveAiDedicatedRegionPriority(['新加坡', '日本', '台湾', '韩国']), [
+      '日本',
+      '新加坡',
+      '台湾',
+      '韩国',
+      '美国'
+    ])
+    assert.deepEqual(resolveAiDedicatedRegionPriority(['美国', '德国']), [
+      '日本',
+      '美国',
+      '德国',
+      '台湾',
+      '韩国',
+      '新加坡'
+    ])
+  })
+
+  it('does not list Japan twice when the user wrote it as an alias', () => {
+    assert.deepEqual(resolveAiDedicatedRegionPriority(['JP', '台湾']), [
+      '日本',
+      '台湾',
+      '韩国',
+      '新加坡',
+      '美国'
+    ])
+    assert.deepEqual(resolveAiDedicatedRegionPriority(['japan']), [
+      '日本',
+      '台湾',
+      '韩国',
+      '新加坡',
+      '美国'
+    ])
+  })
+
+  it('still leaves Hong Kong out', () => {
+    assert.deepEqual(resolveAiDedicatedRegionPriority(['香港', '韩国']), [
+      '日本',
+      '韩国',
+      '台湾',
+      '新加坡',
+      '美国'
+    ])
+  })
+
+  it('leaves the global priority untouched', () => {
+    const persisted = ['台湾', '日本', '韩国']
+
+    resolveAiDedicatedRegionPriority(persisted)
+
+    assert.deepEqual(persisted, ['台湾', '日本', '韩国'])
+    assert.deepEqual(resolveEffectiveRegionPriority(persisted), [
+      '台湾',
+      '日本',
+      '韩国',
+      '新加坡',
+      '美国'
+    ])
   })
 })

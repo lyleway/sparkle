@@ -152,7 +152,11 @@ describe('writeSparkleProviderFiles', () => {
       ['台湾 01', '日本 01', '香港 01'],
       'Hong Kong is the last resort'
     )
-    assert.deepEqual(namesIn('agy'), ['台湾 01', '日本 01'], 'Hong Kong is not an agy region')
+    assert.deepEqual(
+      namesIn('agy'),
+      ['日本 01', '台湾 01'],
+      'Japan leads; Hong Kong is not an agy region'
+    )
     assert.deepEqual(
       namesIn('grok'),
       ['日本 01', '台湾 01', '香港 01'],
@@ -160,8 +164,8 @@ describe('writeSparkleProviderFiles', () => {
     )
     assert.deepEqual(
       namesIn('gemini'),
-      ['台湾 01', '日本 01', '香港 01'],
-      'no region verdicts yet keeps every node as cold-start fallback'
+      ['日本 01', '台湾 01', '香港 01'],
+      'no region verdicts yet keeps every node as cold-start fallback, Japan first'
     )
   })
 
@@ -198,13 +202,25 @@ describe('writeSparkleProviderFiles', () => {
     assert.deepEqual(untouched(), ['grok'])
   })
 
-  it('applies the configured region priority to every region-aware provider', async () => {
+  it('applies the configured region priority to the fast and mail providers', async () => {
     await write(profile, ['日本', '台湾'], ALL_GROUPS_ON)
 
     assert.deepEqual(namesIn('fast'), ['日本 01', '台湾 01'])
     assert.deepEqual(namesIn('mail'), ['日本 01', '台湾 01', '香港 01'])
-    assert.deepEqual(namesIn('agy'), ['日本 01', '台湾 01'])
-    assert.deepEqual(namesIn('gemini'), ['日本 01', '台湾 01', '香港 01'])
+
+    await write(profile, ['台湾', '日本'], ALL_GROUPS_ON)
+
+    assert.deepEqual(namesIn('fast'), ['台湾 01', '日本 01'])
+    assert.deepEqual(namesIn('mail'), ['台湾 01', '日本 01', '香港 01'])
+  })
+
+  it('leads the agy and gemini providers with Japan whatever region priority is configured', async () => {
+    for (const priority of [['日本', '台湾'], ['台湾', '日本'], ['台湾']]) {
+      await write(profile, priority, ALL_GROUPS_ON)
+
+      assert.deepEqual(namesIn('agy'), ['日本 01', '台湾 01'], priority.join())
+      assert.deepEqual(namesIn('gemini'), ['日本 01', '台湾 01', '香港 01'], priority.join())
+    }
   })
 
   it('keeps nodes Google blocks for Gemini out of the fast provider', async () => {
@@ -260,21 +276,21 @@ describe('writeSparkleProviderFiles', () => {
     assert.deepEqual(namesIn('mail'), ['日本 01'])
     assert.deepEqual(namesIn('agy'), ['台湾 01'])
     assert.deepEqual(namesIn('grok'), ['香港 01'])
-    assert.deepEqual(namesIn('gemini'), ['台湾 01', '日本 01'], 'only region-verified nodes')
+    assert.deepEqual(namesIn('gemini'), ['日本 01', '台湾 01'], 'only region-verified nodes')
   })
 
-  it('puts the nodes the stability ledger proved ahead of the other verified ones in gemini', async () => {
+  it('puts the nodes the stability ledger proved ahead of the other verified ones in gemini, after Japan', async () => {
     state.geminiCache = new Map(
       [taiwan, japan, hongKong].map((proxy) => [
         computeProxyNodeFingerprint(proxy),
         { eligible: true, countryCode: 'XX', checkedAt: NOW }
       ])
     )
-    state.geminiLedger = new Map([['日本 01', { samples: 10 }]])
+    state.geminiLedger = new Map([['香港 01', { samples: 10 }]])
 
     await write(profile, ['台湾', '日本'], ALL_GROUPS_ON)
 
-    assert.deepEqual(namesIn('gemini'), ['日本 01', '台湾 01', '香港 01'])
+    assert.deepEqual(namesIn('gemini'), ['日本 01', '香港 01', '台湾 01'])
   })
 
   it('never reads a provider’s input from another provider’s cache', async () => {
@@ -284,7 +300,7 @@ describe('writeSparkleProviderFiles', () => {
 
     await write(profile, ['台湾', '日本'], ALL_GROUPS_ON)
 
-    assert.deepEqual(namesIn('agy'), ['台湾 01', '日本 01'])
+    assert.deepEqual(namesIn('agy'), ['日本 01', '台湾 01'])
     assert.deepEqual(namesIn('grok'), ['日本 01', '台湾 01', '香港 01'])
   })
 
