@@ -209,8 +209,9 @@ pnpm build:linux deb --x64
 ```bash
 cd /path/to/sparkle
 pnpm run agent:upgrade:mac
-# 等价：bash scripts/agent-sparkle-upgrade.sh
 ```
+
+必须经 `pnpm run` 启动（`upgrade:mac` 同理），不要直接用 `bash` 运行脚本：electron-builder 靠 pnpm 注入的环境变量识别包管理器，裸跑会退回 npm 的依赖收集路径，慢到不可用（原因与实测见 [scripts/\_ARCH.md](scripts/_ARCH.md) 的「Agent 升级」一节）。
 
 逻辑：先跑文档与代码一致性门禁（`pnpm run check:docs`，对不上就拒绝升级，此时没有任何清理、构建或安装发生）、本地与远程有没有分叉的提示（只读、只警告，不拦截）、装前卫生与 GUI 看门狗熔断门禁；若 `dist/mac-arm64/Sparkle.app` 版本已匹配、签名有效且源码指纹未过期 → 仅 `install-sparkle-local.sh`；否则 → `upgrade-sparkle-local.sh`。装后跑数据面就绪门禁（`sparkle-data-plane-readiness.mts`）与 profile due-check。入口持原子锁，已有升级在跑时直接拒绝启动。
 
@@ -221,7 +222,7 @@ cd /path/to/sparkle
 pnpm run upgrade:mac
 ```
 
-等价 `bash scripts/upgrade-sparkle-local.sh`：vite 编译 → **`rm -rf dist/mac-arm64`** → electron-builder dir（`mac.identity: "-"` + deepSign · 打包前 `beforePack` 钩子确认 `extra/sidecar/mihomo` 在位，缺了直接拒绝并写明补救办法 · 失败自动重试）→ **`verify-sparkle-main-asar.mts`**（SSOT asar 门禁）→ 安装到 `/Applications` → **PostCoreBootstrap 就绪门控**（日志出现 `mihomo API ready` · 90s）→ Finder 启动。网络不可达时：`SKIP_PREPARE=1 bash scripts/upgrade-sparkle-local.sh`。
+脚本 `scripts/upgrade-sparkle-local.sh` 的流程：vite 编译 → **`rm -rf dist/mac-arm64`** → electron-builder dir（`mac.identity: "-"` + deepSign · 打包前 `beforePack` 钩子确认 `extra/sidecar/mihomo` 在位，缺了直接拒绝并写明补救办法 · 失败自动重试）→ **`verify-sparkle-main-asar.mts`**（SSOT asar 门禁）→ 安装到 `/Applications` → **PostCoreBootstrap 就绪门控**（日志出现 `mihomo API ready` · 90s）→ Finder 启动。网络不可达时：`SKIP_PREPARE=1 pnpm run upgrade:mac`。
 
 **仅安装已构建 dist**：`bash scripts/install-sparkle-local.sh`——整个安装是一个可回滚的事务：新包先在 `/Applications` 同目录暂存并校验，再用两次 `rename` 换装，过门禁（代理端口 + 数据面；service 模式再要求新内核与 TUN 监听）才提交，否则自动换回旧版并重新拉起。退出码：`0` 成功（含「同一份字节已装好且健康」的空操作）· `1` 失败（系统未变或已恢复）· `3` 新包被门禁拒绝并已回滚 · `4` 自动回滚失败（需人工，现场保留）。每一步写入 `~/.sparkle/install-last.log`；`SPARKLE_FORCE_REINSTALL=1` 强制重装。
 
@@ -240,13 +241,13 @@ pnpm run upgrade:mac
 
 以下功能默认 **开启**（`src/main/utils/template.ts`）；可在 **代理页 → 设置抽屉** 关闭：
 
-| 配置键 | 说明 |
-|--------|------|
-| `showProxyDetailTooltip` | hover 节点 **600ms** 显示详情弹窗 |
-| `showGroupSelectedProxy` | 代理组卡片显示当前选中子节点 |
-| `rememberProxyGroupOpenState` | 记住代理组展开状态（默认关） |
+| 配置键                        | 说明                              |
+| ----------------------------- | --------------------------------- |
+| `showProxyDetailTooltip`      | hover 节点 **600ms** 显示详情弹窗 |
+| `showGroupSelectedProxy`      | 代理组卡片显示当前选中子节点      |
+| `rememberProxyGroupOpenState` | 记住代理组展开状态（默认关）      |
 
-组件与数据流见 [src/renderer/src/components/proxies/_ARCH.md](src/renderer/src/components/proxies/_ARCH.md)。
+组件与数据流见 [src/renderer/src/components/proxies/\_ARCH.md](src/renderer/src/components/proxies/_ARCH.md)。
 
 ### 常见问题
 
