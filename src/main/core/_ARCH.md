@@ -232,7 +232,7 @@ pnpm run upgrade:mac         # 本地装 /Applications + PostCoreBootstrap 门�
 
 没有 GUI 常驻时，`com.sparkle.profile-scheduler` LaunchAgent 每 300s 直接执行 `/Applications/Sparkle.app`
 的二进制（`--sparkle-profile-update-due`），绕开仓库执行 `generateProfile()`。源码改动
-若未进入二进制，运行时仍执行旧逻辑且外部无信号——曾有一次修复因此被静默回退。
+若未进入二进制，运行时仍执行旧逻辑且外部无信号，修复会被静默回退。
 
 判定 SSOT 在 `buildDriftPureCore`，`scripts` 与 `src` 共用，避免逻辑分叉：
 

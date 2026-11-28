@@ -6,7 +6,7 @@
 //         sparkleAgyProviderCore::orderAgyRepairProxies/AgyProxyRecord (POS: agy provider 与分组配置) ·
 //         sparkleAgyReputation::partitionByReputation (POS: agy 节点被拒记忆) ·
 //         sparkleAgyRound::AgyRound (POS: agy 一轮巡检上下文)
-// [OUTPUT] MAX_PROBES_PER_SCAN · pickScanCandidates · hasTimeToScan · scanCandidates
+// [OUTPUT] pickScanCandidates · hasTimeToScan · scanCandidates
 // [POS] 候选节点扫描的共用原语：修复扫描（pin 不可用）与首选地区升级扫描（pin 健康）都按它挑候选、逐个实测。
 // 探测走隐藏通道，线上出口全程不变；扫描之后是否切换、怎么记账由各自的调用方决定。
 
@@ -19,7 +19,7 @@ import { partitionByReputation } from './sparkleAgyReputation'
 import type { AgyRound } from './sparkleAgyRound'
 
 /** 单轮扫描最多探测多少个节点：避免一次把过多请求打给 Google 触发风控。 */
-export const MAX_PROBES_PER_SCAN = 6
+const MAX_PROBES_PER_SCAN = 6
 /** 扫描预算：超时节点会逐个吃掉探测超时，不能让「候选节点轮转」的窗口无限拉长。 */
 const SCAN_BUDGET_MS = 5 * 60 * 1000
 /** 扫描的探测超时；慢 ≠ 坏，超时只记 unknown，不把节点判死。 */
