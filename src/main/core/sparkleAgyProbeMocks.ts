@@ -1,10 +1,12 @@
-// [INPUT] node:test 模块替身 · 假的 agy CLI 进程 ·
+// [INPUT] node:test 模块替身 · 假的 agy CLI 进程 · 假的 `security`（Agy 管家的钥匙串备份） ·
+//         sparkleAgyOauthTrap::OAUTH_MARKER_ENV (POS: 探测进程的授权页拦截) ·
 //         sparkleAgyProbeWorld::world/CliOutcome/Proxy (POS: sparkleAgyProbe 行为测试的共享状态与夹具数据) ·
 //         sparkleAgyProbeDirs::dataDirPath/profilesDirPath/readProviderMembers (POS: sparkleAgy 行为测试的临时文件系统) ·
 //         cursorProxyGroup::MAIL_PROBE_HIDDEN_GROUP_NAME (POS: Sparkle 分组名常量与判定谓词) ·
 //         syncFsPromisesRig::mockFsPromisesSync (POS: fs/promises 同步化夹具)
 // [OUTPUT] installMocks
-// [POS] sparkleAgy 行为测试的模块替身：配置、mihomo 控制器、生产证据与日志用 world 驱动的替身，agy CLI 用可编排结局的假子进程。
+// [POS] sparkleAgy 行为测试的模块替身：配置、mihomo 控制器、生产证据与日志用 world 驱动的替身，agy CLI 用可编排结局的假子进程，
+// 读 Agy 管家钥匙串备份的 `security` 用 world 里的备份表与失败码驱动。
 // 隐藏探测通道与线上 `🎯 agy 专用` 组是两个不同的组：通道固定的节点记在 world.channelNode，线上选择记在 world.selection。
 // 仅供测试使用。
 
@@ -13,6 +15,7 @@ import { mkdirSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import { mock } from 'node:test'
 import { MAIL_PROBE_HIDDEN_GROUP_NAME } from './cursorProxyGroup'
+import type * as OauthTrap from './sparkleAgyOauthTrap'
 import { dataDirPath, profilesDirPath, readProviderMembers } from './sparkleAgyProbeDirs'
 import { world, type CliOutcome, type Proxy } from './sparkleAgyProbeWorld'
 import { mockFsPromisesSync } from './syncFsPromisesRig'
@@ -41,10 +44,21 @@ function writeCliLog(args: string[], log: string | undefined): void {
   writeFileSync(file, log, 'utf8')
 }
 
-function emitOutcome(child: FakeChild, outcome: CliOutcome, args: string[]): void {
+/** 悬挂的假进程会一直活到探测超时把它杀掉：探测超时 = CLI 自己的 print 超时 + 5s。 */
+function hangUntilKilled(args: string[]): void {
+  const printTimeoutSec = Number.parseInt(args[args.indexOf('--print-timeout') + 1], 10)
+  world.hangingTimeoutMs = (printTimeoutSec + 5) * 1000
+}
+
+function emitOutcome(
+  child: FakeChild,
+  outcome: CliOutcome,
+  args: string[],
+  env: NodeJS.ProcessEnv
+): void {
   queueMicrotask(() => {
     writeCliLog(args, outcome.log)
-    if (outcome.kind !== 'hang') {
+    if (outcome.kind !== 'hang' && outcome.kind !== 'oauth') {
       world.perfNowMs += outcome.rttMs ?? 1
     }
     switch (outcome.kind) {
@@ -71,9 +85,17 @@ function emitOutcome(child: FakeChild, outcome: CliOutcome, args: string[]): voi
         }
         child.emit('close', outcome.code)
         break
-      case 'hang': {
-        const printTimeoutSec = Number.parseInt(args[args.indexOf('--print-timeout') + 1], 10)
-        world.hangingTimeoutMs = (printTimeoutSec + 5) * 1000
+      case 'hang':
+        hangUntilKilled(args)
+        break
+      case 'oauth': {
+        // 真实 CLI 在日志写完之后才 `open` 授权页；没有授权页拦截（没给标记路径）时 `open` 什么也不会留下。
+        const markerEnv = (require('./sparkleAgyOauthTrap') as typeof OauthTrap).OAUTH_MARKER_ENV
+        const marker = env[markerEnv]
+        if (marker) {
+          writeFileSync(marker, '')
+        }
+        hangUntilKilled(args)
         break
       }
       case 'throw':
@@ -117,8 +139,27 @@ export function installMocks(): void {
           throw new Error('spawn failed')
         }
         const child = new FakeChild()
-        emitOutcome(child, outcome, args)
+        emitOutcome(child, outcome, args, options.env)
         return child
+      },
+      // 假的 `security find-generic-password -a <邮箱> -w`：备份表里没有就是 44（条目不存在），整体失败按 world 给的退出码。
+      execFile: (
+        file: string,
+        args: string[],
+        _options: unknown,
+        callback: (error: (Error & { code?: number }) | null, stdout: string) => void
+      ): void => {
+        world.securityCalls.push([file, ...args])
+        const account = args[args.indexOf('-a') + 1]
+        queueMicrotask(() => {
+          const text = world.managerBackups[account]
+          if (world.securityFailureCode !== undefined || text === undefined) {
+            const code = world.securityFailureCode ?? 44
+            callback(Object.assign(new Error(`security exited ${code}`), { code }), '')
+            return
+          }
+          callback(null, `${text}\n`)
+        })
       }
     }
   })

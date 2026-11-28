@@ -9,7 +9,7 @@
 //         sparkleAgyProbeDirs::resetAgyDirs (POS: sparkleAgy 行为测试的临时文件系统) ·
 //         sparkleAgyProbeWorld::NOW/resetWorld/world/Proxy (POS: sparkleAgyProbe 行为测试的共享状态与夹具数据)
 // [OUTPUT] useAgyRig · restartProbe · snapshot/syncSnapshot/groupControl/agyCli/probeChannel · runBootstrap/runDueDuty/runDialFailureRepair/emitAlerts/drive/expireHangingProbe/settle · 重导出 sparkleAgyProbeDirs 与 sparkleAgyProbeWorld 的全部夹具
-// [POS] sparkleAgyProbe 行为测试夹具的入口：装配模块替身、每个用例重建临时目录与被测模块，并提供驱动被测代码的异步辅助。
+// [POS] sparkleAgyProbe 行为测试夹具的入口：装配模块替身、把平台固定成 macOS（探测账号与授权页拦截只在 macOS 生效）、每个用例重建临时目录与被测模块，并提供驱动被测代码的异步辅助。
 // 替身见 sparkleAgyProbeMocks，临时文件系统见 sparkleAgyProbeDirs，场景状态见 sparkleAgyProbeWorld。仅供测试使用。
 
 import { after, afterEach, before, beforeEach, mock } from 'node:test'
@@ -146,12 +146,15 @@ export function restartProbe(): typeof AgyProbe {
 
 export function useAgyRig(): () => typeof AgyProbe {
   const savedEnv = new Map<string, string | undefined>()
+  const savedPlatform = Object.getOwnPropertyDescriptor(process, 'platform')
 
   before(() => {
     installMocks()
     for (const name of ['HOME', ...SECRET_ENV_NAMES]) {
       savedEnv.set(name, process.env[name])
     }
+    // 探测账号与授权页拦截只在 macOS 上生效：不论测试跑在哪个系统上，行为都按 macOS 验证。
+    Object.defineProperty(process, 'platform', { value: 'darwin' })
   })
   after(() => {
     for (const [name, value] of savedEnv) {
@@ -160,6 +163,9 @@ export function useAgyRig(): () => typeof AgyProbe {
       } else {
         process.env[name] = value
       }
+    }
+    if (savedPlatform) {
+      Object.defineProperty(process, 'platform', savedPlatform)
     }
   })
   beforeEach(() => {

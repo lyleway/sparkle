@@ -12,6 +12,7 @@ import {
   cacheKey,
   GENERATION_RATE_LIMITED_LOG,
   HOUR_MS,
+  LOGIN_REJECTED_LOG,
   NOT_SIGNED_IN,
   NOW,
   OK_BUT_AICODE_REJECTED,
@@ -19,6 +20,7 @@ import {
   probeCliDir,
   RATE_LIMITED,
   readCache,
+  REFRESH_NETWORK_FAILED_LOG,
   runBootstrap,
   SIGNED_IN_STARTUP_LOG,
   snapshot,
@@ -174,7 +176,7 @@ describe('sparkleAgyProbe CLI that is not signed in', () => {
 
     const response = await agyCli().requestNativeAgy(90_000, PROXY)
 
-    assert.deepEqual(response, { kind: 'unauthenticated' })
+    assert.deepEqual(response, { kind: 'unauthenticated', reason: 'no saved login' })
   })
 
   it('reads the final state from the log, not from the login wording of the output', async () => {
@@ -187,7 +189,25 @@ describe('sparkleAgyProbe CLI that is not signed in', () => {
 
     const response = await agyCli().requestNativeAgy(90_000, PROXY)
 
-    assert.deepEqual(response, { kind: 'unauthenticated' })
+    assert.deepEqual(response, { kind: 'unauthenticated', reason: 'no saved login' })
+  })
+
+  it('tells a login Google rejected from one that merely could not be refreshed', async () => {
+    const run = async (log: string): Promise<unknown> => {
+      world.defaultOutcome = {
+        kind: 'chunks',
+        chunks: [{ stream: 'stderr', text: 'error: not logged in' }],
+        code: 1,
+        log: `${log}\nE1128 19:38:42.747998       1 printmode.go:483] Print mode: auth timed out`
+      }
+      return agyCli().requestNativeAgy(90_000, PROXY)
+    }
+
+    assert.deepEqual(await run(LOGIN_REJECTED_LOG), {
+      kind: 'unauthenticated',
+      reason: 'Google rejected the saved login'
+    })
+    assert.deepEqual(await run(REFRESH_NETWORK_FAILED_LOG), { kind: 'refresh-failed' })
   })
 
   it('does not mistake the start-up login noise of a signed-in run for a missing login', async () => {

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { after, beforeEach, describe, it } from 'node:test'
@@ -31,6 +31,26 @@ describe('writeFileAtomic', () => {
     await writeFileAtomic(file, 'short')
 
     assert.equal(readFileSync(file, 'utf8'), 'short')
+  })
+
+  describe('requested permissions', { skip: process.platform === 'win32' }, () => {
+    const permissionsOf = (target: string): number => statSync(target).mode & 0o777
+
+    it('creates the file with exactly those permissions', async () => {
+      await writeFileAtomic(file, 'secret', 0o600)
+
+      assert.equal(readFileSync(file, 'utf8'), 'secret')
+      assert.equal(permissionsOf(file), 0o600)
+    })
+
+    it('does not inherit the looser permissions of the file it replaces', async () => {
+      writeFileSync(file, 'old', { encoding: 'utf8', mode: 0o644 })
+
+      await writeFileAtomic(file, 'new', 0o600)
+
+      assert.equal(readFileSync(file, 'utf8'), 'new')
+      assert.equal(permissionsOf(file), 0o600)
+    })
   })
 
   it('keeps overlapping writes whole: the last one issued is the one that stays', async () => {

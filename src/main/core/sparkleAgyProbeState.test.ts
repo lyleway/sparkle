@@ -12,12 +12,14 @@ import {
   NOT_SIGNED_IN,
   POOL,
   RATE_LIMITED,
+  REFRESH_NETWORK_FAILED_LOG,
   TW1,
   assertNoLog,
   cacheFileExists,
   cacheKey,
   cacheRecord,
   callsStarting,
+  oauthPrompt,
   okAfter,
   outcomesByNode,
   readCache,
@@ -161,6 +163,17 @@ describe('sparkleAgyProbe 跨轮状态：pin 超时累计', () => {
 
     assert.equal(world.spawns.length, 2)
     assertNoLog('repair start')
+  })
+
+  it('pin 复测连续两轮刷新令牌出错：与超时同样累计，第二轮才修复', async () => {
+    outcomesByNode({ '台湾-1': oauthPrompt(REFRESH_NETWORK_FAILED_LOG) })
+
+    await runBootstrap(agy())
+    assertNoLog('repair start')
+    await runBootstrap(agy())
+
+    assert.equal(logCount('repair start'), 1)
+    assert.equal(world.selection, '台湾-2')
   })
 
   it('pin 已不在订阅里：立刻修复，并清掉之前累计的超时轮次', async () => {

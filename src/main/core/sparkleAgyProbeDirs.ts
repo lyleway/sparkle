@@ -1,7 +1,8 @@
 // [INPUT] node:fs 临时目录 · utils/yaml::parseYaml (POS: YAML 解析与序列化) ·
+//         sparkleAgyProbeLoginCore::AGY_PROBE_ACCOUNT_FILENAME/AGY_TOKEN_SLOT_FILENAME (POS: 探测登录的纯逻辑) ·
 //         sparkleAgyProviderCore::AGY_NODE_PROVIDER_FILENAME (POS: agy provider 与分组配置) ·
-//         sparkleAgyProbeWorld::NOW/Proxy (POS: sparkleAgyProbe 行为测试的共享状态与夹具数据)
-// [OUTPUT] homeDir/dataDirPath/profilesDirPath/probeDir/probeCliDir · resetAgyDirs · writeCache/readCache/cacheFileExists · readState/writeState/blockStateWrites · readProviderMembers
+//         sparkleAgyProbeWorld::NOW/Proxy/world/loginPayload/managerBackup (POS: sparkleAgyProbe 行为测试的共享状态与夹具数据)
+// [OUTPUT] homeDir/dataDirPath/profilesDirPath/probeDir/probeCliDir/probeTrapDir/probeSlotFile/probeAccountFile · PROBE_ACCOUNT/useProbeAccount · resetAgyDirs · writeCache/readCache/cacheFileExists · readState/writeState/blockStateWrites · readProviderMembers
 // [POS] sparkleAgy 行为测试的临时文件系统：整个测试进程共用一个临时根目录，用例之间各自重建 home / data / profiles；
 // 探测缓存、provider 文件与探测目录都是这里的真实文件。仅供测试使用。
 
@@ -9,7 +10,8 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { parseYaml } from '../utils/yaml'
-import { NOW, type Proxy } from './sparkleAgyProbeWorld'
+import { AGY_PROBE_ACCOUNT_FILENAME, AGY_TOKEN_SLOT_FILENAME } from './sparkleAgyProbeLoginCore'
+import { loginPayload, managerBackup, NOW, world, type Proxy } from './sparkleAgyProbeWorld'
 import { AGY_NODE_PROVIDER_FILENAME } from './sparkleAgyProviderCore'
 
 const CACHE_FILENAME = 'sparkle-agy-nodes.json'
@@ -30,6 +32,12 @@ export const dataDirPath = (): string => dirs.data
 export const profilesDirPath = (): string => dirs.profiles
 export const probeDir = (): string => path.join(dirs.data, 'agy-probe')
 export const probeCliDir = (): string => path.join(probeDir(), 'antigravity-cli')
+/** 授权页拦截脚本所在目录。 */
+export const probeTrapDir = (): string => path.join(probeDir(), 'oauth-trap')
+/** 探测目录里官方 CLI 的登录文件（令牌槽位）。 */
+export const probeSlotFile = (): string => path.join(probeCliDir(), AGY_TOKEN_SLOT_FILENAME)
+/** 指定探测账号的文件。 */
+export const probeAccountFile = (): string => path.join(dirs.data, AGY_PROBE_ACCOUNT_FILENAME)
 const cacheFile = (): string => path.join(dirs.data, CACHE_FILENAME)
 const stateFile = (): string => path.join(dirs.data, STATE_FILENAME)
 const providerFile = (): string => path.join(dirs.profiles, AGY_NODE_PROVIDER_FILENAME)
@@ -84,6 +92,19 @@ export function readProviderMembers(): string[] | undefined {
   } catch {
     return undefined
   }
+}
+
+export const PROBE_ACCOUNT = 'probe@gmail.com'
+
+/** 指定探测账号：写探测账号文件，并让 Agy 管家的钥匙串备份里有它的登录（刷新令牌为 `refreshToken`）。 */
+export function useProbeAccount(
+  refreshToken = 'rt-backup',
+  extra: Record<string, unknown> = {}
+): void {
+  writeFileSync(probeAccountFile(), `${PROBE_ACCOUNT}\n`, 'utf8')
+  world.managerBackups[PROBE_ACCOUNT] = managerBackup(
+    loginPayload(PROBE_ACCOUNT, refreshToken, extra)
+  )
 }
 
 /** 每个用例从空目录开始（巡检状态只有「不做升级扫描」的默认值），并让真实 HOME 指向其中的 home。 */

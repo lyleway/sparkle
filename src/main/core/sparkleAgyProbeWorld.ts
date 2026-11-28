@@ -1,5 +1,5 @@
 // [INPUT] node:assert · proxyNodeFingerprintCore::computeProxyNodeFingerprint (POS: 节点指纹) · sparkleAgyEvidence::AgyProductionEvidence (POS: agy 出口生产证据采集)
-// [OUTPUT] NOW · 时间常量 · AGY_GROUP · Proxy · 节点夹具（TW1…US1/HK1/ANYTLS/JP1/JP2/NODES/POOL，默认订阅没有日本节点，日本节点经 addJapanNodes 加入）· cacheKey/cacheRecord · CliOutcome 及常用结局（含只有 CLI 日志里才看得出的结局：aicode 拒绝 / 超时、生成请求被限流 429、CLI 没登录，及其真实形状的日志）· dialFailureLine · productionEvidence · world · Spawned（假 CLI 的一次启动记录）· resetWorld · addJapanNodes · callsStarting · outcomesByNode · assertLog/assertNoLog
+// [OUTPUT] NOW · 时间常量 · AGY_GROUP · Proxy · 节点夹具（TW1…US1/HK1/ANYTLS/JP1/JP2/NODES/POOL，默认订阅没有日本节点，日本节点经 addJapanNodes 加入）· cacheKey/cacheRecord · CliOutcome 及常用结局（含只有 CLI 日志里才看得出的结局：aicode 拒绝 / 超时、生成请求被限流 429、CLI 没登录，及其真实形状的日志；没登录上的几种原因：没有登录 / 被 Google 拒绝 / 刷新令牌出错，它们在拉起授权页后干等的结局 oauthPrompt）· managerBackup（Agy 管家钥匙串备份的文本）· dialFailureLine · productionEvidence · world · Spawned（假 CLI 的一次启动记录）· resetWorld · addJapanNodes · callsStarting · outcomesByNode · assertLog/assertNoLog
 // [POS] sparkleAgyProbe 行为测试的共享状态与夹具数据：world 是替身（配置、mihomo 控制器、假 agy CLI）读写的唯一状态，
 // 用例通过它编排场景、读取观察结果。仅供测试使用。
 
@@ -54,12 +54,14 @@ export function cacheRecord(
 
 /**
  * 假 agy CLI 的结局；rttMs 是这次请求「花掉」的耗时，默认 1ms；
- * log 是进程退出前按 `--log-file` 写到磁盘的日志，不给就不写（真实 CLI 没写出日志的情形）。
+ * log 是进程退出前按 `--log-file` 写到磁盘的日志，不给就不写（真实 CLI 没写出日志的情形）；
+ * `oauth` 是没登录上：日志写完后 CLI 调用 `open` 拉起授权页（授权页拦截留下标记），之后和 `hang` 一样一直不退出。
  */
 export type CliOutcome = (
   | { kind: 'ok' }
   | { kind: 'location' }
   | { kind: 'hang' }
+  | { kind: 'oauth' }
   | { kind: 'error' }
   | { kind: 'throw' }
   | { kind: 'chunks'; chunks: Array<{ stream: 'stdout' | 'stderr'; text: string }>; code: number }
@@ -125,6 +127,75 @@ export const NOT_SIGNED_IN: CliOutcome = {
   log: AUTH_TIMED_OUT_LOG
 }
 
+const PRINT_MODE_START =
+  'I1128 19:37:32.282118       1 printmode.go:209] Print mode: starting (promptLength=22, model="gemini-3.8-flash-low", conversationID="")'
+
+/** 没登录上、拉起授权页时的 CLI 日志（真实形状）：没有任何已保存的登录，静默登录一步就失败。 */
+export const NO_LOGIN_PROMPT_LOG = [
+  PRINT_MODE_START,
+  'I1128 19:37:32.309264       1 printmode.go:410] Print mode: not authenticated, trying silent auth',
+  'I1128 19:37:32.309545       1 printmode.go:416] Print mode: silent auth failed',
+  'I1128 19:37:32.309555       1 printmode.go:433] Print mode: triggering interactive OAuth'
+].join('\n')
+
+/** 保存的登录被 Google 拒绝（令牌失效 / 被吊销）：刷新令牌换不到新的访问令牌（真实形状）。 */
+export const LOGIN_REJECTED_LOG = [
+  PRINT_MODE_START,
+  'I1128 19:37:33.241935       1 printmode.go:410] Print mode: not authenticated, trying silent auth',
+  'I1128 19:37:33.242653     414 keyring.go:64] keyringAuth: loaded token, expiry=2020-01-01 00:00:00 +0000 UTC expired=true',
+  'W1128 19:37:34.798736     414 browser.go:258] token refresh failed: oauth2: "invalid_grant" "Bad Request"',
+  'I1128 19:37:34.798786     414 keyring.go:76] keyringAuth: saved token invalid: oauth2: "invalid_grant" "Bad Request"',
+  'I1128 19:37:34.798809       1 printmode.go:416] Print mode: silent auth failed',
+  'I1128 19:37:34.798821       1 printmode.go:433] Print mode: triggering interactive OAuth'
+].join('\n')
+
+/** 出口连不上令牌端点：刷新令牌时的网络错误，登录本身没被否定（真实形状，出口不可达时的实测日志）。 */
+export const REFRESH_NETWORK_FAILED_LOG = [
+  PRINT_MODE_START,
+  'I1128 19:37:35.262252       1 printmode.go:410] Print mode: not authenticated, trying silent auth',
+  'I1128 19:37:35.262467     363 keyring.go:64] keyringAuth: loaded token, expiry=2020-01-01 00:00:00 +0000 UTC expired=true',
+  'W1128 19:37:35.263258     363 browser.go:256] token refresh failed due to network error: Post "https://oauth2.googleapis.com/token": proxyconnect tcp: dial tcp 127.0.0.1:9: connect: connection refused',
+  'W1128 19:37:35.263288     363 keyring.go:74] keyringAuth: token validation failed due to network error (token may still be valid): Post "https://oauth2.googleapis.com/token": proxyconnect tcp: dial tcp 127.0.0.1:9: connect: connection refused',
+  'I1128 19:37:35.263305       1 printmode.go:416] Print mode: silent auth failed',
+  'I1128 19:37:35.263317       1 printmode.go:433] Print mode: triggering interactive OAuth'
+].join('\n')
+
+/** Google 令牌端点的瞬时故障：回了一个不是「拒绝」的 oauth2 错误码，登录本身没被否定。 */
+export const REFRESH_INTERNAL_FAILURE_LOG = [
+  PRINT_MODE_START,
+  'I1128 19:37:36.241935       1 printmode.go:410] Print mode: not authenticated, trying silent auth',
+  'W1128 19:37:37.798736     414 browser.go:258] token refresh failed: oauth2: "internal_failure"',
+  'I1128 19:37:37.798809       1 printmode.go:416] Print mode: silent auth failed',
+  'I1128 19:37:37.798821       1 printmode.go:433] Print mode: triggering interactive OAuth'
+].join('\n')
+
+/** 没登录上：日志（`log` 说明是哪一种原因）写完后 CLI 拉起授权页，然后一直干等。 */
+export const oauthPrompt = (log: string): CliOutcome => ({ kind: 'oauth', log })
+
+/** 一份可保存的登录（官方 CLI 登录文件的形状）；`extra` 覆盖或补充顶层字段。 */
+export function loginPayload(
+  email: string,
+  refreshToken: string,
+  extra: Record<string, unknown> = {}
+): Record<string, unknown> {
+  return {
+    auth_method: 'consumer',
+    id_token_email: email,
+    token: {
+      access_token: `access-of-${refreshToken}`,
+      expires_in: 3599,
+      expiry: '2026-11-28T10:00:00Z',
+      refresh_token: refreshToken,
+      token_type: 'Bearer'
+    },
+    ...extra
+  }
+}
+
+/** Agy 管家写进钥匙串的备份文本（真实形状：带 go-keyring 前缀的 base64 JSON）。 */
+export const managerBackup = (payload: Record<string, unknown>): string =>
+  `go-keyring-base64:${Buffer.from(JSON.stringify(payload), 'utf8').toString('base64')}`
+
 /** 内核对一条拨号失败的 TCP 连接打的 warning（真实日志的形状，见 verify:failover 对真实内核的校验）。 */
 export const dialFailureLine = (group: string, source = '198.18.0.1:62341(agy)'): string =>
   `[TCP] dial ${group} (match DomainKeyword/cloudcode-pa) ${source} --> daily-cloudcode-pa.googleapis.com:443 error: 36.232.22.213:18115 connect error: dial tcp 36.232.22.213:18115: i/o timeout`
@@ -186,6 +257,12 @@ export const world = {
   alertListeners: [] as Array<(log: ControllerLog) => void>,
   /** 用户真实 agy 会话日志里的生产证据；collectAgyProductionEvidence 的替身读它。 */
   evidence: productionEvidence(),
+  /** Agy 管家的钥匙串备份：账号（邮箱）→ `security -w` 打印的文本；没有的账号就是条目不存在。 */
+  managerBackups: {} as Record<string, string>,
+  /** `security` 整体失败（比如钥匙串被锁）时的退出码；不给就正常读。 */
+  securityFailureCode: undefined as number | undefined,
+  /** 每次调用 `security` 的命令行（含可执行文件）。 */
+  securityCalls: [] as string[][],
   calls: [] as string[],
   logs: [] as string[],
   logFailure: false
@@ -220,6 +297,9 @@ export function resetWorld(): void {
   world.onSpawn = undefined
   world.alertListeners = []
   world.evidence = productionEvidence()
+  world.managerBackups = {}
+  world.securityFailureCode = undefined
+  world.securityCalls = []
   world.calls = []
   world.logs = []
   world.logFailure = false

@@ -19,9 +19,11 @@ import {
   assertNoLog,
   cacheKey,
   callsStarting,
+  oauthPrompt,
   outcomesByNode,
   readCache,
   readProviderMembers,
+  REFRESH_NETWORK_FAILED_LOG,
   runBootstrap,
   useAgyRig,
   world,
@@ -139,6 +141,21 @@ describe('sparkleAgyProbe repair: choosing a replacement', () => {
 
     assert.deepEqual(world.probedVia.slice(5), ['韩国-1', '韩国-1', '新加坡-1'])
     assert.equal(world.selection, '新加坡-1')
+  })
+
+  it('keeps scanning past a node whose login could not be refreshed through it', async () => {
+    outcomesByNode({
+      '台湾-1': LOCATION,
+      '台湾-2': oauthPrompt(REFRESH_NETWORK_FAILED_LOG),
+      '台湾-AnyTLS': LOCATION,
+      '韩国-1': OK
+    })
+
+    await runBootstrap(agy())
+
+    assert.deepEqual(world.probedVia, ['台湾-1', '台湾-1', '台湾-2', '台湾-AnyTLS', '韩国-1'])
+    assert.equal(world.selection, '韩国-1')
+    assertNoLog('is not signed in')
   })
 
   it('repairs at once when the pinned node left the subscription', async () => {

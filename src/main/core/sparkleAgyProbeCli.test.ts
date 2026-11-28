@@ -21,6 +21,7 @@ import {
   outcomesByNode,
   probeCliDir,
   probeDir,
+  probeTrapDir,
   readCache,
   runBootstrap,
   snapshot,
@@ -80,7 +81,8 @@ describe('sparkleAgyProbe agy CLI request', () => {
       assert.equal(name in env, false, `${name} must not reach the probe`)
     }
     assert.equal(env.HOME, homeDir())
-    assert.equal(env.PATH, process.env.PATH)
+    // 用户的 PATH 原样保留，授权页拦截的目录只是排在它前面。
+    assert.equal(env.PATH, [probeTrapDir(), process.env.PATH].join(path.delimiter))
   })
 
   it('sends every connection of the probe through the given proxy and lets nothing bypass it', async () => {

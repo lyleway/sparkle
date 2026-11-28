@@ -81,9 +81,15 @@ export async function probeSingleNode(node: string, timeoutMs: number): Promise<
   if (response.kind === 'unauthenticated') {
     // 登录态是探测手段的前提，与这个节点无关：不登记失败、不下结论，整轮中止；重新登录后下一次复测自然接上。
     await appendAppLog(
-      '[SparkleAgyProbe]: WARN agy CLI is not signed in; probing is paused until it is\n'
+      `[SparkleAgyProbe]: WARN agy CLI is not signed in (${response.reason}); probing is paused until it is\n`
     )
     return { verdict: 'unknown', rttMs: 0, fatal: true }
+  }
+  if (response.kind === 'refresh-failed') {
+    // 刷新令牌时出错但登录没被否定：这个出口连不上令牌端点，或 Google 瞬时故障。
+    // 和超时一样只说明这次没跑通：不下结论、不中止，换下一个节点照常试。
+    recordAgyAttempt(node, 'failed', '登录刷新失败')
+    return { verdict: 'unknown', rttMs, fatal: false }
   }
   if (response.kind === 'timeout') {
     recordAgyAttempt(node, 'failed', '超时')
