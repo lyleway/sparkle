@@ -1,7 +1,7 @@
 // [INPUT] sparkleAgyCli::requestNativeAgy · sparkleAgyGroupControl::probeSingleNode（经 sparkleAgyProbeRig 装配：假 agy CLI / 假 security / 假时钟，真实临时文件）
 // [OUTPUT] 探测登录（Agy 管家备份同步 · 授权页拦截 · 没登录原因归类 · 巡检怎样对待它们）四块行为断言
 // [POS] 直接驱动 requestNativeAgy：指定探测账号时槽位怎样同步、取不到登录时怎样不启动 CLI、
-// CLI 拉起授权页时怎样立刻收场并按日志区分原因；没指定探测账号时与以前一样把登录交给 CLI 自己。
+// CLI 拉起授权页时怎样立刻收场并按日志区分原因；没指定探测账号时把登录交给 CLI 自己、并清掉托管时留下的槽位。
 // 再经 probeSingleNode 钉死巡检的态度：没登录整轮中止并写明原因、不怪节点；刷新令牌出错不中止、只记这个节点这次没跑通。
 
 import assert from 'node:assert/strict'
@@ -61,7 +61,9 @@ const logFileOf = (index: number): string => {
 }
 
 describe('probe login: no probe account', () => {
-  it('leaves the login to the CLI: no keychain read, no forced file storage, no slot', async () => {
+  it('leaves the login to the CLI: no keychain read, no forced file storage, and drops the slot a former probe account left', async () => {
+    seedSlot(JSON.stringify(loginPayload(PROBE_ACCOUNT, 'rt-former')))
+
     const response = await request()
 
     assert.equal(response.kind, 'response')
@@ -229,6 +231,13 @@ describe('probe login: probe account from the Agy 管家 backup', () => {
         mkdirSync(probeSlotFile(), { recursive: true })
       },
       reason: 'cannot write the probe login file'
+    },
+    {
+      name: 'the slot of a former probe account cannot be removed',
+      arrange: () => {
+        mkdirSync(probeSlotFile(), { recursive: true })
+      },
+      reason: 'cannot remove the stale probe login file'
     },
     {
       name: 'the account file does not hold an email address',

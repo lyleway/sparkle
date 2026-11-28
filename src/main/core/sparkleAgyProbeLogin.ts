@@ -5,12 +5,13 @@
 //         utils/log::appendAppLog (POS: 应用日志与内核日志)
 // [OUTPUT] prepareProbeLogin · ProbeLogin
 // [POS] 探测登录的准备：探测账号文件指定了账号时，把 Agy 管家钥匙串里该账号的备份同步进探测目录自己的登录文件（令牌槽位），
-// 探测进程再被强制只读写这份文件，与用户在别处的登录互不干扰；没指定账号就沿用 CLI 自己的登录。
-// 取不到登录（备份不存在 / 钥匙串读不了 / 备份读不懂 / 槽位写不了）时给出原因，由调用方当成「没登录」整轮中止，不怪到节点头上。
+// 探测进程再被强制只读写这份文件，与用户在别处的登录互不干扰；没指定账号就沿用 CLI 自己的登录，
+// 并清掉槽位里托管时留下的登录——没有强制文件存储的 CLI 会把它迁进系统钥匙串，冒充用户在别处的登录。
+// 取不到登录（备份不存在 / 钥匙串读不了 / 备份读不懂 / 槽位写不了或清不掉）时给出原因，由调用方当成「没登录」整轮中止，不怪到节点头上。
 // 备份与钥匙串只存在于 macOS，其它平台一律按没指定处理；任何情况下都不记录、不返回令牌内容。
 
 import { execFile } from 'node:child_process'
-import { readFile } from 'fs/promises'
+import { readFile, unlink } from 'fs/promises'
 import path from 'path'
 import { writeFileAtomic } from '../utils/atomicFile'
 import { dataDir } from '../utils/dirs'
@@ -77,9 +78,28 @@ async function readTextIfExists(file: string): Promise<string | undefined> {
   }
 }
 
+/** 文件本来就不在是正常情形（路径中间有一段不是目录时，文件当然也不在）；其它删除失败交给调用方处理。 */
+async function removeIfExists(file: string): Promise<void> {
+  try {
+    await unlink(file)
+  } catch (error) {
+    const { code } = error as NodeJS.ErrnoException
+    if (code !== 'ENOENT' && code !== 'ENOTDIR') {
+      throw error
+    }
+  }
+}
+
 async function syncProbeLogin(cliDir: string): Promise<ProbeLogin> {
+  const slot = path.join(cliDir, AGY_TOKEN_SLOT_FILENAME)
   const accountText = await readTextIfExists(path.join(dataDir(), AGY_PROBE_ACCOUNT_FILENAME))
   if (accountText === undefined) {
+    // 退出托管：槽位里是托管时同步进来的登录，留着会被没有强制文件存储的 CLI 迁进系统钥匙串。
+    try {
+      await removeIfExists(slot)
+    } catch {
+      return unavailable('cannot remove the stale probe login file')
+    }
     return { kind: 'default' }
   }
   const account = parseProbeAccount(accountText)
@@ -99,7 +119,6 @@ async function syncProbeLogin(cliDir: string): Promise<ProbeLogin> {
     return unavailable(`the Agy 管家 login of ${account} is unreadable`)
   }
 
-  const slot = path.join(cliDir, AGY_TOKEN_SLOT_FILENAME)
   // 槽位读不出来（缺失、损坏、被占成目录）与内容不同一样处理：重写一份。
   const current = await readTextIfExists(slot).catch(() => undefined)
   if (slotNeedsSync(current, login)) {
