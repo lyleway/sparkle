@@ -360,6 +360,8 @@ export async function requestNativeAgy(
     // 拉起授权页的运行已经由上面收场，这里的退出是被它杀掉的。
     child.on('close', (code) => {
       if (!prompted) {
+        // 进程已经退出：超时与授权页轮询到此为止，不能在读日志的间隙里抢先兑现。
+        stopWaiting()
         classify(code)
       }
     })

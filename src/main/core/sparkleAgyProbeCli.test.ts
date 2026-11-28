@@ -18,6 +18,7 @@ import {
   homeDir,
   HOUR_MS,
   NOW,
+  OK,
   outcomesByNode,
   probeCliDir,
   probeDir,
@@ -136,6 +137,15 @@ describe('sparkleAgyProbe agy CLI request', () => {
 
     mock.timers.tick(HOUR_MS)
 
+    assert.deepEqual(world.killed, [])
+  })
+
+  it('lets no timeout overtake a process that has exited while its result is still being read', async () => {
+    world.outcomes.push({ ...OK, afterExit: () => mock.timers.tick(90_000) })
+
+    const response = await agyCli().requestNativeAgy(90_000, PROXY)
+
+    assert.equal(response.kind, 'response')
     assert.deepEqual(world.killed, [])
   })
 

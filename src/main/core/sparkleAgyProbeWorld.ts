@@ -55,7 +55,8 @@ export function cacheRecord(
 /**
  * 假 agy CLI 的结局；rttMs 是这次请求「花掉」的耗时，默认 1ms；
  * log 是进程退出前按 `--log-file` 写到磁盘的日志，不给就不写（真实 CLI 没写出日志的情形）；
- * `oauth` 是没登录上：日志写完后 CLI 调用 `open` 拉起授权页（授权页拦截留下标记），之后和 `hang` 一样一直不退出。
+ * `oauth` 是没登录上：日志写完后 CLI 调用 `open` 拉起授权页（授权页拦截留下标记），之后和 `hang` 一样一直不退出；
+ * `afterExit` 在进程退出（`close` 已发出）之后同步执行，只对会退出的结局有意义：测试借它在「进程已退出、结果还没读完」的间隙里推进时钟。
  */
 export type CliOutcome = (
   | { kind: 'ok' }
@@ -65,7 +66,7 @@ export type CliOutcome = (
   | { kind: 'error' }
   | { kind: 'throw' }
   | { kind: 'chunks'; chunks: Array<{ stream: 'stdout' | 'stderr'; text: string }>; code: number }
-) & { rttMs?: number; log?: string }
+) & { rttMs?: number; log?: string; afterExit?: () => void }
 
 export const OK: CliOutcome = { kind: 'ok' }
 export const LOCATION: CliOutcome = { kind: 'location' }

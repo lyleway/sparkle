@@ -101,6 +101,7 @@ function emitOutcome(
       case 'throw':
         break
     }
+    outcome.afterExit?.()
   })
 }
 
