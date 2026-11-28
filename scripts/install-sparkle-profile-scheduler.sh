@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # 安装/刷新 Sparkle 订阅定时检查 LaunchAgent（macOS only）。
 #
-# 它让 App 每 5 分钟被唤起一次 `--sparkle-profile-update-due`：
-# 该命令作为「第二实例」短暂运行、完成后立即退出，不会关掉正在使用的 GUI。
+# 没有 GUI 常驻时，它让 App 每 5 分钟被唤起一次 `--sparkle-profile-update-due`：
+# 一次性进程刷新到期订阅后立即退出。GUI 在跑时 worker 直接跳过本轮——GUI 自己的 5 分钟心跳跑的就是同一个检查，
+# 再起一个进程只会让 Dock 里多出一个 Sparkle 图标。
 # 安装是幂等的：worker、plist、已加载 job 的来源路径都一致时不做任何 bootout/bootstrap。
 set -euo pipefail
 

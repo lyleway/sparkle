@@ -56,9 +56,9 @@ describe('background workers around the install transaction (sandboxed)', () => 
     sandbox = undefined
   })
 
-  /** GUI 不在运行的沙箱：看门狗与调度器都面对「App 没开」的场景。 */
-  const create = (): InstallSandbox => {
-    sandbox = new InstallSandbox(serviceWorld({ oldRunning: false }))
+  /** 默认 GUI 不在运行：看门狗与调度器都面对「App 没开」的场景；`guiRunning` 为 true 时模拟 GUI 常驻。 */
+  const create = (guiRunning = false): InstallSandbox => {
+    sandbox = new InstallSandbox(serviceWorld({ oldRunning: guiRunning }))
     return sandbox
   }
 
@@ -69,8 +69,8 @@ describe('background workers around the install transaction (sandboxed)', () => 
   }
 
   describe('sparkle-profile-scheduler.sh', () => {
-    const setup = (): { sb: InstallSandbox; env: Record<string, string> } => {
-      const sb = create()
+    const setup = (guiRunning = false): { sb: InstallSandbox; env: Record<string, string> } => {
+      const sb = create(guiRunning)
       const fakeApp = join(sb.root, 'fake-sparkle')
       writeFileSync(
         fakeApp,
@@ -82,10 +82,20 @@ describe('background workers around the install transaction (sandboxed)', () => 
     const outLog = (sb: InstallSandbox): string =>
       readFileSync(join(sb.stateDir, 'profile-scheduler.out.log'), 'utf8')
 
-    it('asks the app to refresh due subscriptions when no upgrade is running', async () => {
+    it('asks the app to refresh due subscriptions when no GUI is running and no upgrade is in progress', async () => {
       const { sb, env } = setup()
       assertExit(await sb.run(env, 'sparkle-profile-scheduler.sh'), EXIT.ok)
       assert.equal(sb.readSim('scheduler.calls'), '--sparkle-profile-update-due')
+    })
+
+    it('starts no second process while the GUI is running: its own heartbeat does the same check', async () => {
+      const { sb, env } = setup(true)
+      assertExit(await sb.run(env, 'sparkle-profile-scheduler.sh'), EXIT.ok)
+      assert.equal(
+        sb.readSim('scheduler.calls'),
+        null,
+        'a second process would add another Sparkle icon to the Dock on every tick'
+      )
     })
 
     it('skips the tick while a fresh upgrade marker exists, and says why', async () => {

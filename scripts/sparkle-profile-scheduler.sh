@@ -19,8 +19,19 @@ upgrade_in_progress() {
   [[ -n "$(find "$UPGRADE_MARKER" -maxdepth 0 -mmin "-${UPGRADE_MARKER_TTL_MIN}" 2>/dev/null)" ]]
 }
 
+# GUI 在跑时不起第二个进程：它自己的 5 分钟心跳（profileUpdater.ts）跑的是同一个到期检查，
+# 第二个进程只会把请求转交给它，却让 Dock 里每 5 分钟多出一个 Sparkle 图标、白白冷启动一整个 Electron。
+# 判据与 lib/install-app-control.sh 的 app_gui_running 相同。
+gui_running() {
+  pgrep -x Sparkle >/dev/null 2>&1
+}
+
 if upgrade_in_progress; then
   log "upgrade in progress — skip this tick"
+  exit 0
+fi
+
+if gui_running; then
   exit 0
 fi
 
