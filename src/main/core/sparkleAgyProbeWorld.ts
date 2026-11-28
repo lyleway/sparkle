@@ -1,5 +1,5 @@
 // [INPUT] node:assert · proxyNodeFingerprintCore::computeProxyNodeFingerprint (POS: 节点指纹) · sparkleAgyEvidence::AgyProductionEvidence (POS: agy 出口生产证据采集)
-// [OUTPUT] NOW · 时间常量 · AGY_GROUP · Proxy · 节点夹具（TW1…US1/HK1/ANYTLS/JP1/JP2/NODES/POOL，默认订阅没有日本节点，日本节点经 addJapanNodes 加入）· cacheKey/cacheRecord · CliOutcome 及常用结局（含只有 CLI 日志里才有 aicode 拒绝 / 超时记录的两种日志与结局）· dialFailureLine · productionEvidence · world · Spawned（假 CLI 的一次启动记录）· resetWorld · addJapanNodes · callsStarting · outcomesByNode · assertLog/assertNoLog
+// [OUTPUT] NOW · 时间常量 · AGY_GROUP · Proxy · 节点夹具（TW1…US1/HK1/ANYTLS/JP1/JP2/NODES/POOL，默认订阅没有日本节点，日本节点经 addJapanNodes 加入）· cacheKey/cacheRecord · CliOutcome 及常用结局（含只有 CLI 日志里才看得出的结局：aicode 拒绝 / 超时、生成请求被限流 429、CLI 没登录，及其真实形状的日志）· dialFailureLine · productionEvidence · world · Spawned（假 CLI 的一次启动记录）· resetWorld · addJapanNodes · callsStarting · outcomesByNode · assertLog/assertNoLog
 // [POS] sparkleAgyProbe 行为测试的共享状态与夹具数据：world 是替身（配置、mihomo 控制器、假 agy CLI）读写的唯一状态，
 // 用例通过它编排场景、读取观察结果。仅供测试使用。
 
@@ -84,6 +84,46 @@ export const AICODE_TIMEOUT_LOG =
 
 /** 生成请求成功（退出码 0），但 aicode 在日志里拒绝了这个出口的地区。 */
 export const OK_BUT_AICODE_REJECTED: CliOutcome = { kind: 'ok', log: AICODE_REJECTION_LOG }
+
+/** 已登录的运行启动瞬间也会打印「未登录」：静默登录成功之前 token 还没就绪，不能据此判断没登录。 */
+export const SIGNED_IN_STARTUP_LOG = [
+  'E1128 16:39:31.374982      77 errorreport.go:282] Failed to poll ListExperiments: error getting token source: You are not logged into Antigravity.',
+  'I1128 16:39:31.528456       1 printmode.go:410] Print mode: not authenticated, trying silent auth',
+  'I1128 16:39:34.107746       1 printmode.go:412] Print mode: silent auth succeeded'
+].join('\n')
+
+/** 生成请求被 Google 限流（账号额度用尽）的 CLI 日志（真实日志的形状）：请求已经到达 Google 并得到了回应。 */
+export const GENERATION_RATE_LIMITED_LOG = [
+  SIGNED_IN_STARTUP_LOG,
+  'E1128 16:39:37.657192     698 errorreport.go:282] generating and executing: transport error (ResourceExhausted, HTTP 429): Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 120h41m14s.: RESOURCE_EXHAUSTED (code 429): Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 120h41m14s.',
+  'E1128 16:39:37.674201       1 session.go:286] Print mode: run ended with error and no response: Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 120h41m14s.'
+].join('\n')
+
+/** 没登录、交互式 OAuth 一直等不到授权的 CLI 日志（真实日志的形状）：请求根本没发出去。 */
+export const AUTH_TIMED_OUT_LOG = [
+  'I1128 17:09:42.702272       1 printmode.go:410] Print mode: not authenticated, trying silent auth',
+  'I1128 17:09:42.740832       1 printmode.go:416] Print mode: silent auth failed',
+  'I1128 17:09:42.740893       1 printmode.go:433] Print mode: triggering interactive OAuth',
+  'E1128 17:10:42.747998       1 printmode.go:483] Print mode: auth timed out'
+].join('\n')
+
+/** 生成请求被限流：进程以非零码退出，429 只写在 CLI 日志里。 */
+export const RATE_LIMITED: CliOutcome = {
+  kind: 'chunks',
+  chunks: [
+    { stream: 'stderr', text: 'Individual quota reached. Please upgrade your subscription.' }
+  ],
+  code: 1,
+  log: GENERATION_RATE_LIMITED_LOG
+}
+
+/** CLI 没登录：输出里的登录文案本身会被当成登录问题，终态以日志里的 `auth timed out` 为准。 */
+export const NOT_SIGNED_IN: CliOutcome = {
+  kind: 'chunks',
+  chunks: [{ stream: 'stderr', text: 'error: not logged in' }],
+  code: 1,
+  log: AUTH_TIMED_OUT_LOG
+}
 
 /** 内核对一条拨号失败的 TCP 连接打的 warning（真实日志的形状，见 verify:failover 对真实内核的校验）。 */
 export const dialFailureLine = (group: string, source = '198.18.0.1:62341(agy)'): string =>

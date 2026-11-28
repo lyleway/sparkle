@@ -18,9 +18,12 @@ describe('classifyAgyProbeResponse', () => {
     assert.equal(classifyAgyProbeResponse(400, body), 'unusable')
   })
 
-  it('keeps other 400s and rate limits undecided', () => {
+  it('treats a rate limit as usable: the request got through to Google', () => {
+    assert.equal(classifyAgyProbeResponse(429, '{"error":{"message":"quota"}}'), 'usable')
+  })
+
+  it('keeps other 400s and server errors undecided', () => {
     assert.equal(classifyAgyProbeResponse(400, '{"error":{"message":"bad request"}}'), 'unknown')
-    assert.equal(classifyAgyProbeResponse(429, '{"error":{"message":"quota"}}'), 'unknown')
     assert.equal(classifyAgyProbeResponse(500, 'oops'), 'unknown')
   })
 

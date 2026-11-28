@@ -2,9 +2,10 @@
 //         sparkleAgyProviderCore::AGY_LOCATION_REJECTION (POS: agy provider 与分组配置) ·
 //         utils/dirs::dataDir (POS: 应用目录与路径常量)
 // [OUTPUT] AGY_PROBE_MODEL · AGY_PROBE_DIR · requestNativeAgy · NativeAgyResponse
-// [POS] 跑一次官方 agy CLI 的真实请求，把这次运行归类成 HTTP 状态：地区被拒 → 400，退出码 0 → 200，登录问题 → 403，其余 → 500。
+// [POS] 跑一次官方 agy CLI 的真实请求，把这次运行归类成 HTTP 状态：地区被拒 → 400，退出码 0 → 200，
+// 生成请求被限流 → 429（请求已到达 Google，链路是通的），登录问题 → 403，其余 → 500；没登录（等不到 OAuth 授权，请求没发出去）不归类，单独报告。
 // 地区被拒有两处证据：生成请求的 400 在 CLI 输出里；aicode 的 403 `LOCATION_NOT_ELIGIBLE` 只写进 CLI 日志，
-// 此时生成请求常常仍返回 200，所以每次运行都指定独立的日志文件并读取它。
+// 此时生成请求常常仍返回 200，所以每次运行都指定独立的日志文件并读取它；生成请求的 429 与没登录的终态同样只在日志里。
 // 干净目录不加载用户的 skills / MCP / 全局规则（34k → 6.9k input），同时保留官方客户端的全部请求特征。
 // 出口由调用方用环境变量代理指定：探测进程的全部连接经这个代理出站，不碰用户正在使用的 TUN 路由。
 
@@ -40,10 +41,24 @@ const EVIDENCE_CONTEXT_CHARS = 120
 /** 输出里的登录 / 权限问题：与出口无关，不能怪到节点头上。 */
 const AUTH_PROBLEM = /FAILED_PRECONDITION|PERMISSION_DENIED|not logged|sign in|authentication/i
 
-/** 一次 agy CLI 探测的原始结果：拿到响应（已归类成 HTTP 状态）、CLI 起不来，或超时被杀。 */
+/**
+ * 生成请求自己被 Google 限流（账号额度用尽）：请求已经经出口到达 Google 并得到了回应。
+ * 只认生成请求这一条：拉实验配置、模型列表等其它请求被限流，说明不了生成接口是通的。
+ */
+const GENERATION_RATE_LIMITED =
+  /generating and executing: transport error \(ResourceExhausted, HTTP 429\)/
+
+/**
+ * 没登录、交互式 OAuth 一直等不到授权：CLI 在日志里留下的终态，请求根本没发出去。
+ * 已登录的运行在启动瞬间也会打印「未登录」（静默登录成功之前 token 还没就绪），所以只认这条终态。
+ */
+const AUTH_TIMED_OUT = /Print mode: auth timed out/
+
+/** 一次 agy CLI 探测的原始结果：拿到响应（已归类成 HTTP 状态）、CLI 起不来、没登录，或超时被杀。 */
 export type NativeAgyResponse =
   | { kind: 'response'; status: number; body: string }
   | { kind: 'unreachable' }
+  | { kind: 'unauthenticated' }
   | { kind: 'timeout' }
 
 /** 清掉目录里超过保留期、且名字符合 `pattern` 的文件；目录不存在或单个文件删不掉都不影响探测。 */
@@ -121,18 +136,6 @@ async function readProbeLog(file: string): Promise<string> {
   }
 }
 
-/** 命中地区拒绝文案时返回命中处前后的一小段原文，作为判定依据；没命中返回 undefined。 */
-function locationRejectionEvidence(text: string): string | undefined {
-  const hit = AGY_LOCATION_REJECTION.exec(text)
-  if (!hit) {
-    return undefined
-  }
-  return text.slice(
-    Math.max(0, hit.index - EVIDENCE_CONTEXT_CHARS),
-    hit.index + hit[0].length + EVIDENCE_CONTEXT_CHARS
-  )
-}
-
 interface CliRun {
   code: number | null
   /** stdout + stderr。 */
@@ -141,16 +144,44 @@ interface CliRun {
   log: string
 }
 
-/** 一次运行归类成 HTTP 状态；地区被拒先于退出码判断，因为 aicode 拒绝的出口上生成请求常常仍然成功。 */
-function classifyCliRun({ code, output, log }: CliRun): { status: number; body: string } {
-  const rejection = locationRejectionEvidence(output) ?? locationRejectionEvidence(log)
+/** `pattern` 先在输出里、再在日志里命中时，返回命中处前后的一小段原文作为判定依据；没命中返回 undefined。 */
+function evidenceIn(pattern: RegExp, { output, log }: CliRun): string | undefined {
+  for (const text of [output, log]) {
+    const hit = pattern.exec(text)
+    if (hit) {
+      return text.slice(
+        Math.max(0, hit.index - EVIDENCE_CONTEXT_CHARS),
+        hit.index + hit[0].length + EVIDENCE_CONTEXT_CHARS
+      )
+    }
+  }
+  return undefined
+}
+
+/**
+ * 一次运行归类，先命中的先算：
+ * 1. 地区被拒 → 400：先于退出码，因为 aicode 拒绝的出口上生成请求常常仍然成功；
+ * 2. 退出码 0 → 200；
+ * 3. 生成请求被限流 → 429：请求已经到达 Google，链路是通的，只是账号没有额度；
+ * 4. 没登录 → 不是响应：请求没发出去，结论与出口无关；
+ * 5. 输出里的登录 / 权限问题 → 403，其余 → 500。
+ */
+function classifyCliRun(run: CliRun): NativeAgyResponse {
+  const rejection = evidenceIn(AGY_LOCATION_REJECTION, run)
   if (rejection !== undefined) {
-    return { status: 400, body: rejection }
+    return { kind: 'response', status: 400, body: rejection }
   }
-  if (code === 0) {
-    return { status: 200, body: output }
+  if (run.code === 0) {
+    return { kind: 'response', status: 200, body: run.output }
   }
-  return { status: AUTH_PROBLEM.test(output) ? 403 : 500, body: output }
+  const rateLimited = evidenceIn(GENERATION_RATE_LIMITED, run)
+  if (rateLimited !== undefined) {
+    return { kind: 'response', status: 429, body: rateLimited }
+  }
+  if (AUTH_TIMED_OUT.test(run.log)) {
+    return { kind: 'unauthenticated' }
+  }
+  return { kind: 'response', status: AUTH_PROBLEM.test(run.output) ? 403 : 500, body: run.output }
 }
 
 /** 会改变请求目标或绕过出口代理的环境变量：探测必须只经指定出口、只打官方端点。 */
@@ -240,10 +271,7 @@ export async function requestNativeAgy(
     child.on('error', () => finish({ kind: 'unreachable' }))
     child.on('close', (code) => {
       void readProbeLog(logFile).then((log) => {
-        finish({
-          kind: 'response',
-          ...classifyCliRun({ code, output: `${stdout}\n${stderr}`, log })
-        })
+        finish(classifyCliRun({ code, output: `${stdout}\n${stderr}`, log }))
       })
     })
   })

@@ -9,7 +9,9 @@ import {
   HANG,
   LOCATION,
   MINUTE_MS,
+  NOT_SIGNED_IN,
   POOL,
+  RATE_LIMITED,
   TW1,
   assertNoLog,
   cacheFileExists,
@@ -149,6 +151,18 @@ describe('sparkleAgyProbe 跨轮状态：pin 超时累计', () => {
     assertNoLog('repair start')
   })
 
+  it('pin 复测时 agy 没登录：整轮中止，不测别的节点，也不计入超时累计', async () => {
+    world.defaultOutcome = NOT_SIGNED_IN
+    await runBootstrap(agy())
+    assert.equal(world.spawns.length, 1)
+
+    outcomesByNode({ '台湾-1': HANG })
+    await runBootstrap(agy())
+
+    assert.equal(world.spawns.length, 2)
+    assertNoLog('repair start')
+  })
+
   it('pin 已不在订阅里：立刻修复，并清掉之前累计的超时轮次', async () => {
     outcomesByNode({ '台湾-1': HANG })
     await runBootstrap(agy())
@@ -178,6 +192,21 @@ describe('sparkleAgyProbe 跨轮状态：pin 超时累计', () => {
     await runBootstrap(agy())
 
     assert.equal(logCount('repair start'), 1, '新 pin 只超时了一轮，继续容忍')
+  })
+})
+
+describe('sparkleAgyProbe 跨轮状态：账号额度用尽（429）', () => {
+  it('pin 被限流也算通：缓存为可用，多轮复测都不累计超时、不触发修复', async () => {
+    world.defaultOutcome = RATE_LIMITED
+
+    for (let round = 0; round < 3; round++) {
+      await runBootstrap(agy())
+    }
+
+    assert.equal(readCache()[cacheKey(TW1)].usable, true)
+    assert.equal(world.spawns.length, 3, '每轮只复测 pin 一次')
+    assertNoLog('repair start')
+    assertNoLog('WARN')
   })
 })
 

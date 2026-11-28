@@ -11,10 +11,13 @@ import {
   HK1,
   LOCATION,
   NODES,
+  NOT_SIGNED_IN,
   NOW,
   POOL,
+  RATE_LIMITED,
   TW1,
   addJapanNodes,
+  assertLog,
   cacheKey,
   cacheRecord,
   callsStarting,
@@ -186,6 +189,27 @@ describe('probeSingleNode：把 agy 的结局变成结论', () => {
       state: 'failed',
       reason: 'agy CLI 无法启动'
     })
+  })
+
+  it('生成请求被限流（429）→ usable：请求已到达 Google，只是没有额度', async () => {
+    world.defaultOutcome = RATE_LIMITED
+
+    const outcome = await groupControl().probeSingleNode('台湾-1', 90_000)
+    syncSnapshot()
+
+    assert.deepEqual(outcome, { verdict: 'usable', rttMs: 1, fatal: false })
+    assert.equal(snapshot()['台湾-1'], undefined)
+  })
+
+  it('agy 没登录 → 中止整轮，但不怪节点：不登记失败，只留一条日志', async () => {
+    world.defaultOutcome = NOT_SIGNED_IN
+
+    const outcome = await groupControl().probeSingleNode('台湾-1', 90_000)
+    syncSnapshot()
+
+    assert.deepEqual(outcome, { verdict: 'unknown', rttMs: 0, fatal: true })
+    assert.equal(snapshot()['台湾-1'], undefined)
+    assertLog('not signed in')
   })
 
   it('超时 → 不下结论但记下耗时与失败原因', async () => {

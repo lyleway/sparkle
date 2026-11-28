@@ -7,15 +7,20 @@ import {
   AICODE_REJECTION_LOG,
   AICODE_TIMEOUT_LOG,
   assertNoLog,
+  AUTH_TIMED_OUT_LOG,
   cacheFileExists,
   cacheKey,
+  GENERATION_RATE_LIMITED_LOG,
   HOUR_MS,
+  NOT_SIGNED_IN,
   NOW,
   OK_BUT_AICODE_REJECTED,
   outcomesByNode,
   probeCliDir,
+  RATE_LIMITED,
   readCache,
   runBootstrap,
+  SIGNED_IN_STARTUP_LOG,
   snapshot,
   TW1,
   useAgyRig,
@@ -124,6 +129,76 @@ describe('sparkleAgyProbe location rejected only in the CLI log', () => {
     assert.equal(snapshot()['台湾-1'].reason, '超时')
     assert.equal(cacheFileExists(), false)
     assertNoLog('error=')
+  })
+})
+
+describe('sparkleAgyProbe generation request rate limited (429 only in the CLI log)', () => {
+  it('answers 429: the request reached Google although the run failed', async () => {
+    const { status, body } = await classified(RATE_LIMITED)
+
+    assert.equal(status, 429)
+    assert.match(body, /ResourceExhausted, HTTP 429/)
+  })
+
+  it('judges the node usable and caches it', async () => {
+    outcomesByNode({ '台湾-1': RATE_LIMITED })
+
+    await runBootstrap(agy())
+
+    assert.equal(readCache()[cacheKey(TW1)].usable, true)
+    assert.equal(snapshot()['台湾-1'].state, 'usable', 'shown as usable, not as a failure')
+  })
+
+  it('lets a location rejection of the same run win', async () => {
+    const { status } = await classified({
+      ...RATE_LIMITED,
+      log: `${AICODE_REJECTION_LOG}\n${GENERATION_RATE_LIMITED_LOG}`
+    })
+
+    assert.equal(status, 400)
+  })
+
+  it('ignores the rate limit of any request other than the generation request', async () => {
+    const { status } = await classified({
+      ...RATE_LIMITED,
+      log: 'E1128 16:39:37.001000       5 errorreport.go:282] Failed to poll ListExperiments: transport error (ResourceExhausted, HTTP 429): Resource has been exhausted'
+    })
+
+    assert.equal(status, 500)
+  })
+})
+
+describe('sparkleAgyProbe CLI that is not signed in', () => {
+  it('reports it as such: the request was never sent', async () => {
+    world.defaultOutcome = NOT_SIGNED_IN
+
+    const response = await agyCli().requestNativeAgy(90_000, PROXY)
+
+    assert.deepEqual(response, { kind: 'unauthenticated' })
+  })
+
+  it('reads the final state from the log, not from the login wording of the output', async () => {
+    world.defaultOutcome = {
+      kind: 'chunks',
+      chunks: [{ stream: 'stderr', text: 'something else entirely' }],
+      code: 1,
+      log: AUTH_TIMED_OUT_LOG
+    }
+
+    const response = await agyCli().requestNativeAgy(90_000, PROXY)
+
+    assert.deepEqual(response, { kind: 'unauthenticated' })
+  })
+
+  it('does not mistake the start-up login noise of a signed-in run for a missing login', async () => {
+    const { status } = await classified({
+      kind: 'chunks',
+      chunks: [{ stream: 'stderr', text: 'boom' }],
+      code: 1,
+      log: SIGNED_IN_STARTUP_LOG
+    })
+
+    assert.equal(status, 500)
   })
 })
 

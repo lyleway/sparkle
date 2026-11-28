@@ -7,6 +7,7 @@
 //         sparkleAgyProbeSnapshot::recordAgyAttempt (POS: agy 展示快照) ·
 //         sparkleAgyProviderCore::AGY_NODE_PROVIDER_FILENAME/AGY_NODE_PROVIDER_ID/agyProxyName/buildSparkleAgyProviderDocument… (POS: agy provider 与分组配置) ·
 //         utils/dirs::profilesDir (POS: 应用目录与路径常量) ·
+//         utils/log::appendAppLog (POS: 应用日志与内核日志) ·
 //         utils/yaml::stringifyYaml (POS: YAML 解析与序列化)
 // [OUTPUT] probeSingleNode · convergeAgyProvider · selectAgyNode · SelectAgyNodeOptions
 // [POS] 对 agy 的全部操作：归因安全且不碰线上出口的单节点探测、provider 收敛、切换选择。
@@ -17,6 +18,7 @@ import { performance } from 'node:perf_hooks'
 import { writeFile } from 'fs/promises'
 import path from 'path'
 import { profilesDir } from '../utils/dirs'
+import { appendAppLog } from '../utils/log'
 import { stringifyYaml } from '../utils/yaml'
 import { AGY_DEDICATED_GROUP_NAME } from './cursorProxyGroup'
 import { LOCAL_PROBE_PROXY_URL, withLocalProbeChannelLock } from './localProbeChannel'
@@ -74,6 +76,13 @@ export async function probeSingleNode(node: string, timeoutMs: number): Promise<
 
   if (response.kind === 'unreachable') {
     recordAgyAttempt(node, 'failed', 'agy CLI 无法启动')
+    return { verdict: 'unknown', rttMs: 0, fatal: true }
+  }
+  if (response.kind === 'unauthenticated') {
+    // 登录态是探测手段的前提，与这个节点无关：不登记失败、不下结论，整轮中止；重新登录后下一次复测自然接上。
+    await appendAppLog(
+      '[SparkleAgyProbe]: WARN agy CLI is not signed in; probing is paused until it is\n'
+    )
     return { verdict: 'unknown', rttMs: 0, fatal: true }
   }
   if (response.kind === 'timeout') {

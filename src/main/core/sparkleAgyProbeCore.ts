@@ -20,7 +20,7 @@ import { flagAgyNode, type AgyFlags } from './sparkleAgyReputation'
 export interface AgyAuditOutcome {
   verdict: AgyProbeVerdict
   rttMs: number
-  /** 探测手段本身不可用（agy CLI 起不来，或响应被判 `fatal`），继续巡检没有意义。 */
+  /** 探测手段本身不可用（agy CLI 起不来、没登录，或响应被判 `fatal`），继续巡检没有意义。 */
   fatal: boolean
 }
 
@@ -167,7 +167,7 @@ export async function runAgyAudit(
     if (outcome.fatal) {
       return { probed, usable, aborted: true, outOfTime: false, usableNode }
     }
-    // 限流 / 超时等无法定性的结果不写缓存，避免把健康节点误判成不可用。
+    // 超时等无法定性的结果不写缓存，避免把健康节点误判成不可用。
     if (outcome.verdict === 'unknown') {
       continue
     }

@@ -35,7 +35,7 @@ const PIN_PROBE_TIMEOUT_MS = 90_000
 /**
  * pin 复测结论：
  * - `verdict`：探测出结论；null 表示没有 pin 可测；
- * - `fatal`：agy CLI 不可用，继续巡检没有意义，本轮放弃；
+ * - `fatal`：agy CLI 不可用（起不来 / 没登录），继续巡检没有意义，本轮放弃；
  * - `no-time`：离截止时间太近，没发探测（也就没有结论），留给下一次。
  */
 export type PinCheck =
