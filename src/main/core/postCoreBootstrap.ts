@@ -13,6 +13,7 @@
 //         probeWarmupState::beginProbeWarmup/endProbeWarmup (POS: 测速预热窗口状态) ·
 //         profileUpdater::initProfileUpdater (POS: 订阅自动更新) ·
 //         providerLeafProbe::verifyUnconfirmedFailures (POS: provider 叶子低并发拨测) ·
+//         sparkleAgyLoginNotifier::installAgyLoginNotifier (POS: agy 探测登录丢失的通知接线) ·
 //         sparkleAgyProbe::bootstrapSparkleAgyProvider/startSparkleAgyProbeLoop (POS: agy 巡检编排) ·
 //         sparkleGeminiCurrentNodeGuard::startSparkleGeminiCurrentNodeGuardLoop (POS: gemini专用 队首守护) ·
 //         sparkleGeminiProbe::bootstrapSparkleGeminiRegionAudit/startSparkleGeminiRegionAuditLoop (POS: Gemini 地区探测与缓存) ·
@@ -150,6 +151,11 @@ async function runPostReadyServices(): Promise<void> {
     const { bootstrapSparkleAgyProvider, startSparkleAgyProbeLoop } =
       await import('./sparkleAgyProbe')
     const isEnabled = dedicatedGroupGate('agy')
+    // 通知通道要赶在第一次强制复测之前就位；装不上只是少了提醒，不影响巡检本身。
+    await guarded('[SparkleAgyProbe]: login notifier setup failed', async () => {
+      const { installAgyLoginNotifier } = await import('./sparkleAgyLoginNotifier')
+      installAgyLoginNotifier()
+    })
     await runWhenEnabled(isEnabled, bootstrapSparkleAgyProvider)
     startSparkleAgyProbeLoop(isEnabled)
   })

@@ -3,6 +3,7 @@
 //         localProbeChannel::withLocalProbeChannelLock/LOCAL_PROBE_PROXY_URL (POS: 本地隐藏探测通道) ·
 //         mihomoApi::mihomoChangeProxy/mihomoCloseConnections/mihomoGroupDetail/mihomoUpdateProxyProviders (POS: mihomo 控制器访问层) ·
 //         sparkleAgyCli::requestNativeAgy/NativeAgyResponse (POS: 官方 agy CLI 请求) ·
+//         sparkleAgyLoginAlert::reportProbeLoginLost/reportProbeLoginWorking (POS: agy 探测登录丢失的提醒) ·
 //         sparkleAgyProbeCore::AgyAuditOutcome (POS: agy 巡检状态机) ·
 //         sparkleAgyProbeSnapshot::recordAgyAttempt (POS: agy 展示快照) ·
 //         sparkleAgyProviderCore::AGY_NODE_PROVIDER_FILENAME/AGY_NODE_PROVIDER_ID/agyProxyName/buildSparkleAgyProviderDocument… (POS: agy provider 与分组配置) ·
@@ -29,6 +30,7 @@ import {
   mihomoUpdateProxyProviders
 } from './mihomoApi'
 import { requestNativeAgy, type NativeAgyResponse } from './sparkleAgyCli'
+import { reportProbeLoginLost, reportProbeLoginWorking } from './sparkleAgyLoginAlert'
 import { recordAgyAttempt } from './sparkleAgyProbeSnapshot'
 import {
   AGY_NODE_PROVIDER_FILENAME,
@@ -83,6 +85,7 @@ export async function probeSingleNode(node: string, timeoutMs: number): Promise<
     await appendAppLog(
       `[SparkleAgyProbe]: WARN agy CLI is not signed in (${response.reason}); probing is paused until it is\n`
     )
+    reportProbeLoginLost(response.reason)
     return { verdict: 'unknown', rttMs: 0, fatal: true }
   }
   if (response.kind === 'refresh-failed') {
@@ -102,6 +105,10 @@ export async function probeSingleNode(node: string, timeoutMs: number): Promise<
     recordAgyAttempt(node, 'unusable', '地区不支持')
   } else {
     recordAgyAttempt(node, 'failed', `HTTP ${response.status}`)
+  }
+  // 拿到可用 / 地区被拒的结论，说明登录是通的；其它结论说明不了登录的状态。
+  if (verdict === 'usable' || verdict === 'unusable') {
+    reportProbeLoginWorking()
   }
   return { verdict, rttMs, fatal: verdict === 'fatal' }
 }

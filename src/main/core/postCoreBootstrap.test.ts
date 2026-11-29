@@ -99,6 +99,7 @@ describe('postCoreBootstrap', () => {
         'mail:loop',
         'grok:bootstrap',
         'grok:loop',
+        'agy:login-notifier',
         'agy:bootstrap',
         'agy:loop'
       ]) {
@@ -114,8 +115,26 @@ describe('postCoreBootstrap', () => {
           calls.indexOf('mail:bootstrap') < calls.indexOf('mail:loop'),
         'mail probes start in order'
       )
+      assert.ok(
+        calls.indexOf('agy:login-notifier') < calls.indexOf('agy:bootstrap'),
+        'the agy login notifier is in place before its first recheck'
+      )
       assert.ok(logs[0].includes('mihomo API ready'))
       assert.equal(calls.includes('release:all'), false, 'a fresh sync already released pins')
+    })
+
+    it('still starts the agy probe when its login notifier cannot be set up', async () => {
+      behavior.failing = new Set(['agy:login-notifier'])
+
+      await run()
+
+      assert.ok(calls.includes('agy:bootstrap'))
+      assert.ok(calls.includes('agy:loop'))
+      assert.ok(
+        logs.some((line) =>
+          line.startsWith('[SparkleAgyProbe]: login notifier setup failed: agy:login-notifier boom')
+        )
+      )
     })
 
     it('releases cached pins itself when the sync did not reload the config', async () => {
@@ -164,6 +183,7 @@ describe('postCoreBootstrap', () => {
         'mail:current-node',
         'mail:bootstrap',
         'grok:bootstrap',
+        'agy:login-notifier',
         'agy:bootstrap',
         'sticky-pin',
         'profile-updater',
@@ -182,6 +202,7 @@ describe('postCoreBootstrap', () => {
         '[SparkleMailProbe]: current node probe start failed: mail:current-node boom',
         '[SparkleMailProbe]: bootstrap failed: mail:bootstrap boom',
         '[SparkleGrokProbe]: bootstrap failed: grok:bootstrap boom',
+        '[SparkleAgyProbe]: login notifier setup failed: agy:login-notifier boom',
         '[SparkleAgyProbe]: bootstrap failed: agy:bootstrap boom',
         '[AutoSelectSticky]: start failed: sticky-pin boom',
         '[ProfileUpdater]: init failed: profile-updater boom',
