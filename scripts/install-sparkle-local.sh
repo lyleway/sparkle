@@ -134,8 +134,8 @@ preflight_checks() {
 # 新包在暂存区里被完整准备并校验；这一步之前系统没有任何改动，失败只需删掉暂存区。
 # 先验证拷贝（字节与签名），再补内核权限：setuid 只改属主与权限位，不属于签名封印的内容，
 # 把它排在验证之后，被验证的就是原样拷贝，不依赖「改属主不影响签名」这个假设。
-# 内核权限放在这里而不是换装之后：它是整条流水线里唯一可能弹密码框、被取消的步骤，
-# 必须排在所有不可逆动作之前。
+# 内核权限放在这里而不是换装之后：它是整条流水线里唯一一个可以无限期等人应答的密码框，
+# 必须排在所有不可逆动作之前（静默阶段的 socket-hygiene 提权有硬时限，不在此列）。
 stage_new_bundle() {
   TXN_ACTIVE=1
   TXN_HAD_PREVIOUS="$(txn_exists_flag "$DEST")"
@@ -153,6 +153,8 @@ quiesce() {
   txn_set_phase quiesced
   app_quit_gui || fail "Sparkle is still running after SIGKILL — stop it manually and retry"
   service_core_stop || true
+  # GUI 与内核此时已停：这一步的提权有硬时限，SPARKLE_NONINTERACTIVE=1 时不弹框，删不掉只告警；
+  # 残留文件是否真的碍事，由换装后的健康门禁裁决。
   run_captured socket-hygiene "$ROOT/node_modules/.bin/tsx" "$ROOT/scripts/sparkle-stale-mihomo-socket-hygiene.mts" || true
 }
 
