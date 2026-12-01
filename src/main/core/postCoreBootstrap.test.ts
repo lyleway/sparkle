@@ -100,7 +100,7 @@ describe('postCoreBootstrap', () => {
         'mail:loop',
         'grok:bootstrap',
         'grok:loop',
-        'agy:login-notifier',
+        'agy:probe-notifier',
         'agy:bootstrap',
         'agy:loop'
       ]) {
@@ -118,15 +118,15 @@ describe('postCoreBootstrap', () => {
         'mail probes start in order'
       )
       assert.ok(
-        calls.indexOf('agy:login-notifier') < calls.indexOf('agy:bootstrap'),
-        'the agy login notifier is in place before its first recheck'
+        calls.indexOf('agy:probe-notifier') < calls.indexOf('agy:bootstrap'),
+        'the agy probe notifier is in place before its first recheck'
       )
       assert.ok(logs[0].includes('mihomo API ready'))
       assert.equal(calls.includes('release:all'), false, 'a fresh sync already released pins')
     })
 
-    it('still starts the agy probe when its login notifier cannot be set up', async () => {
-      behavior.failing = new Set(['agy:login-notifier'])
+    it('still starts the agy probe when its probe notifier cannot be set up', async () => {
+      behavior.failing = new Set(['agy:probe-notifier'])
 
       await run()
 
@@ -134,7 +134,7 @@ describe('postCoreBootstrap', () => {
       assert.ok(calls.includes('agy:loop'))
       assert.ok(
         logs.some((line) =>
-          line.startsWith('[SparkleAgyProbe]: login notifier setup failed: agy:login-notifier boom')
+          line.startsWith('[SparkleAgyProbe]: probe notifier setup failed: agy:probe-notifier boom')
         )
       )
     })
@@ -186,7 +186,7 @@ describe('postCoreBootstrap', () => {
         'mail:current-node',
         'mail:bootstrap',
         'grok:bootstrap',
-        'agy:login-notifier',
+        'agy:probe-notifier',
         'agy:bootstrap',
         'sticky-pin',
         'profile-updater',
@@ -206,7 +206,7 @@ describe('postCoreBootstrap', () => {
         '[SparkleMailProbe]: current node probe start failed: mail:current-node boom',
         '[SparkleMailProbe]: bootstrap failed: mail:bootstrap boom',
         '[SparkleGrokProbe]: bootstrap failed: grok:bootstrap boom',
-        '[SparkleAgyProbe]: login notifier setup failed: agy:login-notifier boom',
+        '[SparkleAgyProbe]: probe notifier setup failed: agy:probe-notifier boom',
         '[SparkleAgyProbe]: bootstrap failed: agy:bootstrap boom',
         '[AutoSelectSticky]: start failed: sticky-pin boom',
         '[ProfileUpdater]: init failed: profile-updater boom',

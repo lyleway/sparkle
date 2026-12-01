@@ -108,8 +108,13 @@ async function repairOnEvidence(
     strict: false,
     deadlineAtMs
   })
-  if (outcome !== 'scanned') {
+  // 没动手（退避中 / 没时间）：名额退还。探测手段不可用也算动过手（起过 CLI），名额照扣：
+  // 手段失效期间证据修复每小时最多再试到上限，而不是每拍起一次 CLI；复测时间也不记，因为什么都没测成。
+  if (outcome === 'backed-off' || outcome === 'no-time') {
     state.evidenceRepairs = before
+    return
+  }
+  if (outcome === 'probe-unavailable') {
     return
   }
   state.lastPinCheckMs = Date.now()

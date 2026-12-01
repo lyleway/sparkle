@@ -102,6 +102,7 @@ describe('runAgyAudit under a deadline', () => {
       usable: 0,
       aborted: true,
       outOfTime: true,
+      fatal: false,
       usableNode: null
     })
     // 没发出去的探测不能算「试过了」，否则下一轮排序会无故跳过它们。
@@ -134,6 +135,7 @@ describe('runAgyAudit under a deadline', () => {
       usable: 0,
       aborted: true,
       outOfTime: true,
+      fatal: false,
       usableNode: null
     })
   })

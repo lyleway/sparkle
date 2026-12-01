@@ -53,7 +53,7 @@ describe('AGY_LOCATION_REJECTION', () => {
 
   const harmless = [
     'AICode FetchConfig failed: Get "https://aicode.googleapis.com/v1alpha:fetchConfig": context deadline exceeded',
-    'Print mode: starting (promptLength=22, model="gemini-3.8-flash-low")',
+    'Print mode: starting (promptLength=22, model="")',
     '"detected_location": "US"'
   ]
   for (const text of harmless) {

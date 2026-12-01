@@ -23,6 +23,7 @@ import {
   outcomesByNode,
   readCache,
   readProviderMembers,
+  readState,
   REFRESH_NETWORK_FAILED_LOG,
   runBootstrap,
   useAgyRig,
@@ -44,9 +45,7 @@ describe('sparkleAgyProbe repair: choosing a replacement', () => {
     assert.equal(readCache()[cacheKey(TW2)].usable, true)
     assert.deepEqual(readProviderMembers(), ['台湾-2'])
     assert.deepEqual(callsStarting('close:'), [`close:${AGY_GROUP}`], '旧出口坏了：必须断旧连接')
-    assertLog(
-      'pin 台湾-1 verdict=unusable streak=0 verified=0 model=gemini-3.8-flash-low, repair start'
-    )
+    assertLog('pin 台湾-1 verdict=unusable streak=0 verified=0 effort=low, repair start')
     assertLog('repaired pin 台湾-1 -> 台湾-2 probed=1 usable=1 pool=1')
   })
 
@@ -258,13 +257,25 @@ describe('sparkleAgyProbe repair: when nothing works', () => {
     assert.equal(world.probedVia.length, 7 + 2, 'only the pin was probed while backing off')
   })
 
-  it('names the node it stays on when the rejected pin left the pool', async () => {
+  it('names the node it stays on when the probe is unavailable and the rejected pin left the pool', async () => {
     world.outcomes = [LOCATION, LOCATION, { kind: 'error' }]
 
     await runBootstrap(agy())
 
     assert.equal(world.selection, '台湾-2')
-    assertLog('(probed=0); keep 台湾-2 empty_rounds=1')
+    assertLog('scan aborted because the probe is unavailable; keep 台湾-2')
+    assert.equal(readState()?.emptyRounds, 0, 'a scan that measured nothing is not an empty round')
+    assert.equal(readState()?.repairSkipUntilMs, 0, 'and must not start a back-off')
+  })
+
+  it('counts an empty round only when candidates were actually measured and none was usable', async () => {
+    outcomesByNode({ '台湾-1': LOCATION, '台湾-2': LOCATION, '台湾-AnyTLS': LOCATION })
+    world.defaultOutcome = LOCATION
+
+    await runBootstrap(agy())
+
+    assert.equal(readState()?.emptyRounds, 1)
+    assertLog('empty_rounds=1')
   })
 
   it('adopts the best verified candidate when the group has no selection at all', async () => {

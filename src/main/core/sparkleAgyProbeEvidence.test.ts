@@ -12,6 +12,7 @@ import {
   ANYTLS,
   HANG,
   HOUR_MS,
+  INVOCATION_REJECTED,
   JP1,
   KR1,
   LOCATION,
@@ -231,6 +232,38 @@ describe('生产证据修复的限速与退避', () => {
     const limited = attempts.slice(AGY_EVIDENCE_REPAIR_LIMIT - 1)
     assert.ok(new Set(limited).size === 1, `达到上限后不再有探测: ${attempts.join(',')}`)
     assert.equal((readState()?.evidenceRepairs as number[]).length, AGY_EVIDENCE_REPAIR_LIMIT)
+  })
+})
+
+describe('探测手段失效时的证据修复', () => {
+  it('也占限速名额：线上持续被拒时只会试到上限，不会逐拍起 CLI，也不记空轮次与退避', async () => {
+    seedTenuredPin()
+    world.defaultOutcome = INVOCATION_REJECTED
+    const attempts: number[] = []
+
+    for (let run = 0; run < AGY_EVIDENCE_REPAIR_LIMIT + 2; run++) {
+      mock.timers.tick(AGY_DUTY_TICK_MS)
+      rejectPinInProduction()
+      await runDueDuty(agy())
+      attempts.push(world.spawns.length)
+    }
+
+    const limited = attempts.slice(AGY_EVIDENCE_REPAIR_LIMIT - 1)
+    assert.ok(new Set(limited).size === 1, `达到上限后不再起 CLI: ${attempts.join(',')}`)
+    const state = readState()
+    assert.equal((state?.evidenceRepairs as number[]).length, AGY_EVIDENCE_REPAIR_LIMIT)
+    assert.equal(state?.emptyRounds, 0)
+    assert.equal(state?.repairSkipUntilMs, 0)
+  })
+
+  it('不当作做过一次复测：计划内的复测照常到期', async () => {
+    seedTenuredPin()
+    world.defaultOutcome = INVOCATION_REJECTED
+    rejectPinInProduction()
+
+    await runDueDuty(agy())
+
+    assert.equal(readState()?.lastPinCheckMs, NOW, '复测时间不被没测成的修复推后')
   })
 })
 

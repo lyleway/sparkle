@@ -53,6 +53,7 @@ describe('runAgyAudit', () => {
       usable: 1,
       aborted: false,
       outOfTime: false,
+      fatal: false,
       usableNode: '美国LA-优化2-GPT'
     })
     assert.deepEqual(cache.get(computeProxyNodeFingerprint(NODES[0]!)), {
@@ -89,6 +90,7 @@ describe('runAgyAudit', () => {
       usable: 1,
       aborted: false,
       outOfTime: false,
+      fatal: false,
       usableNode: '新加坡-优化2-GPT'
     })
     assert.equal(cache.size, 1)
@@ -114,6 +116,7 @@ describe('runAgyAudit', () => {
       usable: 1,
       aborted: false,
       outOfTime: false,
+      fatal: false,
       usableNode: '🇯🇵 日本 02'
     })
   })
@@ -160,8 +163,22 @@ describe('runAgyAudit', () => {
       usable: 1,
       aborted: true,
       outOfTime: false,
+      fatal: true,
       usableNode: '新加坡-优化2-GPT'
     })
+  })
+
+  it('does not record a node as attempted when the probe itself was unavailable for it', async () => {
+    const attempted = new Map<string, number>()
+
+    const result = await runAgyAudit(
+      { pending: NODES, cache: new Map(), budgetMs: 60_000, probeTimeoutMs: 60_000, attempted },
+      { now: () => 1000, probeNode: async () => outcomeOf('unknown', 0, true) }
+    )
+
+    assert.equal(result.fatal, true)
+    // 没被测过的节点不能被排到下一轮的后面：手段恢复后它们理应还在最前。
+    assert.equal(attempted.size, 0)
   })
 
   it('stops when the audit budget is exhausted and keeps earlier verdicts', async () => {
@@ -184,6 +201,7 @@ describe('runAgyAudit', () => {
       usable: 1,
       aborted: true,
       outOfTime: false,
+      fatal: false,
       usableNode: '新加坡-优化2-GPT'
     })
   })
@@ -209,6 +227,7 @@ describe('runAgyAudit', () => {
       usable: 0,
       aborted: true,
       outOfTime: false,
+      fatal: false,
       usableNode: null
     })
   })
@@ -223,6 +242,7 @@ describe('runAgyAudit', () => {
       usable: 0,
       aborted: false,
       outOfTime: false,
+      fatal: false,
       usableNode: null
     })
   })

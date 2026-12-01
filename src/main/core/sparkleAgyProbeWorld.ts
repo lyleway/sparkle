@@ -128,8 +128,20 @@ export const NOT_SIGNED_IN: CliOutcome = {
   log: AUTH_TIMED_OUT_LOG
 }
 
+/** CLI 在发请求之前就拒绝了调用本身（真实文案，实测于非法的 `--effort`）：对任何出口都得不出结论。 */
+export const INVOCATION_REJECTED: CliOutcome = {
+  kind: 'chunks',
+  chunks: [
+    {
+      stream: 'stderr',
+      text: 'error: invalid model selection (--model "" --effort "bogus"): invalid --effort "bogus" (valid: low, medium, high, xhigh, max)'
+    }
+  ],
+  code: 1
+}
+
 const PRINT_MODE_START =
-  'I1128 19:37:32.282118       1 printmode.go:209] Print mode: starting (promptLength=22, model="gemini-3.8-flash-low", conversationID="")'
+  'I1128 19:37:32.282118       1 printmode.go:209] Print mode: starting (promptLength=22, model="", conversationID="")'
 
 /** 没登录上、拉起授权页时的 CLI 日志（真实形状）：没有任何已保存的登录，静默登录一步就失败。 */
 export const NO_LOGIN_PROMPT_LOG = [

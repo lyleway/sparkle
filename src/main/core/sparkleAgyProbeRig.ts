@@ -4,12 +4,12 @@
 //         localProbeChannel::withLocalProbeChannelLock (POS: 本地隐藏探测通道) ·
 //         sparkleAgyCli::requestNativeAgy (POS: 官方 agy CLI 请求) ·
 //         sparkleAgyGroupControl::convergeAgyProvider/probeSingleNode/selectAgyNode (POS: agy 组操作) ·
-//         sparkleAgyLoginAlert (POS: agy 探测登录丢失的提醒) ·
+//         sparkleAgyProbeAlert (POS: agy 探测不可用的提醒) ·
 //         sparkleAgyProbeSnapshot::getSparkleAgyProbeSnapshot/syncAgyProbeSnapshot (POS: agy 展示快照) ·
 //         sparkleAgyProbeMocks::installMocks (POS: sparkleAgy 行为测试的模块替身) ·
 //         sparkleAgyProbeDirs::resetAgyDirs (POS: sparkleAgy 行为测试的临时文件系统) ·
 //         sparkleAgyProbeWorld::NOW/resetWorld/world/Proxy (POS: sparkleAgyProbe 行为测试的共享状态与夹具数据)
-// [OUTPUT] useAgyRig · restartProbe · snapshot/syncSnapshot/groupControl/agyCli/probeChannel/loginAlert · runBootstrap/runDueDuty/runDialFailureRevive/emitAlerts/drive/expireHangingProbe/settle · 重导出 sparkleAgyProbeDirs 与 sparkleAgyProbeWorld 的全部夹具
+// [OUTPUT] useAgyRig · restartProbe · snapshot/syncSnapshot/groupControl/agyCli/probeChannel/probeAlert · runBootstrap/runDueDuty/runDialFailureRevive/emitAlerts/drive/expireHangingProbe/settle · 重导出 sparkleAgyProbeDirs 与 sparkleAgyProbeWorld 的全部夹具
 // [POS] sparkleAgyProbe 行为测试夹具的入口：装配模块替身、把平台固定成 macOS（探测账号与授权页拦截只在 macOS 生效）、每个用例重建临时目录与被测模块，并提供驱动被测代码的异步辅助。
 // 替身见 sparkleAgyProbeMocks，临时文件系统见 sparkleAgyProbeDirs，场景状态见 sparkleAgyProbeWorld。仅供测试使用。
 
@@ -19,7 +19,7 @@ import type * as ProbeChannel from './localProbeChannel'
 import type * as AgyCli from './sparkleAgyCli'
 import type * as AgyProbe from './sparkleAgyProbe'
 import type * as AgyGroupControl from './sparkleAgyGroupControl'
-import type * as LoginAlert from './sparkleAgyLoginAlert'
+import type * as ProbeAlert from './sparkleAgyProbeAlert'
 import type * as AgySnapshot from './sparkleAgyProbeSnapshot'
 import { resetAgyDirs } from './sparkleAgyProbeDirs'
 import { installMocks } from './sparkleAgyProbeMocks'
@@ -90,7 +90,7 @@ const AGY_MODULES = [
   './localProbeChannel',
   './sparkleAgyCli',
   './sparkleAgyProbeSnapshot',
-  './sparkleAgyLoginAlert',
+  './sparkleAgyProbeAlert',
   './sparkleAgyGroupControl',
   './sparkleAgyRound',
   './sparkleAgyPinCheck',
@@ -130,8 +130,8 @@ export function groupControl(): typeof AgyGroupControl {
 }
 
 /** 本用例里的探测登录提醒模块：与 agy 组操作共用同一个实例，测试用它装上通知通道。 */
-export function loginAlert(): typeof LoginAlert {
-  return require('./sparkleAgyLoginAlert') as typeof LoginAlert
+export function probeAlert(): typeof ProbeAlert {
+  return require('./sparkleAgyProbeAlert') as typeof ProbeAlert
 }
 
 const SECRET_ENV_NAMES = [

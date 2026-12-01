@@ -2,13 +2,16 @@
 //         sparkleAgyOauthTrap::OAUTH_MARKER_ENV/installOauthTrap (POS: 探测进程的授权页拦截) ·
 //         sparkleAgyProbeLogin::prepareProbeLogin (POS: 探测登录的准备) ·
 //         sparkleAgyProbeLoginCore::classifySignInFailure/describeSignInFailure (POS: 探测登录的纯逻辑) ·
+//         sparkleAgyProbeMethod::AGY_PROBE_ARGS (POS: 探测手段的唯一定义) ·
 //         sparkleAgyProviderCore::AGY_LOCATION_REJECTION (POS: agy provider 与分组配置) ·
 //         utils/dirs::dataDir (POS: 应用目录与路径常量)
-// [OUTPUT] AGY_PROBE_MODEL · AGY_PROBE_DIR · requestNativeAgy · NativeAgyResponse
+// [OUTPUT] AGY_PROBE_DIR · requestNativeAgy · NativeAgyResponse
 // [POS] 跑一次官方 agy CLI 的真实请求，把这次运行归类成 HTTP 状态：地区被拒 → 400，退出码 0 → 200，
 // 生成请求被限流 → 429（请求已到达 Google，链路是通的），登录问题 → 403，其余 → 500。
 // 没登录上不归类、单独报告（请求没发出去）：按日志分成「没有可用登录 / 被 Google 拒绝」（`unauthenticated`，与出口无关）
 // 与「刷新令牌时出错」（`refresh-failed`：出口连不上令牌端点或 Google 瞬时故障，登录本身没被否定，只是这个出口这次没跑通）。
+// CLI 拒绝了这次调用本身（参数或取值不被接受，请求没发出去）同样不归类：`blind`——探测手段失效，对任何出口都测不出结论，
+// 与出口好坏无关；把它当成「出口没跑通」会让每个候选都「测不出」，巡检据此空转。
 // 登录来源：探测账号文件指定了账号，就用 Agy 管家里该账号的登录（同步进探测目录自己的登录文件、强制只用它）；没指定就沿用 CLI 自己的登录。
 // 没登录上时 CLI 会拉起授权页然后干等，授权页拦截一看到拉起就立刻杀掉进程收场。
 // 地区被拒有两处证据：生成请求的 400 在 CLI 输出里；aicode 的 403 `LOCATION_NOT_ELIGIBLE` 只写进 CLI 日志，
@@ -25,10 +28,10 @@ import { dataDir } from '../utils/dirs'
 import { installOauthTrap, OAUTH_MARKER_ENV } from './sparkleAgyOauthTrap'
 import { prepareProbeLogin } from './sparkleAgyProbeLogin'
 import { classifySignInFailure, describeSignInFailure } from './sparkleAgyProbeLoginCore'
+import { AGY_PROBE_ARGS } from './sparkleAgyProbeMethod'
 import { AGY_LOCATION_REJECTION } from './sparkleAgyProviderCore'
 
 const AGY_BIN = path.join(homedir(), '.local/bin/agy')
-export const AGY_PROBE_MODEL = 'gemini-3.8-flash-low'
 /**
  * 探测专用数据目录：只保留官方 CLI 的最小状态（登录或来自 CLI 自己的存储，或是下面登录文件里同步来的探测账号）。
  * 不能复用 ~/.gemini/antigravity-cli —— 那里会加载用户的 skills / MCP / 全局规则，
@@ -70,14 +73,22 @@ const GENERATION_RATE_LIMITED =
 const AUTH_TIMED_OUT = /Print mode: auth timed out/
 
 /**
+ * CLI 自己拒绝了这次调用（取值不被接受：`invalid model selection`；参数不存在：`flags provided but not defined`），
+ * 请求没发出去。两句都是 CLI 的原文，实测于每种非法参数的真实运行。
+ */
+const INVOCATION_REJECTED = /invalid model selection|flags? provided but not defined/
+
+/**
  * 一次 agy CLI 探测的原始结果：拿到响应（已归类成 HTTP 状态）、CLI 起不来、没登录（`reason` 写进日志）、
- * 刷新登录令牌时出错（令牌没被否定，见 `classifySignInFailure` 的 `transient`），或超时被杀。
+ * 刷新登录令牌时出错（令牌没被否定，见 `classifySignInFailure` 的 `transient`）、调用本身被 CLI 拒绝
+ * （`blind`：探测手段失效，`evidence` 是 CLI 的原文片段），或超时被杀。
  */
 export type NativeAgyResponse =
   | { kind: 'response'; status: number; body: string }
   | { kind: 'unreachable' }
   | { kind: 'unauthenticated'; reason: string }
   | { kind: 'refresh-failed' }
+  | { kind: 'blind'; evidence: string }
   | { kind: 'timeout' }
 
 /** 清掉目录里超过保留期、且名字符合 `pattern` 的文件；目录不存在或单个文件删不掉都不影响探测。 */
@@ -189,7 +200,8 @@ function evidenceIn(pattern: RegExp, { output, log }: CliRun): string | undefine
  * 3. 生成请求被限流 → 429：请求已经到达 Google，链路是通的，只是账号没有额度；
  * 4. 没登录上（拉起过授权页，或日志终态是等不到授权）→ 不是响应：请求没发出去；
  *    登录问题与出口无关（`unauthenticated`），刷新令牌时出错但登录没被否定的算这个出口这次没跑通（`refresh-failed`）；
- * 5. 输出里的登录 / 权限问题 → 403，其余 → 500。
+ * 5. CLI 拒绝了调用本身 → `blind`：同样没发请求；排在登录之后，没登录的 CLI 也可能顺带报别的错；
+ * 6. 输出里的登录 / 权限问题 → 403，其余 → 500。
  * `account` 是探测账号（没指定探测账号就是 undefined），只用来让没登录的原因说得清楚。
  */
 function classifyCliRun(run: CliRun, account: string | undefined): NativeAgyResponse {
@@ -209,6 +221,10 @@ function classifyCliRun(run: CliRun, account: string | undefined): NativeAgyResp
     return failure === 'transient'
       ? { kind: 'refresh-failed' }
       : { kind: 'unauthenticated', reason: describeSignInFailure(failure, account) }
+  }
+  const rejectedInvocation = evidenceIn(INVOCATION_REJECTED, run)
+  if (rejectedInvocation !== undefined) {
+    return { kind: 'blind', evidence: rejectedInvocation }
   }
   return { kind: 'response', status: AUTH_PROBLEM.test(run.output) ? 403 : 500, body: run.output }
 }
@@ -285,8 +301,7 @@ export async function requestNativeAgy(
           logFile,
           '--print',
           'Reply with exactly: OK',
-          '--model',
-          AGY_PROBE_MODEL,
+          ...AGY_PROBE_ARGS,
           '--print-timeout',
           `${printTimeoutSec}s`,
           '--output-format',

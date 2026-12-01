@@ -1,5 +1,6 @@
 // [INPUT] node:fs 临时目录 · utils/yaml::parseYaml (POS: YAML 解析与序列化) ·
 //         sparkleAgyProbeLoginCore::AGY_PROBE_ACCOUNT_FILENAME/AGY_TOKEN_SLOT_FILENAME (POS: 探测登录的纯逻辑) ·
+//         sparkleAgyProbeMethod::AGY_PROBE_METHOD (POS: 探测手段的唯一定义) ·
 //         sparkleAgyProviderCore::AGY_NODE_PROVIDER_FILENAME (POS: agy provider 与分组配置) ·
 //         sparkleAgyProbeWorld::NOW/Proxy/world/loginPayload/managerBackup (POS: sparkleAgyProbe 行为测试的共享状态与夹具数据)
 // [OUTPUT] homeDir/dataDirPath/profilesDirPath/probeDir/probeCliDir/probeTrapDir/probeSlotFile/probeAccountFile · PROBE_ACCOUNT/useProbeAccount · resetAgyDirs · writeCache/readCache/cacheFileExists · readState/writeState/blockStateWrites · readProviderMembers
@@ -11,6 +12,7 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { parseYaml } from '../utils/yaml'
 import { AGY_PROBE_ACCOUNT_FILENAME, AGY_TOKEN_SLOT_FILENAME } from './sparkleAgyProbeLoginCore'
+import { AGY_PROBE_METHOD } from './sparkleAgyProbeMethod'
 import { loginPayload, managerBackup, NOW, world, type Proxy } from './sparkleAgyProbeWorld'
 import { AGY_NODE_PROVIDER_FILENAME } from './sparkleAgyProviderCore'
 
@@ -69,14 +71,14 @@ export function readState(): Record<string, unknown> | undefined {
 }
 
 /**
- * 默认视为刚做过首选地区升级扫描：多数用例观察的是 pin 复测与修复，不该被升级扫描的额外探测打扰；
- * 要观察升级扫描的用例自己预置 `lastUpgradeScanMs`。
+ * 默认是当前探测手段写下的状态，且视为刚做过首选地区升级扫描：多数用例观察的是 pin 复测与修复，
+ * 不该被手段变更的重置、也不该被升级扫描的额外探测打扰；要观察它们的用例自己预置 `probeMethod` / `lastUpgradeScanMs`。
  */
-const QUIET_STATE = { lastUpgradeScanMs: NOW }
+const DEFAULT_STATE = { probeMethod: AGY_PROBE_METHOD, lastUpgradeScanMs: NOW }
 
 /** 预置磁盘上的巡检状态：模拟之前的进程留下的记忆。 */
 export function writeState(state: Record<string, unknown>): void {
-  writeFileSync(stateFile(), JSON.stringify({ ...QUIET_STATE, ...state }), 'utf8')
+  writeFileSync(stateFile(), JSON.stringify({ ...DEFAULT_STATE, ...state }), 'utf8')
 }
 
 /** 让状态文件写不进去（原位置是个目录），模拟磁盘写失败；此时读出的状态是默认值，升级扫描随时到期。 */

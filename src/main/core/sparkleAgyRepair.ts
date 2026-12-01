@@ -1,5 +1,5 @@
 // [INPUT] 一轮巡检上下文 · agy 组操作 · 探测缓存 ·
-//         sparkleAgyCli::AGY_PROBE_MODEL (POS: 官方 agy CLI 请求) ·
+//         sparkleAgyProbeMethod::AGY_PROBE_EFFORT (POS: 探测手段的唯一定义) ·
 //         sparkleAgyProbeCore::AGY_PIN_CHECK_INTERVAL_MS/resolveAgyAuditBackoffMs/AgyAuditResult (POS: agy 巡检状态机) ·
 //         sparkleAgyProviderCore::agyProxyName/collectEligibleAgyProxies (POS: agy provider 与分组配置) ·
 //         sparkleAgyRound::AgyRound/convergeRoundProvider/countUsable/isRoundCurrent/selectPin (POS: agy 一轮巡检上下文) ·
@@ -15,12 +15,12 @@
 // 扫描中每次探测的超时都收紧到截止之前，来不及的候选留给下一次。
 
 import { appendAppLog } from '../utils/log'
-import { AGY_PROBE_MODEL } from './sparkleAgyCli'
 import {
   AGY_PIN_CHECK_INTERVAL_MS,
   resolveAgyAuditBackoffMs,
   type AgyAuditResult
 } from './sparkleAgyProbeCore'
+import { AGY_PROBE_EFFORT } from './sparkleAgyProbeMethod'
 import { agyProxyName, collectEligibleAgyProxies } from './sparkleAgyProviderCore'
 import {
   convergeRoundProvider,
@@ -44,9 +44,10 @@ export interface AgyRepairPlan {
 /**
  * - `scanned`：做了一次扫描（订阅中途被切走而作废的也算）；
  * - `backed-off`：还在全灭退避里，没动；
- * - `no-time`：离截止时间太近，一次探测都发不出去，没动。
+ * - `no-time`：离截止时间太近，一次探测都发不出去，没动；
+ * - `probe-unavailable`：探测手段不可用（没登录、CLI 拒绝了探测的调用方式），一个节点也没测成：不是全灭，退避与出口都不动。
  */
-export type AgyRepairOutcome = 'scanned' | 'backed-off' | 'no-time'
+export type AgyRepairOutcome = 'scanned' | 'backed-off' | 'no-time' | 'probe-unavailable'
 
 /** 按地区优先逐个实测除 pin 以外的全部候选；没有候选池时返回 undefined。 */
 async function scanForUsableNode(
@@ -67,7 +68,10 @@ async function scanForUsableNode(
   )
 }
 
-/** 扫描结果落地：找到可用节点就切过去；全灭则没有证据表明别的节点更好，pin 还在候选池里就留在 pin 上，并拉长下一轮修复间隔。 */
+/**
+ * 扫描结果落地：找到可用节点就切过去；全灭则没有证据表明别的节点更好，pin 还在候选池里就留在 pin 上，并拉长下一轮修复间隔；
+ * 探测手段不可用（一个节点也没测成）不是全灭，只做收敛、不动退避。
+ */
 async function settleRepair(round: AgyRound, audit: AgyAuditResult): Promise<void> {
   const { pinName, state } = round
   const ordered = await convergeRoundProvider(round)
@@ -82,6 +86,13 @@ async function settleRepair(round: AgyRound, audit: AgyAuditResult): Promise<voi
   }
 
   const kept = await selectPin(round, ordered, pinName)
+  if (audit.fatal) {
+    // 一个节点也没测成：记成「全灭」会拉长退避，探测手段恢复后还要白等；只做收敛，留在落点上，下一次复测照常接着修。
+    await appendAppLog(
+      `[SparkleAgyProbe]: scan aborted because the probe is unavailable; keep ${kept ?? 'none'}\n`
+    )
+    return
+  }
   if (audit.outOfTime) {
     // 候选没扫完就被截止时间截断：这不是「池子里没有可用节点」，不能为此拉长退避；已试的节点下次排到后面，接着扫。
     await appendAppLog(
@@ -110,7 +121,7 @@ export async function repairPin(round: AgyRound, plan: AgyRepairPlan): Promise<A
 
   if (state.phase !== 'repairing') {
     await appendAppLog(
-      `[SparkleAgyProbe]: pin ${round.pinName ?? 'n/a'} ${plan.reason} verified=${countUsable(round)} model=${AGY_PROBE_MODEL}, repair start\n`
+      `[SparkleAgyProbe]: pin ${round.pinName ?? 'n/a'} ${plan.reason} verified=${countUsable(round)} effort=${AGY_PROBE_EFFORT}, repair start\n`
     )
     state.phase = 'repairing'
   }
@@ -119,5 +130,5 @@ export async function repairPin(round: AgyRound, plan: AgyRepairPlan): Promise<A
   if (audit && (await isRoundCurrent(round))) {
     await settleRepair(round, audit)
   }
-  return 'scanned'
+  return audit?.fatal ? 'probe-unavailable' : 'scanned'
 }

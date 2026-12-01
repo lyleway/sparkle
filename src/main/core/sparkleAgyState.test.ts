@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { after, before, beforeEach, describe, it, mock } from 'node:test'
+import { AGY_PROBE_METHOD } from './sparkleAgyProbeMethod'
 import type * as AgyState from './sparkleAgyState'
 
 const NOW = 1_700_000_000_000
@@ -83,6 +84,7 @@ describe('sparkleAgyState', () => {
     writeFileSync(
       stateFile(),
       JSON.stringify({
+        probeMethod: AGY_PROBE_METHOD,
         phase: 'bogus',
         emptyRounds: -1,
         repairSkipUntilMs: 'soon',
@@ -141,6 +143,7 @@ describe('sparkleAgyState', () => {
     writeFileSync(
       stateFile(),
       JSON.stringify({
+        probeMethod: AGY_PROBE_METHOD,
         attempts: {
           fresh: NOW - 1,
           insideWindow: NOW - HOUR_MS + 1,
@@ -273,6 +276,89 @@ describe('sparkleAgyState', () => {
 
       assert.deepEqual(await store.loadAgyRetainedExits(), ['node-a'])
       assert.equal(readFileSync(stateFile(), 'utf8'), written)
+    })
+  })
+
+  describe('the probe method behind the derived state', () => {
+    /** 旧手段留下的状态：退避、超时累计、复测时间与「已试」都带着旧手段的结论。 */
+    const BEHIND_AN_OLD_PROBE = {
+      pin: { name: 'node-a', sinceMs: NOW - HOUR_MS },
+      lastPinCheckMs: NOW - MINUTE_MS,
+      lastUpgradeScanMs: NOW - 2 * MINUTE_MS,
+      phase: 'exhausted',
+      emptyRounds: 4,
+      repairSkipUntilMs: NOW + 90 * MINUTE_MS,
+      pinUnknownStreak: 2,
+      attempts: { 'node-b': NOW - MINUTE_MS },
+      flags: { 'node-c': NOW - MINUTE_MS },
+      evidenceRepairs: [NOW - MINUTE_MS]
+    }
+
+    const writeStateFile = (document: Record<string, unknown>): void =>
+      writeFileSync(stateFile(), JSON.stringify(document), 'utf8')
+
+    for (const [name, probeMethod] of [
+      ['another method', { probeMethod: '--model gemini-3.8-flash-low' }],
+      ['no method at all', {}]
+    ] as const) {
+      it(`forgets what a probe of ${name} concluded, so the current probe re-checks at once`, async () => {
+        writeStateFile({ ...BEHIND_AN_OLD_PROBE, ...probeMethod })
+
+        const { state } = await store.openAgyState(NOW)
+
+        assert.equal(state.lastPinCheckMs, 0)
+        assert.equal(state.phase, 'healthy')
+        assert.equal(state.emptyRounds, 0)
+        assert.equal(state.repairSkipUntilMs, 0)
+        assert.equal(state.pinUnknownStreak, 0)
+        assert.equal(state.attempts.size, 0)
+      })
+
+      it(`keeps what does not depend on the probe when the file comes from ${name}`, async () => {
+        writeStateFile({ ...BEHIND_AN_OLD_PROBE, ...probeMethod })
+
+        const { state } = await store.openAgyState(NOW)
+
+        assert.deepEqual(state.pin, { name: 'node-a', sinceMs: NOW - HOUR_MS })
+        assert.equal(state.lastUpgradeScanMs, NOW - 2 * MINUTE_MS)
+        assert.deepEqual([...state.flags], [['node-c', NOW - MINUTE_MS]])
+        assert.deepEqual(state.evidenceRepairs, [NOW - MINUTE_MS])
+      })
+    }
+
+    it('keeps everything when the file was written by the current probe', async () => {
+      writeStateFile({ ...BEHIND_AN_OLD_PROBE, probeMethod: AGY_PROBE_METHOD })
+
+      const { state } = await store.openAgyState(NOW)
+
+      assert.equal(state.lastPinCheckMs, NOW - MINUTE_MS)
+      assert.equal(state.phase, 'exhausted')
+      assert.equal(state.emptyRounds, 4)
+      assert.equal(state.repairSkipUntilMs, NOW + 90 * MINUTE_MS)
+      assert.equal(state.pinUnknownStreak, 2)
+      assert.deepEqual([...state.attempts], [['node-b', NOW - MINUTE_MS]])
+    })
+
+    it('writes the reset back on the first commit, so the next read does not reset it again', async () => {
+      writeStateFile({ ...BEHIND_AN_OLD_PROBE, probeMethod: 'old' })
+
+      const first = await store.openAgyState(NOW)
+      await first.commit()
+      const second = await store.openAgyState(NOW)
+      second.state.lastPinCheckMs = NOW
+      await second.commit()
+      const third = await store.openAgyState(NOW)
+
+      assert.equal(JSON.parse(readFileSync(stateFile(), 'utf8')).probeMethod, AGY_PROBE_METHOD)
+      assert.equal(third.state.lastPinCheckMs, NOW, 'a recorded check must not be forgotten again')
+      assert.equal(third.state.emptyRounds, 0)
+    })
+
+    it('does not write a file only to stamp the method when there was none', async () => {
+      const handle = await store.openAgyState(NOW)
+      await handle.commit()
+
+      assert.equal(existsSync(stateFile()), false)
     })
   })
 })

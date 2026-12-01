@@ -18,7 +18,7 @@ import { flagAgyNode, type AgyFlags } from './sparkleAgyReputation'
 export interface AgyAuditOutcome {
   verdict: AgyProbeVerdict
   rttMs: number
-  /** 探测手段本身不可用（agy CLI 起不来、没登录，或响应被判 `fatal`），继续巡检没有意义。 */
+  /** 探测手段本身不可用（agy CLI 起不来、没登录、CLI 拒绝了探测的调用方式，或响应被判 `fatal`），继续巡检没有意义。 */
   fatal: boolean
 }
 
@@ -49,6 +49,8 @@ export interface AgyAuditResult {
   probed: number
   usable: number
   aborted: boolean
+  /** 因探测手段不可用而中止：一个节点也没测成，不代表池子里没有可用节点，也不是「全灭」。 */
+  fatal: boolean
   /** 因截止时间到了而中止：没扫完候选，不代表池子里没有可用节点。 */
   outOfTime: boolean
   /** 本轮第一个判定可用的节点名；修复扫描用它作为最终选择。 */
@@ -145,9 +147,18 @@ export async function runAgyAudit(
   let usable = 0
   let usableNode: string | null = null
 
+  const aborted = (reason: { outOfTime?: true; fatal?: true }): AgyAuditResult => ({
+    probed,
+    usable,
+    aborted: true,
+    outOfTime: reason.outOfTime === true,
+    fatal: reason.fatal === true,
+    usableNode
+  })
+
   for (const proxy of input.pending) {
     if (now() - startedAt > input.budgetMs) {
-      return { probed, usable, aborted: true, outOfTime: false, usableNode }
+      return aborted({})
     }
     const timeoutMs = resolveProbeTimeoutMs(
       input.probeTimeoutMs,
@@ -155,16 +166,18 @@ export async function runAgyAudit(
       now()
     )
     if (timeoutMs === undefined) {
-      return { probed, usable, aborted: true, outOfTime: true, usableNode }
+      return aborted({ outOfTime: true })
     }
 
     const name = agyProxyName(proxy)
     const fingerprint = computeProxyNodeFingerprint(proxy)
-    input.attempted?.set(fingerprint, now())
+    const attemptedAtMs = now()
     const outcome = await deps.probeNode(name, timeoutMs)
+    // 探测手段不可用时这个节点并没被测：记进「已试」会让下一轮的排序把它排到后面，手段修好后反而先测别的。
     if (outcome.fatal) {
-      return { probed, usable, aborted: true, outOfTime: false, usableNode }
+      return aborted({ fatal: true })
     }
+    input.attempted?.set(fingerprint, attemptedAtMs)
     // 超时等无法定性的结果不写缓存，避免把健康节点误判成不可用。
     if (outcome.verdict === 'unknown') {
       continue
@@ -188,5 +201,5 @@ export async function runAgyAudit(
     }
   }
 
-  return { probed, usable, aborted: false, outOfTime: false, usableNode }
+  return { probed, usable, aborted: false, outOfTime: false, fatal: false, usableNode }
 }

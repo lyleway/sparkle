@@ -3,7 +3,7 @@
 //         localProbeChannel::withLocalProbeChannelLock/LOCAL_PROBE_PROXY_URL (POS: 本地隐藏探测通道) ·
 //         mihomoApi::mihomoChangeProxy/mihomoCloseConnections/mihomoGroupDetail/mihomoUpdateProxyProviders (POS: mihomo 控制器访问层) ·
 //         sparkleAgyCli::requestNativeAgy/NativeAgyResponse (POS: 官方 agy CLI 请求) ·
-//         sparkleAgyLoginAlert::reportProbeLoginLost/reportProbeLoginWorking (POS: agy 探测登录丢失的提醒) ·
+//         sparkleAgyProbeAlert::reportProbeBlind/reportProbeLoginLost/reportProbeWorking (POS: agy 探测不可用的提醒) ·
 //         sparkleAgyProbeCore::AgyAuditOutcome (POS: agy 巡检状态机) ·
 //         sparkleAgyProbeSnapshot::recordAgyAttempt (POS: agy 展示快照) ·
 //         sparkleAgyProviderCore::AGY_NODE_PROVIDER_FILENAME/AGY_NODE_PROVIDER_ID/agyProxyName/buildSparkleAgyProviderDocument… (POS: agy provider 与分组配置) ·
@@ -30,7 +30,7 @@ import {
   mihomoUpdateProxyProviders
 } from './mihomoApi'
 import { requestNativeAgy, type NativeAgyResponse } from './sparkleAgyCli'
-import { reportProbeLoginLost, reportProbeLoginWorking } from './sparkleAgyLoginAlert'
+import { reportProbeBlind, reportProbeLoginLost, reportProbeWorking } from './sparkleAgyProbeAlert'
 import { recordAgyAttempt } from './sparkleAgyProbeSnapshot'
 import {
   AGY_NODE_PROVIDER_FILENAME,
@@ -88,6 +88,15 @@ export async function probeSingleNode(node: string, timeoutMs: number): Promise<
     reportProbeLoginLost(response.reason)
     return { verdict: 'unknown', rttMs: 0, fatal: true }
   }
+  if (response.kind === 'blind') {
+    // 探测手段失效：CLI 拒绝了调用本身，对任何节点都得不出结论。不登记失败、不下结论，整轮中止并报告，
+    // 否则每个候选都「测不出」，巡检把它当成全灭去拉长退避，手段修好后还要白等。
+    await appendAppLog(
+      `[SparkleAgyProbe]: WARN the agy CLI rejected the probe invocation (${response.evidence.replace(/\s+/g, ' ').trim()}); probing is paused until the probe is updated\n`
+    )
+    reportProbeBlind()
+    return { verdict: 'unknown', rttMs: 0, fatal: true }
+  }
   if (response.kind === 'refresh-failed') {
     // 刷新令牌时出错但登录没被否定：这个出口连不上令牌端点，或 Google 瞬时故障。
     // 和超时一样只说明这次没跑通：不下结论、不中止，换下一个节点照常试。
@@ -106,9 +115,9 @@ export async function probeSingleNode(node: string, timeoutMs: number): Promise<
   } else {
     recordAgyAttempt(node, 'failed', `HTTP ${response.status}`)
   }
-  // 拿到可用 / 地区被拒的结论，说明登录是通的；其它结论说明不了登录的状态。
+  // 拿到可用 / 地区被拒的结论，说明登录与探测手段都是通的；其它结论说明不了它们的状态。
   if (verdict === 'usable' || verdict === 'unusable') {
-    reportProbeLoginWorking()
+    reportProbeWorking()
   }
   return { verdict, rttMs, fatal: verdict === 'fatal' }
 }

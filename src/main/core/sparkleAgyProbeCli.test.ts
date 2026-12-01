@@ -42,7 +42,7 @@ const text = (stream: 'stdout' | 'stderr', body: string, code: number): CliOutco
 })
 
 describe('sparkleAgyProbe agy CLI request', () => {
-  it('runs the official CLI with a private data directory and the cheap model', async () => {
+  it('runs the official CLI with a private data directory and the lowest reasoning effort', async () => {
     await runBootstrap(agy())
 
     const [spawned] = world.spawns
@@ -55,8 +55,8 @@ describe('sparkleAgyProbe agy CLI request', () => {
       logFile,
       '--print',
       'Reply with exactly: OK',
-      '--model',
-      'gemini-3.8-flash-low',
+      '--effort',
+      'low',
       '--print-timeout',
       '85s',
       '--output-format',

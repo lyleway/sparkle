@@ -164,8 +164,8 @@ export function usePostCoreBootstrapRig(): () => typeof PostCoreBootstrap {
         startSparkleGrokProbeLoop: loopStep('grok:loop')
       }
     })
-    mock.module('./sparkleAgyLoginNotifier', {
-      exports: { installAgyLoginNotifier: syncStep('agy:login-notifier') }
+    mock.module('./sparkleAgyProbeNotifier', {
+      exports: { installAgyProbeNotifier: syncStep('agy:probe-notifier') }
     })
     mock.module('./sparkleAgyProbe', {
       exports: {

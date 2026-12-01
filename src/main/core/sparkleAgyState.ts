@@ -1,16 +1,20 @@
 // [INPUT] dataDir()/sparkle-agy-state.json ·
 //         sparkleAgyEvidenceCore::recentEvidenceRepairs (POS: agy 出口生产证据) ·
+//         sparkleAgyProbeMethod::AGY_PROBE_METHOD (POS: 探测手段的唯一定义) ·
 //         sparkleAgyReputation::AGY_FLAG_MEMORY_MS/AgyFlags (POS: agy 节点被拒记忆)
 // [OUTPUT] openAgyState · clearAgyRepairBackoff · markAgyPinTentative · confirmAgyPin · retainedExitNames · loadAgyRetainedExits · AgyState · AgyPin · AgyStateHandle · AgyPhase
 // [POS] agy 巡检编排状态的唯一读写入口：pin 的上任时间与是否仍未经真实请求验证（存活守卫采纳的出口）、
 // 上次复测与上次升级扫描时间、退避、超时累计、修复扫描的「已试」记录、生产证据修复的限速记录与节点被拒记忆都落盘。
 // 为什么落盘：无头调度任务每次都是新进程，内存里的状态活不过一轮；状态一丢，退避失效、同一批坏节点被反复重试。
 // 状态只是巡检的辅助记忆，不是真相：文件缺失、损坏或字段不合法都退回默认值，最坏结果是多做一轮探测，不会卡住巡检。
+// 复测时间、阶段、退避、超时累计与「已试」都是某一种探测手段得出的：文件里记的手段与当前不同就全部作废、立刻用新手段重测
+// （旧手段失效时空转出来的退避不能让修好的新手段白等）。被拒记忆与证据修复记录来自真实流量与明确的地区拒绝，与手段无关，保留。
 
 import { readFile, writeFile } from 'fs/promises'
 import path from 'path'
 import { dataDir } from '../utils/dirs'
 import { recentEvidenceRepairs } from './sparkleAgyEvidenceCore'
+import { AGY_PROBE_METHOD } from './sparkleAgyProbeMethod'
 import { AGY_FLAG_MEMORY_MS, type AgyFlags } from './sparkleAgyReputation'
 
 const STATE_FILENAME = 'sparkle-agy-state.json'
@@ -57,6 +61,8 @@ export interface AgyStateHandle {
 }
 
 interface SerializedAgyState {
+  /** 得出下面这些探测衍生状态的手段（`AGY_PROBE_METHOD`）。 */
+  probeMethod: string
   pin: AgyPin | null
   lastPinCheckMs: number
   lastUpgradeScanMs: number
@@ -111,9 +117,26 @@ function parseTimestamps(value: unknown, nowMs: number, retentionMs: number): Ma
   return timestamps
 }
 
+/** 探测手段换了：旧手段得出的这些衍生状态对新手段不成立，作废后新手段下一拍就重测。 */
+function forgetProbeDerivedState(state: AgyState): AgyState {
+  return {
+    ...state,
+    lastPinCheckMs: 0,
+    phase: 'healthy',
+    emptyRounds: 0,
+    repairSkipUntilMs: 0,
+    pinUnknownStreak: 0,
+    attempts: new Map()
+  }
+}
+
+function isCurrentProbeMethod(raw: unknown): boolean {
+  return isRecord(raw) && raw.probeMethod === AGY_PROBE_METHOD
+}
+
 function parseState(raw: unknown, nowMs: number): AgyState {
   const source = isRecord(raw) ? raw : {}
-  return {
+  const state: AgyState = {
     pin: parsePin(source.pin),
     lastPinCheckMs: nonNegativeNumber(source.lastPinCheckMs),
     lastUpgradeScanMs: nonNegativeNumber(source.lastUpgradeScanMs),
@@ -127,10 +150,12 @@ function parseState(raw: unknown, nowMs: number): AgyState {
       ? recentEvidenceRepairs(source.evidenceRepairs.filter(isFiniteNumber), nowMs)
       : []
   }
+  return isCurrentProbeMethod(raw) ? state : forgetProbeDerivedState(state)
 }
 
 function serialize(state: AgyState): string {
   const document: SerializedAgyState = {
+    probeMethod: AGY_PROBE_METHOD,
     pin: state.pin,
     lastPinCheckMs: state.lastPinCheckMs,
     lastUpgradeScanMs: state.lastUpgradeScanMs,
@@ -188,8 +213,12 @@ async function readRaw(): Promise<unknown> {
 }
 
 export async function openAgyState(nowMs: number = Date.now()): Promise<AgyStateHandle> {
-  const state = parseState(await readRaw(), nowMs)
-  let persisted = serialize(state)
+  const raw = await readRaw()
+  const state = parseState(raw, nowMs)
+  // 手段对不上的旧文件读出时已被重置：必须让第一次提交把重置写回去，否则每次读出都重置一遍，复测永远「到期」。
+  // 文件缺失或损坏时没有旧手段的东西要改写，默认值与重置结果相同，不为它白写一次盘。
+  let persisted: string | undefined =
+    isRecord(raw) && !isCurrentProbeMethod(raw) ? undefined : serialize(state)
   return {
     state,
     commit: async () => {

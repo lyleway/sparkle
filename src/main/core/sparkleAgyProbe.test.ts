@@ -74,11 +74,16 @@ describe('sparkleAgyProbe bootstrap: healthy pin', () => {
     assert.equal(world.logs.length, 0)
   })
 
-  it('asks the cheap model and gives agy a timeout shorter than the probe budget', async () => {
+  it('pins no model and gives agy a timeout shorter than the probe budget', async () => {
     await runBootstrap(agy())
 
     const [spawned] = world.spawns
-    assert.equal(spawned.args[spawned.args.indexOf('--model') + 1], 'gemini-3.8-flash-low')
+    assert.equal(
+      spawned.args.includes('--model'),
+      false,
+      'a pinned model name goes stale when the catalog changes'
+    )
+    assert.equal(spawned.args[spawned.args.indexOf('--effort') + 1], 'low')
     assert.equal(spawned.args[spawned.args.indexOf('--print-timeout') + 1], '85s')
   })
 
@@ -170,7 +175,7 @@ describe('sparkleAgyProbe bootstrap: unreliable probes', () => {
     assert.deepEqual(world.killed, ['SIGKILL'])
 
     await runBootstrap(agy())
-    assertLog('pin 台湾-1 verdict=unknown streak=2 verified=0 model=gemini-3.8-flash-low')
+    assertLog('pin 台湾-1 verdict=unknown streak=2 verified=0 effort=low')
     assertLog('repaired pin 台湾-1 -> 台湾-2 probed=1 usable=1 pool=1')
     assert.equal(world.selection, '台湾-2')
     assert.deepEqual(world.killed, ['SIGKILL', 'SIGKILL'])
