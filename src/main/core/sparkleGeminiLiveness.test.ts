@@ -1,128 +1,39 @@
-// [INPUT] sparkleGeminiLiveness（被测，每个用例重新加载；mihomo 控制器与日志用替身）· dedicatedGroupsRig 的开关替身 · sparkleGeminiProviderCore::GEMINI_NODE_PROVIDER_ID
-// [OUTPUT] gemini专用 存活层的断言：拨号失败触发、按组成员顺序单点拨测、冷却与在途去重、开关门控、各类失败的静默与自愈
-// [POS] 存活层只纠正内核里的存活标记，不改 provider、不断连接、不换队首；这里钉死它拨谁、何时拨、什么时候一声不吭。
+// [INPUT] sparkleGeminiLiveness（被测，每个用例重新加载）· sparkleGeminiLivenessRig（mihomo 控制器与日志的替身）· dedicatedGroupsRig 的开关替身 · dedicatedLivenessCore 的参数 · sparkleGeminiProviderCore::GEMINI_NODE_PROVIDER_ID
+// [OUTPUT] gemini专用 存活层的断言：拨号失败触发、按组成员顺序单点拨测（固定的节点先测）、冷却与在途去重、开关门控、各类失败的静默与自愈
+// [POS] 存活层平时只纠正内核里的存活标记，不改 provider、不断连接；出口降级时的轮换接线见 sparkleGeminiLivenessRotation.test.ts，轮换决策见 sparkleGeminiExitRotation.test.ts。
+// 这里钉死它拨谁、何时拨、什么时候一声不吭。
 
 import assert from 'node:assert/strict'
 import { afterEach, before, beforeEach, describe, it, mock } from 'node:test'
 import { DEFAULT_GENERAL_DELAY_TEST_URL, GEMINI_DEDICATED_GROUP_NAME } from './cursorProxyGroup'
 import { GATE_OPEN } from './dedicatedGroupsRig'
-import { flush } from './groupFailoverEngineHarness'
+import { DEGRADED_FAILURE_THRESHOLD, LIVENESS_LOG_INTERVAL_MS } from './dedicatedLivenessCore'
 import { GEMINI_NODE_PROVIDER_ID } from './sparkleGeminiProviderCore'
 import type * as GeminiLiveness from './sparkleGeminiLiveness'
-
-const NOW = 1_700_000_000_000
-const COOLDOWN_MS = 30_000
-/** 与默认测试 URL 刻意不同：证明拨测用的是组自己的 URL，而不是写死的默认值。 */
-const GROUP_URL = 'https://probe.example/generate_204'
-
-interface LeafTest {
-  provider: string
-  node: string
-  url: string
-  timeoutMs: number
-}
-
-const world = {
-  group: { all: ['n1', 'n2', 'n3', 'n4', 'n5', 'n6'], testUrl: GROUP_URL } as {
-    all: string[]
-    testUrl?: string
-  },
-  groupFailure: undefined as undefined | Error,
-  unreachable: new Set<string>(),
-  /** 拨测一律报「找不到资源」（provider 还没进入运行配置）。 */
-  providerMissing: false,
-  leafTests: [] as LeafTest[],
-  /** 每次拨测给出结果之前调用，可以挂起拨测。 */
-  onLeafTest: undefined as undefined | (() => Promise<void>),
-  listeners: [] as Array<(log: ControllerLog) => void>,
-  logs: [] as string[],
-  logFails: false
-}
-
-function resetWorld(): void {
-  world.group = { all: ['n1', 'n2', 'n3', 'n4', 'n5', 'n6'], testUrl: GROUP_URL }
-  world.groupFailure = undefined
-  world.unreachable = new Set()
-  world.providerMissing = false
-  world.leafTests = []
-  world.onLeafTest = undefined
-  world.listeners = []
-  world.logs = []
-  world.logFails = false
-}
-
-/** 内核对一条拨号失败的 TCP 连接打的 warning（真实日志的形状，见 verify:failover 对真实内核的校验）。 */
-const failedDial = (group: string): string =>
-  `[TCP] dial ${group} (match DomainSuffix/gemini.google.com) 127.0.0.1:62817(curl) --> gemini.google.com:443 error: i/o timeout`
-
-function emit(payload: string, count = 1): void {
-  for (let index = 0; index < count; index++) {
-    for (const listener of world.listeners) {
-      listener({ type: 'warning', payload } as ControllerLog)
-    }
-  }
-}
-
-/** 订阅触发的核实是脱离调用方的后台任务：让它跑完。 */
-async function drain(): Promise<void> {
-  for (let round = 0; round < 5; round++) {
-    await flush()
-  }
-}
-
-const tested = (): string[] => world.leafTests.map(({ node }) => node)
+import {
+  COOLDOWN_MS,
+  GROUP_URL,
+  NOW,
+  drain,
+  emit,
+  failedDial,
+  installMocks,
+  loadLiveness,
+  resetWorld,
+  tested,
+  verdictLogs,
+  world
+} from './sparkleGeminiLivenessRig'
 
 describe('sparkleGeminiLiveness', () => {
   let liveness: typeof GeminiLiveness
 
-  before(() => {
-    mock.module('../utils/log', {
-      exports: {
-        appendAppLog: async (line: string): Promise<void> => {
-          if (world.logFails) {
-            throw new Error('disk full')
-          }
-          world.logs.push(line)
-        }
-      }
-    })
-    mock.module('./mihomoApi', {
-      exports: {
-        mihomoGroupDetail: async (): Promise<typeof world.group> => {
-          if (world.groupFailure) {
-            throw world.groupFailure
-          }
-          return world.group
-        },
-        mihomoProviderLeafDelay: async (
-          provider: string,
-          node: string,
-          url: string,
-          timeoutMs: number
-        ): Promise<{ delay: number }> => {
-          world.leafTests.push({ provider, node, url, timeoutMs })
-          await world.onLeafTest?.()
-          if (world.providerMissing) {
-            throw new Error('Resource not found')
-          }
-          if (world.unreachable.has(node)) {
-            throw new Error('An error occurred in the delay test')
-          }
-          return { delay: 120 }
-        },
-        subscribeMihomoAlerts: (listener: (log: ControllerLog) => void): (() => void) => {
-          world.listeners.push(listener)
-          return () => undefined
-        }
-      }
-    })
-  })
+  before(installMocks)
 
   beforeEach(() => {
     resetWorld()
     mock.timers.enable({ apis: ['Date'], now: NOW })
-    delete require.cache[require.resolve('./sparkleGeminiLiveness')]
-    liveness = require('./sparkleGeminiLiveness') as typeof GeminiLiveness
+    liveness = loadLiveness()
   })
 
   afterEach(() => {
@@ -134,6 +45,16 @@ describe('sparkleGeminiLiveness', () => {
     liveness.startSparkleGeminiLiveness(GATE_OPEN)
 
     assert.equal(world.listeners.length, 1)
+  })
+
+  it('leaves one line when it starts watching, however often it is started', async () => {
+    liveness.startSparkleGeminiLiveness(GATE_OPEN)
+    liveness.startSparkleGeminiLiveness(GATE_OPEN)
+    await drain()
+
+    assert.deepEqual(world.logs, [
+      `[SparkleGeminiLiveness]: watching dial failures group=${GEMINI_DEDICATED_GROUP_NAME} cooldown=30s degraded=${DEGRADED_FAILURE_THRESHOLD}/120s\n`
+    ])
   })
 
   it('tests the members in group order with the group’s own URL once a dial fails on the group', async () => {
@@ -149,7 +70,33 @@ describe('sparkleGeminiLiveness', () => {
       { provider: GEMINI_NODE_PROVIDER_ID, node: 'n3', url: GROUP_URL, timeoutMs: 5000 },
       { provider: GEMINI_NODE_PROVIDER_ID, node: 'n4', url: GROUP_URL, timeoutMs: 5000 }
     ])
-    assert.deepEqual(world.logs, ['[SparkleGeminiLiveness]: unreachable n1; first reachable n2\n'])
+    assert.deepEqual(verdictLogs(), [
+      '[SparkleGeminiLiveness]: unreachable n1; first reachable n2\n'
+    ])
+  })
+
+  it('tests a pinned member first however late it sits in the group order, so a dead pin gets let go', async () => {
+    world.group = { ...world.group, now: 'n6', fixed: 'n6' }
+    world.unreachable.add('n6')
+    liveness.startSparkleGeminiLiveness(GATE_OPEN)
+
+    emit(failedDial(GEMINI_DEDICATED_GROUP_NAME))
+    await drain()
+
+    assert.deepEqual(tested(), ['n6', 'n1', 'n2', 'n3'])
+    assert.deepEqual(verdictLogs(), [
+      '[SparkleGeminiLiveness]: unreachable n6; first reachable n1\n'
+    ])
+  })
+
+  it('ignores a pin on a node that is not a member: no probe channel exists for it', async () => {
+    world.group = { ...world.group, now: 'n1', fixed: 'gone' }
+    liveness.startSparkleGeminiLiveness(GATE_OPEN)
+
+    emit(failedDial(GEMINI_DEDICATED_GROUP_NAME))
+    await drain()
+
+    assert.deepEqual(tested(), ['n1', 'n2', 'n3', 'n4'])
   })
 
   it('stops after the batch that holds the first reachable member', async () => {
@@ -160,7 +107,7 @@ describe('sparkleGeminiLiveness', () => {
     await drain()
 
     assert.deepEqual(tested(), ['n1', 'n2', 'n3', 'n4', 'n5', 'n6'])
-    assert.deepEqual(world.logs, [
+    assert.deepEqual(verdictLogs(), [
       '[SparkleGeminiLiveness]: unreachable n1, n2, n3, n4; first reachable n5\n'
     ])
   })
@@ -172,7 +119,7 @@ describe('sparkleGeminiLiveness', () => {
     await drain()
 
     assert.equal(world.leafTests.length, 4)
-    assert.deepEqual(world.logs, [])
+    assert.deepEqual(verdictLogs(), [])
   })
 
   it('says so when no member answers', async () => {
@@ -182,13 +129,13 @@ describe('sparkleGeminiLiveness', () => {
     emit(failedDial(GEMINI_DEDICATED_GROUP_NAME))
     await drain()
 
-    assert.deepEqual(world.logs, [
+    assert.deepEqual(verdictLogs(), [
       '[SparkleGeminiLiveness]: unreachable n1, n2, n3, n4, n5, n6; first reachable none\n'
     ])
   })
 
   it('falls back to the default delay-test URL when the group reports none', async () => {
-    world.group = { all: ['n1'] }
+    world.group = { all: ['n1'], now: 'n1' }
     liveness.startSparkleGeminiLiveness(GATE_OPEN)
 
     emit(failedDial(GEMINI_DEDICATED_GROUP_NAME))
@@ -199,7 +146,8 @@ describe('sparkleGeminiLiveness', () => {
 
   it('verifies a burst of failures once, and again only after the cooldown if they go on', async () => {
     liveness.startSparkleGeminiLiveness(GATE_OPEN)
-    emit(failedDial(GEMINI_DEDICATED_GROUP_NAME), 200)
+    // 三批加起来仍低于降级阈值：这里只看触发与冷却，降级轮换另见下面的用例。
+    emit(failedDial(GEMINI_DEDICATED_GROUP_NAME), DEGRADED_FAILURE_THRESHOLD - 3)
     await drain()
     assert.equal(world.leafTests.length, 4)
 
@@ -212,6 +160,29 @@ describe('sparkleGeminiLiveness', () => {
     emit(failedDial(GEMINI_DEDICATED_GROUP_NAME))
     await drain()
     assert.equal(world.leafTests.length, 8)
+  })
+
+  it('writes the same unreachable conclusion once per interval while the failures go on', async () => {
+    world.unreachable.add('n1')
+    liveness.startSparkleGeminiLiveness(GATE_OPEN)
+
+    for (let round = 0; round < 3; round++) {
+      emit(failedDial(GEMINI_DEDICATED_GROUP_NAME))
+      await drain()
+      mock.timers.tick(COOLDOWN_MS)
+    }
+    assert.equal(verdictLogs().length, 1, 'the same conclusion is not repeated every cooldown')
+
+    mock.timers.tick(LIVENESS_LOG_INTERVAL_MS)
+    emit(failedDial(GEMINI_DEDICATED_GROUP_NAME))
+    await drain()
+    assert.equal(verdictLogs().length, 2)
+
+    world.unreachable = new Set(['n1', 'n2'])
+    mock.timers.tick(COOLDOWN_MS)
+    emit(failedDial(GEMINI_DEDICATED_GROUP_NAME))
+    await drain()
+    assert.equal(verdictLogs().length, 3, 'a different conclusion is written right away')
   })
 
   it('does not start a second round while one is still testing', async () => {
@@ -285,7 +256,7 @@ describe('sparkleGeminiLiveness', () => {
     await drain()
 
     assert.deepEqual(world.leafTests, [])
-    assert.deepEqual(world.logs, [])
+    assert.deepEqual(verdictLogs(), [])
   })
 
   describe('when there is nothing to verify', () => {
@@ -296,7 +267,7 @@ describe('sparkleGeminiLiveness', () => {
       emit(failedDial(GEMINI_DEDICATED_GROUP_NAME))
       await drain()
 
-      assert.deepEqual(world.logs, [])
+      assert.deepEqual(verdictLogs(), [])
     })
 
     it('is silent while the group does not exist', async () => {
@@ -307,7 +278,7 @@ describe('sparkleGeminiLiveness', () => {
       await drain()
 
       assert.deepEqual(world.leafTests, [])
-      assert.deepEqual(world.logs, [])
+      assert.deepEqual(verdictLogs(), [])
     })
 
     it('reports any other controller failure once and tries again on the next failure', async () => {
@@ -315,7 +286,7 @@ describe('sparkleGeminiLiveness', () => {
       liveness.startSparkleGeminiLiveness(GATE_OPEN)
       emit(failedDial(GEMINI_DEDICATED_GROUP_NAME))
       await drain()
-      assert.deepEqual(world.logs, ['[SparkleGeminiLiveness]: refresh error=mihomo is down\n'])
+      assert.deepEqual(verdictLogs(), ['[SparkleGeminiLiveness]: refresh error=mihomo is down\n'])
 
       world.groupFailure = undefined
       mock.timers.tick(COOLDOWN_MS)
@@ -325,19 +296,23 @@ describe('sparkleGeminiLiveness', () => {
       assert.equal(world.leafTests.length, 4)
     })
 
-    it('survives a log file that cannot be written', async () => {
+    it('survives a log file that cannot be written and writes again once it can', async () => {
       world.unreachable.add('n1')
       world.logFails = true
       liveness.startSparkleGeminiLiveness(GATE_OPEN)
       emit(failedDial(GEMINI_DEDICATED_GROUP_NAME))
       await drain()
+      assert.equal(world.leafTests.length, 4, 'the failed write did not abort the round')
 
       world.logFails = false
+      world.unreachable = new Set(['n1', 'n2'])
       mock.timers.tick(COOLDOWN_MS)
       emit(failedDial(GEMINI_DEDICATED_GROUP_NAME))
       await drain()
 
-      assert.equal(world.logs.length, 1)
+      assert.deepEqual(verdictLogs(), [
+        '[SparkleGeminiLiveness]: unreachable n1, n2; first reachable n3\n'
+      ])
     })
   })
 })

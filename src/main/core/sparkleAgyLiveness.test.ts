@@ -1,10 +1,12 @@
 // [INPUT] sparkleAgyProbe 的存活入口（经 sparkleAgyProbeRig 装配：假 agy CLI / mihomo / 配置，真实临时文件）· sparkleAgyProviderCore::AGY_NODE_PROVIDER_ID
-// [OUTPUT] agy 出口存活守卫的决策与副作用断言：何时不动、换到谁、换不动时怎么办
-// [POS] 守卫只用内核单点拨测、不发任何 agy 请求；这里钉死它的决策。触发与订阅接线见 sparkleAgyLivenessLoop.test.ts，
-// 采纳之后与真实 agy 请求的交接见 sparkleAgyLivenessHandoff.test.ts，纯规则见 sparkleAgyLivenessCore.test.ts。
+// [OUTPUT] agy 出口存活守卫的决策与副作用断言：何时不动、失联时换到谁、换不动时怎么办、同一结论的日志限速
+// [POS] 守卫只用内核单点拨测、不发任何 agy 请求；这里钉死它在失联时的决策。触发与订阅接线见 sparkleAgyLivenessLoop.test.ts，
+// 出口降级（连得通而真实流量失败）见 sparkleAgyLivenessDegraded.test.ts，采纳之后与真实 agy 请求的交接见 sparkleAgyLivenessHandoff.test.ts，
+// 纯规则见 dedicatedLivenessCore.test.ts / sparkleAgyLivenessCore.test.ts。
 
 import assert from 'node:assert/strict'
 import { describe, it, mock } from 'node:test'
+import { LIVENESS_LOG_INTERVAL_MS } from './dedicatedLivenessCore'
 import { AGY_NODE_PROVIDER_ID } from './sparkleAgyProviderCore'
 import {
   AGY_GROUP,
@@ -19,7 +21,9 @@ import {
   cacheKey,
   cacheRecord,
   callsStarting,
+  killNodes,
   leafTested,
+  persistedPin,
   readState,
   runDialFailureRevive,
   useAgyRig,
@@ -34,18 +38,6 @@ const REACHABILITY_URL = 'https://gemini.google.com'
 const REVIVE_COOLDOWN_MS = 30_000
 
 const revive = (): Promise<void> => runDialFailureRevive(agy())
-
-/** 这些节点经任何 provider 单点拨测都超时。 */
-function kill(...nodes: string[]): void {
-  for (const node of nodes) {
-    world.unreachable.add(node)
-  }
-}
-
-/** 磁盘上巡检状态里的 pin；`tentative` 表示采纳了但还没经真实 agy 请求验证。 */
-function persistedPin(): { name: string; tentative?: true } | null {
-  return (readState()?.pin ?? null) as { name: string; tentative?: true } | null
-}
 
 describe('agy 存活守卫：pin 还连得通', () => {
   it('什么都不动：只用一次单点拨测核实，不发 agy 请求', async () => {
@@ -62,7 +54,7 @@ describe('agy 存活守卫：pin 还连得通', () => {
   })
 
   it('单次拨测失败不判死：再测一次通了就不动', async () => {
-    kill('台湾-1')
+    killNodes('台湾-1')
     world.onLeafTest = (_test, count) => {
       if (count === 2) {
         world.unreachable.clear()
@@ -108,7 +100,7 @@ describe('agy 存活守卫：pin 还连得通', () => {
 
 describe('agy 存活守卫：pin 连不通', () => {
   it('换到按地区排序的第一个连得通的候选，断开旧连接，不发任何 agy 请求', async () => {
-    kill('台湾-1')
+    killNodes('台湾-1')
 
     await revive()
 
@@ -121,7 +113,7 @@ describe('agy 存活守卫：pin 连不通', () => {
   })
 
   it('候选分批拨测，一批里有连得通的就不再往后测', async () => {
-    kill('台湾-1')
+    killNodes('台湾-1')
 
     await revive()
 
@@ -134,7 +126,7 @@ describe('agy 存活守卫：pin 连不通', () => {
   })
 
   it('跳过连不通的候选，换到顺位里第一个连得通的', async () => {
-    kill('台湾-1', '台湾-2', '台湾-AnyTLS')
+    killNodes('台湾-1', '台湾-2', '台湾-AnyTLS')
 
     await revive()
 
@@ -143,7 +135,7 @@ describe('agy 存活守卫：pin 连不通', () => {
 
   it('采纳的出口记为未验证，并让下一拍的 pin 复测立刻到期', async () => {
     writeState({ lastPinCheckMs: NOW })
-    kill('台湾-1')
+    killNodes('台湾-1')
 
     await revive()
 
@@ -154,7 +146,7 @@ describe('agy 存活守卫：pin 连不通', () => {
 
   it('旧 pin 的超时累计与全灭退避不属于新出口，一并作废', async () => {
     writeState({ pinUnknownStreak: 2, emptyRounds: 3, repairSkipUntilMs: NOW + 60 * MINUTE_MS })
-    kill('台湾-1')
+    killNodes('台湾-1')
 
     await revive()
 
@@ -164,7 +156,7 @@ describe('agy 存活守卫：pin 连不通', () => {
   })
 
   it('候选全连不通（整网故障）：留在原出口，只留一条警告，状态不变', async () => {
-    kill(...NODES.map((node) => String(node.name)))
+    killNodes(...NODES.map((node) => String(node.name)))
     writeState({ lastPinCheckMs: NOW })
 
     await revive()
@@ -179,7 +171,7 @@ describe('agy 存活守卫：pin 连不通', () => {
 
   it('控制器读不到 provider 列表：候选没有可拨测的通道，视同都连不通', async () => {
     world.providersFailure = true
-    kill('台湾-1')
+    killNodes('台湾-1')
 
     await revive()
 
@@ -189,7 +181,7 @@ describe('agy 存活守卫：pin 连不通', () => {
 
   it('控制器没能切过去：留在原出口，不记隔离、不占换出口的名额', async () => {
     world.changeRefused = new Set(['台湾-2'])
-    kill('台湾-1')
+    killNodes('台湾-1')
 
     for (let attempt = 0; attempt < 4; attempt++) {
       mock.timers.tick(REVIVE_COOLDOWN_MS)
@@ -210,7 +202,7 @@ describe('agy 存活守卫：挑选候选', () => {
   it('先押在已通过真实 agy 请求的出口上，再按地区挑没测过的', async () => {
     writeCache({ [cacheKey(US1)]: cacheRecord(true, 80) })
     world.members = ['台湾-1', '美国-1']
-    kill('台湾-1')
+    killNodes('台湾-1')
 
     await revive()
 
@@ -220,7 +212,7 @@ describe('agy 存活守卫：挑选候选', () => {
   it('池外的候选借订阅 provider 里的同名节点拨测，池内的走 agy provider', async () => {
     writeCache({ [cacheKey(US1)]: cacheRecord(true, 80) })
     world.members = ['台湾-1', '美国-1']
-    kill('台湾-1')
+    killNodes('台湾-1')
 
     await revive()
 
@@ -235,7 +227,7 @@ describe('agy 存活守卫：挑选候选', () => {
   it('不采纳 Google 刚拒绝过的出口：缓存里判不可用的、被拒记忆里的都排除', async () => {
     writeCache({ [cacheKey(TW2)]: cacheRecord(false) })
     writeState({ flags: { [cacheKey(ANYTLS)]: NOW } })
-    kill('台湾-1')
+    killNodes('台湾-1')
 
     await revive()
 
@@ -247,7 +239,7 @@ describe('agy 存活守卫：挑选候选', () => {
 
   it('候选只来自当前订阅：池里残留的旧节点不当候选', async () => {
     world.members = [...POOL, '已下线节点']
-    kill('台湾-1')
+    killNodes('台湾-1')
 
     await revive()
 
@@ -257,21 +249,21 @@ describe('agy 存活守卫：挑选候选', () => {
 
 describe('agy 存活守卫：限频与隔离', () => {
   it('窗口内换满 3 次后不再换，窗口过去才恢复', async () => {
-    kill('台湾-1')
+    killNodes('台湾-1')
     await revive()
     assert.equal(world.selection, '台湾-2')
 
-    kill('台湾-2')
+    killNodes('台湾-2')
     mock.timers.tick(REVIVE_COOLDOWN_MS)
     await revive()
     assert.equal(world.selection, '台湾-AnyTLS')
 
-    kill('台湾-AnyTLS')
+    killNodes('台湾-AnyTLS')
     mock.timers.tick(REVIVE_COOLDOWN_MS)
     await revive()
     assert.equal(world.selection, '韩国-1')
 
-    kill('韩国-1')
+    killNodes('韩国-1')
     mock.timers.tick(REVIVE_COOLDOWN_MS)
     world.leafTests = []
     await revive()
@@ -285,7 +277,7 @@ describe('agy 存活守卫：限频与隔离', () => {
   })
 
   it('刚被换下的出口 10 分钟内不当候选，隔离期满后可以回来', async () => {
-    kill('台湾-1')
+    killNodes('台湾-1')
     await revive()
     assert.equal(world.selection, '台湾-2')
 
@@ -298,5 +290,53 @@ describe('agy 存活守卫：限频与隔离', () => {
     mock.timers.tick(10 * MINUTE_MS)
     await revive()
     assert.equal(world.selection, '台湾-1')
+  })
+})
+
+describe('agy 存活守卫：拨测期间订阅被切走', () => {
+  it('本轮的节点清单作废：不写 provider、不换出口，留一条警告', async () => {
+    killNodes('台湾-1')
+    // 前两次拨测核实 pin，之后是候选；候选拨测期间订阅切走。
+    world.onLeafTest = (_test, count) => {
+      if (count === 3) {
+        world.profile = { current: 'p2' }
+      }
+    }
+
+    await revive()
+
+    assert.equal(world.selection, '台湾-1')
+    assert.deepEqual(callsStarting('change:'), [])
+    assertLog('WARN pin 台湾-1 unreachable, but the profile changed meanwhile; keep it')
+  })
+})
+
+describe('agy 存活守卫：同一结论的日志限速', () => {
+  /** 整网不通：每个冷却期都核实一遍、每次都得出「候选全连不通」。 */
+  async function reviveRepeatedly(times: number): Promise<void> {
+    for (let attempt = 0; attempt < times; attempt++) {
+      await revive()
+      mock.timers.tick(REVIVE_COOLDOWN_MS)
+    }
+  }
+  const noCandidateLogs = (): number =>
+    world.logs.filter((line) => line.includes('none of 5 candidate(s) reachable')).length
+
+  it('持续的故障在间隔内只写一条，间隔过后再写一条', async () => {
+    killNodes(...NODES.map((node) => String(node.name)))
+
+    await reviveRepeatedly(5)
+    assert.equal(noCandidateLogs(), 1)
+
+    mock.timers.tick(LIVENESS_LOG_INTERVAL_MS)
+    await revive()
+    assert.equal(noCandidateLogs(), 2)
+  })
+
+  it('换出口的结论每次都记：它有限频，不会刷屏', async () => {
+    killNodes('台湾-1')
+    await revive()
+
+    assert.equal(world.logs.filter((line) => line.includes('switched to')).length, 1)
   })
 })

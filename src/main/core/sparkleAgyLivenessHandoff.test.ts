@@ -15,9 +15,9 @@ import {
   cacheKey,
   cacheRecord,
   callsStarting,
+  persistedPin,
   readCache,
   readProviderMembers,
-  readState,
   runDialFailureRevive,
   runDueDuty,
   useAgyRig,
@@ -27,11 +27,6 @@ import {
 } from './sparkleAgyProbeRig'
 
 const agy = useAgyRig()
-
-/** 磁盘上巡检状态里的 pin；`tentative` 表示守卫采纳了它，但还没经真实 agy 请求验证。 */
-function persistedPin(): { name: string; tentative?: true } | null {
-  return (readState()?.pin ?? null) as { name: string; tentative?: true } | null
-}
 
 /**
  * 池已按「通过真实请求」的节点收窄到只剩台湾-1，而它连不通：守卫借订阅里的台湾-2 换出口。

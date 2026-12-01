@@ -1,5 +1,5 @@
 // [INPUT] node:assert · proxyNodeFingerprintCore::computeProxyNodeFingerprint (POS: 节点指纹) · sparkleAgyEvidence::AgyProductionEvidence (POS: agy 出口生产证据采集)
-// [OUTPUT] NOW · 时间常量 · AGY_GROUP · Proxy · 节点夹具（TW1…US1/HK1/ANYTLS/JP1/JP2/NODES/POOL，默认订阅没有日本节点，日本节点经 addJapanNodes 加入）· cacheKey/cacheRecord · LeafTest/leafTested（provider 单点拨测的记录）· CliOutcome 及常用结局（含只有 CLI 日志里才看得出的结局：aicode 拒绝 / 超时、生成请求被限流 429、CLI 没登录，及其真实形状的日志；没登录上的几种原因：没有登录 / 被 Google 拒绝 / 刷新令牌出错，它们在拉起授权页后干等的结局 oauthPrompt）· managerBackup（Agy 管家钥匙串备份的文本）· dialFailureLine · productionEvidence · world · Spawned（假 CLI 的一次启动记录）· resetWorld · addJapanNodes · callsStarting · outcomesByNode · assertLog/assertNoLog
+// [OUTPUT] NOW · 时间常量 · AGY_GROUP · Proxy · 节点夹具（TW1…US1/HK1/ANYTLS/JP1/JP2/NODES/POOL，默认订阅没有日本节点，日本节点经 addJapanNodes 加入）· cacheKey/cacheRecord · LeafTest/leafTested/killNodes（provider 单点拨测的记录与让节点拨测超时）· CliOutcome 及常用结局（含只有 CLI 日志里才看得出的结局：aicode 拒绝 / 超时、生成请求被限流 429、CLI 没登录，及其真实形状的日志；没登录上的几种原因：没有登录 / 被 Google 拒绝 / 刷新令牌出错，它们在拉起授权页后干等的结局 oauthPrompt）· managerBackup（Agy 管家钥匙串备份的文本）· dialFailureLine · productionEvidence · world · Spawned（假 CLI 的一次启动记录）· resetWorld · addJapanNodes · callsStarting · outcomesByNode · assertLog/assertNoLog
 // [POS] sparkleAgyProbe 行为测试的共享状态与夹具数据：world 是替身（配置、mihomo 控制器、假 agy CLI）读写的唯一状态，
 // 用例通过它编排场景、读取观察结果。仅供测试使用。
 
@@ -350,6 +350,13 @@ export const callsStarting = (prefix: string): string[] =>
 /** 单点拨测的记录，写成 `provider:节点`。 */
 export const leafTested = (): string[] =>
   world.leafTests.map(({ provider, node }) => `${provider}:${node}`)
+
+/** 这些节点经任何 provider 单点拨测都超时。 */
+export function killNodes(...nodes: string[]): void {
+  for (const node of nodes) {
+    world.unreachable.add(node)
+  }
+}
 
 /** 让每个节点各自有一个固定结局。 */
 export function outcomesByNode(outcomes: Record<string, CliOutcome>): void {

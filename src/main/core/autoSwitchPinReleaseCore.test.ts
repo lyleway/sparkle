@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
+import { GEMINI_DEDICATED_GROUP_NAME } from './cursorProxyGroup'
 import {
   isAutoSwitchGroup,
   planAutoSwitchPinRelease,
@@ -15,6 +16,10 @@ describe('isAutoSwitchGroup', () => {
 
   it('identifies 自动选择 as an auto switch group', () => {
     assert.equal(isAutoSwitchGroup({ name: '自动选择', type: 'Fallback' }), true)
+  })
+
+  it('identifies the gemini dedicated fallback group: its temporary pins must not outlive a restart', () => {
+    assert.equal(isAutoSwitchGroup({ name: GEMINI_DEDICATED_GROUP_NAME, type: 'Fallback' }), true)
   })
 
   it('excludes Selector groups', () => {
@@ -71,6 +76,22 @@ describe('planAutoSwitchPinRelease', () => {
 
     assert.equal(planAutoSwitchPinRelease(pinned, 'all').length, 1)
     assert.equal(planAutoSwitchPinRelease(pinned, 'orphans').length, 0)
+  })
+
+  it('releases a pin the kernel restored on the gemini dedicated group, and keeps a valid one after a refresh', () => {
+    const pinned: AutoSwitchGroupSnapshot[] = [
+      {
+        name: GEMINI_DEDICATED_GROUP_NAME,
+        type: 'Fallback',
+        fixed: '日本-1',
+        all: ['日本-1', '日本-2']
+      }
+    ]
+
+    assert.deepEqual(planAutoSwitchPinRelease(pinned, 'all'), [
+      { group: GEMINI_DEDICATED_GROUP_NAME, pinnedNode: '日本-1', reason: 'cache-restored' }
+    ])
+    assert.deepEqual(planAutoSwitchPinRelease(pinned, 'orphans'), [])
   })
 
   it('returns nothing when no group is pinned', () => {

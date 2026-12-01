@@ -1,4 +1,4 @@
-// [INPUT] sparkleAgyProbe（经 sparkleAgyProbeRig 装配：假 agy CLI / mihomo / 配置，真实临时文件）· sparkleAgyLivenessCore::AGY_LIVENESS_COOLDOWN_MS · sparkleAgyEvidenceCore 的拨号失败阈值与窗口 · tcpDialFailureCore::TCP_DIAL_FAILURE_MEMORY
+// [INPUT] sparkleAgyProbe（经 sparkleAgyProbeRig 装配：假 agy CLI / mihomo / 配置，真实临时文件）· dedicatedLivenessCore::LIVENESS_COOLDOWN_MS · sparkleAgyEvidenceCore 的拨号失败阈值与窗口 · tcpDialFailureCore::TCP_DIAL_FAILURE_MEMORY
 // [OUTPUT] 内核告警订阅接线（触发 / 冷却 / 门控 / 与巡检互斥 / 异常自愈）与「拨号失败撤回健康判决」的行为断言
 // [POS] 存活守卫由内核的拨号失败告警驱动；这里钉死入口本身。守卫的决策见 sparkleAgyLiveness.test.ts，
 // 告警行的解析契约见 tcpDialFailureCore.test.ts（`pnpm run verify:failover` 对真实内核校验同一行格式）。
@@ -10,7 +10,7 @@ import {
   AGY_EVIDENCE_DIAL_FAILURE_THRESHOLD,
   AGY_EVIDENCE_WINDOW_MS
 } from './sparkleAgyEvidenceCore'
-import { AGY_LIVENESS_COOLDOWN_MS } from './sparkleAgyLivenessCore'
+import { DEGRADED_FAILURE_THRESHOLD, LIVENESS_COOLDOWN_MS } from './dedicatedLivenessCore'
 import { TCP_DIAL_FAILURE_MEMORY } from './tcpDialFailureCore'
 import {
   AGY_GROUP,
@@ -52,6 +52,10 @@ async function advance(ms: number): Promise<void> {
 /** 一次订阅触发的核实对 pin 做了几次单点拨测（pin 连得通时恰好一次）。 */
 const verifications = (): number => world.leafTests.length
 
+/** 启动时写一行「开始监听」，其余日志才是核实的结论。 */
+const verdictLogs = (): string[] =>
+  world.logs.filter((line) => !line.includes('watching dial failures'))
+
 describe('agy 存活守卫：内核告警订阅', () => {
   beforeEach(() => {
     // 常驻巡检每分钟一拍：这组用例钉死的是告警触发，推进时钟时不能让 pin 复测顺带到期。
@@ -63,6 +67,17 @@ describe('agy 存活守卫：内核告警订阅', () => {
     agy().startSparkleAgyProbeLoop(GATE_OPEN)
 
     assert.equal(world.alertListeners.length, 1)
+  })
+
+  it('开始监听时留一行日志，证明守卫已就位；重复启动不重复写', async () => {
+    agy().startSparkleAgyProbeLoop(GATE_OPEN)
+    agy().startSparkleAgyProbeLoop(GATE_OPEN)
+    await drain()
+
+    const lines = world.logs.filter((line) => line.includes('watching dial failures'))
+    assert.deepEqual(lines, [
+      `[SparkleAgyLiveness]: watching dial failures group=${AGY_GROUP} cooldown=30s degraded=${DEGRADED_FAILURE_THRESHOLD}/120s\n`
+    ])
   })
 
   it('agy 出口上的第一条拨号失败就核实 pin，不等失败攒到某个数量', async () => {
@@ -87,10 +102,10 @@ describe('agy 存活守卫：内核告警订阅', () => {
     assertLog('[SparkleAgyLiveness]: pin 台湾-1 unreachable, switched to 台湾-2')
   })
 
-  it('同一时刻的一大批失败只核实一次', async () => {
+  it('同一时刻的一批失败只核实一次', async () => {
     agy().startSparkleAgyProbeLoop(GATE_OPEN)
 
-    emitAlerts(agyFailure, 200)
+    emitAlerts(agyFailure, DEGRADED_FAILURE_THRESHOLD - 1)
     await drain()
 
     assert.equal(verifications(), 1)
@@ -102,7 +117,7 @@ describe('agy 存活守卫：内核告警订阅', () => {
     await drain()
     assert.equal(verifications(), 1)
 
-    await advance(AGY_LIVENESS_COOLDOWN_MS - 1)
+    await advance(LIVENESS_COOLDOWN_MS - 1)
     emitAlerts(agyFailure)
     await drain()
     assert.equal(verifications(), 1, '冷却中')
@@ -120,10 +135,10 @@ describe('agy 存活守卫：内核告警订阅', () => {
     emitAlerts(agyFailure)
     await drain()
     assert.deepEqual(world.leafTests, [])
-    assert.equal(world.logs.length, 0)
+    assert.deepEqual(verdictLogs(), [])
 
     open = true
-    await advance(AGY_LIVENESS_COOLDOWN_MS)
+    await advance(LIVENESS_COOLDOWN_MS)
     emitAlerts(agyFailure)
     await drain()
 
@@ -144,7 +159,7 @@ describe('agy 存活守卫：内核告警订阅', () => {
     assert.deepEqual(world.leafTests, [])
 
     failing = false
-    await advance(AGY_LIVENESS_COOLDOWN_MS)
+    await advance(LIVENESS_COOLDOWN_MS)
     emitAlerts(agyFailure)
     await drain()
 
@@ -161,7 +176,7 @@ describe('agy 存活守卫：内核告警订阅', () => {
 
     assert.deepEqual(world.leafTests, [])
     assert.deepEqual(world.calls, [])
-    assert.equal(world.logs.length, 0)
+    assert.deepEqual(verdictLogs(), [])
   })
 
   it('核实途中读订阅失败、连日志都写不出：不外抛，下一次触发照常换出口', async () => {
@@ -174,7 +189,7 @@ describe('agy 存活守卫：内核告警订阅', () => {
 
     world.profileFailure = undefined
     world.logFailure = false
-    await advance(AGY_LIVENESS_COOLDOWN_MS)
+    await advance(LIVENESS_COOLDOWN_MS)
     emitAlerts(agyFailure)
     await drain()
 

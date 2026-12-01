@@ -1,8 +1,8 @@
-// [INPUT] 官方 agy CLI（~/.local/bin/agy）· 探测专用干净目录 · 调用方给的出口代理地址 ·
+// [INPUT] 官方 agy CLI（路径见 sparkleAgyProbeMethod::AGY_BIN）· 探测专用干净目录 · 调用方给的出口代理地址 ·
 //         sparkleAgyOauthTrap::OAUTH_MARKER_ENV/installOauthTrap (POS: 探测进程的授权页拦截) ·
 //         sparkleAgyProbeLogin::prepareProbeLogin (POS: 探测登录的准备) ·
 //         sparkleAgyProbeLoginCore::classifySignInFailure/describeSignInFailure (POS: 探测登录的纯逻辑) ·
-//         sparkleAgyProbeMethod::AGY_PROBE_ARGS (POS: 探测手段的唯一定义) ·
+//         sparkleAgyProbeMethod::AGY_BIN/buildAgyProbeArgs (POS: 探测手段的唯一定义) ·
 //         sparkleAgyProviderCore::AGY_LOCATION_REJECTION (POS: agy provider 与分组配置) ·
 //         utils/dirs::dataDir (POS: 应用目录与路径常量)
 // [OUTPUT] AGY_PROBE_DIR · requestNativeAgy · NativeAgyResponse
@@ -28,10 +28,9 @@ import { dataDir } from '../utils/dirs'
 import { installOauthTrap, OAUTH_MARKER_ENV } from './sparkleAgyOauthTrap'
 import { prepareProbeLogin } from './sparkleAgyProbeLogin'
 import { classifySignInFailure, describeSignInFailure } from './sparkleAgyProbeLoginCore'
-import { AGY_PROBE_ARGS } from './sparkleAgyProbeMethod'
+import { AGY_BIN, buildAgyProbeArgs } from './sparkleAgyProbeMethod'
 import { AGY_LOCATION_REJECTION } from './sparkleAgyProviderCore'
 
-const AGY_BIN = path.join(homedir(), '.local/bin/agy')
 /**
  * 探测专用数据目录：只保留官方 CLI 的最小状态（登录或来自 CLI 自己的存储，或是下面登录文件里同步来的探测账号）。
  * 不能复用 ~/.gemini/antigravity-cli —— 那里会加载用户的 skills / MCP / 全局规则，
@@ -294,19 +293,7 @@ export async function requestNativeAgy(
     try {
       child = spawn(
         AGY_BIN,
-        [
-          '--gemini_dir',
-          AGY_PROBE_DIR,
-          '--log-file',
-          logFile,
-          '--print',
-          'Reply with exactly: OK',
-          ...AGY_PROBE_ARGS,
-          '--print-timeout',
-          `${printTimeoutSec}s`,
-          '--output-format',
-          'text'
-        ],
+        buildAgyProbeArgs({ geminiDir: AGY_PROBE_DIR, logFile, printTimeoutSec }),
         { env, stdio: ['ignore', 'pipe', 'pipe'] }
       )
     } catch {

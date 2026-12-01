@@ -3,7 +3,7 @@
 //         sparkleAgyProbeMethod::AGY_PROBE_METHOD (POS: 探测手段的唯一定义) ·
 //         sparkleAgyProviderCore::AGY_NODE_PROVIDER_FILENAME (POS: agy provider 与分组配置) ·
 //         sparkleAgyProbeWorld::NOW/Proxy/world/loginPayload/managerBackup (POS: sparkleAgyProbe 行为测试的共享状态与夹具数据)
-// [OUTPUT] homeDir/dataDirPath/profilesDirPath/probeDir/probeCliDir/probeTrapDir/probeSlotFile/probeAccountFile · PROBE_ACCOUNT/useProbeAccount · resetAgyDirs · writeCache/readCache/cacheFileExists · readState/writeState/blockStateWrites · readProviderMembers
+// [OUTPUT] homeDir/dataDirPath/profilesDirPath/probeDir/probeCliDir/probeTrapDir/probeSlotFile/probeAccountFile · PROBE_ACCOUNT/useProbeAccount · resetAgyDirs · writeCache/readCache/cacheFileExists · readState/writeState/persistedPin/blockStateWrites · readProviderMembers
 // [POS] sparkleAgy 行为测试的临时文件系统：整个测试进程共用一个临时根目录，用例之间各自重建 home / data / profiles；
 // 探测缓存、provider 文件与探测目录都是这里的真实文件。仅供测试使用。
 
@@ -79,6 +79,11 @@ const DEFAULT_STATE = { probeMethod: AGY_PROBE_METHOD, lastUpgradeScanMs: NOW }
 /** 预置磁盘上的巡检状态：模拟之前的进程留下的记忆。 */
 export function writeState(state: Record<string, unknown>): void {
   writeFileSync(stateFile(), JSON.stringify({ ...DEFAULT_STATE, ...state }), 'utf8')
+}
+
+/** 磁盘上巡检状态里的 pin；`tentative` 表示守卫采纳了它，但还没经真实 agy 请求验证。 */
+export function persistedPin(): { name: string; tentative?: true } | null {
+  return (readState()?.pin ?? null) as { name: string; tentative?: true } | null
 }
 
 /** 让状态文件写不进去（原位置是个目录），模拟磁盘写失败；此时读出的状态是默认值，升级扫描随时到期。 */

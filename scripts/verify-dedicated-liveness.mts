@@ -1,36 +1,62 @@
 #!/usr/bin/env tsx
-// [INPUT] livenessWalkCore::findFirstAlive (POS: 首个存活者的分批并发拨测遍历) ·
+// [INPUT] dedicatedLivenessRig (POS: 隔离配置与可死亡/选择性失败的出口夹具) ·
+//         verifyGeminiRotationPhase::verifyGeminiRotation (POS: gemini专用 降级轮换的内核校验) ·
+//         livenessWalkCore::findFirstAlive (POS: 首个存活者的分批并发拨测遍历) ·
 //         tcpDialFailureCore::parseTcpDialFailureGroup (POS: 逐连接拨号失败告警的解析与按组观察) ·
-//         cursorProxyGroup::GEMINI_DEDICATED_GROUP_NAME/AGY_DEDICATED_GROUP_NAME (POS: Sparkle 分组名常量与判定谓词) ·
-//         sparkleGeminiProviderCore::GEMINI_NODE_PROVIDER_ID (POS: gemini provider 与分组配置) ·
-//         sparkleAgyProviderCore::AGY_NODE_PROVIDER_ID (POS: agy provider 与分组配置) ·
 //         mihomoIsolatedHarness::closeServer/openAlertStream/proxiedGet/reserveFreePorts… (POS: 隔离内核端到端夹具)
 // [OUTPUT] pnpm run verify:liveness [内核路径]: 退出码 0 = 专用组存活层与内核的契约成立
-// [POS] gemini专用 / agy 专用 存活层对真实 mihomo 内核的端到端校验（隔离实例，约 30 秒）。内核的 provider 拨测端点、存活标记或拨号失败告警语义变化时在对应阶段失败；只接触自己创建的进程、端口与目录。
+// [POS] gemini专用 / agy 专用 存活层对真实 mihomo 内核的端到端校验（隔离实例，约 40 秒）。内核的 provider 拨测端点、存活标记、固定语义或拨号失败告警语义变化时在对应阶段失败；只接触自己创建的进程、端口与目录。
 
 /**
  * 专用组存活层 × 真实 mihomo 内核的端到端校验。
  * 隔离实例（项目缓存目录 + 随机回环端口），不接触正在运行的内核。
  *
- * 复现生产故障形态：出口节点超时型死亡（接受连接但永不应答，对应日志里的 `context deadline exceeded`），内核却不知道。
- *   gemini专用（fallback）：队首 gem-a 死亡后，失败稀疏、内核不会自己体检，存活标记仍是「活」，fallback 照旧选它。
- *   🎯 agy 专用（select）：当前节点 agy-a 死亡后，select 组没有任何失败信号，不会自己离开它。
+ * 复现生产故障形态：
+ *   死亡：出口节点超时型死亡（接受连接但永不应答，对应日志里的 `context deadline exceeded`），内核却不知道。
+ *     gemini专用（fallback）：队首 gem-a 死亡后，失败稀疏、内核不会自己体检，存活标记仍是「活」，fallback 照旧选它。
+ *     🎯 agy 专用（select）：当前节点 agy-a 死亡后，select 组没有任何失败信号，不会自己离开它。
+ *   降级：出口只放行探测地址、真实目标一律拒绝——叶子拨测通过而真实流量失败（gemini专用 的队首）。
  *
  * 断言存活层依赖的内核契约：
  *   1. 逐连接 `[TCP] dial <组> (match …)` 告警能按组名解析（含 emoji 与空格的组名），它是两个存活层的触发信号；
  *   2. provider 叶子拨测端点：存活 → 200 + delay；死亡 → 非 2xx；节点或 provider 不存在 → 404；
  *   3. 叶子拨测会纠正 fallback 依据的存活标记：死亡方向 fallback 顺延，恢复方向 fallback 回到队首；
  *   4. agy 守卫换出口的内核侧序列：池外候选只能经订阅 provider 拨测 → 候选并入 agy provider 并热重载 → 改选 →
- *      旧节点出池，流量全程可恢复。
- * 升级或切换内核（含 alpha）后运行：pnpm run verify:liveness [内核路径]，约 30 秒。
+ *      旧节点出池，流量全程可恢复；
+ *   5. 对 fallback 组 PUT 节点 = 固定，真实流量跟随；DELETE 交还内核；被固定的节点叶子拨测判死时内核自己放开固定；
+ *      用生产的轮换决策代码驱动，用户自己的固定不被覆盖。
+ * 升级或切换内核（含 alpha）后运行：pnpm run verify:liveness [内核路径]，约 40 秒。
  */
 import assert from 'node:assert/strict'
 import { mkdirSync, rmSync, writeFileSync } from 'node:fs'
-import { createRequire } from 'node:module'
-import type net from 'node:net'
 import path from 'node:path'
-import { setTimeout as sleep } from 'node:timers/promises'
 import type WebSocket from 'ws'
+import {
+  AGY_DEDICATED_GROUP_NAME,
+  AGY_HOST,
+  AGY_NODE_PROVIDER_ID,
+  GEMINI_DEDICATED_GROUP_NAME,
+  GEMINI_HOST,
+  GEMINI_NODE_PROVIDER_ID,
+  LEAF_CONCURRENCY,
+  LEAF_TIMEOUT_MS,
+  PROBE_HOST,
+  PROBE_URL,
+  STEP_TIMEOUT_MS,
+  SUBSCRIPTION_PROVIDER_ID,
+  assertUnreachable,
+  buildConfig,
+  encode,
+  groupDetail,
+  killNode,
+  leafTest,
+  providerFile,
+  requireSource,
+  reviveNode,
+  startNode,
+  type Rig,
+  type SocksNode
+} from './dedicatedLivenessRig'
 import {
   closeServer,
   openAlertStream,
@@ -38,144 +64,21 @@ import {
   requireCoreBinary,
   reserveFreePorts,
   say,
-  startBlackholeNode,
   startHttpTarget,
   startMihomo,
-  startSocksNode,
   waitFor,
   type RunningCore
 } from './mihomoIsolatedHarness'
+import { verifyGeminiRotation } from './verifyGeminiRotationPhase'
 
-// scripts/ 是 ESM 包而 src/ 是 CJS 包：具名 import 在运行时取不到导出，故经 CJS require 加载（类型仍取自源码）。
-const requireSource = createRequire(import.meta.url)
-const { AGY_DEDICATED_GROUP_NAME, GEMINI_DEDICATED_GROUP_NAME } = requireSource(
-  '../src/main/core/cursorProxyGroup'
-) as typeof import('../src/main/core/cursorProxyGroup')
 const { findFirstAlive } = requireSource(
   '../src/main/core/livenessWalkCore'
 ) as typeof import('../src/main/core/livenessWalkCore')
-const { AGY_NODE_PROVIDER_ID } = requireSource(
-  '../src/main/core/sparkleAgyProviderCore'
-) as typeof import('../src/main/core/sparkleAgyProviderCore')
-const { GEMINI_NODE_PROVIDER_ID } = requireSource(
-  '../src/main/core/sparkleGeminiProviderCore'
-) as typeof import('../src/main/core/sparkleGeminiProviderCore')
 const { parseTcpDialFailureGroup } = requireSource(
   '../src/main/core/tcpDialFailureCore'
 ) as typeof import('../src/main/core/tcpDialFailureCore')
 
 const ROOT = path.resolve(import.meta.dirname, '..')
-const PROBE_HOST = 'probe.test'
-const GEMINI_HOST = 'gemini.test'
-const AGY_HOST = 'agy.test'
-const PROBE_URL = `http://${PROBE_HOST}/`
-/** 订阅 provider：agy 候选池之外的节点只存在于这里。 */
-const SUBSCRIPTION_PROVIDER_ID = 'subscription'
-/** 叶子拨测的超时与分批并发度，取存活层的生产取值。 */
-const LEAF_TIMEOUT_MS = 5_000
-const LEAF_CONCURRENCY = 4
-const STEP_TIMEOUT_MS = 10_000
-const encode = encodeURIComponent
-
-/** 一个可以「死亡」与「复活」的 SOCKS5 出口；死亡 = 黑洞（监听但永不应答）。 */
-interface SocksNode {
-  name: string
-  port: number
-  server: net.Server | undefined
-}
-
-interface Rig {
-  core: RunningCore
-  mixedPort: number
-  targets: ReadonlyMap<string, number>
-  /** 告警流里每条 `[TCP] dial …` 拨号失败告警所属的组名。 */
-  dialFailureGroups: string[]
-  /** 把 agy provider 文件改写为给定成员（不重载）。 */
-  writeAgyProvider: (members: readonly SocksNode[]) => void
-}
-
-const providerFile = (members: readonly SocksNode[]): string =>
-  [
-    'proxies:',
-    ...members.map(
-      (node) => `  - { name: ${node.name}, type: socks5, server: 127.0.0.1, port: ${node.port} }`
-    )
-  ].join('\n')
-
-/** 与生产一致：专用 provider 带 lazy 体检，fallback 组与 provider 用同一个探测地址。 */
-const providerEntry = (id: string, file: string): string =>
-  `  ${id}: { type: file, path: ./${file}, health-check: { enable: true, url: '${PROBE_URL}', interval: 3600, timeout: ${LEAF_TIMEOUT_MS}, lazy: true } }`
-
-function buildConfig(controllerPort: number, mixedPort: number): string {
-  return [
-    `mixed-port: ${mixedPort}`,
-    `external-controller: 127.0.0.1:${controllerPort}`,
-    'allow-lan: false',
-    'mode: rule',
-    'log-level: info',
-    'ipv6: false',
-    'proxy-providers:',
-    providerEntry(GEMINI_NODE_PROVIDER_ID, 'gemini.yaml'),
-    providerEntry(AGY_NODE_PROVIDER_ID, 'agy.yaml'),
-    providerEntry(SUBSCRIPTION_PROVIDER_ID, 'subscription.yaml'),
-    'proxy-groups:',
-    `  - { name: '${GEMINI_DEDICATED_GROUP_NAME}', type: fallback, use: [${GEMINI_NODE_PROVIDER_ID}], url: '${PROBE_URL}', interval: 3600, timeout: ${LEAF_TIMEOUT_MS}, lazy: true }`,
-    `  - { name: '${AGY_DEDICATED_GROUP_NAME}', type: select, use: [${AGY_NODE_PROVIDER_ID}] }`,
-    'rules:',
-    `  - DOMAIN,${GEMINI_HOST},${GEMINI_DEDICATED_GROUP_NAME}`,
-    `  - DOMAIN,${AGY_HOST},${AGY_DEDICATED_GROUP_NAME}`,
-    '  - MATCH,DIRECT'
-  ].join('\n')
-}
-
-/** 只停监听，不等残留连接排空：它们与结论无关，而监听一停新拨号就被拒。 */
-async function stopListening(node: SocksNode): Promise<void> {
-  node.server?.close()
-  node.server = undefined
-  await sleep(100)
-}
-
-async function startNode(node: SocksNode, targets: ReadonlyMap<string, number>): Promise<void> {
-  node.server = await startSocksNode(node.port, targets, () => true, 0)
-}
-
-async function killNode(node: SocksNode): Promise<void> {
-  await stopListening(node)
-  node.server = await startBlackholeNode(node.port)
-}
-
-async function reviveNode(node: SocksNode, targets: ReadonlyMap<string, number>): Promise<void> {
-  await stopListening(node)
-  await startNode(node, targets)
-}
-
-const groupDetail = (core: RunningCore, name: string): Promise<ControllerGroupDetail> =>
-  core.getJson<ControllerGroupDetail>(`/proxies/${encode(name)}`)
-
-interface LeafResult {
-  status: number
-  delay: number | undefined
-}
-
-/** 与 `mihomoProviderLeafDelay` 同一个端点：只拨测这一个节点。 */
-async function leafTest(core: RunningCore, provider: string, node: string): Promise<LeafResult> {
-  const result = await core.request(
-    'GET',
-    `/providers/proxies/${encode(provider)}/${encode(node)}/healthcheck?url=${encode(PROBE_URL)}&timeout=${LEAF_TIMEOUT_MS}`
-  )
-  const delay =
-    result.status === 200 ? (JSON.parse(result.text) as ControllerProxiesDelay).delay : undefined
-  return { status: result.status, delay }
-}
-
-/** 拨测判死：内核对不可达的节点返回非 2xx（404 是「没有这个节点」，不算判死）。 */
-function assertUnreachable(status: number | undefined, what: string): void {
-  assert.ok(
-    status !== undefined && status !== 200 && status !== 404,
-    `${what}应判不可达，实际 ${status}`
-  )
-  say(`${what}：内核返回 ${status}`)
-}
 
 async function verifyGeminiFallback(rig: Rig, head: SocksNode, spare: SocksNode): Promise<void> {
   const { core, mixedPort, dialFailureGroups } = rig
@@ -328,7 +231,7 @@ async function main(): Promise<void> {
   writeProvider('subscription.yaml', [agySpare])
 
   let core: RunningCore | undefined
-  let alerts: WebSocket | undefined
+  let alertStream: WebSocket | undefined
   try {
     await Promise.all(nodes.map((each) => startNode(each, targets)))
     core = await startMihomo({
@@ -337,7 +240,8 @@ async function main(): Promise<void> {
       config: buildConfig(controllerPort, mixedPort),
       controllerPort
     })
-    alerts = await openAlertStream(controllerPort)
+    const alerts = await openAlertStream(controllerPort)
+    alertStream = alerts
     const dialFailureGroups: string[] = []
     alerts.on('message', (data: WebSocket.RawData) => {
       const group = parseTcpDialFailureGroup(JSON.parse(data.toString()) as ControllerLog)
@@ -354,11 +258,13 @@ async function main(): Promise<void> {
       core,
       mixedPort,
       targets,
+      alerts,
       dialFailureGroups,
       writeAgyProvider: (members) => writeProvider('agy.yaml', members)
     }
     await verifyGeminiFallback(rig, geminiHead, geminiSpare)
     await verifyAgyGuard(rig, agyPin, agySpare)
+    await verifyGeminiRotation(rig, geminiHead, geminiSpare)
     say('E2E PASS')
   } catch (error) {
     if (core) {
@@ -366,7 +272,7 @@ async function main(): Promise<void> {
     }
     throw error
   } finally {
-    alerts?.close()
+    alertStream?.close()
     await core?.stop()
     await Promise.all(
       [...httpServers, ...nodes.flatMap((each) => (each.server ? [each.server] : []))].map(

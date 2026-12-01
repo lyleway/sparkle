@@ -2,8 +2,9 @@
 // [OUTPUT] parseTcpDialFailureGroup · createTcpDialFailureWatch · TcpDialFailureWatch · TCP_DIAL_FAILURE_MEMORY
 // [POS] 内核逐连接「TCP 拨号失败」告警的纯解析与按组观察（无 I/O）：mihomo 对每条拨号失败的连接打一条
 // `[TCP] dial <出口组> (match <规则>) <来源> --> <目标> error: <原因>`，组名是规则指向的出口组。
-// agy 与 gemini 两个专用组靠它得知「真实流量正在这个出口上失败」，再去核实出口是否真的不可达——
-// 内核只对 fallback / url-test 组按失败次数补一次体检，select 组（agy）没有任何失败信号。
+// agy 与 gemini 两个专用组靠它得知「真实流量正在这个出口上失败」，再去核实出口是失联还是降级——
+// 内核对 fallback / url-test 组只在失败密集时补一次体检，体检测的是组的测试地址，通过了就什么也不改；
+// select 组（agy）连这个信号都没有。
 // 告警文案是外部契约：升级或切换内核后，`pnpm run verify:failover` 会在真实内核上复核这条解析。
 
 const TCP_DIAL_FAILURE = /^\[TCP\] dial (.+?) \(match /
@@ -24,7 +25,8 @@ export interface TcpDialFailureWatch {
   observe: (log: { payload?: string }, nowMs: number) => boolean
   /**
    * `windowMs` 内本组的拨号失败条数（至多 `TCP_DIAL_FAILURE_MEMORY`）：
-   * 「有真实流量在失败」的旁证，用来推翻「用过就是好的」之类的推断，不是出口损坏的判据。
+   * 「有真实流量在失败」的旁证，用来推翻「用过就是好的」之类的推断；单点拨测通过而失败仍这么密集时，
+   * 才是出口降级的判据（见 dedicatedLivenessCore::isExitDegraded），零星几条不说明出口损坏。
    */
   recentFailures: (nowMs: number, windowMs: number) => number
 }

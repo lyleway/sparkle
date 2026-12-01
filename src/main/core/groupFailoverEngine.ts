@@ -1,4 +1,5 @@
 // [INPUT] groupFailoverCore (POS: 故障转移纯决策层) · autoSwitchPolicy::resolveGroupPolicy (POS: 分组策略表) ·
+//         ownedPins::createOwnedPins (POS: 自己固定的节点的归属与到期释放) ·
 //         utils/errorMessage::describeError · utils/bestEffortLog::bestEffortLog
 // [OUTPUT] createGroupFailoverEngine · GroupFailoverDeps · GroupFailoverEngine
 // [POS] 故障转移引擎的状态与编排：告警去重计数 → 读分组快照 → 决策 → 改选并固定 → 隔离失败节点 → 到期释放固定。
@@ -16,6 +17,7 @@ import {
   type DialFailureState,
   type FailoverGroupSnapshot
 } from './groupFailoverCore'
+import { createOwnedPins } from './ownedPins'
 
 export interface GroupFailoverDeps {
   /** 订阅内核 warning 级日志，返回取消订阅函数。 */
@@ -37,16 +39,10 @@ export interface GroupFailoverEngine {
   start: () => void
 }
 
-interface OwnPin {
-  node: string
-  cancelRelease: () => void
-}
-
 export function createGroupFailoverEngine(deps: GroupFailoverDeps): GroupFailoverEngine {
   const writeLog = bestEffortLog(deps.log)
   const failureStates = new Map<string, DialFailureState>()
   const quarantinedUntil = new Map<string, number>()
-  const ownPins = new Map<string, OwnPin>()
   let queue: Promise<void> = Promise.resolve()
   let started = false
 
@@ -65,33 +61,15 @@ export function createGroupFailoverEngine(deps: GroupFailoverDeps): GroupFailove
     return new Set(quarantinedUntil.keys())
   }
 
-  function holdPin(group: string, node: string): void {
-    ownPins.get(group)?.cancelRelease()
-    const cancelRelease = deps.schedule(() => {
-      void enqueue(() => releasePin(group, node))
-    }, FAILOVER_HOLD_MS)
-    ownPins.set(group, { node, cancelRelease })
-  }
-
-  /**
-   * 保留期满后把组交还给内核；固定已被用户或其它流程改动时不覆盖。
-   * 读写内核失败时固定仍在，归属必须保留（否则下一次故障会把它当成用户固定而永久跳过），并顺延一个保留期后重试。
-   */
-  async function releasePin(group: string, node: string): Promise<void> {
-    if (ownPins.get(group)?.node !== node) {
-      return
-    }
-    try {
-      if ((await deps.loadGroup(group))?.fixed === node) {
-        await deps.unpinNode(group)
-        await writeLog(`[GroupFailover]: released group=${group} node=${node}\n`)
-      }
-      ownPins.delete(group)
-    } catch (error) {
-      holdPin(group, node)
-      await writeLog(`[GroupFailover]: release failed group=${group} err=${describeError(error)}\n`)
-    }
-  }
+  const pins = createOwnedPins({
+    loadFixed: async (group) => (await deps.loadGroup(group))?.fixed,
+    unpin: deps.unpinNode,
+    schedule: deps.schedule,
+    enqueue,
+    log: writeLog,
+    logTag: '[GroupFailover]',
+    holdMs: FAILOVER_HOLD_MS
+  })
 
   async function failover(group: string): Promise<void> {
     try {
@@ -101,7 +79,7 @@ export function createGroupFailoverEngine(deps: GroupFailoverDeps): GroupFailove
       }
       const nowMs = deps.now()
       const decision = planFailover(snapshot, {
-        ownPin: ownPins.get(group)?.node,
+        ownPin: pins.ownerOf(group),
         quarantined: activeQuarantine(nowMs),
         nowMs
       })
@@ -114,7 +92,7 @@ export function createGroupFailoverEngine(deps: GroupFailoverDeps): GroupFailove
         return
       }
       quarantinedUntil.set(decision.badLeaf, nowMs + FAILOVER_HOLD_MS)
-      holdPin(group, decision.target)
+      pins.hold(group, decision.target)
       await writeLog(
         `[GroupFailover]: switched group=${group} from=${decision.badLeaf} to=${decision.target} delay=${decision.targetDelay}ms\n`
       )
