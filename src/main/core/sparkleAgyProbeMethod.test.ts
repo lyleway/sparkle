@@ -10,12 +10,14 @@ import path from 'node:path'
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 import {
-  AGY_BIN,
+  agyBinPath,
   AGY_PROBE_ARGS,
   AGY_PROBE_EFFORT,
   AGY_PROBE_METHOD,
   buildAgyProbeArgs
 } from './sparkleAgyProbeMethod'
+
+const AGY = agyBinPath()
 
 describe('探测命令行', () => {
   const invocation = { geminiDir: '/probe', logFile: '/probe/log/run.log', printTimeoutSec: 25 }
@@ -46,7 +48,7 @@ describe('探测命令行', () => {
 
 describe(
   '官方 agy CLI 的契约金丝雀',
-  { skip: existsSync(AGY_BIN) ? false : `本机没有 agy CLI（${AGY_BIN}）` },
+  { skip: existsSync(AGY) ? false : `本机没有 agy CLI（${AGY}）` },
   () => {
     /** 不存在的参数：CLI 按顺序解析参数，遇到它就拒绝并退出，前面的参数全部被认得才会走到这里；报错里参数名只留一个短横线。 */
     const SENTINEL_FLAG = '--canary-not-a-flag'
@@ -55,7 +57,7 @@ describe(
       const workDir = mkdtempSync(path.join(tmpdir(), 'agy-canary-'))
       try {
         const run = spawnSync(
-          AGY_BIN,
+          AGY,
           [
             ...buildAgyProbeArgs({
               geminiDir: workDir,

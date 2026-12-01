@@ -1,5 +1,5 @@
 // [INPUT] node:os::homedir · node:path
-// [OUTPUT] AGY_BIN · AGY_PROBE_EFFORT · AGY_PROBE_ARGS · AGY_PROBE_METHOD · buildAgyProbeArgs
+// [OUTPUT] agyBinPath · AGY_PROBE_EFFORT · AGY_PROBE_ARGS · AGY_PROBE_METHOD · buildAgyProbeArgs
 // [POS] 探测手段的唯一定义（纯常量与参数装配）：官方 agy CLI 的位置，以及探测时带哪些命令行参数。
 // 只指定推理强度、不指定模型：模型目录由服务端更替，写死的模型名一旦下线，CLI 会在请求发出之前就以
 // `invalid model selection` 拒掉每一次探测；默认模型始终有效，`--effort low` 让它用最低推理强度，请求仍然很小。
@@ -9,7 +9,8 @@
 import { homedir } from 'node:os'
 import path from 'node:path'
 
-export const AGY_BIN = path.join(homedir(), '.local/bin/agy')
+/** 官方 agy CLI 的位置：按调用时刻的 HOME 解析，不在模块加载时固化环境（测试会逐个用例改写 HOME）。 */
+export const agyBinPath = (): string => path.join(homedir(), '.local/bin/agy')
 
 export const AGY_PROBE_EFFORT = 'low'
 
