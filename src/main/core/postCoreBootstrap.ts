@@ -16,11 +16,12 @@
 //         sparkleAgyLoginNotifier::installAgyLoginNotifier (POS: agy 探测登录丢失的通知接线) ·
 //         sparkleAgyProbe::bootstrapSparkleAgyProvider/startSparkleAgyProbeLoop (POS: agy 巡检编排) ·
 //         sparkleGeminiCurrentNodeGuard::startSparkleGeminiCurrentNodeGuardLoop (POS: gemini专用 队首守护) ·
+//         sparkleGeminiLiveness::startSparkleGeminiLiveness (POS: gemini专用 存活层) ·
 //         sparkleGeminiProbe::bootstrapSparkleGeminiRegionAudit/startSparkleGeminiRegionAuditLoop (POS: Gemini 地区探测与缓存) ·
 //         sparkleGrokProbe::bootstrapSparkleGrokProvider/startSparkleGrokProbeLoop (POS: grok 选路探针) ·
 //         utils/log::appendAppLog (POS: 应用日志与内核日志)
 // [OUTPUT] runPostCoreBootstrap: 内核就绪后的单一启动编排入口 · waitForMihomoControllerReady
-// [POS] 内核就绪后的单一启动编排入口。运行时配置对齐与自动组固定释放、延迟序、Gemini 地区审计与队首守护 / 邮件 / grok / agy 探测（后台并行）、粘性固定、故障转移、订阅更新、Cursor 默认节点、地区组按需预热。
+// [POS] 内核就绪后的单一启动编排入口。运行时配置对齐与自动组固定释放、延迟序、Gemini 地区审计与队首守护 / 存活层 / 邮件 / grok / agy 探测（后台并行）、粘性固定、故障转移、订阅更新、Cursor 默认节点、地区组按需预热。
 //       每个服务各自隔离：任一服务启动失败只记日志，不影响其余服务（尤其是故障转移）；日志写入失败同样不改变启动流程。
 
 import { bestEffortLog } from '../utils/bestEffortLog'
@@ -122,6 +123,10 @@ async function runPostReadyServices(): Promise<void> {
       const { startSparkleGeminiCurrentNodeGuardLoop } =
         await import('./sparkleGeminiCurrentNodeGuard')
       startSparkleGeminiCurrentNodeGuardLoop(isEnabled)
+    })
+    await guarded('[SparkleGeminiLiveness]: liveness watch start failed', async () => {
+      const { startSparkleGeminiLiveness } = await import('./sparkleGeminiLiveness')
+      startSparkleGeminiLiveness(isEnabled)
     })
     await runWhenEnabled(isEnabled, bootstrapSparkleGeminiRegionAudit)
     startSparkleGeminiRegionAuditLoop(isEnabled)

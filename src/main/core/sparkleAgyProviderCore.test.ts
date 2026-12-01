@@ -153,6 +153,53 @@ describe('orderAgyProxies', () => {
   })
 })
 
+describe('orderAgyProxies retaining exits the verified pool would drop', () => {
+  const verifiedUs = new Map<string, AgyNodeProbeRecord>([
+    [computeProxyNodeFingerprint(NODES[1]!), record(true, 640)],
+    [computeProxyNodeFingerprint(NODES[2]!), record(true, 480)]
+  ])
+  const retaining = (retain: readonly string[]): string[] =>
+    names(orderAgyProxies(NODES, REGION_PRIORITY, verifiedUs, undefined, Date.now(), retain))
+
+  it('adds an unverified exit back into the pool behind the verified nodes, so a lost selection lands on a verified one', () => {
+    assert.deepEqual(retaining(['新加坡-优化2-GPT']), [
+      '美国LA-优化3-GPT',
+      '美国LA-优化2-GPT',
+      '新加坡-优化2-GPT'
+    ])
+  })
+
+  it('does not duplicate an exit that is already verified', () => {
+    assert.deepEqual(retaining(['美国LA-优化2-GPT']), ['美国LA-优化3-GPT', '美国LA-优化2-GPT'])
+  })
+
+  it('ignores names the subscription no longer has and nodes that can never be an agy exit', () => {
+    assert.deepEqual(retaining(['已下线节点', '🇭🇰 香港 01']), [
+      '美国LA-优化3-GPT',
+      '美国LA-优化2-GPT'
+    ])
+  })
+
+  it('keeps the pool as it is when nothing is retained', () => {
+    assert.deepEqual(retaining([]), names(orderAgyProxies(NODES, REGION_PRIORITY, verifiedUs)))
+  })
+
+  it('reaches the provider document', () => {
+    const document = buildSparkleAgyProviderDocument({
+      proxies: NODES,
+      regionPriority: REGION_PRIORITY,
+      probeCache: verifiedUs,
+      retain: ['🇯🇵 日本 02']
+    })
+
+    assert.deepEqual(names(document.proxies), [
+      '美国LA-优化3-GPT',
+      '美国LA-优化2-GPT',
+      '🇯🇵 日本 02'
+    ])
+  })
+})
+
 describe('buildAgyProbeSnapshot', () => {
   it('exposes only usable nodes with rtt and checkedAt for the proxy page', () => {
     const cache = new Map<string, AgyNodeProbeRecord>([

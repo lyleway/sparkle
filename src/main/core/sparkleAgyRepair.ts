@@ -1,15 +1,14 @@
 // [INPUT] 一轮巡检上下文 · agy 组操作 · 探测缓存 ·
 //         sparkleAgyCli::AGY_PROBE_MODEL (POS: 官方 agy CLI 请求) ·
-//         sparkleAgyGroupControl::convergeAgyProvider (POS: agy 组操作) ·
 //         sparkleAgyProbeCore::AGY_PIN_CHECK_INTERVAL_MS/resolveAgyAuditBackoffMs/AgyAuditResult (POS: agy 巡检状态机) ·
 //         sparkleAgyProviderCore::agyProxyName/collectEligibleAgyProxies (POS: agy provider 与分组配置) ·
-//         sparkleAgyRound::AgyRound/countUsable/isRoundCurrent/selectPin (POS: agy 一轮巡检上下文) ·
+//         sparkleAgyRound::AgyRound/convergeRoundProvider/countUsable/isRoundCurrent/selectPin (POS: agy 一轮巡检上下文) ·
 //         sparkleAgyScan::hasTimeToScan/pickScanCandidates/scanCandidates (POS: agy 候选节点扫描原语) ·
 //         sparkleAgyState::clearAgyRepairBackoff (POS: agy 巡检状态持久化) ·
 //         utils/log::appendAppLog (POS: 应用日志与内核日志)
 // [OUTPUT] repairPin · AgyRepairPlan · AgyRepairOutcome
 // [POS] 修复扫描：pin 不可用时按地区优先逐个实测候选节点，找到可用的就切过去，全灭则留在 pin 上并拉长下一轮间隔。
-// 各入口（定时复测、拨号失败风暴）共用这唯一一条修复路径，受全灭退避约束。
+// 各入口（定时复测、生产证据）共用这唯一一条修复路径，受全灭退避约束。
 // 只切到「刚刚实测可用」的节点：候选先试没被判定出过问题的（排序见 sparkleAgyProviderCore），
 // pin 只是探测超时、并没被证明不可用时更严格——最近出过问题的节点连候选都不是，宁可留在 pin 上。
 // 有截止时间的调用方（无头调度进程必须在下一次被唤起之前收尾）：不够发一次探测的时间就不开扫描，
@@ -17,14 +16,19 @@
 
 import { appendAppLog } from '../utils/log'
 import { AGY_PROBE_MODEL } from './sparkleAgyCli'
-import { convergeAgyProvider } from './sparkleAgyGroupControl'
 import {
   AGY_PIN_CHECK_INTERVAL_MS,
   resolveAgyAuditBackoffMs,
   type AgyAuditResult
 } from './sparkleAgyProbeCore'
 import { agyProxyName, collectEligibleAgyProxies } from './sparkleAgyProviderCore'
-import { countUsable, isRoundCurrent, selectPin, type AgyRound } from './sparkleAgyRound'
+import {
+  convergeRoundProvider,
+  countUsable,
+  isRoundCurrent,
+  selectPin,
+  type AgyRound
+} from './sparkleAgyRound'
 import { hasTimeToScan, pickScanCandidates, scanCandidates } from './sparkleAgyScan'
 import { clearAgyRepairBackoff } from './sparkleAgyState'
 
@@ -65,8 +69,8 @@ async function scanForUsableNode(
 
 /** 扫描结果落地：找到可用节点就切过去；全灭则没有证据表明别的节点更好，pin 还在候选池里就留在 pin 上，并拉长下一轮修复间隔。 */
 async function settleRepair(round: AgyRound, audit: AgyAuditResult): Promise<void> {
-  const { proxies, regionPriority, cache, pinName, state } = round
-  const ordered = await convergeAgyProvider(proxies, regionPriority, cache, state.flags)
+  const { pinName, state } = round
+  const ordered = await convergeRoundProvider(round)
   if (audit.usableNode) {
     await selectPin(round, ordered, audit.usableNode)
     clearAgyRepairBackoff(state)

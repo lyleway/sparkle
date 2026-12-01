@@ -1,30 +1,31 @@
 // [INPUT] 一轮巡检上下文 · agy 组操作 · 探测缓存 ·
 //         proxyNodeFingerprintCore::computeProxyNodeFingerprint (POS: 节点指纹) ·
 //         sparkleAgyEvidenceCore::AgyProductionVerdict (POS: agy 出口生产证据) ·
-//         sparkleAgyGroupControl::convergeAgyProvider/probeSingleNode (POS: agy 组操作) ·
+//         sparkleAgyGroupControl::probeSingleNode (POS: agy 组操作) ·
 //         sparkleAgyProbeCache::saveSparkleAgyProbeCache (POS: agy 探测缓存读写) ·
 //         sparkleAgyProbeCore::resolveProbeTimeoutMs/AgyAuditOutcome (POS: agy 巡检状态机) ·
 //         sparkleAgyProbeSnapshot::syncAgyProbeSnapshot (POS: agy 展示快照) ·
 //         sparkleAgyProviderCore::AgyNodeProbeRecord/AgyProbeVerdict/AgyProxyRecord (POS: agy provider 与分组配置) ·
 //         sparkleAgyReputation::flagAgyNode (POS: agy 节点被拒记忆) ·
-//         sparkleAgyRound::selectPin/AgyRound (POS: agy 一轮巡检上下文) ·
-//         sparkleAgyState::clearAgyRepairBackoff (POS: agy 巡检状态持久化) ·
+//         sparkleAgyRound::convergeRoundProvider/selectPin/AgyRound (POS: agy 一轮巡检上下文) ·
+//         sparkleAgyState::clearAgyRepairBackoff/confirmAgyPin (POS: agy 巡检状态持久化) ·
 //         utils/log::appendAppLog (POS: 应用日志与内核日志)
 // [OUTPUT] checkPin · keepPin · PinCheck
 // [POS] pin 就地复测与保留：不切组、不关连接、不影响正在进行的会话。
-// 复测结论写入探测缓存与被拒记忆；复测只是超时、而生产流量刚证明这个出口没问题时，这一轮不计入连续超时。
+// 复测结论写入探测缓存与被拒记忆（出了定论即清除存活守卫采纳出口的「未验证」标记）；
+// 复测只是超时、而生产流量刚证明这个出口没问题时，这一轮不计入连续超时。
 
 import { appendAppLog } from '../utils/log'
 import { computeProxyNodeFingerprint } from './proxyNodeFingerprintCore'
 import type { AgyProductionVerdict } from './sparkleAgyEvidenceCore'
-import { convergeAgyProvider, probeSingleNode } from './sparkleAgyGroupControl'
+import { probeSingleNode } from './sparkleAgyGroupControl'
 import { saveSparkleAgyProbeCache } from './sparkleAgyProbeCache'
 import { resolveProbeTimeoutMs, type AgyAuditOutcome } from './sparkleAgyProbeCore'
 import { syncAgyProbeSnapshot } from './sparkleAgyProbeSnapshot'
 import type { AgyProbeVerdict, AgyProxyRecord } from './sparkleAgyProviderCore'
 import { flagAgyNode } from './sparkleAgyReputation'
-import { selectPin, type AgyRound } from './sparkleAgyRound'
-import { clearAgyRepairBackoff } from './sparkleAgyState'
+import { convergeRoundProvider, selectPin, type AgyRound } from './sparkleAgyRound'
+import { clearAgyRepairBackoff, confirmAgyPin } from './sparkleAgyState'
 
 /**
  * pin 复测的探测超时：agy CLI 冷启动 + 模型排队可能超过 30s，给足 90s。
@@ -107,6 +108,8 @@ export async function checkPin(
   }
   if (outcome.verdict !== 'unknown') {
     const changed = recordPinOutcome(round, pinProxy, outcome)
+    // 真实 agy 请求给了定论：存活守卫采纳的出口到此不再是「只连得通」的未验证状态。
+    confirmAgyPin(state)
     if (changed) {
       await saveSparkleAgyProbeCache(cache)
     }
@@ -123,12 +126,7 @@ export async function checkPin(
  */
 export async function keepPin(round: AgyRound, pinVerdict: AgyProbeVerdict | null): Promise<void> {
   const { state } = round
-  const ordered = await convergeAgyProvider(
-    round.proxies,
-    round.regionPriority,
-    round.cache,
-    state.flags
-  )
+  const ordered = await convergeRoundProvider(round)
   await selectPin(round, ordered, round.pinName)
   if (pinVerdict !== 'usable') {
     return

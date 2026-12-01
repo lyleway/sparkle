@@ -3,9 +3,10 @@
 //         sparkleAgyProbeWorld::world/CliOutcome/Proxy (POS: sparkleAgyProbe 行为测试的共享状态与夹具数据) ·
 //         sparkleAgyProbeDirs::dataDirPath/profilesDirPath/readProviderMembers (POS: sparkleAgy 行为测试的临时文件系统) ·
 //         cursorProxyGroup::MAIL_PROBE_HIDDEN_GROUP_NAME (POS: Sparkle 分组名常量与判定谓词) ·
+//         sparkleAgyProviderCore::AGY_NODE_PROVIDER_ID (POS: agy provider 与分组配置) ·
 //         syncFsPromisesRig::mockFsPromisesSync (POS: fs/promises 同步化夹具)
 // [OUTPUT] installMocks
-// [POS] sparkleAgy 行为测试的模块替身：配置、mihomo 控制器、生产证据与日志用 world 驱动的替身，agy CLI 用可编排结局的假子进程，
+// [POS] sparkleAgy 行为测试的模块替身：配置、mihomo 控制器（含 provider 列表与叶子单点拨测）、生产证据与日志用 world 驱动的替身，agy CLI 用可编排结局的假子进程，
 // 读 Agy 管家钥匙串备份的 `security` 用 world 里的备份表与失败码驱动。
 // 隐藏探测通道与线上 `🎯 agy 专用` 组是两个不同的组：通道固定的节点记在 world.channelNode，线上选择记在 world.selection。
 // 仅供测试使用。
@@ -18,6 +19,7 @@ import { MAIL_PROBE_HIDDEN_GROUP_NAME } from './cursorProxyGroup'
 import type * as OauthTrap from './sparkleAgyOauthTrap'
 import { dataDirPath, profilesDirPath, readProviderMembers } from './sparkleAgyProbeDirs'
 import { world, type CliOutcome, type Proxy } from './sparkleAgyProbeWorld'
+import { AGY_NODE_PROVIDER_ID } from './sparkleAgyProviderCore'
 import { mockFsPromisesSync } from './syncFsPromisesRig'
 
 class FakeChild extends EventEmitter {
@@ -107,6 +109,16 @@ function emitOutcome(
 
 function nextOutcome(selected: string): CliOutcome {
   return world.outcomes.shift() ?? world.outcomeByNode[selected] ?? world.defaultOutcome
+}
+
+/** 各 provider 此刻收录的节点：agy provider 收录组的成员（池），订阅 provider 收录整份订阅。 */
+function providerMembers(provider: string): string[] {
+  if (provider === AGY_NODE_PROVIDER_ID) {
+    return world.members
+  }
+  return provider === world.profile.current
+    ? world.profileProxies.map((proxy) => String(proxy.name))
+    : []
 }
 
 /** 隐藏探测通道的成员是整份订阅：订阅里没有的节点、控制器不可用时 mihomo 都会让切换报错。 */
@@ -233,6 +245,39 @@ export function installMocks(): void {
         return () => {
           world.alertListeners = world.alertListeners.filter((item) => item !== listener)
         }
+      },
+      mihomoProxyProviders: async (): Promise<unknown> => {
+        world.calls.push('providers')
+        if (world.providersFailure) {
+          throw new Error('mihomo is down')
+        }
+        const ids = [
+          AGY_NODE_PROVIDER_ID,
+          ...(world.profile.current ? [world.profile.current] : [])
+        ]
+        return {
+          providers: Object.fromEntries(
+            ids.map((id) => [id, { proxies: providerMembers(id).map((name) => ({ name })) }])
+          )
+        }
+      },
+      // 内核只在节点所属的 provider 里认这个节点；没有响应（超时）时接口返回错误。
+      mihomoProviderLeafDelay: async (
+        provider: string,
+        node: string,
+        url: string,
+        timeoutMs: number
+      ): Promise<{ delay: number }> => {
+        const test = { provider, node, url, timeoutMs }
+        world.leafTests.push(test)
+        await world.onLeafTest?.(test, world.leafTests.length)
+        if (!providerMembers(provider).includes(node)) {
+          throw new Error('Resource not found')
+        }
+        if (world.unreachable.has(node)) {
+          throw new Error('An error occurred in the delay test')
+        }
+        return { delay: 100 }
       },
       mihomoUpdateProxyProviders: async (id: string): Promise<void> => {
         world.calls.push(`update:${id}`)

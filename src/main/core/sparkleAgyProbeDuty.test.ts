@@ -15,7 +15,6 @@ import {
   NOW,
   readState,
   runBootstrap,
-  runDialFailureRepair,
   runDueDuty,
   settle,
   useAgyRig,
@@ -165,12 +164,6 @@ describe('runSparkleAgyDueDuty: when the pin is checked', () => {
     await runBootstrap(agy())
 
     assert.equal(world.spawns.length, 1)
-  })
-
-  it('counts a repair triggered by dial failures as a check', async () => {
-    await runDialFailureRepair(agy())
-
-    assert.equal(readState()?.lastPinCheckMs, NOW)
   })
 
   it('records no check when there was no time left to make one', async () => {

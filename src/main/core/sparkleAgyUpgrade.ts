@@ -1,9 +1,8 @@
 // [INPUT] 一轮巡检上下文 · 巡检状态 ·
 //         regionPriority::AI_DEDICATED_PREFERRED_REGION/nodeMatchesRegion (POS: 地区优先级与地区匹配) ·
-//         sparkleAgyGroupControl::convergeAgyProvider (POS: agy 组操作) ·
 //         sparkleAgyProbeCore::isUpgradeScanDue (POS: agy 巡检状态机) ·
 //         sparkleAgyProviderCore::agyProxyName (POS: agy provider 与分组配置) ·
-//         sparkleAgyRound::AgyRound/isRoundCurrent/selectPin (POS: agy 一轮巡检上下文) ·
+//         sparkleAgyRound::AgyRound/convergeRoundProvider/isRoundCurrent/selectPin (POS: agy 一轮巡检上下文) ·
 //         sparkleAgyScan::hasTimeToScan/pickScanCandidates/scanCandidates (POS: agy 候选节点扫描原语) ·
 //         utils/log::appendAppLog (POS: 应用日志与内核日志)
 // [OUTPUT] upgradePinToPreferredRegion
@@ -16,10 +15,9 @@
 
 import { appendAppLog } from '../utils/log'
 import { AI_DEDICATED_PREFERRED_REGION, nodeMatchesRegion } from './regionPriority'
-import { convergeAgyProvider } from './sparkleAgyGroupControl'
 import { isUpgradeScanDue } from './sparkleAgyProbeCore'
 import { agyProxyName } from './sparkleAgyProviderCore'
-import { isRoundCurrent, selectPin, type AgyRound } from './sparkleAgyRound'
+import { convergeRoundProvider, isRoundCurrent, selectPin, type AgyRound } from './sparkleAgyRound'
 import { hasTimeToScan, pickScanCandidates, scanCandidates } from './sparkleAgyScan'
 
 /**
@@ -30,7 +28,7 @@ export async function upgradePinToPreferredRegion(
   round: AgyRound,
   deadlineAtMs: number
 ): Promise<void> {
-  const { proxies, regionPriority, cache, pinName, state } = round
+  const { proxies, pinName, state } = round
   const nowMs = Date.now()
   if (
     pinName === null ||
@@ -63,7 +61,7 @@ export async function upgradePinToPreferredRegion(
     return
   }
 
-  const ordered = await convergeAgyProvider(proxies, regionPriority, cache, state.flags)
+  const ordered = await convergeRoundProvider(round)
   // 旧 pin 没坏：不断旧连接，在途请求自然结束，新连接走首选地区。
   const landed = await selectPin(round, ordered, audit.usableNode, { closeStale: false })
   await appendAppLog(

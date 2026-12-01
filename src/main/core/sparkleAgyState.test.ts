@@ -198,4 +198,81 @@ describe('sparkleAgyState', () => {
     await handle.commit()
     assert.equal(JSON.parse(readFileSync(stateFile(), 'utf8')).phase, 'repairing')
   })
+
+  describe('a pin adopted before any real agy request verified it', () => {
+    const adopt = async (): Promise<AgyState.AgyStateHandle> => {
+      const handle = await store.openAgyState(NOW)
+      handle.state.pin = { name: 'node-a', sinceMs: NOW }
+      store.markAgyPinTentative(handle.state)
+      return handle
+    }
+
+    it('is remembered as unverified across processes', async () => {
+      await (await adopt()).commit()
+
+      const { state } = await store.openAgyState(NOW)
+
+      assert.deepEqual(state.pin, { name: 'node-a', sinceMs: NOW, tentative: true })
+    })
+
+    it('trusts the stored flag only when it is exactly true', async () => {
+      for (const tentative of ['yes', 1, false, null, [true]]) {
+        writeFileSync(
+          stateFile(),
+          JSON.stringify({ pin: { name: 'node-a', sinceMs: NOW, tentative } }),
+          'utf8'
+        )
+
+        const { state } = await store.openAgyState(NOW)
+
+        assert.deepEqual(state.pin, { name: 'node-a', sinceMs: NOW }, JSON.stringify(tentative))
+      }
+    })
+
+    it('is confirmed once a real request gave a verdict, and the flag leaves the file', async () => {
+      const handle = await adopt()
+      await handle.commit()
+
+      store.confirmAgyPin(handle.state)
+      await handle.commit()
+
+      assert.deepEqual(JSON.parse(readFileSync(stateFile(), 'utf8')).pin, {
+        name: 'node-a',
+        sinceMs: NOW
+      })
+    })
+
+    it('has nothing to mark or confirm while no pin is tracked', async () => {
+      const { state } = await store.openAgyState(NOW)
+
+      store.markAgyPinTentative(state)
+      store.confirmAgyPin(state)
+
+      assert.equal(state.pin, null)
+    })
+
+    it('is the only exit the provider has to retain', async () => {
+      const { state } = await store.openAgyState(NOW)
+      assert.deepEqual(store.retainedExitNames(state), [])
+
+      state.pin = { name: 'node-a', sinceMs: NOW }
+      assert.deepEqual(store.retainedExitNames(state), [], 'a verified or ordinary pin')
+
+      store.markAgyPinTentative(state)
+      assert.deepEqual(store.retainedExitNames(state), ['node-a'])
+
+      store.confirmAgyPin(state)
+      assert.deepEqual(store.retainedExitNames(state), [])
+    })
+
+    it('is what the provider pipeline reads back from disk, without writing anything', async () => {
+      assert.deepEqual(await store.loadAgyRetainedExits(), [])
+
+      await (await adopt()).commit()
+      const written = readFileSync(stateFile(), 'utf8')
+
+      assert.deepEqual(await store.loadAgyRetainedExits(), ['node-a'])
+      assert.equal(readFileSync(stateFile(), 'utf8'), written)
+    })
+  })
 })

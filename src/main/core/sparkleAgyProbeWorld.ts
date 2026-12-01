@@ -1,5 +1,5 @@
 // [INPUT] node:assert · proxyNodeFingerprintCore::computeProxyNodeFingerprint (POS: 节点指纹) · sparkleAgyEvidence::AgyProductionEvidence (POS: agy 出口生产证据采集)
-// [OUTPUT] NOW · 时间常量 · AGY_GROUP · Proxy · 节点夹具（TW1…US1/HK1/ANYTLS/JP1/JP2/NODES/POOL，默认订阅没有日本节点，日本节点经 addJapanNodes 加入）· cacheKey/cacheRecord · CliOutcome 及常用结局（含只有 CLI 日志里才看得出的结局：aicode 拒绝 / 超时、生成请求被限流 429、CLI 没登录，及其真实形状的日志；没登录上的几种原因：没有登录 / 被 Google 拒绝 / 刷新令牌出错，它们在拉起授权页后干等的结局 oauthPrompt）· managerBackup（Agy 管家钥匙串备份的文本）· dialFailureLine · productionEvidence · world · Spawned（假 CLI 的一次启动记录）· resetWorld · addJapanNodes · callsStarting · outcomesByNode · assertLog/assertNoLog
+// [OUTPUT] NOW · 时间常量 · AGY_GROUP · Proxy · 节点夹具（TW1…US1/HK1/ANYTLS/JP1/JP2/NODES/POOL，默认订阅没有日本节点，日本节点经 addJapanNodes 加入）· cacheKey/cacheRecord · LeafTest/leafTested（provider 单点拨测的记录）· CliOutcome 及常用结局（含只有 CLI 日志里才看得出的结局：aicode 拒绝 / 超时、生成请求被限流 429、CLI 没登录，及其真实形状的日志；没登录上的几种原因：没有登录 / 被 Google 拒绝 / 刷新令牌出错，它们在拉起授权页后干等的结局 oauthPrompt）· managerBackup（Agy 管家钥匙串备份的文本）· dialFailureLine · productionEvidence · world · Spawned（假 CLI 的一次启动记录）· resetWorld · addJapanNodes · callsStarting · outcomesByNode · assertLog/assertNoLog
 // [POS] sparkleAgyProbe 行为测试的共享状态与夹具数据：world 是替身（配置、mihomo 控制器、假 agy CLI）读写的唯一状态，
 // 用例通过它编排场景、读取观察结果。仅供测试使用。
 
@@ -217,6 +217,14 @@ export interface Spawned {
   env: NodeJS.ProcessEnv
 }
 
+/** 一次 provider 叶子单点拨测：经哪个 provider、拨哪个节点、拨哪个地址、超时多久。 */
+export interface LeafTest {
+  provider: string
+  node: string
+  url: string
+  timeoutMs: number
+}
+
 export const world = {
   profile: { current: 'p1' } as { current?: string },
   profileFailure: undefined as undefined | { reason: unknown },
@@ -256,6 +264,14 @@ export const world = {
   onSpawn: undefined as undefined | ((count: number) => void),
   /** subscribeMihomoAlerts 登记的监听器；用例经 emitAlert 向它们投递内核告警。 */
   alertListeners: [] as Array<(log: ControllerLog) => void>,
+  /** 经任一 provider 单点拨测都超时的节点；默认全部连得通。 */
+  unreachable: new Set<string>(),
+  /** 单点拨测的记录，按发生顺序。 */
+  leafTests: [] as LeafTest[],
+  /** 每次单点拨测给出结果之前调用（可以挂起拨测），参数是这是第几次拨测（从 1 开始）。 */
+  onLeafTest: undefined as undefined | ((test: LeafTest, count: number) => void | Promise<void>),
+  /** provider 列表读不到（控制器不可用）。 */
+  providersFailure: false,
   /** 用户真实 agy 会话日志里的生产证据；collectAgyProductionEvidence 的替身读它。 */
   evidence: productionEvidence(),
   /** Agy 管家的钥匙串备份：账号（邮箱）→ `security -w` 打印的文本；没有的账号就是条目不存在。 */
@@ -297,6 +313,10 @@ export function resetWorld(): void {
   world.hangingTimeoutMs = undefined
   world.onSpawn = undefined
   world.alertListeners = []
+  world.unreachable = new Set()
+  world.leafTests = []
+  world.onLeafTest = undefined
+  world.providersFailure = false
   world.evidence = productionEvidence()
   world.managerBackups = {}
   world.securityFailureCode = undefined
@@ -314,6 +334,10 @@ export function addJapanNodes(nodes: Proxy[] = [JP1]): void {
 
 export const callsStarting = (prefix: string): string[] =>
   world.calls.filter((call) => call.startsWith(prefix))
+
+/** 单点拨测的记录，写成 `provider:节点`。 */
+export const leafTested = (): string[] =>
+  world.leafTests.map(({ provider, node }) => `${provider}:${node}`)
 
 /** 让每个节点各自有一个固定结局。 */
 export function outcomesByNode(outcomes: Record<string, CliOutcome>): void {

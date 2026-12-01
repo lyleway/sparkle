@@ -1,10 +1,10 @@
 // [INPUT] node 进程/套接字 · ws (POS: 本机回环网络)
-// [OUTPUT] RunningCore · say · waitFor · reserveFreePorts · closeServer · startHttpTarget · startSocksNode · startMihomo · openAlertStream · proxiedGet
+// [OUTPUT] RunningCore · say · waitFor · requireCoreBinary · reserveFreePorts · closeServer · startHttpTarget · startSocksNode · startBlackholeNode · startMihomo · openAlertStream · proxiedGet
 // [POS] 隔离 mihomo 端到端校验的公共夹具：随机回环端口、模拟 HTTP 目标与 SOCKS5 节点、内核子进程与控制器客户端。
 //       只接触自己创建的进程、端口与目录，不碰正在运行的内核。
 
 import { spawn } from 'node:child_process'
-import { mkdirSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
 import http from 'node:http'
 import net, { type AddressInfo } from 'node:net'
 import path from 'node:path'
@@ -51,6 +51,15 @@ export function closeServer(server: net.Server): Promise<void> {
   return new Promise((resolve) => {
     server.close(() => resolve())
   })
+}
+
+/** 被校验的内核二进制：显式指定的路径，缺省为仓库自带的 sidecar；不存在时给出可执行的提示。 */
+export function requireCoreBinary(root: string, override?: string): string {
+  const binary = path.resolve(override ?? path.join(root, 'extra/sidecar/mihomo'))
+  if (!existsSync(binary)) {
+    throw new Error(`内核不存在：${binary}（先执行 pnpm run prepare，或传入内核路径）`)
+  }
+  return binary
 }
 
 /** 取 count 个当前空闲的回环端口。 */
@@ -132,6 +141,19 @@ export function startSocksNode(
         setTimeout(() => bridgeToTarget(client, targetPort), replyDelayMs)
       }
       client.on('data', onData)
+    }),
+    port
+  )
+}
+
+/**
+ * 黑洞出口：接受连接但永不应答，对内核表现为握手超时 —— 生产里出口死亡的常见形态（日志里的 `context deadline exceeded`）。
+ * 与「端口无人监听」（立即被拒、内核马上自行体检并绕开）不同，失败稀疏的超时不会触发内核自己的体检。
+ */
+export function startBlackholeNode(port: number): Promise<net.Server> {
+  return listen(
+    net.createServer((client) => {
+      client.on('error', () => undefined)
     }),
     port
   )

@@ -1,9 +1,9 @@
 // [INPUT] dataDir()/sparkle-agy-state.json ·
 //         sparkleAgyEvidenceCore::recentEvidenceRepairs (POS: agy 出口生产证据) ·
 //         sparkleAgyReputation::AGY_FLAG_MEMORY_MS/AgyFlags (POS: agy 节点被拒记忆)
-// [OUTPUT] openAgyState · clearAgyRepairBackoff · AgyState · AgyPin · AgyStateHandle · AgyPhase
-// [POS] agy 巡检编排状态的唯一读写入口：pin 的上任时间、上次复测与上次升级扫描时间、退避、超时累计、修复扫描的「已试」记录、
-// 生产证据修复的限速记录与节点被拒记忆都落盘。
+// [OUTPUT] openAgyState · clearAgyRepairBackoff · markAgyPinTentative · confirmAgyPin · retainedExitNames · loadAgyRetainedExits · AgyState · AgyPin · AgyStateHandle · AgyPhase
+// [POS] agy 巡检编排状态的唯一读写入口：pin 的上任时间与是否仍未经真实请求验证（存活守卫采纳的出口）、
+// 上次复测与上次升级扫描时间、退避、超时累计、修复扫描的「已试」记录、生产证据修复的限速记录与节点被拒记忆都落盘。
 // 为什么落盘：无头调度任务每次都是新进程，内存里的状态活不过一轮；状态一丢，退避失效、同一批坏节点被反复重试。
 // 状态只是巡检的辅助记忆，不是真相：文件缺失、损坏或字段不合法都退回默认值，最坏结果是多做一轮探测，不会卡住巡检。
 
@@ -24,6 +24,8 @@ export type AgyPhase = 'healthy' | 'repairing' | 'exhausted'
 export interface AgyPin {
   name: string
   sinceMs: number
+  /** 存活守卫采纳的出口：只确认过连得通，还没经过真实 agy 请求定性；定性（可用 / 被拒）后清除。 */
+  tentative?: true
 }
 
 export interface AgyState {
@@ -89,9 +91,9 @@ function parsePin(value: unknown): AgyPin | null {
   if (!isRecord(value)) {
     return null
   }
-  const { name, sinceMs } = value
+  const { name, sinceMs, tentative } = value
   return typeof name === 'string' && name !== '' && isFiniteNumber(sinceMs)
-    ? { name, sinceMs }
+    ? { name, sinceMs, ...(tentative === true ? { tentative } : {}) }
     : null
 }
 
@@ -148,6 +150,33 @@ export function clearAgyRepairBackoff(state: AgyState): void {
   state.emptyRounds = 0
   state.repairSkipUntilMs = 0
   state.pinUnknownStreak = 0
+}
+
+/** 存活守卫刚采纳了当前 pin：在真实 agy 请求定性它之前，它只是「连得通」的出口。 */
+export function markAgyPinTentative(state: AgyState): void {
+  if (state.pin) {
+    state.pin.tentative = true
+  }
+}
+
+/** 真实 agy 请求给了定论（可用或被拒）：pin 不再是未经验证的出口。 */
+export function confirmAgyPin(state: AgyState): void {
+  if (state.pin) {
+    delete state.pin.tentative
+  }
+}
+
+/**
+ * provider 必须留住的出口：已采纳却未经验证的 pin。它不在「已验证可用」的池里，
+ * provider 一旦按池重建，组就会从它身上被挤走，守卫刚做的切换白做。
+ */
+export function retainedExitNames(state: AgyState): string[] {
+  return state.pin?.tentative ? [state.pin.name] : []
+}
+
+/** 供不经过巡检轮次的 provider 生成流水线读取：只读，不落盘。 */
+export async function loadAgyRetainedExits(): Promise<string[]> {
+  return retainedExitNames((await openAgyState()).state)
 }
 
 async function readRaw(): Promise<unknown> {

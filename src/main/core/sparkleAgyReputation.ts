@@ -15,7 +15,7 @@ export const AGY_FLAG_MEMORY_MS = 24 * 60 * 60 * 1000
 /** 节点指纹 → 最近一次被判定出口不可用的时间。 */
 export type AgyFlags = Map<string, number>
 
-/** 记下一次「出口被拒」的判定：探测 400、生产日志里的地区拒绝、拨号失败风暴。 */
+/** 记下一次「出口被拒」的判定：探测 400、生产日志里的地区拒绝。 */
 export function flagAgyNode(flags: AgyFlags, fingerprint: string, nowMs: number): void {
   flags.set(fingerprint, nowMs)
 }

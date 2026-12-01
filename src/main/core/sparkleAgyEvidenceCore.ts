@@ -1,8 +1,9 @@
-// [INPUT] 官方 agy CLI 的运行日志文本（glog 格式）· agy 进程命令行文本 · 当前时间 · pin 上任时间
-// [OUTPUT] AGY_EVIDENCE_* · extractAgyRejections · parseAgyLogFilePaths · judgeAgyPinByProduction · recentEvidenceRepairs · canRepairOnEvidence · AgyRejections · AgyProductionVerdict · AgyProductionJudgement
+// [INPUT] 官方 agy CLI 的运行日志文本（glog 格式）· agy 进程命令行文本 · 当前时间 · pin 上任时间 · 内核在 agy 出口上报的拨号失败条数
+// [OUTPUT] AGY_EVIDENCE_* · extractAgyRejections · parseAgyLogFilePaths · judgeAgyPinByProduction · discountHealthyByDialFailures · recentEvidenceRepairs · canRepairOnEvidence · AgyRejections · AgyProductionVerdict · AgyProductionJudgement
 // [POS] agy 出口的生产证据（纯函数，无 I/O）：用户真实 agy 会话自己的日志逐条记着 Google 对出口地区的每一次拒绝，
 // 这比任何探测都直接 —— 探测是对节点抽样，日志是用户流量本身。
 // 判定是无状态的（只看最近一个窗口），不依赖进程内记忆：GUI 重启、无头调度进程每次从头判定，结论一致。
+// 日志只能证明会话在活动、证明不了请求成功，所以「健康」可被同窗口内的拨号失败告警撤回（discountHealthyByDialFailures）。
 // 日志格式与文案是官方 CLI 的外部契约（在 1.5.11 / 1.5.12 上核对过）；契约变了只会读不到证据，退化为定时探测，不会误判。
 
 /** 只看最近这段时间内的拒绝记录：更早的属于上一个出口或已经过去的状态。 */
@@ -136,6 +137,23 @@ export function judgeAgyPinByProduction(input: {
     verdict: observedSincePin && tenuredLongEnough && records === 0 ? 'healthy' : 'unobserved',
     records
   }
+}
+
+/** 窗口内内核在 agy 出口上报了至少这么多条拨号失败，pin 上「会话有活动」就不再算出口健康的证明。 */
+export const AGY_EVIDENCE_DIAL_FAILURE_THRESHOLD = 3
+
+/**
+ * 活动不等于成功：出口失联时会话照样重试、照样写日志，`healthy` 会把这种状态当成没问题，
+ * 进而否决复测超时的累计、让坏出口一直留在原地。窗口内拨号失败够多就撤回 `healthy`。
+ * `dialFailures` 来自内核告警，只有订阅了告警的常驻进程数得到；无头调度进程传 0，判决原样保留。
+ */
+export function discountHealthyByDialFailures(
+  judgement: AgyProductionJudgement,
+  dialFailures: number
+): AgyProductionJudgement {
+  return judgement.verdict === 'healthy' && dialFailures >= AGY_EVIDENCE_DIAL_FAILURE_THRESHOLD
+    ? { ...judgement, verdict: 'unobserved' }
+    : judgement
 }
 
 /**

@@ -1,5 +1,5 @@
 // [INPUT] node:test 假时钟 ·
-//         sparkleAgyProbe::bootstrapSparkleAgyProvider/runSparkleAgyDueDuty/repairSparkleAgyPinOnDialFailures (POS: agy 巡检编排) 及其子模块（被测，每个用例重新加载）·
+//         sparkleAgyProbe::bootstrapSparkleAgyProvider/runSparkleAgyDueDuty/reviveSparkleAgyExitOnDialFailures (POS: agy 巡检编排) 及其子模块（被测，每个用例重新加载）·
 //         groupFailoverEngineHarness::flush (POS: 故障转移引擎测试夹具) ·
 //         localProbeChannel::withLocalProbeChannelLock (POS: 本地隐藏探测通道) ·
 //         sparkleAgyCli::requestNativeAgy (POS: 官方 agy CLI 请求) ·
@@ -9,7 +9,7 @@
 //         sparkleAgyProbeMocks::installMocks (POS: sparkleAgy 行为测试的模块替身) ·
 //         sparkleAgyProbeDirs::resetAgyDirs (POS: sparkleAgy 行为测试的临时文件系统) ·
 //         sparkleAgyProbeWorld::NOW/resetWorld/world/Proxy (POS: sparkleAgyProbe 行为测试的共享状态与夹具数据)
-// [OUTPUT] useAgyRig · restartProbe · snapshot/syncSnapshot/groupControl/agyCli/probeChannel/loginAlert · runBootstrap/runDueDuty/runDialFailureRepair/emitAlerts/drive/expireHangingProbe/settle · 重导出 sparkleAgyProbeDirs 与 sparkleAgyProbeWorld 的全部夹具
+// [OUTPUT] useAgyRig · restartProbe · snapshot/syncSnapshot/groupControl/agyCli/probeChannel/loginAlert · runBootstrap/runDueDuty/runDialFailureRevive/emitAlerts/drive/expireHangingProbe/settle · 重导出 sparkleAgyProbeDirs 与 sparkleAgyProbeWorld 的全部夹具
 // [POS] sparkleAgyProbe 行为测试夹具的入口：装配模块替身、把平台固定成 macOS（探测账号与授权页拦截只在 macOS 生效）、每个用例重建临时目录与被测模块，并提供驱动被测代码的异步辅助。
 // 替身见 sparkleAgyProbeMocks，临时文件系统见 sparkleAgyProbeDirs，场景状态见 sparkleAgyProbeWorld。仅供测试使用。
 
@@ -71,9 +71,9 @@ export function runDueDuty(agy: typeof AgyProbe, deadlineAtMs?: number): Promise
   return drive(agy.runSparkleAgyDueDuty({ deadlineAtMs }))
 }
 
-/** 跑完一轮被动入口（拨号失败风暴触发的修复）。 */
-export function runDialFailureRepair(agy: typeof AgyProbe): Promise<void> {
-  return drive(agy.repairSparkleAgyPinOnDialFailures())
+/** 跑完一次存活核实（agy 出口上拨号失败时触发）。 */
+export function runDialFailureRevive(agy: typeof AgyProbe): Promise<void> {
+  return drive(agy.reviveSparkleAgyExitOnDialFailures())
 }
 
 /** 向探针订阅的内核告警流投递 `count` 条同一 payload 的 warning；时间由假时钟决定，调用方自行推进。 */
@@ -97,6 +97,7 @@ const AGY_MODULES = [
   './sparkleAgyScan',
   './sparkleAgyRepair',
   './sparkleAgyUpgrade',
+  './sparkleAgyLiveness',
   './sparkleAgyProbe'
 ] as const
 

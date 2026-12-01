@@ -3,21 +3,25 @@
 //         dedicatedGroups::runWhenEnabled (POS: 可开关专用组注册表与开关解析) ·
 //         mihomoApi::subscribeMihomoAlerts (POS: mihomo 控制器访问层) ·
 //         sparkleAgyEvidence::collectAgyProductionEvidence (POS: agy 出口生产证据采集) ·
-//         sparkleAgyEvidenceCore::canRepairOnEvidence/judgeAgyPinByProduction/recentEvidenceRepairs (POS: agy 出口生产证据) ·
+//         sparkleAgyEvidenceCore::AGY_EVIDENCE_WINDOW_MS/canRepairOnEvidence/discountHealthyByDialFailures/judgeAgyPinByProduction/recentEvidenceRepairs (POS: agy 出口生产证据) ·
+//         sparkleAgyLiveness::reviveAgyExit (POS: agy 出口存活守卫) ·
+//         sparkleAgyLivenessCore::AGY_LIVENESS_COOLDOWN_MS (POS: agy 出口存活守卫的纯规则) ·
 //         sparkleAgyPinCheck::checkPin/keepPin (POS: agy pin 就地复测) ·
-//         sparkleAgyProbeCore::AGY_DUTY_TICK_MS/createAgyDialFailureWatch/isPinCheckDue/shouldRepairAgyPin (POS: agy 巡检状态机) ·
+//         sparkleAgyProbeCore::AGY_DUTY_TICK_MS/isPinCheckDue/shouldRepairAgyPin (POS: agy 巡检状态机) ·
 //         sparkleAgyRepair::repairPin (POS: agy 修复扫描) · sparkleAgyRound::openRound/flagPin/AgyRound (POS: agy 一轮巡检上下文) ·
 //         sparkleAgyUpgrade::upgradePinToPreferredRegion (POS: agy 首选地区升级) ·
+//         tcpDialFailureCore::createTcpDialFailureWatch (POS: 内核「TCP 拨号失败」告警的纯解析与按组观察) ·
 //         utils/errorMessage::describeError (POS: 失败路径上的异常文本化) ·
 //         utils/log::appendAppLog (POS: 应用日志与内核日志)
-// [OUTPUT] bootstrapSparkleAgyProvider · runSparkleAgyDueDuty · repairSparkleAgyPinOnDialFailures · startSparkleAgyProbeLoop
+// [OUTPUT] bootstrapSparkleAgyProvider · runSparkleAgyDueDuty · reviveSparkleAgyExitOnDialFailures · startSparkleAgyProbeLoop
 // [POS] agy 巡检编排，与 GUI 是否常驻无关：状态落盘，每次巡检从状态接着判断，常驻进程每分钟、无头调度进程每次被唤起各调一次 runSparkleAgyDueDuty。
 // 节点靠官方 agy CLI 的真实请求定性：200 = 可用，地区被拒（生成请求的 400 `User location is not supported`，
 // 或 aicode 的 `LOCATION_NOT_ELIGIBLE`）= 不可用；CLI 请求在 sparkleAgyCli，对 `🎯 agy 专用` 组的操作在 sparkleAgyGroupControl。
 // 每次巡检先看生产证据（用户真实 agy 会话的日志对当前 pin 的判决，只读文件，零探测请求）：
 // 生产流量自己证明 pin 被拒就直接修复；否则只在 pin 复测到期时发探测 → 必要时修复扫描（sparkleAgyRepair）→ 收敛 provider。
-// 修复扫描有三个入口：证据判决被拒、复测判定 pin 不可用、拨号失败风暴（被动触发，越过 pin 复测）。
-// 三个入口都经开关门控：`🎯 agy 专用` 关闭则整轮跳过、不发任何请求。
+// 两条互补的路径：定时 / 证据路径回答「Google 认不认这个出口」，需要探测账号登录，节奏以分钟到小时计；
+// 存活守卫回答「出口还连不连得通」，由内核的拨号失败告警驱动、不需要登录，几十秒内换掉失联的出口（sparkleAgyLiveness）。
+// 守卫采纳的出口在下一拍的 pin 复测里被真实请求定性。所有入口都经开关门控：`🎯 agy 专用` 关闭则整轮跳过、不发任何请求。
 // pin 复测可用且不在首选地区时，限频尝试把出口迁到首选地区（sparkleAgyUpgrade）：粘性的 pin 不会自己换过去。
 
 import { appendAppLog } from '../utils/log'
@@ -29,25 +33,34 @@ import { collectAgyProductionEvidence } from './sparkleAgyEvidence'
 import {
   AGY_EVIDENCE_REPAIR_LIMIT,
   AGY_EVIDENCE_REPAIR_WINDOW_MS,
+  AGY_EVIDENCE_WINDOW_MS,
   canRepairOnEvidence,
+  discountHealthyByDialFailures,
   judgeAgyPinByProduction,
   recentEvidenceRepairs,
   type AgyProductionJudgement,
   type AgyProductionVerdict
 } from './sparkleAgyEvidenceCore'
+import { reviveAgyExit } from './sparkleAgyLiveness'
+import { AGY_LIVENESS_COOLDOWN_MS } from './sparkleAgyLivenessCore'
 import { checkPin, keepPin } from './sparkleAgyPinCheck'
-import {
-  AGY_DUTY_TICK_MS,
-  createAgyDialFailureWatch,
-  isPinCheckDue,
-  shouldRepairAgyPin
-} from './sparkleAgyProbeCore'
+import { AGY_DUTY_TICK_MS, isPinCheckDue, shouldRepairAgyPin } from './sparkleAgyProbeCore'
 import { repairPin } from './sparkleAgyRepair'
 import { flagPin, openRound, type AgyRound } from './sparkleAgyRound'
 import { openAgyState, type AgyState } from './sparkleAgyState'
 import { upgradePinToPreferredRegion } from './sparkleAgyUpgrade'
+import { createTcpDialFailureWatch } from './tcpDialFailureCore'
 
 const NO_DEADLINE = Number.POSITIVE_INFINITY
+
+/**
+ * agy 出口上的拨号失败（内核告警）：触发存活守卫，同时是推翻「会话有活动就是健康」的旁证。
+ * 订阅在 `startSparkleAgyProbeLoop`；无头调度进程不订阅，数到 0，判决照旧。
+ */
+const dialFailureWatch = createTcpDialFailureWatch(
+  AGY_DEDICATED_GROUP_NAME,
+  AGY_LIVENESS_COOLDOWN_MS
+)
 
 let probeInFlight = false
 
@@ -158,7 +171,10 @@ async function runDuty(state: AgyState, mode: DutyMode): Promise<void> {
   const evidence = await collectAgyProductionEvidence(nowMs)
   const judge = (): AgyProductionJudgement =>
     state.pin
-      ? judgeAgyPinByProduction({ ...evidence, nowMs, pinSinceMs: state.pin.sinceMs })
+      ? discountHealthyByDialFailures(
+          judgeAgyPinByProduction({ ...evidence, nowMs, pinSinceMs: state.pin.sinceMs }),
+          dialFailureWatch.recentFailures(nowMs, AGY_EVIDENCE_WINDOW_MS)
+        )
       : { verdict: 'unobserved', records: 0 }
   // 判决被拒、限速名额没用完、也不在全灭退避里：值得立刻修复。后两者不满足时修复会原地返回，不必为此打开一轮。
   const repairableOnEvidence = (production: AgyProductionJudgement): boolean =>
@@ -199,23 +215,14 @@ export async function runSparkleAgyDueDuty(options: { deadlineAtMs?: number } = 
 }
 
 /**
- * 被动入口：生产流量在 agy 出口上大面积拨号失败。pin 的就地复测按固定间隔采样、对抖动节点还会随机通过，
- * 所以越过它直接进入修复扫描；互斥与全灭退避照常生效，不增加任何常规探测。
+ * 存活入口：生产流量在 agy 出口上拨号失败，核实 pin 是不是真的连不通，连不通就换到连得通的节点。
+ * 只做连通性判断、不发 agy 请求、不依赖探测账号登录；与巡检共用互斥，巡检进行中时这次触发作罢，下一次失败再来。
  */
-export async function repairSparkleAgyPinOnDialFailures(): Promise<void> {
+export async function reviveSparkleAgyExitOnDialFailures(): Promise<void> {
   await runExclusiveRound(async (state) => {
     const round = await openRound(state)
-    if (!round) {
-      return
-    }
-    flagPin(round, Date.now())
-    const outcome = await repairPin(round, {
-      reason: 'trigger=dial-failures',
-      strict: false,
-      deadlineAtMs: NO_DEADLINE
-    })
-    if (outcome === 'scanned') {
-      state.lastPinCheckMs = Date.now()
+    if (round) {
+      await reviveAgyExit(round)
     }
   })
 }
@@ -223,8 +230,8 @@ export async function repairSparkleAgyPinOnDialFailures(): Promise<void> {
 let agyProbeTimer: NodeJS.Timeout | undefined
 
 /**
- * 启动常驻巡检，并订阅内核告警以便在拨号失败风暴时不等下一拍；重复调用无副作用。
- * 巡检与告警触发的修复都先问开关：agy 组被关闭时整轮跳过，不发任何探测请求。
+ * 启动常驻巡检，并订阅内核告警以便出口失联时不等下一拍；重复调用无副作用。
+ * 巡检与告警触发的存活核实都先问开关：agy 组被关闭时整轮跳过，不发任何请求。
  */
 export function startSparkleAgyProbeLoop(isEnabled: DedicatedGroupGate): void {
   if (agyProbeTimer) {
@@ -235,10 +242,9 @@ export function startSparkleAgyProbeLoop(isEnabled: DedicatedGroupGate): void {
   }, AGY_DUTY_TICK_MS)
   agyProbeTimer.unref()
 
-  const dialFailureWatch = createAgyDialFailureWatch(AGY_DEDICATED_GROUP_NAME)
   subscribeMihomoAlerts((log) => {
     if (dialFailureWatch.observe(log, Date.now())) {
-      runWhenEnabled(isEnabled, repairSparkleAgyPinOnDialFailures).catch(() => undefined)
+      runWhenEnabled(isEnabled, reviveSparkleAgyExitOnDialFailures).catch(() => undefined)
     }
   })
 }

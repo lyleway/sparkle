@@ -1,0 +1,172 @@
+// [INPUT] tcpDialFailureCore::parseTcpDialFailureGroup/createTcpDialFailureWatch/TCP_DIAL_FAILURE_MEMORY/TcpDialFailureWatch (POS: 内核「TCP 拨号失败」告警的纯解析与按组观察) ·
+//         sparkleAgyProbeWorld::AGY_GROUP/dialFailureLine (POS: sparkleAgyProbe 行为测试的共享状态与夹具数据)
+// [OUTPUT] 内核逐连接拨号失败告警的解析契约，以及按组观察（首次触发 / 冷却 / 时钟回拨 / 只看自己的组 / 近期失败数按窗口计且内存有界）的纯函数断言
+// [POS] 告警观察的纯判定层：不碰定时器、不碰网络。入口行为与订阅接线见各专用组的存活层测试；
+// 告警行格式一旦变化，这里的解析用例与 `pnpm run verify:failover` 会先于线上失效。
+
+import assert from 'node:assert/strict'
+import { describe, it } from 'node:test'
+import {
+  createTcpDialFailureWatch,
+  parseTcpDialFailureGroup,
+  TCP_DIAL_FAILURE_MEMORY,
+  type TcpDialFailureWatch
+} from './tcpDialFailureCore'
+import { AGY_GROUP, dialFailureLine } from './sparkleAgyProbeWorld'
+
+describe('parseTcpDialFailureGroup', () => {
+  const groupOf = (payload: string | undefined): string | undefined =>
+    parseTcpDialFailureGroup({ payload })
+
+  it('extracts the egress group from the warning mihomo logs for a failed TCP dial', () => {
+    assert.equal(groupOf(dialFailureLine(AGY_GROUP)), AGY_GROUP)
+  })
+
+  it('keeps spaces and CJK in group names and survives parentheses in the source process name', () => {
+    const line = (group: string, source: string): string =>
+      `[TCP] dial ${group} (match DomainSuffix/gemini.google.com) ${source} --> gemini.google.com:443 error: i/o timeout`
+
+    assert.equal(groupOf(line('Sparkle-台湾', '198.18.0.1:59188')), 'Sparkle-台湾')
+    assert.equal(groupOf(line('grok 专用', '127.0.0.1:63819(Sparkle)')), 'grok 专用')
+    assert.equal(
+      groupOf(line('gemini专用', '198.18.0.1:59188(Google Chrome Helper (Aperitif))')),
+      'gemini专用'
+    )
+  })
+
+  it('ignores everything that is not a failed TCP dial', () => {
+    const unrelated = [
+      'because 自动选择 failed multiple times, activate health check',
+      dialFailureLine(AGY_GROUP).replace('[TCP]', '[UDP]'),
+      dialFailureLine(AGY_GROUP).replace('[TCP] ', ''),
+      '',
+      undefined
+    ]
+
+    for (const payload of unrelated) {
+      assert.equal(groupOf(payload), undefined, String(payload))
+    }
+  })
+})
+
+describe('createTcpDialFailureWatch', () => {
+  const SECOND = 1000
+  const COOLDOWN_MS = 30 * SECOND
+  const failure = { payload: dialFailureLine(AGY_GROUP) }
+  const otherGroupFailure = { payload: dialFailureLine('grok 专用', '127.0.0.1:63819(Sparkle)') }
+
+  /** 每隔 stepMs 喂一条同样的告警，返回触发的时刻。 */
+  function feed(
+    watch: TcpDialFailureWatch,
+    log: { payload?: string },
+    count: number,
+    stepMs: number,
+    startMs = 0
+  ): number[] {
+    const fired: number[] = []
+    for (let index = 0; index < count; index++) {
+      const at = startMs + index * stepMs
+      if (watch.observe(log, at)) {
+        fired.push(at)
+      }
+    }
+    return fired
+  }
+
+  it('triggers on the first failure of its own group', () => {
+    const watch = createTcpDialFailureWatch(AGY_GROUP, COOLDOWN_MS)
+
+    assert.equal(watch.observe(failure, 5 * SECOND), true)
+  })
+
+  it('stays silent for the cooldown, then triggers again if the failures go on', () => {
+    const watch = createTcpDialFailureWatch(AGY_GROUP, COOLDOWN_MS)
+
+    // 每秒一条、持续 200 s：触发点是 0 s 与之后每满一个冷却期的那一条。
+    assert.deepEqual(
+      feed(watch, failure, 200, SECOND),
+      [0, 1, 2, 3, 4, 5, 6].map((cooldowns) => cooldowns * COOLDOWN_MS)
+    )
+  })
+
+  it('counts the cooldown edge as expired and one millisecond earlier as still cooling', () => {
+    const triggeredAgainAt = (gapMs: number): boolean => {
+      const watch = createTcpDialFailureWatch(AGY_GROUP, COOLDOWN_MS)
+      watch.observe(failure, 0)
+      return watch.observe(failure, gapMs)
+    }
+
+    assert.equal(triggeredAgainAt(COOLDOWN_MS - 1), false)
+    assert.equal(triggeredAgainAt(COOLDOWN_MS), true)
+  })
+
+  it('does not stay silent after the clock jumps backwards', () => {
+    const watch = createTcpDialFailureWatch(AGY_GROUP, COOLDOWN_MS)
+    watch.observe(failure, 10 * 60 * SECOND)
+
+    assert.equal(watch.observe(failure, 5 * 60 * SECOND), true)
+  })
+
+  it('watches only the group it was created for', () => {
+    assert.deepEqual(
+      feed(createTcpDialFailureWatch('grok 专用', COOLDOWN_MS), failure, 60, SECOND),
+      []
+    )
+    assert.equal(
+      feed(createTcpDialFailureWatch('grok 专用', COOLDOWN_MS), otherGroupFailure, 60, SECOND)
+        .length,
+      2
+    )
+  })
+
+  it('never reacts to logs that are not TCP dial failures', () => {
+    const watch = createTcpDialFailureWatch(AGY_GROUP, COOLDOWN_MS)
+    const healthCheckAlert = {
+      payload: `because ${AGY_GROUP} failed multiple times, activate health check`
+    }
+
+    assert.deepEqual(feed(watch, healthCheckAlert, 100, 1), [])
+    assert.equal(watch.observe({}, 0), false)
+    assert.equal(watch.recentFailures(100, Number.POSITIVE_INFINITY), 0)
+  })
+
+  describe('recentFailures', () => {
+    it('counts only this group’s failures, cooldown or not', () => {
+      const watch = createTcpDialFailureWatch(AGY_GROUP, COOLDOWN_MS)
+      feed(watch, failure, 3, SECOND)
+      feed(watch, otherGroupFailure, 5, SECOND)
+
+      assert.equal(watch.recentFailures(3 * SECOND, 60 * SECOND), 3)
+    })
+
+    it('counts the window edge as inside and one millisecond more as outside', () => {
+      const watch = createTcpDialFailureWatch(AGY_GROUP, COOLDOWN_MS)
+      watch.observe(failure, 0)
+
+      assert.equal(watch.recentFailures(60 * SECOND, 60 * SECOND), 1)
+      assert.equal(watch.recentFailures(60 * SECOND + 1, 60 * SECOND), 0)
+    })
+
+    it('remembers a bounded number of failures however many arrive', () => {
+      const watch = createTcpDialFailureWatch(AGY_GROUP, COOLDOWN_MS)
+      feed(watch, failure, TCP_DIAL_FAILURE_MEMORY * 50, 1)
+
+      assert.equal(
+        watch.recentFailures(TCP_DIAL_FAILURE_MEMORY * 50, 60 * SECOND),
+        TCP_DIAL_FAILURE_MEMORY
+      )
+    })
+
+    it('forgets the oldest failure first when the memory is full', () => {
+      const watch = createTcpDialFailureWatch(AGY_GROUP, COOLDOWN_MS)
+      feed(watch, failure, TCP_DIAL_FAILURE_MEMORY, SECOND)
+      watch.observe(failure, 100 * SECOND)
+
+      // 记忆装满后新来的一条挤掉最老的（0 s）：整段窗口也只数得到 MEMORY 条，最新的那条一定还在。
+      assert.equal(watch.recentFailures(100 * SECOND, SECOND), 1)
+      assert.equal(watch.recentFailures(100 * SECOND, 99 * SECOND), TCP_DIAL_FAILURE_MEMORY)
+      assert.equal(watch.recentFailures(100 * SECOND, 100 * SECOND), TCP_DIAL_FAILURE_MEMORY)
+      assert.equal(watch.recentFailures(100 * SECOND, 98 * SECOND), TCP_DIAL_FAILURE_MEMORY - 1)
+    })
+  })
+})

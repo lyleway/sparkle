@@ -23,7 +23,7 @@ import {
   readState,
   restartProbe,
   runBootstrap,
-  runDialFailureRepair,
+  runDialFailureRevive,
   useAgyRig,
   world,
   writeCache,
@@ -73,13 +73,13 @@ describe('sparkleAgyProbe 被拒记忆：谁被记下', () => {
     assert.deepEqual(flagsOnDisk(), {})
   })
 
-  it('拨号失败风暴触发的修复：pin 记入被拒记忆，即使修复被退避拦下', async () => {
-    writeState({ repairSkipUntilMs: NOW + HOUR_MS })
+  it('存活守卫换走连不通的出口：不进被拒记忆（连不通不是被 Google 拒绝，由 10 分钟隔离兜住）', async () => {
+    world.unreachable.add('台湾-1')
 
-    await runDialFailureRepair(agy())
+    await runDialFailureRevive(agy())
 
-    assert.equal(flagsOnDisk()[cacheKey(TW1)], NOW)
-    assert.equal(world.spawns.length, 0, '退避期内不扫描')
+    assert.equal(world.selection, '台湾-2')
+    assert.deepEqual(flagsOnDisk(), {})
   })
 })
 

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import {
   AGY_EVIDENCE_ACTIVITY_MS,
+  AGY_EVIDENCE_DIAL_FAILURE_THRESHOLD,
   AGY_EVIDENCE_GRACE_MS,
   AGY_EVIDENCE_MIN_TENURE_MS,
   AGY_EVIDENCE_REJECTION_THRESHOLD,
@@ -9,6 +10,7 @@ import {
   AGY_EVIDENCE_REPAIR_WINDOW_MS,
   AGY_EVIDENCE_WINDOW_MS,
   canRepairOnEvidence,
+  discountHealthyByDialFailures,
   extractAgyRejections,
   judgeAgyPinByProduction,
   parseAgyLogFilePaths,
@@ -238,6 +240,49 @@ describe('judgeAgyPinByProduction', () => {
     const records = [recent(MINUTE_MS), recent(MINUTE_MS), recent(MINUTE_MS)]
 
     assert.equal(judge({ aicode: records }, { lastActivityMs: null }).verdict, 'rejected')
+  })
+})
+
+describe('discountHealthyByDialFailures', () => {
+  const healthy = { verdict: 'healthy', records: 0 } as const
+
+  it('withdraws a healthy verdict once the core reports enough failed dials on the exit', () => {
+    assert.deepEqual(discountHealthyByDialFailures(healthy, AGY_EVIDENCE_DIAL_FAILURE_THRESHOLD), {
+      verdict: 'unobserved',
+      records: 0
+    })
+    assert.deepEqual(discountHealthyByDialFailures(healthy, 100), {
+      verdict: 'unobserved',
+      records: 0
+    })
+  })
+
+  it('keeps it one failure short of the threshold', () => {
+    assert.deepEqual(
+      discountHealthyByDialFailures(healthy, AGY_EVIDENCE_DIAL_FAILURE_THRESHOLD - 1),
+      healthy
+    )
+    assert.equal(AGY_EVIDENCE_DIAL_FAILURE_THRESHOLD, 3)
+  })
+
+  it('keeps the verdict when no failure was counted (a process that does not watch the core)', () => {
+    assert.deepEqual(discountHealthyByDialFailures(healthy, 0), healthy)
+  })
+
+  it('never softens a rejection or an unobserved verdict, nor touches their record count', () => {
+    const rejected = { verdict: 'rejected', records: 4 } as const
+    const unobserved = { verdict: 'unobserved', records: 2 } as const
+
+    assert.deepEqual(discountHealthyByDialFailures(rejected, 100), rejected)
+    assert.deepEqual(discountHealthyByDialFailures(unobserved, 100), unobserved)
+  })
+
+  it('does not mutate the verdict it was given', () => {
+    const input = { verdict: 'healthy', records: 0 } as const
+
+    discountHealthyByDialFailures(input, 100)
+
+    assert.equal(input.verdict, 'healthy')
   })
 })
 

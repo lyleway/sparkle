@@ -60,6 +60,9 @@ describe('AnyTLS session reuse guard across every Sparkle provider file', () => 
     })
     mock.module('./sparkleMailProbe', { exports: { loadSparkleMailProbeCache: empty } })
     mock.module('./sparkleAgyProbeCache', { exports: { loadSparkleAgyProbeCache: empty } })
+    mock.module('./sparkleAgyState', {
+      exports: { loadAgyRetainedExits: async (): Promise<string[]> => [] }
+    })
     mock.module('./sparkleGrokProbeCache', { exports: { loadSparkleGrokProbeCache: empty } })
     write = (await import('./sparkleProviderFiles')).writeSparkleProviderFiles
     await write(

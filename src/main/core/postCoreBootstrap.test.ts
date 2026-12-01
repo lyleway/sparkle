@@ -92,6 +92,7 @@ describe('postCoreBootstrap', () => {
       )
       for (const background of [
         'gemini:guard',
+        'gemini:liveness',
         'gemini:bootstrap',
         'gemini:loop',
         'mail:current-node',
@@ -107,8 +108,9 @@ describe('postCoreBootstrap', () => {
       }
       assert.ok(
         calls.indexOf('gemini:guard') < calls.indexOf('gemini:bootstrap') &&
+          calls.indexOf('gemini:liveness') < calls.indexOf('gemini:bootstrap') &&
           calls.indexOf('gemini:bootstrap') < calls.indexOf('gemini:loop'),
-        'gemini guard starts before the audit'
+        'gemini guard and liveness watch start before the audit'
       )
       assert.ok(
         calls.indexOf('mail:current-node') < calls.indexOf('mail:bootstrap') &&
@@ -179,6 +181,7 @@ describe('postCoreBootstrap', () => {
         'sync',
         'fast:bootstrap',
         'gemini:guard',
+        'gemini:liveness',
         'gemini:bootstrap',
         'mail:current-node',
         'mail:bootstrap',
@@ -198,6 +201,7 @@ describe('postCoreBootstrap', () => {
         '[PostCoreBootstrap]: runtime config sync failed: sync boom',
         '[SparkleFastOrder]: failed: fast:bootstrap boom',
         '[SparkleGeminiGuard]: head guard start failed: gemini:guard boom',
+        '[SparkleGeminiLiveness]: liveness watch start failed: gemini:liveness boom',
         '[SparkleGeminiProbe]: bootstrap failed: gemini:bootstrap boom',
         '[SparkleMailProbe]: current node probe start failed: mail:current-node boom',
         '[SparkleMailProbe]: bootstrap failed: mail:bootstrap boom',

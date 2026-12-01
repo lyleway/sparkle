@@ -170,7 +170,24 @@ function selectProviderPool(
 }
 
 /**
- * 生成 `sparkle-agy` provider 的节点集合（成员见 `selectProviderPool`）。
+ * 把必须保留的出口并回成员：它们没通过真实 agy 请求所以不在池里，但组正在用——
+ * 池一重建就把组从它们身上挤走，存活守卫刚做的切换就白做了。订阅里已不存在的名字不会出现。
+ */
+function withRetainedExits(
+  pool: readonly AgyProxyRecord[],
+  eligible: readonly AgyProxyRecord[],
+  retain: readonly string[]
+): AgyProxyRecord[] {
+  const members = new Set(pool.map(agyProxyName))
+  const kept = eligible.filter((proxy) => {
+    const name = agyProxyName(proxy)
+    return retain.includes(name) && !members.has(name)
+  })
+  return [...pool, ...kept]
+}
+
+/**
+ * 生成 `sparkle-agy` provider 的节点集合（成员见 `selectProviderPool`，外加必须保留的出口 `retain`）。
  * 顺序决定组选择失效时落到哪个节点（第一个）：最近被判定出口不可用的节点（见 sparkleAgyReputation）排在最后。
  */
 export function orderAgyProxies(
@@ -178,9 +195,11 @@ export function orderAgyProxies(
   regionPriority: readonly string[],
   probeCache?: AgyNodeProbeCache,
   flags?: ReadonlyMap<string, number>,
-  nowMs: number = Date.now()
+  nowMs: number = Date.now(),
+  retain: readonly string[] = []
 ): AgyProxyRecord[] {
-  const pool = selectProviderPool(collectEligibleAgyProxies(proxies), probeCache)
+  const eligible = collectEligibleAgyProxies(proxies)
+  const pool = withRetainedExits(selectProviderPool(eligible, probeCache), eligible, retain)
   // 缓存里的「不可用」结论已由 selectProviderPool 处理；这里只按被拒记忆调整顺序。
   const { clean, avoided } = partitionByReputation(
     orderByRegion(pool, regionPriority, probeCache),
@@ -312,16 +331,26 @@ export function buildSparkleAgyProviderDocument(input: {
   regionPriority: readonly string[]
   probeCache?: AgyNodeProbeCache
   flags?: ReadonlyMap<string, number>
+  /** 必须留在 provider 里的出口：存活守卫采纳、尚未经真实请求验证的 pin。 */
+  retain?: readonly string[]
 }): { proxies: AgyProxyRecord[] } {
   return {
-    proxies: orderAgyProxies(input.proxies, input.regionPriority, input.probeCache, input.flags)
+    proxies: orderAgyProxies(
+      input.proxies,
+      input.regionPriority,
+      input.probeCache,
+      input.flags,
+      Date.now(),
+      input.retain
+    )
   }
 }
 
 /**
- * `🎯 agy 专用` 用 select（不是 fallback/url-test）：agy 的失败是应用层 400，
- * mihomo 的探活（gemini.google.com / 204）根本看不见，自动降级只会把流量甩到下一个同样不可用的节点，
- * 因此这里保持确定性出口，只在探测确认当前节点不可用时才切换。
+ * `🎯 agy 专用` 用 select（不是 fallback/url-test）：agy 的失败多是应用层 400（地区被拒），
+ * mihomo 的探活（gemini.google.com / 204）看不见它，自动降级只会把流量甩到下一个同样被拒的节点，
+ * 因此出口保持确定、粘住不动。换出口只由 Sparkle 决定：真实 agy 请求判定地区被拒（巡检），
+ * 或内核告警显示出口连不通、且换到的节点实测连得通（sparkleAgyLiveness）。
  */
 export function buildAgyGroupConfig(
   leafNames: readonly string[],

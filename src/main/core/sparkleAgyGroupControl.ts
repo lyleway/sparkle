@@ -137,16 +137,23 @@ async function reloadAgyProvider(): Promise<void> {
 }
 
 /**
- * 把 `sparkle-agy` provider 收敛到目标集合：
+ * 把 `sparkle-agy` provider 收敛到目标集合（`retain` 是必须留住的出口，见 `buildSparkleAgyProviderDocument`）：
  * 成员集合没变就不写盘、不热重载 —— 避免每轮都打断 provider（重载可能重置组选择）。
  */
 export async function convergeAgyProvider(
   proxies: readonly AgyProxyRecord[],
   regionPriority: readonly string[],
   probeCache: AgyNodeProbeCache | undefined,
-  flags?: ReadonlyMap<string, number>
+  flags?: ReadonlyMap<string, number>,
+  retain?: readonly string[]
 ): Promise<string[]> {
-  const document = buildSparkleAgyProviderDocument({ proxies, regionPriority, probeCache, flags })
+  const document = buildSparkleAgyProviderDocument({
+    proxies,
+    regionPriority,
+    probeCache,
+    flags,
+    retain
+  })
   const names = providerNames(document.proxies)
   if (names.length === 0) {
     return []

@@ -2,10 +2,10 @@
 // [INPUT] groupFailoverCore::FailoverGroupSnapshot (POS: 故障转移纯决策层) ·
 //         groupFailoverEngine::createGroupFailoverEngine (POS: 故障转移编排引擎) ·
 //         mihomoGroupMembersCore::buildProviderProxyLookup/resolveGroupMemberProxies (POS: 分组成员解析) ·
-//         sparkleAgyProbeCore::parseTcpDialFailureGroup (POS: agy 巡检状态机，拨号失败告警解析) ·
+//         tcpDialFailureCore::parseTcpDialFailureGroup (POS: 逐连接拨号失败告警的解析与按组观察) ·
 //         mihomoIsolatedHarness::closeServer/openAlertStream/proxiedGet/reserveFreePorts… (POS: 隔离内核端到端夹具)
 // [OUTPUT] pnpm run verify:failover [内核路径]: 退出码 0 = 引擎与内核的契约成立
-// [POS] 故障转移引擎与 agy 被动触发对真实 mihomo 内核的端到端校验（隔离实例，约 2 分钟）。内核告警文案或拨号失败语义变化时在第一步失败；只接触自己创建的进程、端口与目录。
+// [POS] 故障转移引擎与逐连接拨号失败告警对真实 mihomo 内核的端到端校验（隔离实例，约 2 分钟）。内核告警文案或拨号失败语义变化时在第一步失败；只接触自己创建的进程、端口与目录。
 
 /**
  * 故障转移引擎 × 真实 mihomo 内核的端到端校验。
@@ -17,12 +17,12 @@
  *
  * 断言：连续两条计数告警 → 改选 good-b 且真实流量恢复 → 保留期满释放固定 → 用户固定的节点不被覆盖。
  * 同一批真实失败还要让内核逐连接打出 `[TCP] dial <组名> (match …) … error:` 告警，且组名可被
- * `parseTcpDialFailureGroup` 解析 —— 这是 agy 专用组被动触发修复（拨号失败风暴）依赖的外部契约。
+ * `parseTcpDialFailureGroup` 解析 —— 这是 agy / gemini 两个专用组存活层的触发信号（拨测与改选见 verify:liveness）。
  * 升级或切换内核（含 alpha）后运行：pnpm run verify:failover [内核路径]，约 2 分钟。
  * 内核告警措辞或拨号失败语义变化时，本脚本在第一步失败。
  */
 import assert from 'node:assert/strict'
-import { existsSync, rmSync } from 'node:fs'
+import { rmSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import path from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
@@ -32,6 +32,7 @@ import {
   closeServer,
   openAlertStream,
   proxiedGet,
+  requireCoreBinary,
   reserveFreePorts,
   say,
   startHttpTarget,
@@ -54,8 +55,8 @@ const { buildProviderProxyLookup, resolveGroupMemberProxies } = requireSource(
   '../src/main/core/mihomoGroupMembersCore'
 ) as typeof import('../src/main/core/mihomoGroupMembersCore')
 const { parseTcpDialFailureGroup } = requireSource(
-  '../src/main/core/sparkleAgyProbeCore'
-) as typeof import('../src/main/core/sparkleAgyProbeCore')
+  '../src/main/core/tcpDialFailureCore'
+) as typeof import('../src/main/core/tcpDialFailureCore')
 
 const ROOT = path.resolve(import.meta.dirname, '..')
 /** 名称命中策略表的 failover 角色。 */
@@ -232,7 +233,7 @@ async function runScenario(core: RunningCore, alerts: WebSocket, ports: Ports): 
   await waitFor(
     () => rig.tcpDialFailureGroups.includes(GROUP),
     STEP_TIMEOUT_MS,
-    `内核逐连接打出 [TCP] dial ${GROUP} (match …) 拨号失败告警（agy 被动触发依赖）`
+    `内核逐连接打出 [TCP] dial ${GROUP} (match …) 拨号失败告警（专用组存活层依赖）`
   )
   say(`逐连接拨号失败告警：${rig.tcpDialFailureGroups.filter((name) => name === GROUP).length} 条`)
   const duringSwitch = await rig.countedFailure()
@@ -273,14 +274,7 @@ async function runScenario(core: RunningCore, alerts: WebSocket, ports: Ports): 
 }
 
 async function main(): Promise<void> {
-  const binary = path.resolve(
-    process.argv[2] ??
-      process.env.SPARKLE_FAILOVER_E2E_CORE ??
-      path.join(ROOT, 'extra/sidecar/mihomo')
-  )
-  if (!existsSync(binary)) {
-    throw new Error(`内核不存在：${binary}（先执行 pnpm run prepare，或传入内核路径）`)
-  }
+  const binary = requireCoreBinary(ROOT, process.argv[2] ?? process.env.SPARKLE_FAILOVER_E2E_CORE)
   process.once('SIGINT', () => process.exit(130))
 
   const [controller, mixed, flaky, good, probeTarget, realTarget] = await reserveFreePorts(6)

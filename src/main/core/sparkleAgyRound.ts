@@ -2,7 +2,7 @@
 //         config::getAppConfig/getProfile/getProfileConfig (POS: 应用 / 内核 / 订阅 / 覆写配置读写) ·
 //         cursorProxyGroup::AGY_DEDICATED_GROUP_NAME (POS: Sparkle 分组名常量与判定谓词) ·
 //         mihomoApi::mihomoGroupDetail (POS: mihomo 控制器访问层) ·
-//         sparkleAgyGroupControl::selectAgyNode/SelectAgyNodeOptions (POS: agy 组操作) ·
+//         sparkleAgyGroupControl::convergeAgyProvider/selectAgyNode/SelectAgyNodeOptions (POS: agy 组操作) ·
 //         provider::extractProxies (POS: 订阅节点 → provider 文件) ·
 //         proxyNodeFingerprintCore::computeProxyNodeFingerprint (POS: 节点指纹) ·
 //         regionPriority::resolveAiDedicatedRegionPriority (POS: 地区优先级与地区匹配) ·
@@ -10,11 +10,12 @@
 //         sparkleAgyProbeSnapshot::syncAgyProbeSnapshot (POS: agy 展示快照) ·
 //         sparkleAgyProviderCore::agyProxyName/AgyNodeProbeRecord/AgyProxyRecord (POS: agy provider 与分组配置) ·
 //         sparkleAgyReputation::flagAgyNode (POS: agy 节点被拒记忆) ·
-//         sparkleAgyState::AgyState (POS: agy 巡检状态持久化)
-// [OUTPUT] AgyRound · openRound · isRoundCurrent · countUsable · flagPin · selectPin
+//         sparkleAgyState::AgyState/retainedExitNames (POS: agy 巡检状态持久化)
+// [OUTPUT] AgyRound · openRound · isRoundCurrent · countUsable · flagPin · convergeRoundProvider · selectPin
 // [POS] 一轮巡检的共用上下文：订阅里的候选节点、探测缓存、巡检状态与当前 pin；
 // 没有可巡检的对象（未选订阅 / 订阅无节点 / 组未生成）时没有上下文，整轮跳过。
 // pin 的上任时间在这里维护：每轮开头对齐观察到的选择，自己切换时记下落点；节点一变就重新计时。
+// provider 收敛也统一从这里走：未经真实请求验证的 pin 必须留在 provider 里，各处自己拼参数迟早漏掉这一条。
 
 import { getAppConfig, getProfile, getProfileConfig } from '../config'
 import { AGY_DEDICATED_GROUP_NAME } from './cursorProxyGroup'
@@ -22,7 +23,11 @@ import { mihomoGroupDetail } from './mihomoApi'
 import { extractProxies } from './provider'
 import { computeProxyNodeFingerprint } from './proxyNodeFingerprintCore'
 import { resolveAiDedicatedRegionPriority } from './regionPriority'
-import { selectAgyNode, type SelectAgyNodeOptions } from './sparkleAgyGroupControl'
+import {
+  convergeAgyProvider,
+  selectAgyNode,
+  type SelectAgyNodeOptions
+} from './sparkleAgyGroupControl'
 import { loadSparkleAgyProbeCache } from './sparkleAgyProbeCache'
 import { syncAgyProbeSnapshot } from './sparkleAgyProbeSnapshot'
 import {
@@ -31,7 +36,7 @@ import {
   type AgyProxyRecord
 } from './sparkleAgyProviderCore'
 import { flagAgyNode } from './sparkleAgyReputation'
-import type { AgyState } from './sparkleAgyState'
+import { retainedExitNames, type AgyState } from './sparkleAgyState'
 
 export interface AgyRound {
   /** 本轮开始时的订阅：修复扫描跨了几分钟，写 provider 前要确认订阅没被切走。 */
@@ -97,6 +102,18 @@ export function flagPin(round: AgyRound, nowMs: number): void {
   if (round.pinProxy) {
     flagAgyNode(round.state.flags, computeProxyNodeFingerprint(round.pinProxy), nowMs)
   }
+}
+
+/**
+ * 按本轮上下文把 provider 收敛到目标集合，返回候选池（顺序即落点优先级）。
+ * 留住未经验证的 pin；`adopting` 是即将采纳的节点，它此刻还不是 pin，但必须先进池才选得上。
+ */
+export function convergeRoundProvider(round: AgyRound, adopting?: string): Promise<string[]> {
+  const { proxies, regionPriority, cache, state } = round
+  return convergeAgyProvider(proxies, regionPriority, cache, state.flags, [
+    ...retainedExitNames(state),
+    ...(adopting ? [adopting] : [])
+  ])
 }
 
 /** 切换（或保持）组选择，并把落点记为 pin；候选池为空、没有落点时不动记录。 */

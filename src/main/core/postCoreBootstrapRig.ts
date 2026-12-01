@@ -146,6 +146,9 @@ export function usePostCoreBootstrapRig(): () => typeof PostCoreBootstrap {
     mock.module('./sparkleGeminiCurrentNodeGuard', {
       exports: { startSparkleGeminiCurrentNodeGuardLoop: loopStep('gemini:guard') }
     })
+    mock.module('./sparkleGeminiLiveness', {
+      exports: { startSparkleGeminiLiveness: loopStep('gemini:liveness') }
+    })
     mock.module('./sparkleMailProbe', {
       exports: {
         bootstrapSparkleMailProvider: step('mail:bootstrap'),
