@@ -153,9 +153,14 @@ quiesce() {
   txn_set_phase quiesced
   app_quit_gui || fail "Sparkle is still running after SIGKILL — stop it manually and retry"
   service_core_stop || true
-  # GUI 与内核此时已停：这一步的提权有硬时限，SPARKLE_NONINTERACTIVE=1 时不弹框，删不掉只告警；
-  # 残留文件是否真的碍事，由换装后的健康门禁裁决。
-  run_captured socket-hygiene "$ROOT/node_modules/.bin/tsx" "$ROOT/scripts/sparkle-stale-mihomo-socket-hygiene.mts" || true
+  # 控制器 socket 的残留文件只会挡住以普通用户运行的内核；root 内核自己删得掉，不值得为它弹密码框。
+  # GUI 与内核此时已停：需要清理时，提权有硬时限，SPARKLE_NONINTERACTIVE=1 时不弹框，删不掉只告警，
+  # 残留文件是否真的碍事由换装后的健康门禁裁决。
+  if core_runs_as_root "$TXN_STAGE"; then
+    log "socket-hygiene: skipped (the core runs as root and replaces a leftover controller socket itself)"
+  else
+    run_captured socket-hygiene "$ROOT/node_modules/.bin/tsx" "$ROOT/scripts/sparkle-stale-mihomo-socket-hygiene.mts" || true
+  fi
 }
 
 swap() {

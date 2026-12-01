@@ -12,7 +12,8 @@ import {
   EXIT,
   assertExit,
   forceKillCalls,
-  quitCalls
+  quitCalls,
+  socketHygieneCalls
 } from './testing/installAssertions'
 import { InstallSandbox } from './testing/installSandbox'
 import { NEW_BUNDLE, OLD_BUNDLE, serviceWorld, type WorldSpec } from './testing/installWorld'
@@ -42,6 +43,12 @@ describe('install-sparkle-local.sh transaction (sandboxed)', () => {
       assertTransactionClosed(sb)
       assertLiveAppNeverDeleted(sb)
       assert.deepEqual(elevationCalls(sb), [], 'service mode must never prompt for a password')
+      assert.deepEqual(
+        socketHygieneCalls(sb),
+        [],
+        'a root core replaces a leftover controller socket itself'
+      )
+      assert.match(result.output, /socket-hygiene: skipped/)
 
       const log = sb.installLog().split('\n')
       let previous = -1
@@ -284,6 +291,22 @@ describe('install-sparkle-local.sh transaction (sandboxed)', () => {
       const result = await sb.run()
       assertExit(result, EXIT.ok)
       assert.deepEqual(elevationCalls(sb), [])
+    })
+
+    // 控制器 socket 的残留只会挡住以普通用户运行的内核：TUN 关闭的 elevated 内核就是这种。
+    it('cleans a leftover controller socket once the old app is stopped, for a core that runs as the plain user', async () => {
+      const sb = create(elevated({ tun: false }))
+      const result = await sb.run()
+      assertExit(result, EXIT.ok)
+      assert.equal(socketHygieneCalls(sb).length, 1)
+      assertOrder(sb.calls(), /^pkill -TERM /, /socket-hygiene\.mts/, 'cleanup after the GUI stops')
+    })
+
+    it('does not clean it for a setuid core, which runs as root and replaces the file itself', async () => {
+      const sb = create(elevated())
+      const result = await sb.run({ SIM_ELEVATION: 'grant' })
+      assertExit(result, EXIT.ok)
+      assert.deepEqual(socketHygieneCalls(sb), [])
     })
   })
 })

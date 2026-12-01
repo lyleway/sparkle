@@ -278,6 +278,37 @@ describe('lib/core-setuid.sh', () => {
     })
   })
 
+  describe('core_runs_as_root', () => {
+    const runsAsRoot = (darwin = '24.0.0'): boolean =>
+      yes(`core_runs_as_root '${fakeApp}'`, { SIM_DARWIN: darwin })
+
+    it('is true under the service, whatever TUN says', () => {
+      writeConfig(['corePermissionMode: service'])
+      writeTun('tun:\n  enable: false\n')
+      assert.equal(runsAsRoot(), true)
+    })
+
+    it('is true for an elevated core only when TUN is on, because only then it carries setuid', () => {
+      writeConfig(['corePermissionMode: elevated'])
+      writeTun('tun:\n  enable: true\n')
+      assert.equal(runsAsRoot(), true)
+      writeTun('tun:\n  enable: false\n')
+      assert.equal(runsAsRoot(), false)
+    })
+
+    it('follows the macOS 26 mitigation that rewrites elevated to service', () => {
+      writeConfig(['corePermissionMode: elevated'])
+      writeTun('tun:\n  enable: false\n')
+      addServiceBinary()
+      assert.equal(runsAsRoot('24.6.0'), false)
+      assert.equal(runsAsRoot('25.5.0'), true)
+    })
+
+    it('assumes a plain user core when nothing is configured', () => {
+      assert.equal(runsAsRoot(), false)
+    })
+  })
+
   describe('restore_core_setuid', () => {
     const restore = (env: Record<string, string> = {}): BashResult =>
       bash(`rc=0; restore_core_setuid '${fakeApp}' || rc=$?; echo "rc=$rc"`, env)

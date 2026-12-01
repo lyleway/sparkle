@@ -2,7 +2,8 @@
 //         调用记录、阶段文件的观察)
 // [OUTPUT] EXIT: 退出码约定 · assertTransactionClosed / assertRunning / assertExit / assertLiveAppNeverDeleted /
 //          assertNothingChanged / assertRestored / assertOrder: 事务结束后系统必须处于的状态 ·
-//          elevationCalls / quitCalls / forceKillCalls: 特权与强杀的调用记录 · stagePath / prevPath / failedPath
+//          elevationCalls / quitCalls / forceKillCalls / socketHygieneCalls: 特权、强杀与残留 socket 清理的调用记录 ·
+//          stagePath / prevPath / failedPath
 // [POS] 安装事务测试共用的不变量断言：把「一次事务结束后系统必须是什么样」写成可复用的断言。
 import assert from 'node:assert/strict'
 import { basename, join } from 'node:path'
@@ -46,6 +47,13 @@ export function assertExit(result: RunResult, code: number): void {
 /** 命令桩的调用记录里是否出现过弹出管理员授权框。 */
 export function elevationCalls(sandbox: InstallSandbox): string[] {
   return sandbox.callsOf('osascript').filter((line) => line.includes('administrator privileges'))
+}
+
+/** 安装器清理控制器 socket 残留文件的脚本调用。 */
+export function socketHygieneCalls(sandbox: InstallSandbox): string[] {
+  return sandbox
+    .callsOf('tsx')
+    .filter((line) => line.includes('sparkle-stale-mihomo-socket-hygiene.mts'))
 }
 
 /** 安装器让 GUI 退出的请求（SIGTERM）。 */

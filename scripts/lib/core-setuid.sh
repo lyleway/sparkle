@@ -4,7 +4,7 @@
 #         sparkle-service 二进制 · osascript（需要时一次提权）· SPARKLE_NONINTERACTIVE
 # [OUTPUT] config_scalar · enabled_core_name · configured_core_permission_mode · effective_core_permission_mode ·
 #          tun_enabled · is_setuid_mode · core_setuid_intact · core_setuid_required · core_setuid_satisfied ·
-#          restore_core_setuid: 需要时一次提权补齐 setuid 并断言
+#          core_runs_as_root · restore_core_setuid: 需要时一次提权补齐 setuid 并断言
 # [POS] 内核权限判定与 setuid 补齐库（source 后只定义函数，无副作用）。
 #
 # 为什么需要它：内核拿到 TUN 权限有两条路——
@@ -104,6 +104,15 @@ core_setuid_satisfied() {
   local app="$1"
   core_setuid_required "$app" || return 0
   core_setuid_intact "$app/$CORE_SIDECAR_REL"
+}
+
+# 这个 App 启动后内核是否以 root 运行：service 模式是 root 服务的子进程；elevated 且 TUN 开启时内核带
+# setuid（补不上 setuid 的包在暂存阶段就被拒绝，走不到调用方）。
+# 为什么需要它：mihomo 绑定控制器 socket 前会自己删掉残留文件，但没权限删就绑定失败（实测 v1.19.32：
+# `bind: address already in use`）。root 内核什么都删得掉，只有普通用户内核才会被 root 属主的残留挡住，
+# 所以只有它才值得为清理残留文件去弹一次管理员密码框。
+core_runs_as_root() {
+  [[ "$(effective_core_permission_mode "$1")" == "service" ]] || tun_enabled
 }
 
 # 需要 setuid 时用一次提权补齐并断言（与 build/pkg-scripts/postinstall 同口径）；不需要时直接返回。
