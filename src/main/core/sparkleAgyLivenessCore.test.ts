@@ -1,4 +1,4 @@
-// [INPUT] sparkleAgyLivenessCore（候选顺序 / provider 归属）· proxyNodeFingerprintCore::computeProxyNodeFingerprint · sparkleAgyProviderCore::AGY_NODE_PROVIDER_ID
+// [INPUT] sparkleAgyLivenessCore（候选顺序 / provider 归属）· proxyNodeFingerprintCore::computeProxyNodeFingerprint · sparkleAgyProviderCore::AGY_NODE_PROVIDER_ID · sparkleAgyReputation::AGY_REJECTION_MEMORY_MS
 // [OUTPUT] agy 存活守卫纯规则的断言：候选上限、候选顺序与排除、拨测通道归属
 // [POS] 守卫规则的纯函数层：不碰定时器、不碰网络。守卫的行为见 sparkleAgyLiveness.test.ts，共用规则见 dedicatedLivenessCore.test.ts。
 
@@ -16,6 +16,7 @@ import {
   type AgyNodeProbeRecord,
   type AgyProxyRecord
 } from './sparkleAgyProviderCore'
+import { AGY_REJECTION_MEMORY_MS } from './sparkleAgyReputation'
 
 const NOW = 1_700_000_000_000
 
@@ -34,7 +35,7 @@ function pick(names: readonly string[], overrides: Partial<LivenessCandidateInpu
     proxies: names.map(node),
     regionPriority: ['日本', '台湾'],
     cache: new Map(),
-    flags: new Map(),
+    rejections: new Map(),
     excluded: () => false,
     nowMs: NOW,
     ...overrides
@@ -79,11 +80,25 @@ describe('pickLivenessCandidates', () => {
     )
   })
 
-  it('不当候选：缓存里判了不可用的、被拒记忆里的', () => {
+  it('不当候选：缓存里判了不可用的、被拒证据里的', () => {
     const cache = new Map([[fingerprint('日本-1'), record(false)]])
-    const flags = new Map([[fingerprint('台湾-1'), NOW]])
+    const rejections = new Map([['台湾-1', NOW]])
 
-    assert.deepEqual(pick(['日本-1', '台湾-1', '台湾-2'], { cache, flags }), ['台湾-2'])
+    assert.deepEqual(pick(['日本-1', '台湾-1', '台湾-2'], { cache, rejections }), ['台湾-2'])
+  })
+
+  it('被拒证据按节点名认：机场轮换了入口域名，被拒的线路仍不当候选', () => {
+    const rotated = { ...node('台湾-1'), server: 'rotated.example.com' }
+    const rejections = new Map([['台湾-1', NOW]])
+
+    assert.notEqual(computeProxyNodeFingerprint(rotated), fingerprint('台湾-1'))
+    assert.deepEqual(pick([], { proxies: [rotated, node('台湾-2')], rejections }), ['台湾-2'])
+  })
+
+  it('被拒证据在有效期之外就不再排除', () => {
+    const rejections = new Map([['台湾-1', NOW - AGY_REJECTION_MEMORY_MS]])
+
+    assert.deepEqual(pick(['台湾-1', '台湾-2'], { rejections }), ['台湾-1', '台湾-2'])
   })
 
   it('香港不在 agy 可用地区内，不当候选；重名只留一个', () => {

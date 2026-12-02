@@ -15,7 +15,9 @@ import { TCP_DIAL_FAILURE_MEMORY } from './tcpDialFailureCore'
 import {
   AGY_GROUP,
   HANG,
+  LOCATION,
   MINUTE_MS,
+  NOT_SIGNED_IN,
   NOW,
   assertLog,
   dialFailureLine,
@@ -23,6 +25,7 @@ import {
   emitAlerts,
   leafTested,
   outcomesByNode,
+  persistedPin,
   productionEvidence,
   readState,
   runDueDuty,
@@ -90,7 +93,7 @@ describe('agy 存活守卫：内核告警订阅', () => {
     assert.equal(world.selection, '台湾-1', 'pin 连得通：失败不是出口造成的，不动')
   })
 
-  it('pin 连不通：几十秒内换到连得通的出口，全程不发任何 agy 请求', async () => {
+  it('pin 连不通：几十秒内换到连得通的出口', async () => {
     world.unreachable.add('台湾-1')
     agy().startSparkleAgyProbeLoop(GATE_OPEN)
 
@@ -98,7 +101,6 @@ describe('agy 存活守卫：内核告警订阅', () => {
     await drain()
 
     assert.equal(world.selection, '台湾-2')
-    assert.equal(world.spawns.length, 0)
     assertLog('[SparkleAgyLiveness]: pin 台湾-1 unreachable, switched to 台湾-2')
   })
 
@@ -194,6 +196,95 @@ describe('agy 存活守卫：内核告警订阅', () => {
     await drain()
 
     assert.equal(world.selection, '台湾-2')
+  })
+})
+
+describe('agy 存活守卫：换出口之后立即交给真实 agy 请求定性', () => {
+  beforeEach(() => {
+    writeState({ lastPinCheckMs: NOW })
+  })
+
+  it('换出口的这一次触发里就用真实请求复测新出口，不等 60 秒节拍与 30 分钟复测周期', async () => {
+    world.unreachable.add('台湾-1')
+    agy().startSparkleAgyProbeLoop(GATE_OPEN)
+
+    emitAlerts(agyFailure)
+    await drain()
+
+    assert.equal(world.selection, '台湾-2')
+    assert.deepEqual(world.probedVia, ['台湾-2'], '只复测新出口，一次')
+    assert.equal(persistedPin()?.name, '台湾-2')
+    assert.equal(persistedPin()?.tentative, undefined, '有了定论，不再是未验证的出口')
+  })
+
+  it('新出口被 Google 拒绝：同一次触发里就换到可用节点，不让用户在坏出口上再撞一轮', async () => {
+    world.unreachable.add('台湾-1')
+    outcomesByNode({ '台湾-1': LOCATION, '台湾-2': LOCATION })
+    agy().startSparkleAgyProbeLoop(GATE_OPEN)
+
+    emitAlerts(agyFailure)
+    await drain()
+
+    assert.equal(world.selection, '台湾-AnyTLS')
+    assert.equal(persistedPin()?.name, '台湾-AnyTLS')
+    assert.equal(persistedPin()?.tentative, undefined)
+    assert.ok(
+      '台湾-2' in (readState()?.rejections as Record<string, number>),
+      '被拒的新出口记入记忆'
+    )
+  })
+
+  it('探测账号没登录：交接的复测放弃，出口保持未验证，守卫自己仍不依赖登录', async () => {
+    world.unreachable.add('台湾-1')
+    world.defaultOutcome = NOT_SIGNED_IN
+    agy().startSparkleAgyProbeLoop(GATE_OPEN)
+
+    emitAlerts(agyFailure)
+    await drain()
+
+    assert.equal(world.selection, '台湾-2')
+    assert.equal(persistedPin()?.tentative, true)
+    assert.equal(world.spawns.length, 1, '只拉起一次 CLI')
+  })
+
+  it('没换出口就不交接：pin 连得通时，哪怕复测早已到期也不因告警多发 agy 请求', async () => {
+    writeState({ lastPinCheckMs: 0 })
+    agy().startSparkleAgyProbeLoop(GATE_OPEN)
+
+    emitAlerts(agyFailure)
+    await drain()
+
+    assert.equal(world.selection, '台湾-1')
+    assert.equal(world.spawns.length, 0)
+  })
+
+  it('没换出口就不交接：没有连得通的候选时留在原出口，也不发 agy 请求', async () => {
+    writeState({ lastPinCheckMs: 0 })
+    for (const node of world.profileProxies) {
+      world.unreachable.add(String(node.name))
+    }
+    agy().startSparkleAgyProbeLoop(GATE_OPEN)
+
+    emitAlerts(agyFailure)
+    await drain()
+
+    assert.equal(world.selection, '台湾-1')
+    assert.equal(world.spawns.length, 0)
+  })
+
+  it('开关在核实期间被关上：已换的出口保持原样，交接不再发 agy 请求', async () => {
+    world.unreachable.add('台湾-1')
+    let open = true
+    agy().startSparkleAgyProbeLoop(async () => open)
+    world.onLeafTest = () => {
+      open = false
+    }
+
+    emitAlerts(agyFailure)
+    await drain()
+
+    assert.equal(world.selection, '台湾-2')
+    assert.equal(world.spawns.length, 0)
   })
 })
 

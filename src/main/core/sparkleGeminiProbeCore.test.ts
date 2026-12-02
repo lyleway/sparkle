@@ -5,6 +5,7 @@ import {
   isGeminiCountryCodeEligible,
   lookupGeminiRegionRecord,
   resolveGeminiBlockedNodeNames,
+  resolveGeminiBlockedSince,
   type GeminiRegionProbeRecord
 } from './sparkleGeminiProbeCore'
 
@@ -159,6 +160,67 @@ describe('sparkleGeminiProbeCore lookupGeminiRegionRecord', () => {
     assert.equal(
       lookupGeminiRegionRecord(new Map(), '日本 01', '日本 01|ss|jp.example.com|443'),
       undefined
+    )
+  })
+})
+
+describe('sparkleGeminiProbeCore resolveGeminiBlockedSince', () => {
+  const node = (name: string, server = `${name}.example.com`): Record<string, unknown> => ({
+    name,
+    type: 'ss',
+    server,
+    port: 443
+  })
+  const blockedAt = (checkedAt: number): GeminiRegionProbeRecord => ({
+    eligible: false,
+    countryCode: 'ZZ',
+    checkedAt
+  })
+
+  it('maps each blocked node to the time it was judged, by fingerprint or plain name', () => {
+    const cache = new Map<string, GeminiRegionProbeRecord>([
+      ['日本-A|ss|日本-A.example.com|443', blockedAt(1000)],
+      ['日本-B', blockedAt(2000)]
+    ])
+
+    const blocked = resolveGeminiBlockedSince([node('日本-A'), node('日本-B')], cache)
+
+    assert.deepEqual(Object.fromEntries(blocked), { '日本-A': 1000, '日本-B': 2000 })
+  })
+
+  it('keeps recognising the line by its plain name after the entry host rotated', () => {
+    const cache = new Map([['日本-A', blockedAt(1000)]])
+
+    const blocked = resolveGeminiBlockedSince([node('日本-A', 'rotated.example.com')], cache)
+
+    assert.deepEqual(Object.fromEntries(blocked), { '日本-A': 1000 })
+  })
+
+  it('leaves out eligible nodes, unjudged nodes and nodes without a name', () => {
+    const cache = new Map<string, GeminiRegionProbeRecord>([
+      ['台湾-A', { eligible: true, countryCode: 'TW', checkedAt: 1000 }]
+    ])
+
+    const blocked = resolveGeminiBlockedSince(
+      [node('台湾-A'), node('台湾-B'), { type: 'ss', server: 'x', port: 1 }, node('  ')],
+      cache
+    )
+
+    assert.equal(blocked.size, 0)
+  })
+
+  it('is empty without a cache', () => {
+    assert.equal(resolveGeminiBlockedSince([node('日本-A')]).size, 0)
+    assert.equal(resolveGeminiBlockedSince([node('日本-A')], new Map()).size, 0)
+  })
+
+  it('yields the same nodes as resolveGeminiBlockedNodeNames', () => {
+    const cache = new Map([['日本-A', blockedAt(1000)]])
+    const proxies = [node('日本-A'), node('台湾-A')]
+
+    assert.deepEqual(
+      [...resolveGeminiBlockedSince(proxies, cache).keys()],
+      [...resolveGeminiBlockedNodeNames(proxies, cache)]
     )
   })
 })

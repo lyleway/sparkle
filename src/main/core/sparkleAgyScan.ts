@@ -5,7 +5,7 @@
 //         sparkleAgyProbeSnapshot::syncAgyProbeSnapshot (POS: agy 展示快照) ·
 //         sparkleAgyProviderCore::orderAgyRepairProxies/AgyProxyRecord (POS: agy provider 与分组配置) ·
 //         sparkleAgyReputation::partitionByReputation (POS: agy 节点被拒记忆) ·
-//         sparkleAgyRound::AgyRound (POS: agy 一轮巡检上下文)
+//         sparkleAgyRound::AgyRound/roundRejections (POS: agy 一轮巡检上下文)
 // [OUTPUT] pickScanCandidates · hasTimeToScan · scanCandidates
 // [POS] 候选节点扫描的共用原语：修复扫描（pin 不可用）与首选地区升级扫描（pin 健康）都按它挑候选、逐个实测。
 // 探测走隐藏通道，线上出口全程不变；扫描之后是否切换、怎么记账由各自的调用方决定。
@@ -16,7 +16,7 @@ import { resolveProbeTimeoutMs, runAgyAudit, type AgyAuditResult } from './spark
 import { syncAgyProbeSnapshot } from './sparkleAgyProbeSnapshot'
 import { orderAgyRepairProxies, type AgyProxyRecord } from './sparkleAgyProviderCore'
 import { partitionByReputation } from './sparkleAgyReputation'
-import type { AgyRound } from './sparkleAgyRound'
+import { roundRejections, type AgyRound } from './sparkleAgyRound'
 
 /** 单轮扫描最多探测多少个节点：避免一次把过多请求打给 Google 触发风控。 */
 const MAX_PROBES_PER_SCAN = 6
@@ -36,14 +36,15 @@ export function pickScanCandidates(
   nowMs: number
 ): AgyProxyRecord[] {
   const { regionPriority, cache, state } = round
+  const rejections = roundRejections(round)
   return orderAgyRepairProxies(
-    strict ? partitionByReputation(pool, cache, state.flags, nowMs).clean : pool,
+    strict ? partitionByReputation(pool, cache, rejections, nowMs).clean : pool,
     regionPriority,
     cache,
     MAX_PROBES_PER_SCAN,
     nowMs,
     state.attempts,
-    state.flags
+    rejections
   )
 }
 
@@ -68,7 +69,7 @@ export async function scanCandidates(
       deadlineAtMs,
       stopOnUsable: true,
       attempted: state.attempts,
-      flags: state.flags
+      rejections: state.rejections
     },
     { probeNode: probeSingleNode }
   )

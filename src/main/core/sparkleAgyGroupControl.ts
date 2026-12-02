@@ -153,14 +153,14 @@ export async function convergeAgyProvider(
   proxies: readonly AgyProxyRecord[],
   regionPriority: readonly string[],
   probeCache: AgyNodeProbeCache | undefined,
-  flags?: ReadonlyMap<string, number>,
+  rejections?: ReadonlyMap<string, number>,
   retain?: readonly string[]
 ): Promise<string[]> {
   const document = buildSparkleAgyProviderDocument({
     proxies,
     regionPriority,
     probeCache,
-    flags,
+    rejections,
     retain
   })
   const names = providerNames(document.proxies)

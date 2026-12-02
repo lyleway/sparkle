@@ -5,8 +5,8 @@
 //         sparkleAgyProbeCache::saveSparkleAgyProbeCache (POS: agy 探测缓存读写) ·
 //         sparkleAgyProbeCore::resolveProbeTimeoutMs/AgyAuditOutcome (POS: agy 巡检状态机) ·
 //         sparkleAgyProbeSnapshot::syncAgyProbeSnapshot (POS: agy 展示快照) ·
-//         sparkleAgyProviderCore::AgyNodeProbeRecord/AgyProbeVerdict/AgyProxyRecord (POS: agy provider 与分组配置) ·
-//         sparkleAgyReputation::flagAgyNode (POS: agy 节点被拒记忆) ·
+//         sparkleAgyProviderCore::AgyProbeVerdict/AgyProxyRecord (POS: agy provider 与分组配置) ·
+//         sparkleAgyReputation::recordAgyRejection (POS: agy 节点被拒记忆) ·
 //         sparkleAgyRound::convergeRoundProvider/selectPin/AgyRound (POS: agy 一轮巡检上下文) ·
 //         sparkleAgyState::clearAgyRepairBackoff/confirmAgyPin (POS: agy 巡检状态持久化) ·
 //         utils/log::appendAppLog (POS: 应用日志与内核日志)
@@ -23,7 +23,7 @@ import { saveSparkleAgyProbeCache } from './sparkleAgyProbeCache'
 import { resolveProbeTimeoutMs, type AgyAuditOutcome } from './sparkleAgyProbeCore'
 import { syncAgyProbeSnapshot } from './sparkleAgyProbeSnapshot'
 import type { AgyProbeVerdict, AgyProxyRecord } from './sparkleAgyProviderCore'
-import { flagAgyNode } from './sparkleAgyReputation'
+import { recordAgyRejection } from './sparkleAgyReputation'
 import { convergeRoundProvider, selectPin, type AgyRound } from './sparkleAgyRound'
 import { clearAgyRepairBackoff, confirmAgyPin } from './sparkleAgyState'
 
@@ -78,7 +78,7 @@ function recordPinOutcome(
     checkedAt: Date.now()
   })
   if (outcome.verdict === 'unusable') {
-    flagAgyNode(state.flags, fingerprint, Date.now())
+    recordAgyRejection(state.rejections, proxy, Date.now())
   }
   return !previous || previous.usable !== usable
 }

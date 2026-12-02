@@ -1,6 +1,6 @@
 // [INPUT] 当前订阅节点 · 地区优先级 · agy（daily-cloudcode-pa）真实请求探测缓存 ·
 //         cursorProxyGroup::AGY_DEDICATED_GROUP_NAME (POS: Sparkle 分组名常量与判定谓词) ·
-//         proxyNodeFingerprintCore::computeProxyNodeFingerprint (POS: 节点指纹) ·
+//         proxyNodeFingerprintCore::computeProxyNodeFingerprint/proxyNodeName (POS: 节点指纹) ·
 //         regionPriority::isBlockedRegionNodeName/nodeMatchesRegion (POS: 地区优先级与地区匹配) ·
 //         sparkleAgyReputation::partitionByReputation (POS: agy 节点被拒记忆)
 // [OUTPUT] AGY_NODE_PROVIDER_ID · AGY_NODE_PROVIDER_FILENAME · AGY_LOCATION_REJECTION · classifyAgyProbeResponse · AgyProxyRecord · AgyNodeProbeRecord · AgyNodeProbeCache · AgyProbeVerdict · AgyProxyGroupShape · agyProxyName · isEligibleAgyNode · collectEligibleAgyProxies · orderAgyProxies · orderAgyRepairProxies · buildAgyProbeSnapshot · buildSparkleAgyProviderDocument · buildAgyGroupConfig
@@ -10,7 +10,7 @@
 // 只会拿到 401，无法区分「地区被拒」与「未认证」；只有让官方 agy CLI 真的发一次请求才能判定。
 
 import { AGY_DEDICATED_GROUP_NAME } from './cursorProxyGroup'
-import { computeProxyNodeFingerprint } from './proxyNodeFingerprintCore'
+import { computeProxyNodeFingerprint, proxyNodeName } from './proxyNodeFingerprintCore'
 import { isBlockedRegionNodeName, nodeMatchesRegion } from './regionPriority'
 import { partitionByReputation } from './sparkleAgyReputation'
 
@@ -69,7 +69,7 @@ export interface AgyProxyGroupShape {
 
 /** 节点名：订阅里的名字去掉首尾空白；没有名字时为空串。 */
 export function agyProxyName(proxy: AgyProxyRecord): string {
-  return String(proxy.name ?? '').trim()
+  return proxyNodeName(proxy)
 }
 
 /** 单个节点是否可能进 agy 池：命名有效、非香港（香港不在 Antigravity 地区可用表内）。 */
@@ -194,7 +194,7 @@ export function orderAgyProxies(
   proxies: readonly AgyProxyRecord[],
   regionPriority: readonly string[],
   probeCache?: AgyNodeProbeCache,
-  flags?: ReadonlyMap<string, number>,
+  rejections?: ReadonlyMap<string, number>,
   nowMs: number = Date.now(),
   retain: readonly string[] = []
 ): AgyProxyRecord[] {
@@ -204,7 +204,7 @@ export function orderAgyProxies(
   const { clean, avoided } = partitionByReputation(
     orderByRegion(pool, regionPriority, probeCache),
     undefined,
-    flags,
+    rejections,
     nowMs
   )
   return [...clean, ...avoided]
@@ -281,12 +281,12 @@ export function orderAgyRepairProxies(
   limit: number,
   nowMs: number = Date.now(),
   attempted?: ReadonlyMap<string, number>,
-  flags?: ReadonlyMap<string, number>
+  rejections?: ReadonlyMap<string, number>
 ): AgyProxyRecord[] {
   const { clean, avoided } = partitionByReputation(
     collectEligibleAgyProxies(proxies),
     probeCache,
-    flags,
+    rejections,
     nowMs
   )
   const untried: AgyProxyRecord[] = []
@@ -330,7 +330,7 @@ export function buildSparkleAgyProviderDocument(input: {
   proxies: readonly AgyProxyRecord[]
   regionPriority: readonly string[]
   probeCache?: AgyNodeProbeCache
-  flags?: ReadonlyMap<string, number>
+  rejections?: ReadonlyMap<string, number>
   /** 必须留在 provider 里的出口：存活守卫采纳、尚未经真实请求验证的 pin。 */
   retain?: readonly string[]
 }): { proxies: AgyProxyRecord[] } {
@@ -339,7 +339,7 @@ export function buildSparkleAgyProviderDocument(input: {
       input.proxies,
       input.regionPriority,
       input.probeCache,
-      input.flags,
+      input.rejections,
       Date.now(),
       input.retain
     )

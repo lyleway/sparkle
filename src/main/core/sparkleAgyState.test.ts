@@ -1,39 +1,20 @@
 import assert from 'node:assert/strict'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
-import path from 'node:path'
-import { after, before, beforeEach, describe, it, mock } from 'node:test'
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { describe, it } from 'node:test'
 import { AGY_PROBE_METHOD } from './sparkleAgyProbeMethod'
 import type * as AgyState from './sparkleAgyState'
+import { useAgyStateRig } from './sparkleAgyStateRig'
 
 const NOW = 1_700_000_000_000
 const MINUTE_MS = 60 * 1000
 const HOUR_MS = 60 * MINUTE_MS
 
 describe('sparkleAgyState', () => {
-  let root = ''
-  let dataDir = ''
-  let store: typeof AgyState
-  const stateFile = (): string => path.join(dataDir, 'sparkle-agy-state.json')
-
-  before(() => {
-    root = mkdtempSync(path.join(tmpdir(), 'sparkle-agy-state-'))
-    mock.module('../utils/dirs', { exports: { dataDir: () => dataDir } })
-    store = require('./sparkleAgyState') as typeof AgyState
-  })
-
-  after(() => {
-    rmSync(root, { recursive: true, force: true })
-  })
-
-  beforeEach(() => {
-    dataDir = path.join(root, 'data')
-    rmSync(dataDir, { recursive: true, force: true })
-    mkdirSync(dataDir, { recursive: true })
-  })
+  const rig = useAgyStateRig()
+  const { stateFile } = rig
 
   it('starts from a healthy, empty state when there is no state file', async () => {
-    const { state } = await store.openAgyState(NOW)
+    const { state } = await rig.store.openAgyState(NOW)
 
     assert.deepEqual(state, {
       pin: null,
@@ -44,7 +25,7 @@ describe('sparkleAgyState', () => {
       repairSkipUntilMs: 0,
       pinUnknownStreak: 0,
       attempts: new Map(),
-      flags: new Map(),
+      rejections: new Map(),
       evidenceRepairs: []
     })
   })
@@ -53,7 +34,7 @@ describe('sparkleAgyState', () => {
     for (const content of ['', '{"phase":', 'null', '[1,2]', '"healthy"', '42']) {
       writeFileSync(stateFile(), content, 'utf8')
 
-      const { state } = await store.openAgyState(NOW)
+      const { state } = await rig.store.openAgyState(NOW)
 
       assert.equal(state.phase, 'healthy', content)
       assert.equal(state.emptyRounds, 0, content)
@@ -62,20 +43,20 @@ describe('sparkleAgyState', () => {
   })
 
   it('restores what the previous process committed', async () => {
-    const first = await store.openAgyState(NOW)
+    const first = await rig.store.openAgyState(NOW)
     first.state.phase = 'exhausted'
     first.state.emptyRounds = 2
     first.state.repairSkipUntilMs = NOW + 30 * MINUTE_MS
     first.state.pinUnknownStreak = 1
     first.state.attempts.set('node-a', NOW - 5 * MINUTE_MS)
-    first.state.flags.set('node-b', NOW - 3 * HOUR_MS)
+    first.state.rejections.set('node-b', NOW - 3 * HOUR_MS)
     first.state.pin = { name: 'node-a', sinceMs: NOW - 20 * MINUTE_MS }
     first.state.lastPinCheckMs = NOW - 10 * MINUTE_MS
     first.state.lastUpgradeScanMs = NOW - 2 * HOUR_MS
     first.state.evidenceRepairs = [NOW - 30 * MINUTE_MS]
     await first.commit()
 
-    const second = await store.openAgyState(NOW + MINUTE_MS)
+    const second = await rig.store.openAgyState(NOW + MINUTE_MS)
 
     assert.deepEqual(second.state, first.state)
   })
@@ -90,7 +71,7 @@ describe('sparkleAgyState', () => {
         repairSkipUntilMs: 'soon',
         pinUnknownStreak: 3,
         attempts: { good: NOW - MINUTE_MS, text: 'yesterday', missing: null },
-        flags: ['not', 'a', 'map'],
+        rejections: ['not', 'a', 'map'],
         pin: { name: '', sinceMs: NOW },
         lastPinCheckMs: -5,
         lastUpgradeScanMs: 'yesterday',
@@ -99,14 +80,14 @@ describe('sparkleAgyState', () => {
       'utf8'
     )
 
-    const { state } = await store.openAgyState(NOW)
+    const { state } = await rig.store.openAgyState(NOW)
 
     assert.equal(state.phase, 'healthy')
     assert.equal(state.emptyRounds, 0)
     assert.equal(state.repairSkipUntilMs, 0)
     assert.equal(state.pinUnknownStreak, 3)
     assert.deepEqual([...state.attempts], [['good', NOW - MINUTE_MS]])
-    assert.equal(state.flags.size, 0)
+    assert.equal(state.rejections.size, 0)
     assert.equal(state.pin, null)
     assert.equal(state.lastPinCheckMs, 0)
     assert.equal(state.lastUpgradeScanMs, 0)
@@ -123,7 +104,7 @@ describe('sparkleAgyState', () => {
     ]) {
       writeFileSync(stateFile(), JSON.stringify({ pin }), 'utf8')
 
-      assert.equal((await store.openAgyState(NOW)).state.pin, null, JSON.stringify(pin))
+      assert.equal((await rig.store.openAgyState(NOW)).state.pin, null, JSON.stringify(pin))
     }
   })
 
@@ -134,7 +115,7 @@ describe('sparkleAgyState', () => {
       'utf8'
     )
 
-    const { state } = await store.openAgyState(NOW)
+    const { state } = await rig.store.openAgyState(NOW)
 
     assert.deepEqual(state.evidenceRepairs, [NOW - HOUR_MS + 1, NOW])
   })
@@ -153,31 +134,25 @@ describe('sparkleAgyState', () => {
       'utf8'
     )
 
-    const { state } = await store.openAgyState(NOW)
+    const { state } = await rig.store.openAgyState(NOW)
 
     assert.deepEqual([...state.attempts.keys()].sort(), ['fresh', 'insideWindow'])
   })
 
-  it('forgets flags after 24 hours and remembers them before that', async () => {
+  it('counts an attempt time from the future as now, so it still ages out', async () => {
     writeFileSync(
       stateFile(),
-      JSON.stringify({
-        flags: {
-          justFlagged: NOW,
-          insideMemory: NOW - 24 * HOUR_MS + 1,
-          outsideMemory: NOW - 24 * HOUR_MS
-        }
-      }),
+      JSON.stringify({ probeMethod: AGY_PROBE_METHOD, attempts: { skewed: NOW + 5 * HOUR_MS } }),
       'utf8'
     )
 
-    const { state } = await store.openAgyState(NOW)
+    const { state } = await rig.store.openAgyState(NOW)
 
-    assert.deepEqual([...state.flags.keys()].sort(), ['insideMemory', 'justFlagged'])
+    assert.deepEqual([...state.attempts], [['skewed', NOW]])
   })
 
   it('writes nothing when nothing changed, and only once per change', async () => {
-    const handle = await store.openAgyState(NOW)
+    const handle = await rig.store.openAgyState(NOW)
     await handle.commit()
     assert.equal(existsSync(stateFile()), false)
 
@@ -191,29 +166,29 @@ describe('sparkleAgyState', () => {
   })
 
   it('reports a failed write and retries it on the next commit', async () => {
-    const handle = await store.openAgyState(NOW)
+    const handle = await rig.store.openAgyState(NOW)
     handle.state.phase = 'repairing'
-    rmSync(dataDir, { recursive: true, force: true })
+    rmSync(rig.dataDir, { recursive: true, force: true })
 
     await assert.rejects(handle.commit())
 
-    mkdirSync(dataDir, { recursive: true })
+    mkdirSync(rig.dataDir, { recursive: true })
     await handle.commit()
     assert.equal(JSON.parse(readFileSync(stateFile(), 'utf8')).phase, 'repairing')
   })
 
   describe('a pin adopted before any real agy request verified it', () => {
     const adopt = async (): Promise<AgyState.AgyStateHandle> => {
-      const handle = await store.openAgyState(NOW)
+      const handle = await rig.store.openAgyState(NOW)
       handle.state.pin = { name: 'node-a', sinceMs: NOW }
-      store.markAgyPinTentative(handle.state)
+      rig.store.markAgyPinTentative(handle.state)
       return handle
     }
 
     it('is remembered as unverified across processes', async () => {
       await (await adopt()).commit()
 
-      const { state } = await store.openAgyState(NOW)
+      const { state } = await rig.store.openAgyState(NOW)
 
       assert.deepEqual(state.pin, { name: 'node-a', sinceMs: NOW, tentative: true })
     })
@@ -226,7 +201,7 @@ describe('sparkleAgyState', () => {
           'utf8'
         )
 
-        const { state } = await store.openAgyState(NOW)
+        const { state } = await rig.store.openAgyState(NOW)
 
         assert.deepEqual(state.pin, { name: 'node-a', sinceMs: NOW }, JSON.stringify(tentative))
       }
@@ -236,7 +211,7 @@ describe('sparkleAgyState', () => {
       const handle = await adopt()
       await handle.commit()
 
-      store.confirmAgyPin(handle.state)
+      rig.store.confirmAgyPin(handle.state)
       await handle.commit()
 
       assert.deepEqual(JSON.parse(readFileSync(stateFile(), 'utf8')).pin, {
@@ -246,35 +221,35 @@ describe('sparkleAgyState', () => {
     })
 
     it('has nothing to mark or confirm while no pin is tracked', async () => {
-      const { state } = await store.openAgyState(NOW)
+      const { state } = await rig.store.openAgyState(NOW)
 
-      store.markAgyPinTentative(state)
-      store.confirmAgyPin(state)
+      rig.store.markAgyPinTentative(state)
+      rig.store.confirmAgyPin(state)
 
       assert.equal(state.pin, null)
     })
 
     it('is the only exit the provider has to retain', async () => {
-      const { state } = await store.openAgyState(NOW)
-      assert.deepEqual(store.retainedExitNames(state), [])
+      const { state } = await rig.store.openAgyState(NOW)
+      assert.deepEqual(rig.store.retainedExitNames(state), [])
 
       state.pin = { name: 'node-a', sinceMs: NOW }
-      assert.deepEqual(store.retainedExitNames(state), [], 'a verified or ordinary pin')
+      assert.deepEqual(rig.store.retainedExitNames(state), [], 'a verified or ordinary pin')
 
-      store.markAgyPinTentative(state)
-      assert.deepEqual(store.retainedExitNames(state), ['node-a'])
+      rig.store.markAgyPinTentative(state)
+      assert.deepEqual(rig.store.retainedExitNames(state), ['node-a'])
 
-      store.confirmAgyPin(state)
-      assert.deepEqual(store.retainedExitNames(state), [])
+      rig.store.confirmAgyPin(state)
+      assert.deepEqual(rig.store.retainedExitNames(state), [])
     })
 
     it('is what the provider pipeline reads back from disk, without writing anything', async () => {
-      assert.deepEqual(await store.loadAgyRetainedExits(), [])
+      assert.deepEqual(await rig.store.loadAgyRetainedExits(), [])
 
       await (await adopt()).commit()
       const written = readFileSync(stateFile(), 'utf8')
 
-      assert.deepEqual(await store.loadAgyRetainedExits(), ['node-a'])
+      assert.deepEqual(await rig.store.loadAgyRetainedExits(), ['node-a'])
       assert.equal(readFileSync(stateFile(), 'utf8'), written)
     })
   })
@@ -290,7 +265,7 @@ describe('sparkleAgyState', () => {
       repairSkipUntilMs: NOW + 90 * MINUTE_MS,
       pinUnknownStreak: 2,
       attempts: { 'node-b': NOW - MINUTE_MS },
-      flags: { 'node-c': NOW - MINUTE_MS },
+      rejections: { 'node-c': NOW - MINUTE_MS },
       evidenceRepairs: [NOW - MINUTE_MS]
     }
 
@@ -304,7 +279,7 @@ describe('sparkleAgyState', () => {
       it(`forgets what a probe of ${name} concluded, so the current probe re-checks at once`, async () => {
         writeStateFile({ ...BEHIND_AN_OLD_PROBE, ...probeMethod })
 
-        const { state } = await store.openAgyState(NOW)
+        const { state } = await rig.store.openAgyState(NOW)
 
         assert.equal(state.lastPinCheckMs, 0)
         assert.equal(state.phase, 'healthy')
@@ -317,11 +292,11 @@ describe('sparkleAgyState', () => {
       it(`keeps what does not depend on the probe when the file comes from ${name}`, async () => {
         writeStateFile({ ...BEHIND_AN_OLD_PROBE, ...probeMethod })
 
-        const { state } = await store.openAgyState(NOW)
+        const { state } = await rig.store.openAgyState(NOW)
 
         assert.deepEqual(state.pin, { name: 'node-a', sinceMs: NOW - HOUR_MS })
         assert.equal(state.lastUpgradeScanMs, NOW - 2 * MINUTE_MS)
-        assert.deepEqual([...state.flags], [['node-c', NOW - MINUTE_MS]])
+        assert.deepEqual([...state.rejections], [['node-c', NOW - MINUTE_MS]])
         assert.deepEqual(state.evidenceRepairs, [NOW - MINUTE_MS])
       })
     }
@@ -329,7 +304,7 @@ describe('sparkleAgyState', () => {
     it('keeps everything when the file was written by the current probe', async () => {
       writeStateFile({ ...BEHIND_AN_OLD_PROBE, probeMethod: AGY_PROBE_METHOD })
 
-      const { state } = await store.openAgyState(NOW)
+      const { state } = await rig.store.openAgyState(NOW)
 
       assert.equal(state.lastPinCheckMs, NOW - MINUTE_MS)
       assert.equal(state.phase, 'exhausted')
@@ -342,12 +317,12 @@ describe('sparkleAgyState', () => {
     it('writes the reset back on the first commit, so the next read does not reset it again', async () => {
       writeStateFile({ ...BEHIND_AN_OLD_PROBE, probeMethod: 'old' })
 
-      const first = await store.openAgyState(NOW)
+      const first = await rig.store.openAgyState(NOW)
       await first.commit()
-      const second = await store.openAgyState(NOW)
+      const second = await rig.store.openAgyState(NOW)
       second.state.lastPinCheckMs = NOW
       await second.commit()
-      const third = await store.openAgyState(NOW)
+      const third = await rig.store.openAgyState(NOW)
 
       assert.equal(JSON.parse(readFileSync(stateFile(), 'utf8')).probeMethod, AGY_PROBE_METHOD)
       assert.equal(third.state.lastPinCheckMs, NOW, 'a recorded check must not be forgotten again')
@@ -355,7 +330,7 @@ describe('sparkleAgyState', () => {
     })
 
     it('does not write a file only to stamp the method when there was none', async () => {
-      const handle = await store.openAgyState(NOW)
+      const handle = await rig.store.openAgyState(NOW)
       await handle.commit()
 
       assert.equal(existsSync(stateFile()), false)

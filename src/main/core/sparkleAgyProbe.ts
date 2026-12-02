@@ -8,7 +8,7 @@
 //         sparkleAgyLiveness::reviveAgyExit (POS: agy 出口存活守卫) ·
 //         sparkleAgyPinCheck::checkPin/keepPin (POS: agy pin 就地复测) ·
 //         sparkleAgyProbeCore::AGY_DUTY_TICK_MS/isPinCheckDue/shouldRepairAgyPin (POS: agy 巡检状态机) ·
-//         sparkleAgyRepair::repairPin (POS: agy 修复扫描) · sparkleAgyRound::openRound/flagPin/AgyRound (POS: agy 一轮巡检上下文) ·
+//         sparkleAgyRepair::repairPin (POS: agy 修复扫描) · sparkleAgyRound::openRound/recordPinRejection/AgyRound (POS: agy 一轮巡检上下文) ·
 //         sparkleAgyUpgrade::upgradePinToPreferredRegion (POS: agy 首选地区升级) ·
 //         tcpDialFailureCore::createTcpDialFailureWatch (POS: 内核「TCP 拨号失败」告警的纯解析与按组观察) ·
 //         utils/errorMessage::describeError (POS: 失败路径上的异常文本化) ·
@@ -21,7 +21,8 @@
 // 生产流量自己证明 pin 被拒就直接修复；否则只在 pin 复测到期时发探测 → 必要时修复扫描（sparkleAgyRepair）→ 收敛 provider。
 // 两条互补的路径：定时 / 证据路径回答「Google 认不认这个出口」，需要探测账号登录，节奏以分钟到小时计；
 // 存活守卫回答「出口失联还是降级（连得通、真实流量却大面积失败）」，由内核的拨号失败告警驱动、不需要登录，几十秒内换掉坏掉的出口（sparkleAgyLiveness）。
-// 守卫采纳的出口在下一拍的 pin 复测里被真实请求定性。所有入口都经开关门控：`🎯 agy 专用` 关闭则整轮跳过、不发任何请求。
+// 守卫采纳的出口只确认过连得通：告警接线在守卫换了出口之后紧接着跑一次到期巡检，新出口立刻被真实请求定性（被拒就由修复路径接手），
+// 不等下一个节拍；守卫没换出口时不接力，不因告警多发任何请求。所有入口都经开关门控：`🎯 agy 专用` 关闭则整轮跳过、不发任何请求。
 // pin 复测可用且不在首选地区时，限频尝试把出口迁到首选地区（sparkleAgyUpgrade）：粘性的 pin 不会自己换过去。
 
 import { appendAppLog } from '../utils/log'
@@ -50,7 +51,7 @@ import { reviveAgyExit } from './sparkleAgyLiveness'
 import { checkPin, keepPin } from './sparkleAgyPinCheck'
 import { AGY_DUTY_TICK_MS, isPinCheckDue, shouldRepairAgyPin } from './sparkleAgyProbeCore'
 import { repairPin } from './sparkleAgyRepair'
-import { flagPin, openRound, type AgyRound } from './sparkleAgyRound'
+import { openRound, recordPinRejection, type AgyRound } from './sparkleAgyRound'
 import { openAgyState, type AgyState } from './sparkleAgyState'
 import { upgradePinToPreferredRegion } from './sparkleAgyUpgrade'
 import { createTcpDialFailureWatch } from './tcpDialFailureCore'
@@ -102,7 +103,7 @@ async function repairOnEvidence(
   const startedMs = Date.now()
   const before = recentEvidenceRepairs(state.evidenceRepairs, startedMs)
   state.evidenceRepairs = [...before, startedMs]
-  flagPin(round, startedMs)
+  recordPinRejection(round, startedMs)
 
   const outcome = await repairPin(round, {
     reason: `trigger=production-evidence records=${records}`,
@@ -222,16 +223,29 @@ export async function runSparkleAgyDueDuty(options: { deadlineAtMs?: number } = 
 
 /**
  * 存活入口：生产流量在 agy 出口上拨号失败，核实 pin 是失联还是降级（连得通、真实流量却大面积失败），
- * 是就换到连得通的节点。只做连通性判断、不发 agy 请求、不依赖探测账号登录；
+ * 是就换到连得通的节点，返回是否换了出口。只做连通性判断、不发 agy 请求、不依赖探测账号登录；
  * 与巡检共用互斥，巡检进行中时这次触发作罢——失败还在继续的话，下一个冷却期的失败会再触发，不会漏。
  */
-export async function reviveSparkleAgyExitOnDialFailures(): Promise<void> {
+export async function reviveSparkleAgyExitOnDialFailures(): Promise<boolean> {
+  let switched = false
   await runExclusiveRound(async (state) => {
     const round = await openRound(state)
     if (round) {
-      await reviveAgyExit(round, dialFailureWatch)
+      switched = (await reviveAgyExit(round, dialFailureWatch)) === 'switched'
     }
   })
+  return switched
+}
+
+/**
+ * 守卫换了出口就接着跑一次到期巡检：守卫已把复测时间归零，这一次会用真实 agy 请求给新出口定性，
+ * 被拒就进修复扫描——用户在换出口后的第一个失败请求之后，不必再等最长一个节拍才开始纠正。
+ * 接力会发 agy 请求，开关要重新确认：守卫那几十秒里用户可能刚把 `🎯 agy 专用` 关掉。
+ */
+async function reviveAndVerify(isEnabled: DedicatedGroupGate): Promise<void> {
+  if (await reviveSparkleAgyExitOnDialFailures()) {
+    await runWhenEnabled(isEnabled, () => runSparkleAgyDueDuty())
+  }
 }
 
 let agyProbeTimer: NodeJS.Timeout | undefined
@@ -254,7 +268,7 @@ export function startSparkleAgyProbeLoop(isEnabled: DedicatedGroupGate): void {
   ).catch(() => undefined)
   subscribeMihomoAlerts((log) => {
     if (dialFailureWatch.observe(log, Date.now())) {
-      runWhenEnabled(isEnabled, reviveSparkleAgyExitOnDialFailures).catch(() => undefined)
+      runWhenEnabled(isEnabled, () => reviveAndVerify(isEnabled)).catch(() => undefined)
     }
   })
 }

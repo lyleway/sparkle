@@ -35,8 +35,8 @@ const agy = useAgyRig()
 /** 从未做过升级扫描（线上升级后的第一次巡检就是这个状态）：立即到期。 */
 const DUE = { lastUpgradeScanMs: 0 }
 
-const flagsOnDisk = (): Record<string, number> =>
-  (readState()?.flags ?? {}) as Record<string, number>
+const rejectionsOnDisk = (): Record<string, number> =>
+  (readState()?.rejections ?? {}) as Record<string, number>
 
 describe('首选地区升级：扫描并落地', () => {
   it('pin 健康、日本节点实测通过：切到日本，provider 日本排首位，旧连接一条都不断', async () => {
@@ -74,7 +74,7 @@ describe('首选地区升级：扫描并落地', () => {
 
     assert.deepEqual(world.probedVia, ['台湾-1', '日本-1', '日本-2'])
     assert.equal(world.selection, '日本-2')
-    assert.deepEqual(Object.keys(flagsOnDisk()), [cacheKey(JP1)])
+    assert.deepEqual(Object.keys(rejectionsOnDisk()), ['日本-1'])
     assertLog('upgraded pin 台湾-1 -> 日本-2 probed=2 pool=2')
   })
 
@@ -102,7 +102,7 @@ describe('首选地区升级：扫描并落地', () => {
     await runBootstrap(agy())
 
     assert.equal(world.selection, '台湾-1')
-    assert.deepEqual(flagsOnDisk(), {})
+    assert.deepEqual(rejectionsOnDisk(), {})
     assertLog('no 日本 node passed the real agy check (probed=0); keep 台湾-1')
   })
 
@@ -183,7 +183,7 @@ describe('首选地区升级：不扫的情形', () => {
 
   it('日本节点最近被拒过：不当候选，不占名额', async () => {
     addJapanNodes()
-    writeState({ ...DUE, flags: { [cacheKey(JP1)]: NOW - 60 * MINUTE_MS } })
+    writeState({ ...DUE, rejections: { '日本-1': NOW - 60 * MINUTE_MS } })
 
     await runBootstrap(agy())
 

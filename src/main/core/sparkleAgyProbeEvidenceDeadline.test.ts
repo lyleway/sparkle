@@ -102,7 +102,7 @@ describe('截止时间内的 pin 复测', () => {
     await runDueDuty(agy(), NOW + 95_000)
 
     assert.equal(world.spawns.length, 1)
-    assert.deepEqual(readState()?.flags ?? {}, {})
+    assert.deepEqual(readState()?.rejections ?? {}, {})
     assert.equal(cacheFileExists(), false)
     assert.equal(readState()?.lastPinCheckMs, NOW - AGY_PIN_CHECK_INTERVAL_MS)
   })

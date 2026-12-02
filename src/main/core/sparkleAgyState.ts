@@ -1,7 +1,7 @@
 // [INPUT] dataDir()/sparkle-agy-state.json ·
 //         sparkleAgyEvidenceCore::recentEvidenceRepairs (POS: agy 出口生产证据) ·
 //         sparkleAgyProbeMethod::AGY_PROBE_METHOD (POS: 探测手段的唯一定义) ·
-//         sparkleAgyReputation::AGY_FLAG_MEMORY_MS/AgyFlags (POS: agy 节点被拒记忆)
+//         sparkleAgyReputation::AGY_REJECTION_MEMORY_MS/AgyRejectionMemory (POS: agy 节点被拒记忆)
 // [OUTPUT] openAgyState · clearAgyRepairBackoff · markAgyPinTentative · confirmAgyPin · retainedExitNames · loadAgyRetainedExits · AgyState · AgyPin · AgyStateHandle · AgyPhase
 // [POS] agy 巡检编排状态的唯一读写入口：pin 的上任时间与是否仍未经真实请求验证（存活守卫采纳的出口）、
 // 上次复测与上次升级扫描时间、退避、超时累计、修复扫描的「已试」记录、生产证据修复的限速记录与节点被拒记忆都落盘。
@@ -9,13 +9,16 @@
 // 状态只是巡检的辅助记忆，不是真相：文件缺失、损坏或字段不合法都退回默认值，最坏结果是多做一轮探测，不会卡住巡检。
 // 复测时间、阶段、退避、超时累计与「已试」都是某一种探测手段得出的：文件里记的手段与当前不同就全部作废、立刻用新手段重测
 // （旧手段失效时空转出来的退避不能让修好的新手段白等）。被拒记忆与证据修复记录来自真实流量与明确的地区拒绝，与手段无关，保留。
+// 被拒记忆落盘在 `rejections`（节点名键）；读入时也认字段 `flags`（节点指纹键 `名称|类型|服务器|端口`）：
+// 去掉末 3 段还原节点名并入，同一节点取较近的时间，第一次提交把它改写成 `rejections`。时间戳都夹到当前时刻以内：
+// 来自未来的时间戳（时钟回拨）否则会让记录超过保留时长仍不过期。
 
 import { readFile, writeFile } from 'fs/promises'
 import path from 'path'
 import { dataDir } from '../utils/dirs'
 import { recentEvidenceRepairs } from './sparkleAgyEvidenceCore'
 import { AGY_PROBE_METHOD } from './sparkleAgyProbeMethod'
-import { AGY_FLAG_MEMORY_MS, type AgyFlags } from './sparkleAgyReputation'
+import { AGY_REJECTION_MEMORY_MS, type AgyRejectionMemory } from './sparkleAgyReputation'
 
 const STATE_FILENAME = 'sparkle-agy-state.json'
 
@@ -48,8 +51,8 @@ export interface AgyState {
   pinUnknownStreak: number
   /** 修复扫描的「本轮已试」记录（节点指纹 → 时间）：超时不会写探测缓存，必须单独记，否则下一轮重复同一批节点。 */
   attempts: Map<string, number>
-  /** 节点被拒记忆：只有落盘，无头调度的每个新进程才记得住 24 小时前谁出过问题。 */
-  flags: AgyFlags
+  /** 节点被拒记忆（节点名 → 时间）：只有落盘，无头调度的每个新进程才记得住 24 小时前谁出过问题。 */
+  rejections: AgyRejectionMemory
   /** 最近由生产证据触发的修复时间（限速用，见 canRepairOnEvidence）。 */
   evidenceRepairs: number[]
 }
@@ -71,7 +74,7 @@ interface SerializedAgyState {
   repairSkipUntilMs: number
   pinUnknownStreak: number
   attempts: Record<string, number>
-  flags: Record<string, number>
+  rejections: Record<string, number>
   evidenceRepairs: number[]
 }
 
@@ -103,18 +106,35 @@ function parsePin(value: unknown): AgyPin | null {
     : null
 }
 
-/** 节点指纹 → 时间戳的映射：只留年龄不到 `retentionMs` 的合法记录，过期的在读出时就丢掉。 */
+/** 键 → 时间戳的映射：只留年龄不到 `retentionMs` 的合法记录，过期的在读出时就丢掉；来自未来的时间戳按当前时刻算。 */
 function parseTimestamps(value: unknown, nowMs: number, retentionMs: number): Map<string, number> {
   const timestamps = new Map<string, number>()
   if (!isRecord(value)) {
     return timestamps
   }
-  for (const [fingerprint, at] of Object.entries(value)) {
+  for (const [key, at] of Object.entries(value)) {
     if (isFiniteNumber(at) && nowMs - at < retentionMs) {
-      timestamps.set(fingerprint, at)
+      timestamps.set(key, Math.min(at, nowMs))
     }
   }
   return timestamps
+}
+
+/** 节点指纹是 `名称|类型|服务器|端口`：去掉末 3 段还原节点名（名称自己可以含 `|`）。残缺的键还原不出名字，返回空串。 */
+function nodeNameOfFingerprint(fingerprint: string): string {
+  return fingerprint.split('|').slice(0, -3).join('|')
+}
+
+/** 被拒记忆：字段 `rejections`（节点名键）并上字段 `flags`（节点指纹键）还原出的记录，同一节点取较近的时间。 */
+function parseRejections(source: Record<string, unknown>, nowMs: number): AgyRejectionMemory {
+  const rejections = parseTimestamps(source.rejections, nowMs, AGY_REJECTION_MEMORY_MS)
+  for (const [fingerprint, at] of parseTimestamps(source.flags, nowMs, AGY_REJECTION_MEMORY_MS)) {
+    const nodeName = nodeNameOfFingerprint(fingerprint)
+    if (nodeName !== '') {
+      rejections.set(nodeName, Math.max(at, rejections.get(nodeName) ?? at))
+    }
+  }
+  return rejections
 }
 
 /** 探测手段换了：旧手段得出的这些衍生状态对新手段不成立，作废后新手段下一拍就重测。 */
@@ -145,7 +165,7 @@ function parseState(raw: unknown, nowMs: number): AgyState {
     repairSkipUntilMs: nonNegativeNumber(source.repairSkipUntilMs),
     pinUnknownStreak: nonNegativeNumber(source.pinUnknownStreak),
     attempts: parseTimestamps(source.attempts, nowMs, ATTEMPT_RETENTION_MS),
-    flags: parseTimestamps(source.flags, nowMs, AGY_FLAG_MEMORY_MS),
+    rejections: parseRejections(source, nowMs),
     evidenceRepairs: Array.isArray(source.evidenceRepairs)
       ? recentEvidenceRepairs(source.evidenceRepairs.filter(isFiniteNumber), nowMs)
       : []
@@ -164,7 +184,7 @@ function serialize(state: AgyState): string {
     repairSkipUntilMs: state.repairSkipUntilMs,
     pinUnknownStreak: state.pinUnknownStreak,
     attempts: Object.fromEntries(state.attempts),
-    flags: Object.fromEntries(state.flags),
+    rejections: Object.fromEntries(state.rejections),
     evidenceRepairs: state.evidenceRepairs
   }
   return JSON.stringify(document)
@@ -212,13 +232,17 @@ async function readRaw(): Promise<unknown> {
   }
 }
 
+/** 文件里有读出时要改写的内容：探测手段对不上（已重置）、或还是旧字段 `flags`（已转成 `rejections`）。 */
+function needsRewrite(raw: unknown): boolean {
+  return isRecord(raw) && (!isCurrentProbeMethod(raw) || 'flags' in raw)
+}
+
 export async function openAgyState(nowMs: number = Date.now()): Promise<AgyStateHandle> {
   const raw = await readRaw()
   const state = parseState(raw, nowMs)
-  // 手段对不上的旧文件读出时已被重置：必须让第一次提交把重置写回去，否则每次读出都重置一遍，复测永远「到期」。
-  // 文件缺失或损坏时没有旧手段的东西要改写，默认值与重置结果相同，不为它白写一次盘。
-  let persisted: string | undefined =
-    isRecord(raw) && !isCurrentProbeMethod(raw) ? undefined : serialize(state)
+  // 读出时改写过的文件：必须让第一次提交把结果写回去，否则每次读出都重置 / 转换一遍，复测永远「到期」。
+  // 文件缺失或损坏时没有旧内容要改写，默认值与读出结果相同，不为它白写一次盘。
+  let persisted: string | undefined = needsRewrite(raw) ? undefined : serialize(state)
   return {
     state,
     commit: async () => {

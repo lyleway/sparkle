@@ -1,7 +1,7 @@
 // [INPUT] 待巡检节点 · 已有缓存 · 依赖注入（单点探测 / 时钟） ·
 //         proxyNodeFingerprintCore::computeProxyNodeFingerprint (POS: 节点指纹) ·
 //         sparkleAgyProviderCore::agyProxyName/AgyNodeProbeRecord/AgyProbeVerdict/AgyProxyRecord (POS: agy provider 与分组配置) ·
-//         sparkleAgyReputation::flagAgyNode/AgyFlags (POS: agy 节点被拒记忆)
+//         sparkleAgyReputation::recordAgyRejection/AgyRejectionMemory (POS: agy 节点被拒记忆)
 // [OUTPUT] runAgyAudit · shouldRepairAgyPin · isPinCheckDue · isUpgradeScanDue · resolveAgyAuditBackoffMs · resolveProbeTimeoutMs · AGY_PIN_CHECK_INTERVAL_MS · AGY_UPGRADE_SCAN_INTERVAL_MS · AGY_DUTY_TICK_MS · AGY_HEADLESS_DEADLINE_MS · AGY_MIN_PROBE_TIMEOUT_MS · AGY_PIN_UNKNOWN_STREAK_LIMIT · AgyAuditOutcome · AgyAuditDeps · AgyAuditInput · AgyAuditResult
 // [POS] agy 巡检状态机（纯编排，无 I/O）：决定哪些节点被测、何时中止、缓存如何演进，以及 pin 复测与首选地区升级何时到期。
 // I/O（单点探测、时钟）由调用方注入，便于用假探针验证「不可用不下结论 / 致命错误中止 / 预算超时」等分支。
@@ -13,7 +13,7 @@ import {
   type AgyProbeVerdict,
   type AgyProxyRecord
 } from './sparkleAgyProviderCore'
-import { flagAgyNode, type AgyFlags } from './sparkleAgyReputation'
+import { recordAgyRejection, type AgyRejectionMemory } from './sparkleAgyReputation'
 
 export interface AgyAuditOutcome {
   verdict: AgyProbeVerdict
@@ -42,7 +42,7 @@ export interface AgyAuditInput {
   /** 本轮尝试过的节点（含超时这种不下结论的），供下一轮排序跳过、保证进度。 */
   attempted?: Map<string, number>
   /** 被拒记忆：探测判定出口不可用的节点记进去（通过的探测不会抹掉它）。 */
-  flags?: AgyFlags
+  rejections?: AgyRejectionMemory
 }
 
 export interface AgyAuditResult {
@@ -188,8 +188,8 @@ export async function runAgyAudit(
       rttMs: outcome.rttMs,
       checkedAt: now()
     })
-    if (outcome.verdict === 'unusable' && input.flags) {
-      flagAgyNode(input.flags, fingerprint, now())
+    if (outcome.verdict === 'unusable' && input.rejections) {
+      recordAgyRejection(input.rejections, proxy, now())
     }
     probed += 1
     if (outcome.verdict === 'usable') {

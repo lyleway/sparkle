@@ -71,8 +71,8 @@ export function runDueDuty(agy: typeof AgyProbe, deadlineAtMs?: number): Promise
   return drive(agy.runSparkleAgyDueDuty({ deadlineAtMs }))
 }
 
-/** 跑完一次存活核实（agy 出口上拨号失败时触发）。 */
-export function runDialFailureRevive(agy: typeof AgyProbe): Promise<void> {
+/** 跑完一次存活核实（agy 出口上拨号失败时触发）；返回守卫是否换了出口。 */
+export function runDialFailureRevive(agy: typeof AgyProbe): Promise<boolean> {
   return drive(agy.reviveSparkleAgyExitOnDialFailures())
 }
 
@@ -87,6 +87,7 @@ export function emitAlerts(payload: string, count = 1): void {
 
 /** 每个用例都要从零开始：探针的几个模块各自带着内存状态。 */
 const AGY_MODULES = [
+  './sparkleGeminiRegionCache',
   './localProbeChannel',
   './sparkleAgyCli',
   './sparkleAgyProbeSnapshot',

@@ -19,12 +19,10 @@ import {
   MINUTE_MS,
   NOW,
   SG1,
-  TW1,
   TW2,
   US1,
   assertLog,
   assertNoLog,
-  cacheKey,
   outcomesByNode,
   productionEvidence,
   readState,
@@ -59,7 +57,7 @@ describe('生产证据判定被拒', () => {
     assertLog('repaired pin 台湾-1 -> 台湾-2')
     const state = readState()
     assert.ok(
-      cacheKey(TW1) in (state?.flags as Record<string, number>),
+      '台湾-1' in (state?.rejections as Record<string, number>),
       '被判被拒的 pin 记入被拒记忆'
     )
     assert.deepEqual(state?.evidenceRepairs, [NOW])
@@ -68,10 +66,10 @@ describe('生产证据判定被拒', () => {
   })
 
   it('已经证明 pin 被拒：别的节点即使都记着被拒，也要当最后手段去试，不能留在坏出口上', async () => {
-    const flaggedAnHourAgo = Object.fromEntries(
-      [TW2, ANYTLS, JP1, KR1, SG1, US1].map((node) => [cacheKey(node), NOW - HOUR_MS])
+    const rejectedAnHourAgo = Object.fromEntries(
+      [TW2, ANYTLS, JP1, KR1, SG1, US1].map((node) => [String(node.name), NOW - HOUR_MS])
     )
-    seedTenuredPin({ flags: flaggedAnHourAgo })
+    seedTenuredPin({ rejections: rejectedAnHourAgo })
     rejectPinInProduction()
 
     await runDueDuty(agy())

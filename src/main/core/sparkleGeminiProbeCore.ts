@@ -1,10 +1,10 @@
 // [INPUT] `https://gemini.google.com` 流式解压后的 HTML 片段 · 订阅节点列表 · 地区探测缓存
-// [OUTPUT] BLOCKED_GEMINI_COUNTRY_CODES · evaluateGeminiHtmlEligibility · lookupGeminiRegionRecord · resolveGeminiBlockedNodeNames
+// [OUTPUT] BLOCKED_GEMINI_COUNTRY_CODES · evaluateGeminiHtmlEligibility · lookupGeminiRegionRecord · resolveGeminiBlockedSince · resolveGeminiBlockedNodeNames
 // [POS] 识别「HTTP 200 但被 Google GeoIP 判定为送中/不支持地区（如 vXmutd="ZZ"/"CN"/"HK" 或 google.cn）」的假存活节点，
 // 并统一「节点 → 判定记录」的查找口径（指纹优先、节点名兜底）。
 // 纯函数模块（无 I/O 与 Electron 依赖），便于单元测试。
 
-import { computeProxyNodeFingerprint } from './proxyNodeFingerprintCore'
+import { computeProxyNodeFingerprint, proxyNodeName } from './proxyNodeFingerprintCore'
 import type { MailProxyRecord } from './sparkleMailProviderCore'
 
 /**
@@ -104,27 +104,35 @@ export function lookupGeminiRegionRecord(
 }
 
 /**
- * 根据持久化缓存，提取当前订阅中已确认为「Gemini 锁区/送中」（`eligible === false`）的节点名称集合。
+ * 根据持久化缓存，提取当前订阅中已确认为「Gemini 锁区/送中」（`eligible === false`）的节点及其判定时间。
  * 同时兼容按节点唯一指纹（`name|type|server|port`）和按纯节点名查找。
  */
-export function resolveGeminiBlockedNodeNames(
+export function resolveGeminiBlockedSince(
   proxies: readonly MailProxyRecord[],
   cache?: GeminiRegionProbeCache
-): Set<string> {
-  const blocked = new Set<string>()
+): Map<string, number> {
+  const blocked = new Map<string, number>()
   if (!cache || cache.size === 0) {
     return blocked
   }
 
   for (const proxy of proxies) {
-    const name = String(proxy.name ?? '').trim()
+    const name = proxyNodeName(proxy)
     if (!name) {
       continue
     }
     const record = lookupGeminiRegionRecord(cache, name, computeProxyNodeFingerprint(proxy))
     if (record && record.eligible === false) {
-      blocked.add(name)
+      blocked.set(name, record.checkedAt)
     }
   }
   return blocked
+}
+
+/** 当前订阅中已确认为「Gemini 锁区/送中」的节点名称集合。 */
+export function resolveGeminiBlockedNodeNames(
+  proxies: readonly MailProxyRecord[],
+  cache?: GeminiRegionProbeCache
+): Set<string> {
+  return new Set(resolveGeminiBlockedSince(proxies, cache).keys())
 }

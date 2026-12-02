@@ -2,12 +2,14 @@ import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import {
   assertLog,
+  assertNoLog,
   cacheRecord,
   DAY_MS,
   HOUR_MS,
   NOW,
   regionCache,
-  useGeminiRig
+  useGeminiRig,
+  world
 } from './sparkleGeminiProbeRig'
 import {
   dataFileNames,
@@ -20,8 +22,10 @@ import {
 describe('sparkleGeminiRegionCache load', () => {
   useGeminiRig()
 
-  it('starts empty when there is no cache file', async () => {
+  it('starts empty without a word when there is no cache file: that is a first run', async () => {
     assert.equal((await regionCache().loadSparkleGeminiRegionCache(NOW)).size, 0)
+
+    assertNoLog('region cache unreadable')
   })
 
   it('keeps well-formed fresh records and drops stale or malformed ones', async () => {
@@ -45,10 +49,21 @@ describe('sparkleGeminiRegionCache load', () => {
     )
   })
 
-  it('treats an unreadable cache file as empty', async () => {
+  it('treats a corrupt cache file as empty and says so: the verdicts it held are gone', async () => {
     writeCacheRaw('{not json')
 
     assert.equal((await regionCache().loadSparkleGeminiRegionCache(NOW)).size, 0)
+
+    assertLog('region cache unreadable, starting empty')
+  })
+
+  it('says so only once per process: the empty cache is then served from memory', async () => {
+    writeCacheRaw('{not json')
+
+    await regionCache().loadSparkleGeminiRegionCache(NOW)
+    await regionCache().loadSparkleGeminiRegionCache(NOW)
+
+    assert.equal(world.logs.filter((line) => line.includes('region cache unreadable')).length, 1)
   })
 
   it('serves later calls from memory and prunes the records that expired meanwhile', async () => {

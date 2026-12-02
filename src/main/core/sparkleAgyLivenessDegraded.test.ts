@@ -30,7 +30,7 @@ const agy = useAgyRig()
 
 const REVIVE_COOLDOWN_MS = 30_000
 
-const revive = (): Promise<void> => runDialFailureRevive(agy())
+const revive = (): Promise<boolean> => runDialFailureRevive(agy())
 
 describe('agy 存活守卫：pin 降级（连得通，真实流量却在大面积失败）', () => {
   /** 只订阅内核告警、不让常驻巡检与存活核实插手：失败条数由测试直接喂，核实由测试直接调。pin 已上岗多时，失败才都算它的。 */

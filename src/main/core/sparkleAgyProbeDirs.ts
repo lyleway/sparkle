@@ -2,10 +2,10 @@
 //         sparkleAgyProbeLoginCore::AGY_PROBE_ACCOUNT_FILENAME/AGY_TOKEN_SLOT_FILENAME (POS: 探测登录的纯逻辑) ·
 //         sparkleAgyProbeMethod::AGY_PROBE_METHOD (POS: 探测手段的唯一定义) ·
 //         sparkleAgyProviderCore::AGY_NODE_PROVIDER_FILENAME (POS: agy provider 与分组配置) ·
-//         sparkleAgyProbeWorld::NOW/Proxy/world/loginPayload/managerBackup (POS: sparkleAgyProbe 行为测试的共享状态与夹具数据)
-// [OUTPUT] homeDir/dataDirPath/profilesDirPath/probeDir/probeCliDir/probeTrapDir/probeSlotFile/probeAccountFile · PROBE_ACCOUNT/useProbeAccount · resetAgyDirs · writeCache/readCache/cacheFileExists · readState/writeState/persistedPin/blockStateWrites · readProviderMembers
+//         sparkleAgyProbeWorld::NOW/Proxy/world/cacheKey/loginPayload/managerBackup (POS: sparkleAgyProbe 行为测试的共享状态与夹具数据)
+// [OUTPUT] homeDir/dataDirPath/profilesDirPath/probeDir/probeCliDir/probeTrapDir/probeSlotFile/probeAccountFile · PROBE_ACCOUNT/useProbeAccount · resetAgyDirs · writeCache/readCache/cacheFileExists · readState/writeState/persistedPin/blockStateWrites · readProviderMembers · markGeminiBlocked/corruptGeminiRegionCache
 // [POS] sparkleAgy 行为测试的临时文件系统：整个测试进程共用一个临时根目录，用例之间各自重建 home / data / profiles；
-// 探测缓存、provider 文件与探测目录都是这里的真实文件。仅供测试使用。
+// 探测缓存、Gemini 地区探测缓存、provider 文件与探测目录都是这里的真实文件。仅供测试使用。
 
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -13,11 +13,19 @@ import path from 'node:path'
 import { parseYaml } from '../utils/yaml'
 import { AGY_PROBE_ACCOUNT_FILENAME, AGY_TOKEN_SLOT_FILENAME } from './sparkleAgyProbeLoginCore'
 import { AGY_PROBE_METHOD } from './sparkleAgyProbeMethod'
-import { loginPayload, managerBackup, NOW, world, type Proxy } from './sparkleAgyProbeWorld'
+import {
+  cacheKey,
+  loginPayload,
+  managerBackup,
+  NOW,
+  world,
+  type Proxy
+} from './sparkleAgyProbeWorld'
 import { AGY_NODE_PROVIDER_FILENAME } from './sparkleAgyProviderCore'
 
 const CACHE_FILENAME = 'sparkle-agy-nodes.json'
 const STATE_FILENAME = 'sparkle-agy-state.json'
+const GEMINI_REGION_CACHE_FILENAME = 'sparkle-gemini-nodes.json'
 
 /** 整个测试进程共用一个临时根目录，进程结束时清理；用例之间各自重建 home/data/profiles。 */
 const root = mkdtempSync(path.join(tmpdir(), 'sparkle-agy-probe-'))
@@ -43,6 +51,23 @@ export const probeAccountFile = (): string => path.join(dirs.data, AGY_PROBE_ACC
 const cacheFile = (): string => path.join(dirs.data, CACHE_FILENAME)
 const stateFile = (): string => path.join(dirs.data, STATE_FILENAME)
 const providerFile = (): string => path.join(dirs.profiles, AGY_NODE_PROVIDER_FILENAME)
+const geminiRegionCacheFile = (): string => path.join(dirs.data, GEMINI_REGION_CACHE_FILENAME)
+
+/** 预置 Gemini 地区探测缓存：这些节点在 `ageMs` 之前被判了锁区（vXmutd=ZZ），按指纹记账，与真实审计一致。 */
+export function markGeminiBlocked(ageMs: number, ...nodes: Proxy[]): void {
+  const records = Object.fromEntries(
+    nodes.map((node) => [
+      cacheKey(node),
+      { eligible: false, countryCode: 'ZZ', checkedAt: NOW - ageMs }
+    ])
+  )
+  writeFileSync(geminiRegionCacheFile(), JSON.stringify(records), 'utf8')
+}
+
+/** Gemini 地区探测缓存写到一半就断了：文件里只剩半截 JSON。 */
+export function corruptGeminiRegionCache(): void {
+  writeFileSync(geminiRegionCacheFile(), '{"truncated":', 'utf8')
+}
 
 export function writeCache(records: Record<string, unknown>): void {
   writeFileSync(cacheFile(), JSON.stringify(records), 'utf8')

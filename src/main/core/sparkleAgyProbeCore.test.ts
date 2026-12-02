@@ -10,7 +10,11 @@ import {
   shouldRepairAgyPin,
   type AgyAuditOutcome
 } from './sparkleAgyProbeCore'
-import type { AgyNodeProbeRecord, AgyProxyRecord } from './sparkleAgyProviderCore'
+import {
+  agyProxyName,
+  type AgyNodeProbeRecord,
+  type AgyProxyRecord
+} from './sparkleAgyProviderCore'
 
 const NODES: AgyProxyRecord[] = [
   { name: '新加坡-优化2-GPT', type: 'vmess', server: 'sg.example', port: 16618 },
@@ -316,51 +320,51 @@ describe('runAgyAudit remembers rejections', () => {
       outcomeOf(verdicts[node] ?? 'unknown')
   })
 
-  it('flags only the nodes whose exit was judged unusable, with the judgement time', async () => {
-    const flags = new Map<string, number>()
+  it('records only the nodes whose exit was judged unusable, with the judgement time', async () => {
+    const rejections = new Map<string, number>()
 
     await runAgyAudit(
-      { pending: NODES, cache: new Map(), budgetMs: 60_000, probeTimeoutMs: 60_000, flags },
+      { pending: NODES, cache: new Map(), budgetMs: 60_000, probeTimeoutMs: 60_000, rejections },
       verdictByNode({ '新加坡-优化2-GPT': 'unusable', '美国LA-优化2-GPT': 'usable' })
     )
 
-    assert.deepEqual([...flags], [[computeProxyNodeFingerprint(sg), 5000]])
+    assert.deepEqual([...rejections], [[agyProxyName(sg), 5000]])
   })
 
-  it('lets a later passing probe leave an earlier flag standing', async () => {
-    const flags = new Map([[computeProxyNodeFingerprint(us), 1000]])
+  it('lets a later passing probe leave an earlier rejection standing', async () => {
+    const rejections = new Map([[agyProxyName(us), 1000]])
 
     await runAgyAudit(
-      { pending: [us], cache: new Map(), budgetMs: 60_000, probeTimeoutMs: 60_000, flags },
+      { pending: [us], cache: new Map(), budgetMs: 60_000, probeTimeoutMs: 60_000, rejections },
       verdictByNode({ '美国LA-优化2-GPT': 'usable' })
     )
 
-    assert.equal(flags.get(computeProxyNodeFingerprint(us)), 1000)
+    assert.equal(rejections.get(agyProxyName(us)), 1000)
   })
 
-  it('refreshes the flag when a flagged node is judged unusable again', async () => {
-    const flags = new Map([[computeProxyNodeFingerprint(jp), 1000]])
+  it('refreshes the record when a remembered node is judged unusable again', async () => {
+    const rejections = new Map([[agyProxyName(jp), 1000]])
 
     await runAgyAudit(
-      { pending: [jp], cache: new Map(), budgetMs: 60_000, probeTimeoutMs: 60_000, flags },
+      { pending: [jp], cache: new Map(), budgetMs: 60_000, probeTimeoutMs: 60_000, rejections },
       verdictByNode({ '🇯🇵 日本 02': 'unusable' })
     )
 
-    assert.equal(flags.get(computeProxyNodeFingerprint(jp)), 5000)
+    assert.equal(rejections.get(agyProxyName(jp)), 5000)
   })
 
-  it('does not flag a node that only timed out', async () => {
-    const flags = new Map<string, number>()
+  it('does not record a node that only timed out', async () => {
+    const rejections = new Map<string, number>()
 
     await runAgyAudit(
-      { pending: NODES, cache: new Map(), budgetMs: 60_000, probeTimeoutMs: 60_000, flags },
+      { pending: NODES, cache: new Map(), budgetMs: 60_000, probeTimeoutMs: 60_000, rejections },
       verdictByNode({})
     )
 
-    assert.equal(flags.size, 0)
+    assert.equal(rejections.size, 0)
   })
 
-  it('audits normally when no flag memory is supplied', async () => {
+  it('audits normally when no rejection memory is supplied', async () => {
     const result = await runAgyAudit(
       { pending: [sg], cache: new Map(), budgetMs: 60_000, probeTimeoutMs: 60_000 },
       verdictByNode({ '新加坡-优化2-GPT': 'unusable' })

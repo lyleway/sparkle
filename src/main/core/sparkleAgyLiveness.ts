@@ -5,7 +5,7 @@
 //         mihomoApi::mihomoProviderLeafDelay/mihomoProxyProviders (POS: mihomo 控制器访问层) ·
 //         sparkleAgyLivenessCore::createLeafProviderResolver/pickLivenessCandidates (POS: agy 出口存活守卫的纯规则) ·
 //         sparkleAgyProviderCore::AGY_NODE_PROVIDER_ID (POS: agy provider 与分组配置) ·
-//         sparkleAgyRound::AgyRound/convergeRoundProvider/isRoundCurrent/selectPin (POS: agy 一轮巡检上下文) ·
+//         sparkleAgyRound::AgyRound/convergeRoundProvider/isRoundCurrent/roundRejections/selectPin (POS: agy 一轮巡检上下文) ·
 //         sparkleAgyState::clearAgyRepairBackoff/markAgyPinTentative (POS: agy 巡检状态持久化) ·
 //         tcpDialFailureCore::TcpDialFailureWatch (POS: 内核「TCP 拨号失败」告警的纯解析与按组观察) ·
 //         utils/bestEffortLog::bestEffortLog · utils/log::appendAppLog (POS: 应用日志与内核日志)
@@ -37,7 +37,13 @@ import { findFirstAlive, type LivenessWalk } from './livenessWalkCore'
 import { mihomoProviderLeafDelay, mihomoProxyProviders } from './mihomoApi'
 import { createLeafProviderResolver, pickLivenessCandidates } from './sparkleAgyLivenessCore'
 import { AGY_NODE_PROVIDER_ID } from './sparkleAgyProviderCore'
-import { convergeRoundProvider, isRoundCurrent, selectPin, type AgyRound } from './sparkleAgyRound'
+import {
+  convergeRoundProvider,
+  isRoundCurrent,
+  roundRejections,
+  selectPin,
+  type AgyRound
+} from './sparkleAgyRound'
 import { clearAgyRepairBackoff, markAgyPinTentative } from './sparkleAgyState'
 import type { TcpDialFailureWatch } from './tcpDialFailureCore'
 
@@ -139,7 +145,7 @@ export async function reviveAgyExit(
     proxies: round.proxies,
     regionPriority: round.regionPriority,
     cache: round.cache,
-    flags: state.flags,
+    rejections: roundRejections(round),
     excluded: (name) => name === pinName || quarantine.has(name, checkedAtMs),
     nowMs: checkedAtMs
   })

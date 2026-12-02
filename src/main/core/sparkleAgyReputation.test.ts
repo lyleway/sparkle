@@ -1,112 +1,209 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import { computeProxyNodeFingerprint } from './proxyNodeFingerprintCore'
+import { agyProxyName, type AgyProxyRecord } from './sparkleAgyProviderCore'
 import {
-  buildSparkleAgyProviderDocument,
-  orderAgyProxies,
-  orderAgyRepairProxies,
-  type AgyNodeProbeRecord,
-  type AgyProxyRecord
-} from './sparkleAgyProviderCore'
-import { REGION_PRIORITY, cacheOf, names, vmess } from './sparkleAgyProviderFixtures'
+  HOUR_MS,
+  REJECTION_NOW as NOW,
+  cacheOf,
+  names,
+  rejectedAt,
+  rejectionsOf,
+  verifiedAt,
+  vmess
+} from './sparkleAgyProviderFixtures'
 import {
-  AGY_FLAG_MEMORY_MS,
+  AGY_REJECTION_MEMORY_MS,
   agyAvoidedAt,
-  flagAgyNode,
-  partitionByReputation
+  mergeRejections,
+  partitionByReputation,
+  recordAgyRejection
 } from './sparkleAgyReputation'
 
-const NOW = 10 * AGY_FLAG_MEMORY_MS
-const HOUR_MS = 60 * 60 * 1000
-
-const flagsOf = (entries: Array<[AgyProxyRecord, number]>): Map<string, number> =>
-  new Map(entries.map(([proxy, at]) => [computeProxyNodeFingerprint(proxy), at]))
-
-const verifiedAt = (ageMs: number, rttMs = 100): AgyNodeProbeRecord => ({
-  usable: true,
-  rttMs,
-  checkedAt: NOW - ageMs
-})
-
-const rejectedAt = (ageMs: number): AgyNodeProbeRecord => ({
-  usable: false,
-  rttMs: 100,
-  checkedAt: NOW - ageMs
+/** 机场刷新订阅后同一条线路换了入口域名：名字不变，指纹变了。 */
+const rotated = (proxy: AgyProxyRecord): AgyProxyRecord => ({
+  ...proxy,
+  server: `rotated.${String(proxy.server)}`
 })
 
 describe('agyAvoidedAt', () => {
   const node = vmess('台湾-A')
-  const fingerprint = computeProxyNodeFingerprint(node)
+  const name = agyProxyName(node)
 
-  it('has nothing to avoid for a node with no flag and no rejection', () => {
-    assert.equal(agyAvoidedAt(fingerprint, undefined, undefined, NOW), undefined)
+  it('has nothing to avoid for a node with no rejection and no cached rejection', () => {
+    assert.equal(agyAvoidedAt(node, undefined, undefined, NOW), undefined)
     assert.equal(
-      agyAvoidedAt(fingerprint, cacheOf([[node, verifiedAt(HOUR_MS)]]), new Map(), NOW),
+      agyAvoidedAt(node, cacheOf([[node, verifiedAt(HOUR_MS)]]), new Map(), NOW),
       undefined
     )
   })
 
-  it('remembers a flag for 24 hours, exclusive of the 24th', () => {
-    const flaggedAgo = (ageMs: number): Map<string, number> => new Map([[fingerprint, NOW - ageMs]])
+  it('remembers a rejection for 24 hours, exclusive of the 24th', () => {
+    const rejectedAgo = (ageMs: number): Map<string, number> => new Map([[name, NOW - ageMs]])
 
     assert.equal(
-      agyAvoidedAt(fingerprint, undefined, flaggedAgo(AGY_FLAG_MEMORY_MS - 1), NOW),
-      NOW - AGY_FLAG_MEMORY_MS + 1
+      agyAvoidedAt(node, undefined, rejectedAgo(AGY_REJECTION_MEMORY_MS - 1), NOW),
+      NOW - AGY_REJECTION_MEMORY_MS + 1
     )
     assert.equal(
-      agyAvoidedAt(fingerprint, undefined, flaggedAgo(AGY_FLAG_MEMORY_MS), NOW),
+      agyAvoidedAt(node, undefined, rejectedAgo(AGY_REJECTION_MEMORY_MS), NOW),
       undefined
     )
   })
 
-  it('lets a passing probe leave the flag standing', () => {
-    const flags = new Map([[fingerprint, NOW - 2 * HOUR_MS]])
+  it('lets a passing probe leave the rejection standing', () => {
+    const rejections = new Map([[name, NOW - 2 * HOUR_MS]])
     const cache = cacheOf([[node, verifiedAt(60_000)]])
 
-    assert.equal(agyAvoidedAt(fingerprint, cache, flags, NOW), NOW - 2 * HOUR_MS)
+    assert.equal(agyAvoidedAt(node, cache, rejections, NOW), NOW - 2 * HOUR_MS)
   })
 
   it('takes a cached rejection as an avoidance too', () => {
     const cache = cacheOf([[node, rejectedAt(10 * 60_000)]])
 
-    assert.equal(agyAvoidedAt(fingerprint, cache, undefined, NOW), NOW - 10 * 60_000)
+    assert.equal(agyAvoidedAt(node, cache, undefined, NOW), NOW - 10 * 60_000)
   })
 
-  it('uses the more recent of the flag and the cached rejection', () => {
+  it('uses the more recent of the remembered rejection and the cached one', () => {
     const cache = cacheOf([[node, rejectedAt(10 * 60_000)]])
 
     assert.equal(
-      agyAvoidedAt(fingerprint, cache, new Map([[fingerprint, NOW - HOUR_MS]]), NOW),
+      agyAvoidedAt(node, cache, new Map([[name, NOW - HOUR_MS]]), NOW),
       NOW - 10 * 60_000
     )
-    assert.equal(
-      agyAvoidedAt(fingerprint, cache, new Map([[fingerprint, NOW - 60_000]]), NOW),
-      NOW - 60_000
-    )
+    assert.equal(agyAvoidedAt(node, cache, new Map([[name, NOW - 60_000]]), NOW), NOW - 60_000)
+  })
+
+  it('keeps remembering a rejected line after the airport rotates its entry host', () => {
+    const rejections = new Map([[name, NOW - HOUR_MS]])
+
+    assert.notEqual(computeProxyNodeFingerprint(rotated(node)), computeProxyNodeFingerprint(node))
+    assert.equal(agyAvoidedAt(rotated(node), undefined, rejections, NOW), NOW - HOUR_MS)
+  })
+
+  it('does not carry a cached verdict over to the rotated entry: that one is per fingerprint', () => {
+    const cache = cacheOf([[node, rejectedAt(10 * 60_000)]])
+
+    assert.equal(agyAvoidedAt(rotated(node), cache, undefined, NOW), undefined)
+  })
+
+  it('treats a rejection on a different node name as unrelated', () => {
+    assert.equal(agyAvoidedAt(node, undefined, new Map([['台湾-B', NOW]]), NOW), undefined)
   })
 })
 
-describe('flagAgyNode', () => {
+describe('recordAgyRejection', () => {
+  const node = vmess('台湾-A')
+
   it('records the time of the latest judgement', () => {
-    const flags = new Map<string, number>()
+    const rejections = new Map<string, number>()
 
-    flagAgyNode(flags, 'node', NOW - HOUR_MS)
-    flagAgyNode(flags, 'node', NOW)
+    recordAgyRejection(rejections, node, NOW - HOUR_MS)
+    recordAgyRejection(rejections, node, NOW)
 
-    assert.deepEqual([...flags], [['node', NOW]])
+    assert.deepEqual([...rejections], [['台湾-A', NOW]])
+  })
+
+  it('writes the key the readers look up, wherever the node record comes from', () => {
+    const rejections = new Map<string, number>()
+
+    recordAgyRejection(rejections, node, NOW)
+
+    assert.equal(agyAvoidedAt(node, undefined, rejections, NOW), NOW)
+    assert.equal(agyAvoidedAt(rotated(node), undefined, rejections, NOW), NOW)
+  })
+
+  it('files the rotated entry of the same line under the same record', () => {
+    const rejections = new Map<string, number>()
+
+    recordAgyRejection(rejections, node, NOW - HOUR_MS)
+    recordAgyRejection(rejections, rotated(node), NOW)
+
+    assert.deepEqual([...rejections], [['台湾-A', NOW]])
+  })
+
+  it('trims the name the same way the readers do', () => {
+    const rejections = new Map<string, number>()
+
+    recordAgyRejection(rejections, { ...node, name: ' 台湾-A ' }, NOW)
+
+    assert.deepEqual([...rejections], [['台湾-A', NOW]])
+    assert.equal(agyAvoidedAt(node, undefined, rejections, NOW), NOW)
+  })
+
+  it('has nothing to remember for a node without a name', () => {
+    const rejections = new Map<string, number>()
+
+    recordAgyRejection(rejections, { ...node, name: '' }, NOW)
+    recordAgyRejection(rejections, { ...node, name: '   ' }, NOW)
+    recordAgyRejection(rejections, { type: 'vmess', server: 's', port: 1 }, NOW)
+
+    assert.equal(rejections.size, 0)
+  })
+})
+
+describe('mergeRejections', () => {
+  it('keeps the more recent judgement of a node that both sources know', () => {
+    const merged = mergeRejections(
+      new Map([
+        ['台湾-A', NOW - 5 * HOUR_MS],
+        ['台湾-B', NOW - HOUR_MS]
+      ]),
+      new Map([
+        ['台湾-A', NOW - HOUR_MS],
+        ['台湾-B', NOW - 5 * HOUR_MS]
+      ])
+    )
+
+    assert.deepEqual(Object.fromEntries(merged), {
+      '台湾-A': NOW - HOUR_MS,
+      '台湾-B': NOW - HOUR_MS
+    })
+  })
+
+  it('unions nodes only one source knows', () => {
+    const merged = mergeRejections(new Map([['台湾-A', NOW]]), new Map([['日本-A', NOW - HOUR_MS]]))
+
+    assert.deepEqual(Object.fromEntries(merged), { '台湾-A': NOW, '日本-A': NOW - HOUR_MS })
+  })
+
+  it('leaves both inputs untouched', () => {
+    const rejections = new Map([['台湾-A', NOW - 3 * HOUR_MS]])
+    const evidence = new Map([['台湾-A', NOW]])
+
+    mergeRejections(rejections, evidence)
+
+    assert.deepEqual([...rejections], [['台湾-A', NOW - 3 * HOUR_MS]])
+    assert.deepEqual([...evidence], [['台湾-A', NOW]])
+  })
+
+  it('lets external evidence outlast an expired rejection and expires with its own source', () => {
+    const [a, b] = ['台湾-A', '台湾-B'].map(vmess)
+    const merged = mergeRejections(
+      new Map([['台湾-A', NOW - AGY_REJECTION_MEMORY_MS]]),
+      new Map([['台湾-A', NOW - HOUR_MS]])
+    )
+
+    assert.deepEqual(names(partitionByReputation([a, b], undefined, merged, NOW).avoided), [
+      '台湾-A'
+    ])
+    assert.deepEqual(names(partitionByReputation([a, b], undefined, new Map(), NOW).clean), [
+      '台湾-A',
+      '台湾-B'
+    ])
   })
 })
 
 describe('partitionByReputation', () => {
   it('keeps clean nodes in order and puts the longest-ago judged node first among the avoided', () => {
     const [a, b, c, d, e] = ['台湾-A', '台湾-B', '日本-A', '日本-B', '美国-A'].map(vmess)
-    const flags = flagsOf([
+    const rejections = rejectionsOf([
       [b, NOW - HOUR_MS],
       [d, NOW - 3 * HOUR_MS],
       [e, NOW - 2 * HOUR_MS]
     ])
 
-    const { clean, avoided } = partitionByReputation([a, b, c, d, e], undefined, flags, NOW)
+    const { clean, avoided } = partitionByReputation([a, b, c, d, e], undefined, rejections, NOW)
 
     assert.deepEqual(names(clean), ['台湾-A', '日本-A'])
     assert.deepEqual(names(avoided), ['日本-B', '美国-A', '台湾-B'])
@@ -114,164 +211,25 @@ describe('partitionByReputation', () => {
 
   it('keeps the incoming order for nodes judged at the same moment', () => {
     const [a, b, c] = ['台湾-A', '台湾-B', '台湾-C'].map(vmess)
-    const flags = flagsOf([
+    const rejections = rejectionsOf([
       [c, NOW - HOUR_MS],
       [a, NOW - HOUR_MS],
       [b, NOW - HOUR_MS]
     ])
 
-    assert.deepEqual(names(partitionByReputation([a, b, c], undefined, flags, NOW).avoided), [
+    assert.deepEqual(names(partitionByReputation([a, b, c], undefined, rejections, NOW).avoided), [
       '台湾-A',
       '台湾-B',
       '台湾-C'
     ])
   })
 
-  it('treats an expired flag as clean', () => {
+  it('treats an expired rejection as clean', () => {
     const a = vmess('台湾-A')
-    const flags = flagsOf([[a, NOW - AGY_FLAG_MEMORY_MS]])
+    const rejections = rejectionsOf([[a, NOW - AGY_REJECTION_MEMORY_MS]])
 
-    assert.deepEqual(names(partitionByReputation([a], undefined, flags, NOW).clean), ['台湾-A'])
-  })
-})
-
-describe('orderAgyRepairProxies with flags', () => {
-  const tw = vmess('台湾-A')
-  const twSecond = vmess('台湾-B')
-  const jp = vmess('日本-A')
-  const us = vmess('美国-A')
-  const pool = [tw, twSecond, jp, us]
-
-  it('moves a flagged top-region node behind every clean node', () => {
-    const flags = flagsOf([[tw, NOW - HOUR_MS]])
-
-    assert.deepEqual(
-      names(orderAgyRepairProxies(pool, REGION_PRIORITY, undefined, 10, NOW, undefined, flags)),
-      ['台湾-B', '日本-A', '美国-A', '台湾-A']
-    )
-  })
-
-  it('tries the longest-ago flagged node first once the clean ones are used up', () => {
-    const flags = flagsOf([
-      [tw, NOW - HOUR_MS],
-      [jp, NOW - 5 * HOUR_MS]
+    assert.deepEqual(names(partitionByReputation([a], undefined, rejections, NOW).clean), [
+      '台湾-A'
     ])
-
-    assert.deepEqual(
-      names(orderAgyRepairProxies(pool, REGION_PRIORITY, undefined, 10, NOW, undefined, flags)),
-      ['台湾-B', '美国-A', '日本-A', '台湾-A']
-    )
-  })
-
-  it('does not let a recent attempt lift a flagged node above clean ones', () => {
-    const flags = flagsOf([[tw, NOW - HOUR_MS]])
-    const attempted = new Map([[computeProxyNodeFingerprint(twSecond), NOW - 60_000]])
-
-    assert.deepEqual(
-      names(orderAgyRepairProxies(pool, REGION_PRIORITY, undefined, 10, NOW, attempted, flags)),
-      ['日本-A', '美国-A', '台湾-B', '台湾-A']
-    )
-  })
-
-  it('forgets a flag after 24 hours', () => {
-    const flags = flagsOf([[tw, NOW - AGY_FLAG_MEMORY_MS]])
-
-    assert.deepEqual(
-      names(orderAgyRepairProxies(pool, REGION_PRIORITY, undefined, 10, NOW, undefined, flags)),
-      ['台湾-A', '台湾-B', '日本-A', '美国-A']
-    )
-  })
-
-  it('judges a cached rejection and a flag on the same node as one avoidance', () => {
-    const cache = cacheOf([[tw, rejectedAt(10 * 60_000)]])
-    const flags = flagsOf([[jp, NOW - HOUR_MS]])
-
-    assert.deepEqual(
-      names(orderAgyRepairProxies(pool, REGION_PRIORITY, cache, 10, NOW, undefined, flags)),
-      ['台湾-B', '美国-A', '日本-A', '台湾-A']
-    )
-  })
-
-  it('keeps flagged nodes inside the probe limit only after the clean ones', () => {
-    const flags = flagsOf([[tw, NOW - HOUR_MS]])
-
-    assert.deepEqual(
-      names(orderAgyRepairProxies(pool, REGION_PRIORITY, undefined, 2, NOW, undefined, flags)),
-      ['台湾-B', '日本-A']
-    )
-  })
-})
-
-describe('orderAgyProxies with flags', () => {
-  const fastTaiwan = vmess('台湾-快')
-  const slowTaiwan = vmess('台湾-慢')
-  const japan = vmess('日本-A')
-
-  it('demotes a flagged verified node even when it is the fastest in the top region', () => {
-    const cache = cacheOf([
-      [fastTaiwan, verifiedAt(60_000, 100)],
-      [slowTaiwan, verifiedAt(60_000, 900)],
-      [japan, verifiedAt(60_000, 300)]
-    ])
-    const flags = flagsOf([[fastTaiwan, NOW - HOUR_MS]])
-
-    assert.deepEqual(
-      names(orderAgyProxies([fastTaiwan, slowTaiwan, japan], REGION_PRIORITY, cache, flags, NOW)),
-      ['台湾-慢', '日本-A', '台湾-快']
-    )
-  })
-
-  it('keeps a flagged node a member of the provider, only last', () => {
-    const cache = cacheOf([[fastTaiwan, verifiedAt(60_000)]])
-    const flags = flagsOf([[fastTaiwan, NOW - HOUR_MS]])
-
-    assert.deepEqual(names(orderAgyProxies([fastTaiwan], REGION_PRIORITY, cache, flags, NOW)), [
-      '台湾-快'
-    ])
-  })
-
-  it('orders an all-flagged pool by the longest-ago judgement', () => {
-    const cache = cacheOf([
-      [fastTaiwan, verifiedAt(60_000, 100)],
-      [japan, verifiedAt(60_000, 100)]
-    ])
-    const flags = flagsOf([
-      [fastTaiwan, NOW - HOUR_MS],
-      [japan, NOW - 6 * HOUR_MS]
-    ])
-
-    assert.deepEqual(
-      names(orderAgyProxies([fastTaiwan, japan], REGION_PRIORITY, cache, flags, NOW)),
-      ['日本-A', '台湾-快']
-    )
-  })
-
-  it('leaves the region order alone when every node is confirmed unusable and none is flagged', () => {
-    const cache = cacheOf([
-      [japan, rejectedAt(20 * 60_000)],
-      [fastTaiwan, rejectedAt(5 * 60_000)]
-    ])
-
-    assert.deepEqual(
-      names(orderAgyProxies([japan, fastTaiwan], REGION_PRIORITY, cache, new Map(), NOW)),
-      ['台湾-快', '日本-A']
-    )
-  })
-
-  it('puts the flag-aware order into the provider document', () => {
-    const cache = cacheOf([
-      [fastTaiwan, verifiedAt(60_000, 100)],
-      [japan, verifiedAt(60_000, 300)]
-    ])
-    const flags = flagsOf([[fastTaiwan, Date.now() - HOUR_MS]])
-
-    const document = buildSparkleAgyProviderDocument({
-      proxies: [fastTaiwan, japan],
-      regionPriority: REGION_PRIORITY,
-      probeCache: cache,
-      flags
-    })
-
-    assert.deepEqual(names(document.proxies), ['日本-A', '台湾-快'])
   })
 })

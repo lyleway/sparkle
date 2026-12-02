@@ -11,6 +11,7 @@ import { AGY_NODE_PROVIDER_ID } from './sparkleAgyProviderCore'
 import {
   AGY_GROUP,
   ANYTLS,
+  HOUR_MS,
   MINUTE_MS,
   NODES,
   NOW,
@@ -23,6 +24,7 @@ import {
   callsStarting,
   killNodes,
   leafTested,
+  markGeminiBlocked,
   persistedPin,
   readState,
   runDialFailureRevive,
@@ -37,11 +39,12 @@ const agy = useAgyRig()
 const REACHABILITY_URL = 'https://gemini.google.com'
 const REVIVE_COOLDOWN_MS = 30_000
 
-const revive = (): Promise<void> => runDialFailureRevive(agy())
+/** 守卫的一次核实；返回它是否换了出口（换了才需要交接给真实 agy 请求定性）。 */
+const revive = (): Promise<boolean> => runDialFailureRevive(agy())
 
 describe('agy 存活守卫：pin 还连得通', () => {
   it('什么都不动：只用一次单点拨测核实，不发 agy 请求', async () => {
-    await revive()
+    assert.equal(await revive(), false, '没换出口')
 
     assert.deepEqual(world.leafTests, [
       { provider: AGY_NODE_PROVIDER_ID, node: '台湾-1', url: REACHABILITY_URL, timeoutMs: 5000 }
@@ -102,7 +105,7 @@ describe('agy 存活守卫：pin 连不通', () => {
   it('换到按地区排序的第一个连得通的候选，断开旧连接，不发任何 agy 请求', async () => {
     killNodes('台湾-1')
 
-    await revive()
+    assert.equal(await revive(), true, '换了出口')
 
     assert.equal(world.selection, '台湾-2')
     assert.equal(world.spawns.length, 0, '换出口不依赖探测账号登录')
@@ -159,7 +162,7 @@ describe('agy 存活守卫：pin 连不通', () => {
     killNodes(...NODES.map((node) => String(node.name)))
     writeState({ lastPinCheckMs: NOW })
 
-    await revive()
+    assert.equal(await revive(), false, '没换出口')
 
     assert.equal(world.selection, '台湾-1')
     assert.deepEqual(callsStarting('change:'), [])
@@ -226,7 +229,7 @@ describe('agy 存活守卫：挑选候选', () => {
 
   it('不采纳 Google 刚拒绝过的出口：缓存里判不可用的、被拒记忆里的都排除', async () => {
     writeCache({ [cacheKey(TW2)]: cacheRecord(false) })
-    writeState({ flags: { [cacheKey(ANYTLS)]: NOW } })
+    writeState({ rejections: { [String(ANYTLS.name)]: NOW } })
     killNodes('台湾-1')
 
     await revive()
@@ -235,6 +238,47 @@ describe('agy 存活守卫：挑选候选', () => {
     const tested = leafTested()
     assert.ok(!tested.some((entry) => entry.endsWith(':台湾-2')), String(tested))
     assert.ok(!tested.some((entry) => entry.endsWith(':台湾-AnyTLS')), String(tested))
+  })
+
+  it('被拒记忆按节点名认：机场刷新订阅换了这条线路的入口域名，它仍不当候选', async () => {
+    writeState({ rejections: { [String(ANYTLS.name)]: NOW } })
+    world.profileProxies = NODES.map((node) =>
+      node === ANYTLS ? { ...ANYTLS, server: 'rotated.example.com' } : node
+    )
+    killNodes('台湾-1', '台湾-2')
+
+    await revive()
+
+    assert.equal(world.selection, '韩国-1', '换了入口域名的被拒线路没有被当成没出过问题的新节点')
+    assert.ok(!leafTested().some((entry) => entry.endsWith(':台湾-AnyTLS')), String(leafTested()))
+  })
+
+  it('不采纳 Gemini 地区探测已确认锁区的出口：同一个 Google GeoIP，哪怕 agy 从没测过它', async () => {
+    markGeminiBlocked(HOUR_MS, TW2)
+    killNodes('台湾-1')
+
+    await revive()
+
+    assert.equal(world.selection, '台湾-AnyTLS')
+    assert.ok(!leafTested().some((entry) => entry.endsWith(':台湾-2')), String(leafTested()))
+  })
+
+  it('Gemini 的锁区结论过了它自己的有效期就不再排除：证据随来源过期', async () => {
+    markGeminiBlocked(7 * HOUR_MS, TW2)
+    killNodes('台湾-1')
+
+    await revive()
+
+    assert.equal(world.selection, '台湾-2')
+  })
+
+  it('Gemini 的锁区结论不写进 agy 的被拒记忆：它不会比 Gemini 自己的结论活得更久', async () => {
+    markGeminiBlocked(HOUR_MS, TW2)
+    killNodes('台湾-1')
+
+    await revive()
+
+    assert.deepEqual(readState()?.rejections, {})
   })
 
   it('候选只来自当前订阅：池里残留的旧节点不当候选', async () => {
