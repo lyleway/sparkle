@@ -1,6 +1,6 @@
 {
   "name": "sparkle",
-  "version": "1.30.72",
+  "version": "1.30.73",
   "description": "Sparkle",
   "main": "./out/main/index.js",
   "author": {
