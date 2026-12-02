@@ -133,7 +133,7 @@ describe('probeSingleNode：只走隐藏探测通道，结论只归属通道上�
 
       const outcome = await groupControl().probeSingleNode('日本-1', 90_000)
 
-      assert.deepEqual(outcome, { verdict: 'unknown', rttMs: 0, fatal: false })
+      assert.deepEqual(outcome, { verdict: 'unknown', rttMs: 0, fatal: false, cause: 'channel' })
       assert.equal(world.spawns.length, 0)
       assert.deepEqual(world.calls, ['channel:日本-1'])
     })
@@ -182,7 +182,12 @@ describe('probeSingleNode：把 agy 的结局变成结论', () => {
     const outcome = await groupControl().probeSingleNode('台湾-1', 90_000)
     syncSnapshot()
 
-    assert.deepEqual(outcome, { verdict: 'unknown', rttMs: 0, fatal: true })
+    assert.deepEqual(outcome, {
+      verdict: 'unknown',
+      rttMs: 0,
+      fatal: true,
+      cause: 'cli-unavailable'
+    })
     assert.deepEqual(snapshot()['台湾-1'], {
       rttMs: 0,
       checkedAt: NOW,
@@ -207,7 +212,12 @@ describe('probeSingleNode：把 agy 的结局变成结论', () => {
     const outcome = await groupControl().probeSingleNode('台湾-1', 90_000)
     syncSnapshot()
 
-    assert.deepEqual(outcome, { verdict: 'unknown', rttMs: 0, fatal: true })
+    assert.deepEqual(outcome, {
+      verdict: 'unknown',
+      rttMs: 0,
+      fatal: true,
+      cause: 'not-signed-in'
+    })
     assert.equal(snapshot()['台湾-1'], undefined)
     assertLog('not signed in')
   })
@@ -218,7 +228,7 @@ describe('probeSingleNode：把 agy 的结局变成结论', () => {
     const outcome = await drive(groupControl().probeSingleNode('台湾-1', 90_000))
     syncSnapshot()
 
-    assert.deepEqual(outcome, { verdict: 'unknown', rttMs: 90_000, fatal: false })
+    assert.deepEqual(outcome, { verdict: 'unknown', rttMs: 90_000, fatal: false, cause: 'timeout' })
     assert.equal(snapshot()['台湾-1'].state, 'failed')
     assert.equal(snapshot()['台湾-1'].reason, '超时')
   })

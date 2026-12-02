@@ -9,11 +9,9 @@ import {
   HANG,
   LOCATION,
   NOT_SIGNED_IN,
-  NOW,
-  TW1,
   TW2,
+  adoptTaiwan2,
   cacheKey,
-  cacheRecord,
   callsStarting,
   persistedPin,
   readCache,
@@ -21,28 +19,14 @@ import {
   runDialFailureRevive,
   runDueDuty,
   useAgyRig,
-  world,
-  writeCache,
-  writeState
+  world
 } from './sparkleAgyProbeRig'
 
 const agy = useAgyRig()
 
-/**
- * 池已按「通过真实请求」的节点收窄到只剩台湾-1，而它连不通：守卫借订阅里的台湾-2 换出口。
- * 复测时间预置成「刚做过」，用来观察守卫是否让下一拍立刻到期。
- */
-async function adoptTaiwan2(): Promise<void> {
-  writeCache({ [cacheKey(TW1)]: cacheRecord(true) })
-  writeState({ lastPinCheckMs: NOW })
-  world.members = ['台湾-1']
-  world.unreachable.add('台湾-1')
-  await runDialFailureRevive(agy())
-}
-
 describe('agy 存活守卫采纳的出口：留在 provider 里', () => {
   it('池按已验证节点收窄时，也不把组从刚采纳的出口上挤走', async () => {
-    await adoptTaiwan2()
+    await adoptTaiwan2(agy())
 
     assert.equal(world.selection, '台湾-2')
     assert.deepEqual(readProviderMembers(), ['台湾-1', '台湾-2'])
@@ -50,7 +34,7 @@ describe('agy 存活守卫采纳的出口：留在 provider 里', () => {
   })
 
   it('之后的巡检复测没有定论（超时）：它仍是未验证，provider 不重写、组不被挤走', async () => {
-    await adoptTaiwan2()
+    await adoptTaiwan2(agy())
     const reloads = callsStarting('update:').length
     world.outcomeByNode = { '台湾-2': HANG }
 
@@ -66,7 +50,7 @@ describe('agy 存活守卫采纳的出口：留在 provider 里', () => {
 
 describe('agy 存活守卫采纳的出口：交给真实 agy 请求定性', () => {
   it('下一拍就用真实请求复测它，不等 30 分钟的复测周期', async () => {
-    await adoptTaiwan2()
+    await adoptTaiwan2(agy())
 
     await runDueDuty(agy())
 
@@ -74,7 +58,7 @@ describe('agy 存活守卫采纳的出口：交给真实 agy 请求定性', () =
   })
 
   it('复测可用：转正，清除未验证标记，并计入已验证的池', async () => {
-    await adoptTaiwan2()
+    await adoptTaiwan2(agy())
 
     await runDueDuty(agy())
 
@@ -85,7 +69,7 @@ describe('agy 存活守卫采纳的出口：交给真实 agy 请求定性', () =
   })
 
   it('复测被 Google 拒绝：照既有的修复路径换走，新 pin 不带未验证标记', async () => {
-    await adoptTaiwan2()
+    await adoptTaiwan2(agy())
     world.outcomeByNode = { '台湾-2': LOCATION }
 
     await runDueDuty(agy())
@@ -97,7 +81,7 @@ describe('agy 存活守卫采纳的出口：交给真实 agy 请求定性', () =
   })
 
   it('探测账号没登录：这一拍放弃、出口保持未验证，但不会每一拍都拉起 CLI', async () => {
-    await adoptTaiwan2()
+    await adoptTaiwan2(agy())
     world.defaultOutcome = NOT_SIGNED_IN
 
     await runDueDuty(agy())
@@ -113,7 +97,7 @@ describe('agy 存活守卫采纳的出口：交给真实 agy 请求定性', () =
 
 describe('agy 存活守卫采纳的出口：自己也连不通', () => {
   it('未验证不是保护：照样再换，旧的未验证标记随旧 pin 一起消失', async () => {
-    await adoptTaiwan2()
+    await adoptTaiwan2(agy())
     world.unreachable.add('台湾-2')
     mock.timers.tick(30_000)
 

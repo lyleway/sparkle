@@ -2,7 +2,8 @@ import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import {
   isMihomoApiResourceNotFoundError,
-  resolveProviderNameForLeaf
+  resolveProviderNameForLeaf,
+  type ProviderLeafListing
 } from './mihomoProxyDelayCore'
 
 describe('mihomoProxyDelayCore', () => {
@@ -14,24 +15,7 @@ describe('mihomoProxyDelayCore', () => {
 
   it('resolveProviderNameForLeaf finds VPS provider bucket', () => {
     const providerName = resolveProviderNameForLeaf(
-      {
-        providers: {
-          '199e64b94e8-vps': {
-            name: '199e64b94e8-vps',
-            type: 'Proxy',
-            vehicleType: 'HTTP',
-            expectedStatus: '200',
-            proxies: [
-              {
-                name: 'KR-VPS-HY2',
-                type: 'Hysteria2',
-                alive: true,
-                history: []
-              } as unknown as ControllerProxiesDetail
-            ]
-          }
-        }
-      },
+      { providers: { '199e64b94e8-vps': { proxies: [{ name: 'KR-VPS-HY2' }] } } },
       'KR-VPS-HY2'
     )
     assert.equal(providerName, '199e64b94e8-vps')
@@ -50,13 +34,13 @@ describe('mihomoProxyDelayCore', () => {
   })
 
   describe('resolveProviderNameForLeaf', () => {
-    const providers = {
+    const providers: ProviderLeafListing = {
       providers: {
         first: { proxies: [{ name: 'JP-01' }, { name: 'KR-01' }] },
         second: { proxies: [{ name: 'KR-01' }] },
         empty: {}
       }
-    } as unknown as ControllerProxyProviders
+    }
 
     it('returns the first provider holding the node, ignoring surrounding spaces', () => {
       assert.equal(resolveProviderNameForLeaf(providers, ' KR-01 '), 'first')
@@ -64,9 +48,7 @@ describe('mihomoProxyDelayCore', () => {
     })
 
     it('has no answer for a blank name even when a provider lists an unnamed node', () => {
-      const unnamed = {
-        providers: { odd: { proxies: [{ name: '' }] } }
-      } as unknown as ControllerProxyProviders
+      const unnamed: ProviderLeafListing = { providers: { odd: { proxies: [{ name: '' }] } } }
 
       assert.equal(resolveProviderNameForLeaf(unnamed, '  '), undefined)
     })

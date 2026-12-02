@@ -1,26 +1,36 @@
 // [INPUT] dataDir()/sparkle-agy-state.json ·
 //         sparkleAgyEvidenceCore::recentEvidenceRepairs (POS: agy 出口生产证据) ·
 //         sparkleAgyProbeMethod::AGY_PROBE_METHOD (POS: 探测手段的唯一定义) ·
-//         sparkleAgyReputation::AGY_REJECTION_MEMORY_MS/AgyRejectionMemory (POS: agy 节点被拒记忆)
+//         sparkleAgyReputation::AGY_REJECTION_MEMORY_MS/AgyRejectionMemory (POS: agy 节点被拒记忆) ·
+//         utils/atomicFile::writeFileAtomic (POS: 持久化状态的落盘原语) ·
+//         utils/bestEffortLog::bestEffortLog (POS: 永不 reject 的日志包装) ·
+//         utils/errorMessage::describeError/isMissingFileError (POS: 失败路径上的异常文本化与分类) ·
+//         utils/log::appendAppLog (POS: 应用日志与内核日志)
 // [OUTPUT] openAgyState · clearAgyRepairBackoff · markAgyPinTentative · confirmAgyPin · retainedExitNames · loadAgyRetainedExits · AgyState · AgyPin · AgyStateHandle · AgyPhase
 // [POS] agy 巡检编排状态的唯一读写入口：pin 的上任时间与是否仍未经真实请求验证（存活守卫采纳的出口）、
-// 上次复测与上次升级扫描时间、退避、超时累计、修复扫描的「已试」记录、生产证据修复的限速记录与节点被拒记忆都落盘。
+// 上次复测与上次升级扫描时间、未验证出口复测无结论后的重试时间、退避、超时累计、修复扫描的「已试」记录、生产证据修复的限速记录与节点被拒记忆都落盘。
 // 为什么落盘：无头调度任务每次都是新进程，内存里的状态活不过一轮；状态一丢，退避失效、同一批坏节点被反复重试。
-// 状态只是巡检的辅助记忆，不是真相：文件缺失、损坏或字段不合法都退回默认值，最坏结果是多做一轮探测，不会卡住巡检。
-// 复测时间、阶段、退避、超时累计与「已试」都是某一种探测手段得出的：文件里记的手段与当前不同就全部作废、立刻用新手段重测
+// 状态只是巡检的辅助记忆，不是真相：文件缺失、损坏或字段不合法都退回默认值（损坏与读不了留一行日志），最坏结果是多做一轮探测，不会卡住巡检；
+// 写盘走原子写，进程中途退出不会留下写了一半的文件、把 24 小时的被拒记忆一次丢光。
+// 复测时间、阶段、退避、超时累计、重试时间与「已试」都是某一种探测手段得出的：文件里记的手段与当前不同就全部作废、立刻用新手段重测
 // （旧手段失效时空转出来的退避不能让修好的新手段白等）。被拒记忆与证据修复记录来自真实流量与明确的地区拒绝，与手段无关，保留。
-// 被拒记忆落盘在 `rejections`（节点名键）；读入时也认字段 `flags`（节点指纹键 `名称|类型|服务器|端口`）：
-// 去掉末 3 段还原节点名并入，同一节点取较近的时间，第一次提交把它改写成 `rejections`。时间戳都夹到当前时刻以内：
-// 来自未来的时间戳（时钟回拨）否则会让记录超过保留时长仍不过期。
+// 被拒记忆落盘在 `rejections`（节点名键）。时间戳都夹到当前时刻以内：来自未来的时间戳（时钟回拨）否则会让记录超过保留时长仍不过期。
 
-import { readFile, writeFile } from 'fs/promises'
+import { readFile } from 'fs/promises'
 import path from 'path'
+import { writeFileAtomic } from '../utils/atomicFile'
+import { bestEffortLog } from '../utils/bestEffortLog'
 import { dataDir } from '../utils/dirs'
+import { describeError, isMissingFileError } from '../utils/errorMessage'
+import { appendAppLog } from '../utils/log'
 import { recentEvidenceRepairs } from './sparkleAgyEvidenceCore'
 import { AGY_PROBE_METHOD } from './sparkleAgyProbeMethod'
 import { AGY_REJECTION_MEMORY_MS, type AgyRejectionMemory } from './sparkleAgyReputation'
 
 const STATE_FILENAME = 'sparkle-agy-state.json'
+
+// 日志只用于诊断：写不出（磁盘满 / 权限）不能让读状态的流程跟着中断。
+const writeLog = bestEffortLog(appendAppLog)
 
 /** 「已试」记录的保留时长：排序只看最近 15 分钟，更久的记录没有用处，不再带着它们。 */
 const ATTEMPT_RETENTION_MS = 60 * 60 * 1000
@@ -41,6 +51,8 @@ export interface AgyState {
   lastPinCheckMs: number
   /** 上一次首选地区升级扫描的时间（0 = 从未扫描）：判定下一次扫描何时到期。 */
   lastUpgradeScanMs: number
+  /** 未验证的出口复测没出结论时，下一次复测的时间（0 = 没有待办的重试）：不必空等满一个复测周期。 */
+  tentativeRetryAtMs: number
   /** 巡检所处阶段：只用来让「开始修复 / 恢复健康」这类日志每次状态变化只记一条。 */
   phase: AgyPhase
   /** 连续全灭的修复轮次：下一次修复间隔的倍数来源。 */
@@ -69,6 +81,7 @@ interface SerializedAgyState {
   pin: AgyPin | null
   lastPinCheckMs: number
   lastUpgradeScanMs: number
+  tentativeRetryAtMs: number
   phase: AgyPhase
   emptyRounds: number
   repairSkipUntilMs: number
@@ -120,28 +133,12 @@ function parseTimestamps(value: unknown, nowMs: number, retentionMs: number): Ma
   return timestamps
 }
 
-/** 节点指纹是 `名称|类型|服务器|端口`：去掉末 3 段还原节点名（名称自己可以含 `|`）。残缺的键还原不出名字，返回空串。 */
-function nodeNameOfFingerprint(fingerprint: string): string {
-  return fingerprint.split('|').slice(0, -3).join('|')
-}
-
-/** 被拒记忆：字段 `rejections`（节点名键）并上字段 `flags`（节点指纹键）还原出的记录，同一节点取较近的时间。 */
-function parseRejections(source: Record<string, unknown>, nowMs: number): AgyRejectionMemory {
-  const rejections = parseTimestamps(source.rejections, nowMs, AGY_REJECTION_MEMORY_MS)
-  for (const [fingerprint, at] of parseTimestamps(source.flags, nowMs, AGY_REJECTION_MEMORY_MS)) {
-    const nodeName = nodeNameOfFingerprint(fingerprint)
-    if (nodeName !== '') {
-      rejections.set(nodeName, Math.max(at, rejections.get(nodeName) ?? at))
-    }
-  }
-  return rejections
-}
-
 /** 探测手段换了：旧手段得出的这些衍生状态对新手段不成立，作废后新手段下一拍就重测。 */
 function forgetProbeDerivedState(state: AgyState): AgyState {
   return {
     ...state,
     lastPinCheckMs: 0,
+    tentativeRetryAtMs: 0,
     phase: 'healthy',
     emptyRounds: 0,
     repairSkipUntilMs: 0,
@@ -160,12 +157,13 @@ function parseState(raw: unknown, nowMs: number): AgyState {
     pin: parsePin(source.pin),
     lastPinCheckMs: nonNegativeNumber(source.lastPinCheckMs),
     lastUpgradeScanMs: nonNegativeNumber(source.lastUpgradeScanMs),
+    tentativeRetryAtMs: nonNegativeNumber(source.tentativeRetryAtMs),
     phase: PHASES.find((phase) => phase === source.phase) ?? 'healthy',
     emptyRounds: nonNegativeNumber(source.emptyRounds),
     repairSkipUntilMs: nonNegativeNumber(source.repairSkipUntilMs),
     pinUnknownStreak: nonNegativeNumber(source.pinUnknownStreak),
     attempts: parseTimestamps(source.attempts, nowMs, ATTEMPT_RETENTION_MS),
-    rejections: parseRejections(source, nowMs),
+    rejections: parseTimestamps(source.rejections, nowMs, AGY_REJECTION_MEMORY_MS),
     evidenceRepairs: Array.isArray(source.evidenceRepairs)
       ? recentEvidenceRepairs(source.evidenceRepairs.filter(isFiniteNumber), nowMs)
       : []
@@ -179,6 +177,7 @@ function serialize(state: AgyState): string {
     pin: state.pin,
     lastPinCheckMs: state.lastPinCheckMs,
     lastUpgradeScanMs: state.lastUpgradeScanMs,
+    tentativeRetryAtMs: state.tentativeRetryAtMs,
     phase: state.phase,
     emptyRounds: state.emptyRounds,
     repairSkipUntilMs: state.repairSkipUntilMs,
@@ -190,11 +189,12 @@ function serialize(state: AgyState): string {
   return JSON.stringify(document)
 }
 
-/** pin 回到可用 / 修复成功：全灭退避与超时累计都属于旧 pin，作废后下一次出问题从第 1 轮重新计。 */
+/** pin 回到可用 / 修复成功：全灭退避、超时累计与待办的重试都属于旧 pin，作废后下一次出问题从第 1 轮重新计。 */
 export function clearAgyRepairBackoff(state: AgyState): void {
   state.emptyRounds = 0
   state.repairSkipUntilMs = 0
   state.pinUnknownStreak = 0
+  state.tentativeRetryAtMs = 0
 }
 
 /** 存活守卫刚采纳了当前 pin：在真实 agy 请求定性它之前，它只是「连得通」的出口。 */
@@ -227,20 +227,26 @@ export async function loadAgyRetainedExits(): Promise<string[]> {
 async function readRaw(): Promise<unknown> {
   try {
     return JSON.parse(await readFile(statePath(), 'utf8'))
-  } catch {
+  } catch (error) {
+    // 文件不存在是首次运行的常态；其它失败（损坏、权限）意味着被拒记忆与 pin 记录丢了，留一行日志。
+    if (!isMissingFileError(error)) {
+      await writeLog(
+        `[SparkleAgyProbe]: state file unreadable, starting from defaults: ${describeError(error)}\n`
+      )
+    }
     return undefined
   }
 }
 
-/** 文件里有读出时要改写的内容：探测手段对不上（已重置）、或还是旧字段 `flags`（已转成 `rejections`）。 */
+/** 文件里有读出时要改写的内容：探测手段对不上，衍生状态已重置。 */
 function needsRewrite(raw: unknown): boolean {
-  return isRecord(raw) && (!isCurrentProbeMethod(raw) || 'flags' in raw)
+  return isRecord(raw) && !isCurrentProbeMethod(raw)
 }
 
 export async function openAgyState(nowMs: number = Date.now()): Promise<AgyStateHandle> {
   const raw = await readRaw()
   const state = parseState(raw, nowMs)
-  // 读出时改写过的文件：必须让第一次提交把结果写回去，否则每次读出都重置 / 转换一遍，复测永远「到期」。
+  // 读出时重置过的文件：必须让第一次提交把结果写回去，否则每次读出都重置一遍，复测永远「到期」。
   // 文件缺失或损坏时没有旧内容要改写，默认值与读出结果相同，不为它白写一次盘。
   let persisted: string | undefined = needsRewrite(raw) ? undefined : serialize(state)
   return {
@@ -250,7 +256,7 @@ export async function openAgyState(nowMs: number = Date.now()): Promise<AgyState
       if (current === persisted) {
         return
       }
-      await writeFile(statePath(), current, 'utf8')
+      await writeFileAtomic(statePath(), current)
       persisted = current
     }
   }

@@ -71,7 +71,8 @@ describe('sparkleAgyProbe bootstrap: healthy pin', () => {
     assert.equal(callsStarting('update:').length, 1)
     assert.equal(callsStarting('change:').length, 0)
     assert.deepEqual(readCache()[cacheKey(TW1)], { usable: true, rttMs: 1, checkedAt: NOW })
-    assert.equal(world.logs.length, 0)
+    assert.equal(world.logs.length, 1, 'a healthy round says nothing beyond its one check line')
+    assertLog('pin check 台湾-1 result=usable')
   })
 
   it('pins no model and gives agy a timeout shorter than the probe budget', async () => {
@@ -172,9 +173,12 @@ describe('sparkleAgyProbe bootstrap: unreliable probes', () => {
 
     await runBootstrap(agy())
     assertNoLog('repair start')
+    assertLog('pin check 台湾-1 result=unknown cause=timeout rtt=90000ms')
+    assertLog('production=unobserved streak=1')
     assert.deepEqual(world.killed, ['SIGKILL'])
 
     await runBootstrap(agy())
+    assertLog('production=unobserved streak=2')
     assertLog('pin 台湾-1 verdict=unknown streak=2 verified=0 effort=low')
     assertLog('repaired pin 台湾-1 -> 台湾-2 probed=1 usable=1 pool=1')
     assert.equal(world.selection, '台湾-2')
@@ -196,7 +200,8 @@ describe('sparkleAgyProbe bootstrap: unreachable CLI', () => {
 
       assert.equal(world.spawns.length, 1)
       assert.equal(cacheFileExists(), false)
-      assert.equal(world.logs.length, 0)
+      assert.equal(world.logs.length, 1, 'only the line that records why the check stopped')
+      assertLog('result=fatal cause=cli-unavailable')
       assert.equal(callsStarting('update:').length, 0)
 
       await runBootstrap(agy())
@@ -211,7 +216,8 @@ describe('sparkleAgyProbe bootstrap: unreachable CLI', () => {
 
     assert.equal(world.spawns.length, 2)
     assert.equal(cacheFileExists(), false)
-    assert.equal(world.logs.length, 0)
+    assert.equal(world.logs.length, 1, 'only the line that records why the check stopped')
+    assertLog('result=fatal cause=cli-unavailable')
   })
 })
 

@@ -2,7 +2,7 @@
 //         utils/atomicFile::writeFileAtomic (POS: 持久化状态的落盘原语) ·
 //         utils/bestEffortLog::bestEffortLog (POS: 永不 reject 的日志包装) ·
 //         utils/dirs::dataDir (POS: 应用目录与路径常量) ·
-//         utils/errorMessage::describeError (POS: 失败路径上的异常文本化) ·
+//         utils/errorMessage::describeError/isMissingFileError (POS: 失败路径上的异常文本化与分类) ·
 //         utils/log::appendAppLog (POS: 应用日志与内核日志) ·
 //         sparkleGeminiProbeCore::GeminiRegionProbeRecord/GeminiRegionProbeCache (POS: Gemini 地区判定纯函数)
 // [OUTPUT] ELIGIBLE_CACHE_TTL_MS · INELIGIBLE_CACHE_TTL_MS · loadSparkleGeminiRegionCache · saveSparkleGeminiRegionCache
@@ -16,7 +16,7 @@ import path from 'path'
 import { writeFileAtomic } from '../utils/atomicFile'
 import { bestEffortLog } from '../utils/bestEffortLog'
 import { dataDir } from '../utils/dirs'
-import { describeError } from '../utils/errorMessage'
+import { describeError, isMissingFileError } from '../utils/errorMessage'
 import { appendAppLog } from '../utils/log'
 import type { GeminiRegionProbeCache, GeminiRegionProbeRecord } from './sparkleGeminiProbeCore'
 
@@ -74,7 +74,7 @@ export async function loadSparkleGeminiRegionCache(
     return map
   } catch (error) {
     // 文件不存在是首次运行的常态；其它失败（损坏、权限）意味着判定记忆丢了，留一行日志。
-    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+    if (!isMissingFileError(error)) {
       await writeLog(
         `[SparkleGeminiProbe]: region cache unreadable, starting empty: ${describeError(error)}\n`
       )

@@ -1,5 +1,6 @@
 // [INPUT] config/app::getAppConfig (POS: 应用配置读写) ·
 //         utils/dirs::appLogPath/coreLogPath/substoreLogPath/ensureLogDir (POS: 应用目录与路径常量) ·
+//         utils/errorMessage::isMissingFileError (POS: 失败路径上的异常文本化与分类) ·
 //         utils/logFileSizeCore::nextLogFileSizeAfterAppend/resolveCachedLogFileSize/shouldTrimLogFile/trimLogContent… (POS: 日志文件大小记账与裁剪) ·
 //         utils/logLineParseCore::createControllerLogFromOutLine (POS: 内核输出行解析)
 // [OUTPUT] appendAppLog · publishMihomoLog · getCachedMihomoLogs · clearCachedMihomoLogs · setMihomoLogSource · createLogWritable
@@ -10,6 +11,7 @@ import { createWriteStream, readFileSync, statSync, type WriteStream, writeFileS
 import { Writable } from 'stream'
 import { getAppConfig } from '../config/app'
 import { appLogPath, coreLogPath, substoreLogPath, ensureLogDir } from './dirs'
+import { isMissingFileError } from './errorMessage'
 import {
   nextLogFileSizeAfterAppend,
   resolveCachedLogFileSize,
@@ -212,9 +214,6 @@ function writeToStream(target: LogTarget, content: LogContent): Promise<void> {
     getWriteStream(target).write(content, (error) => (error ? reject(error) : resolve()))
   })
 }
-
-const isMissingFileError = (error: unknown): boolean =>
-  (error as NodeJS.ErrnoException | null)?.code === 'ENOENT'
 
 async function appendToLogFile(
   target: LogTarget,

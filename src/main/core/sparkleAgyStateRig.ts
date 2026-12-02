@@ -1,6 +1,6 @@
-// [INPUT] node:test 钩子 · utils/dirs::dataDir (POS: 应用目录与路径常量，被模块替身接管) · sparkleAgyState (POS: agy 巡检状态持久化，被测，替身就位后才加载)
+// [INPUT] node:test 钩子 · utils/dirs::dataDir (POS: 应用目录与路径常量，被模块替身接管) · utils/log::appendAppLog (POS: 应用日志，被模块替身接管) · sparkleAgyState (POS: agy 巡检状态持久化，被测，替身就位后才加载)
 // [OUTPUT] useAgyStateRig · AgyStateRig
-// [POS] sparkleAgyState 测试夹具：每个用例一个空的临时数据目录，被测模块在 `dataDir` 的替身就位后才加载；提供状态文件路径。仅供测试使用。
+// [POS] sparkleAgyState 测试夹具：每个用例一个空的临时数据目录，被测模块在 `dataDir` 与应用日志的替身就位后才加载；提供状态文件路径与被测模块写出的日志。仅供测试使用。
 
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -15,16 +15,26 @@ export interface AgyStateRig {
   readonly dataDir: string
   /** 本用例里状态文件的路径。 */
   stateFile: () => string
+  /** 本用例里被测模块写出的应用日志（每个用例开始时是空的）。 */
+  readonly logs: readonly string[]
 }
 
 export function useAgyStateRig(): AgyStateRig {
   let root = ''
   let dataDir = ''
   let store: typeof AgyState | undefined
+  const logs: string[] = []
 
   before(() => {
     root = mkdtempSync(path.join(tmpdir(), 'sparkle-agy-state-'))
     mock.module('../utils/dirs', { exports: { dataDir: () => dataDir } })
+    mock.module('../utils/log', {
+      exports: {
+        appendAppLog: async (line: string): Promise<void> => {
+          logs.push(line)
+        }
+      }
+    })
     store = require('./sparkleAgyState') as typeof AgyState
   })
 
@@ -36,6 +46,7 @@ export function useAgyStateRig(): AgyStateRig {
     dataDir = path.join(root, 'data')
     rmSync(dataDir, { recursive: true, force: true })
     mkdirSync(dataDir, { recursive: true })
+    logs.length = 0
   })
 
   return {
@@ -48,6 +59,7 @@ export function useAgyStateRig(): AgyStateRig {
     get dataDir(): string {
       return dataDir
     },
-    stateFile: () => path.join(dataDir, 'sparkle-agy-state.json')
+    stateFile: () => path.join(dataDir, 'sparkle-agy-state.json'),
+    logs
   }
 }

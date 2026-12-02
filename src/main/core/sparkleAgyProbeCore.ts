@@ -2,8 +2,8 @@
 //         proxyNodeFingerprintCore::computeProxyNodeFingerprint (POS: 节点指纹) ·
 //         sparkleAgyProviderCore::agyProxyName/AgyNodeProbeRecord/AgyProbeVerdict/AgyProxyRecord (POS: agy provider 与分组配置) ·
 //         sparkleAgyReputation::recordAgyRejection/AgyRejectionMemory (POS: agy 节点被拒记忆)
-// [OUTPUT] runAgyAudit · shouldRepairAgyPin · isPinCheckDue · isUpgradeScanDue · resolveAgyAuditBackoffMs · resolveProbeTimeoutMs · AGY_PIN_CHECK_INTERVAL_MS · AGY_UPGRADE_SCAN_INTERVAL_MS · AGY_DUTY_TICK_MS · AGY_HEADLESS_DEADLINE_MS · AGY_MIN_PROBE_TIMEOUT_MS · AGY_PIN_UNKNOWN_STREAK_LIMIT · AgyAuditOutcome · AgyAuditDeps · AgyAuditInput · AgyAuditResult
-// [POS] agy 巡检状态机（纯编排，无 I/O）：决定哪些节点被测、何时中止、缓存如何演进，以及 pin 复测与首选地区升级何时到期。
+// [OUTPUT] runAgyAudit · shouldRepairAgyPin · shouldRetryTentativePin · isPinCheckDue · isTentativeRetryDue · isUpgradeScanDue · resolveAgyAuditBackoffMs · resolveProbeTimeoutMs · AGY_PIN_CHECK_INTERVAL_MS · AGY_TENTATIVE_RETRY_MS · AGY_UPGRADE_SCAN_INTERVAL_MS · AGY_DUTY_TICK_MS · AGY_HEADLESS_DEADLINE_MS · AGY_MIN_PROBE_TIMEOUT_MS · AGY_PIN_UNKNOWN_STREAK_LIMIT · AgyAuditOutcome · AgyInconclusiveCause · AgyAuditDeps · AgyAuditInput · AgyAuditResult
+// [POS] agy 巡检状态机（纯编排，无 I/O）：决定哪些节点被测、何时中止、缓存如何演进，以及 pin 复测（含未验证出口无结论后的重试）与首选地区升级何时到期。
 // I/O（单点探测、时钟）由调用方注入，便于用假探针验证「不可用不下结论 / 致命错误中止 / 预算超时」等分支。
 
 import { computeProxyNodeFingerprint } from './proxyNodeFingerprintCore'
@@ -15,11 +15,30 @@ import {
 } from './sparkleAgyProviderCore'
 import { recordAgyRejection, type AgyRejectionMemory } from './sparkleAgyReputation'
 
+/**
+ * 没出结论（`unknown`）或探测手段不可用（`fatal`）的原因：写进日志，事后能分清同样是「没结论」的几种情形。
+ * - `channel`：探测通道切不到这个节点（订阅里没有它、控制器不可用）；
+ * - `cli-unavailable` / `not-signed-in` / `probe-rejected`：agy CLI 起不来 / 探测账号没登录 / CLI 拒绝了探测的调用方式；
+ * - `token-refresh`：刷新登录令牌时出错，登录本身没被否定（出口连不上令牌端点，或 Google 瞬时故障）；
+ * - `timeout`：探测超时；
+ * - `http-<状态码>`：拿到了响应，但不是可定性的结论。
+ */
+export type AgyInconclusiveCause =
+  | 'channel'
+  | 'cli-unavailable'
+  | 'not-signed-in'
+  | 'probe-rejected'
+  | 'token-refresh'
+  | 'timeout'
+  | `http-${number}`
+
 export interface AgyAuditOutcome {
   verdict: AgyProbeVerdict
   rttMs: number
   /** 探测手段本身不可用（agy CLI 起不来、没登录、CLI 拒绝了探测的调用方式，或响应被判 `fatal`），继续巡检没有意义。 */
   fatal: boolean
+  /** 没出结论或手段不可用时的原因；有结论（`usable` / `unusable`）时没有。 */
+  cause?: AgyInconclusiveCause
 }
 
 export interface AgyAuditDeps {
@@ -94,6 +113,17 @@ export function isPinCheckDue(lastCheckMs: number, nowMs: number): boolean {
   return nowMs < lastCheckMs || nowMs - lastCheckMs >= AGY_PIN_CHECK_INTERVAL_MS
 }
 
+/**
+ * 存活守卫刚采纳、还没被真实请求定性的出口，复测没出结论时的重试间隔：
+ * 它从没验证过，没有「已知可用」的底子，不该空等满一个复测周期才再测一次。
+ */
+export const AGY_TENTATIVE_RETRY_MS = 60 * 1000
+
+/** 待办的重试到期了（0 = 没有待办）。 */
+export function isTentativeRetryDue(retryAtMs: number, nowMs: number): boolean {
+  return retryAtMs > 0 && nowMs >= retryAtMs
+}
+
 /** 首选地区升级扫描的最小间隔：pin 健康时没有换出口的紧迫性，而每次扫描都让官方 agy CLI 真实发请求、耗官方账号配额。 */
 export const AGY_UPGRADE_SCAN_INTERVAL_MS = 6 * 60 * 60 * 1000
 
@@ -123,6 +153,24 @@ export function shouldRepairAgyPin(input: {
     return input.unknownStreak >= AGY_PIN_UNKNOWN_STREAK_LIMIT
   }
   return false
+}
+
+/**
+ * 复测没出结论、出口又是刚采纳还没被真实请求定性的：一分钟后再测一次，而不是等满一个复测周期。
+ * 只在连续无结论的轮数已累计（`> 0`，被生产证据否决的那轮不计）、又还没到修复门槛时重试：
+ * 到了门槛就由 `shouldRepairAgyPin` 接手，所以重试至多一次，不会空转；已验证的 pin 照旧按周期复测。
+ */
+export function shouldRetryTentativePin(input: {
+  pinVerdict: AgyProbeVerdict | null
+  tentative: boolean
+  unknownStreak: number
+}): boolean {
+  return (
+    input.tentative &&
+    input.pinVerdict === 'unknown' &&
+    input.unknownStreak > 0 &&
+    input.unknownStreak < AGY_PIN_UNKNOWN_STREAK_LIMIT
+  )
 }
 
 /**

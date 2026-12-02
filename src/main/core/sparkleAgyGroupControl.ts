@@ -72,13 +72,13 @@ export async function probeSingleNode(node: string, timeoutMs: number): Promise<
       return { response, rttMs: Math.max(1, Math.round(performance.now() - startMs)) }
     })
   } catch {
-    return { verdict: 'unknown', rttMs: 0, fatal: false }
+    return { verdict: 'unknown', rttMs: 0, fatal: false, cause: 'channel' }
   }
   const { response, rttMs } = measured
 
   if (response.kind === 'unreachable') {
     recordAgyAttempt(node, 'failed', 'agy CLI 无法启动')
-    return { verdict: 'unknown', rttMs: 0, fatal: true }
+    return { verdict: 'unknown', rttMs: 0, fatal: true, cause: 'cli-unavailable' }
   }
   if (response.kind === 'unauthenticated') {
     // 登录态是探测手段的前提，与这个节点无关：不登记失败、不下结论，整轮中止；重新登录后下一次复测自然接上。
@@ -86,7 +86,7 @@ export async function probeSingleNode(node: string, timeoutMs: number): Promise<
       `[SparkleAgyProbe]: WARN agy CLI is not signed in (${response.reason}); probing is paused until it is\n`
     )
     reportProbeLoginLost(response.reason)
-    return { verdict: 'unknown', rttMs: 0, fatal: true }
+    return { verdict: 'unknown', rttMs: 0, fatal: true, cause: 'not-signed-in' }
   }
   if (response.kind === 'blind') {
     // 探测手段失效：CLI 拒绝了调用本身，对任何节点都得不出结论。不登记失败、不下结论，整轮中止并报告，
@@ -95,17 +95,17 @@ export async function probeSingleNode(node: string, timeoutMs: number): Promise<
       `[SparkleAgyProbe]: WARN the agy CLI rejected the probe invocation (${response.evidence.replace(/\s+/g, ' ').trim()}); probing is paused until the probe is updated\n`
     )
     reportProbeBlind()
-    return { verdict: 'unknown', rttMs: 0, fatal: true }
+    return { verdict: 'unknown', rttMs: 0, fatal: true, cause: 'probe-rejected' }
   }
   if (response.kind === 'refresh-failed') {
     // 刷新令牌时出错但登录没被否定：这个出口连不上令牌端点，或 Google 瞬时故障。
     // 和超时一样只说明这次没跑通：不下结论、不中止，换下一个节点照常试。
     recordAgyAttempt(node, 'failed', '登录刷新失败')
-    return { verdict: 'unknown', rttMs, fatal: false }
+    return { verdict: 'unknown', rttMs, fatal: false, cause: 'token-refresh' }
   }
   if (response.kind === 'timeout') {
     recordAgyAttempt(node, 'failed', '超时')
-    return { verdict: 'unknown', rttMs, fatal: false }
+    return { verdict: 'unknown', rttMs, fatal: false, cause: 'timeout' }
   }
   const verdict = classifyAgyProbeResponse(response.status, response.body)
   if (verdict === 'usable') {
@@ -118,8 +118,9 @@ export async function probeSingleNode(node: string, timeoutMs: number): Promise<
   // 拿到可用 / 地区被拒的结论，说明登录与探测手段都是通的；其它结论说明不了它们的状态。
   if (verdict === 'usable' || verdict === 'unusable') {
     reportProbeWorking()
+    return { verdict, rttMs, fatal: false }
   }
-  return { verdict, rttMs, fatal: verdict === 'fatal' }
+  return { verdict, rttMs, fatal: verdict === 'fatal', cause: `http-${response.status}` }
 }
 
 /** provider 文档里的节点一定有名字：没有名字的节点在生成文档时就被排除了。 */

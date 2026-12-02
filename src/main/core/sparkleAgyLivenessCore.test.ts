@@ -1,9 +1,10 @@
-// [INPUT] sparkleAgyLivenessCore（候选顺序 / provider 归属）· proxyNodeFingerprintCore::computeProxyNodeFingerprint · sparkleAgyProviderCore::AGY_NODE_PROVIDER_ID · sparkleAgyReputation::AGY_REJECTION_MEMORY_MS
+// [INPUT] sparkleAgyLivenessCore（候选顺序 / provider 归属）· mihomoProxyDelayCore::ProviderLeafListing · proxyNodeFingerprintCore::computeProxyNodeFingerprint · sparkleAgyProviderCore::AGY_NODE_PROVIDER_ID · sparkleAgyReputation::AGY_REJECTION_MEMORY_MS
 // [OUTPUT] agy 存活守卫纯规则的断言：候选上限、候选顺序与排除、拨测通道归属
 // [POS] 守卫规则的纯函数层：不碰定时器、不碰网络。守卫的行为见 sparkleAgyLiveness.test.ts，共用规则见 dedicatedLivenessCore.test.ts。
 
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
+import type { ProviderLeafListing } from './mihomoProxyDelayCore'
 import { computeProxyNodeFingerprint } from './proxyNodeFingerprintCore'
 import {
   AGY_LIVENESS_CANDIDATE_LIMIT,
@@ -121,15 +122,14 @@ describe('pickLivenessCandidates', () => {
 })
 
 describe('createLeafProviderResolver', () => {
-  const listing = (providers: Record<string, string[]>): ControllerProxyProviders =>
-    ({
-      providers: Object.fromEntries(
-        Object.entries(providers).map(([id, names]) => [
-          id,
-          { proxies: names.map((name) => ({ name })) }
-        ])
-      )
-    }) as unknown as ControllerProxyProviders
+  const listing = (providers: Record<string, string[]>): ProviderLeafListing => ({
+    providers: Object.fromEntries(
+      Object.entries(providers).map(([id, names]) => [
+        id,
+        { proxies: names.map((name) => ({ name })) }
+      ])
+    )
+  })
 
   const resolve = createLeafProviderResolver(
     listing({

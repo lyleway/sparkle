@@ -7,9 +7,9 @@
 //         sparkleAgyProbeAlert (POS: agy 探测不可用的提醒) ·
 //         sparkleAgyProbeSnapshot::getSparkleAgyProbeSnapshot/syncAgyProbeSnapshot (POS: agy 展示快照) ·
 //         sparkleAgyProbeMocks::installMocks (POS: sparkleAgy 行为测试的模块替身) ·
-//         sparkleAgyProbeDirs::resetAgyDirs (POS: sparkleAgy 行为测试的临时文件系统) ·
-//         sparkleAgyProbeWorld::NOW/resetWorld/world/Proxy (POS: sparkleAgyProbe 行为测试的共享状态与夹具数据)
-// [OUTPUT] useAgyRig · restartProbe · snapshot/syncSnapshot/groupControl/agyCli/probeChannel/probeAlert · runBootstrap/runDueDuty/runDialFailureRevive/emitAlerts/drive/expireHangingProbe/settle · 重导出 sparkleAgyProbeDirs 与 sparkleAgyProbeWorld 的全部夹具
+//         sparkleAgyProbeDirs::resetAgyDirs/writeCache/writeState (POS: sparkleAgy 行为测试的临时文件系统) ·
+//         sparkleAgyProbeWorld::NOW/TW1/cacheKey/cacheRecord/resetWorld/world/Proxy (POS: sparkleAgyProbe 行为测试的共享状态与夹具数据)
+// [OUTPUT] useAgyRig · restartProbe · snapshot/syncSnapshot/groupControl/agyCli/probeChannel/probeAlert · runBootstrap/runDueDuty/runDialFailureRevive/adoptTaiwan2/emitAlerts/drive/expireHangingProbe/settle · 重导出 sparkleAgyProbeDirs 与 sparkleAgyProbeWorld 的全部夹具
 // [POS] sparkleAgyProbe 行为测试夹具的入口：装配模块替身、把平台固定成 macOS（探测账号与授权页拦截只在 macOS 生效）、每个用例重建临时目录与被测模块，并提供驱动被测代码的异步辅助。
 // 替身见 sparkleAgyProbeMocks，临时文件系统见 sparkleAgyProbeDirs，场景状态见 sparkleAgyProbeWorld。仅供测试使用。
 
@@ -21,9 +21,17 @@ import type * as AgyProbe from './sparkleAgyProbe'
 import type * as AgyGroupControl from './sparkleAgyGroupControl'
 import type * as ProbeAlert from './sparkleAgyProbeAlert'
 import type * as AgySnapshot from './sparkleAgyProbeSnapshot'
-import { resetAgyDirs } from './sparkleAgyProbeDirs'
+import { resetAgyDirs, writeCache, writeState } from './sparkleAgyProbeDirs'
 import { installMocks } from './sparkleAgyProbeMocks'
-import { NOW, resetWorld, world, type Proxy } from './sparkleAgyProbeWorld'
+import {
+  NOW,
+  TW1,
+  cacheKey,
+  cacheRecord,
+  resetWorld,
+  world,
+  type Proxy
+} from './sparkleAgyProbeWorld'
 
 export * from './sparkleAgyProbeDirs'
 export * from './sparkleAgyProbeWorld'
@@ -74,6 +82,19 @@ export function runDueDuty(agy: typeof AgyProbe, deadlineAtMs?: number): Promise
 /** 跑完一次存活核实（agy 出口上拨号失败时触发）；返回守卫是否换了出口。 */
 export function runDialFailureRevive(agy: typeof AgyProbe): Promise<boolean> {
   return drive(agy.reviveSparkleAgyExitOnDialFailures())
+}
+
+/**
+ * 池已按「通过真实请求」的节点收窄到只剩台湾-1，而它连不通：存活守卫借订阅里的台湾-2 换出口，
+ * 这个出口只确认过连得通、还没被真实 agy 请求验证（pin 带未验证标记）。
+ * 复测时间预置成「刚做过」，用来观察守卫是否让下一拍立刻到期。
+ */
+export async function adoptTaiwan2(agy: typeof AgyProbe): Promise<void> {
+  writeCache({ [cacheKey(TW1)]: cacheRecord(true) })
+  writeState({ lastPinCheckMs: NOW })
+  world.members = ['台湾-1']
+  world.unreachable.add('台湾-1')
+  await runDialFailureRevive(agy)
 }
 
 /** 向探针订阅的内核告警流投递 `count` 条同一 payload 的 warning；时间由假时钟决定，调用方自行推进。 */

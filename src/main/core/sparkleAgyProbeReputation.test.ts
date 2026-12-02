@@ -286,16 +286,4 @@ describe('sparkleAgyProbe 被拒记忆：跨进程', () => {
     assert.equal(world.selection, '韩国-1')
     assert.deepEqual(world.probedVia, ['美国-1', '美国-1', '韩国-1'])
   })
-
-  it('升级前的进程留下的状态文件（记忆在 flags、键是节点指纹）：升级后仍被回避，并改写成按节点名记', async () => {
-    writeState({ flags: { [cacheKey(TW2)]: NOW - HOUR_MS } })
-    outcomesByNode({ '台湾-1': LOCATION })
-
-    await runBootstrap(agy())
-
-    assert.deepEqual(world.probedVia, ['台湾-1', '台湾-1', '台湾-AnyTLS'])
-    assert.equal(world.selection, '台湾-AnyTLS')
-    assert.equal('flags' in (readState() ?? {}), false)
-    assert.equal(rejectionsOnDisk()['台湾-2'], NOW - HOUR_MS)
-  })
 })

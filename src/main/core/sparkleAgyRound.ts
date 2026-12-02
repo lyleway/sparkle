@@ -58,10 +58,11 @@ export interface AgyRound {
   regionRestricted: ReadonlyMap<string, number>
 }
 
-/** 把观察到（或刚切到）的 pin 对齐到状态：节点变了就是新的上任，重新计时。 */
+/** 把观察到（或刚切到）的 pin 对齐到状态：节点变了就是新的上任，重新计时；待办的重试属于旧 pin，一并作废。 */
 function trackPin(state: AgyState, pinName: string | null, nowMs: number): void {
   if ((state.pin?.name ?? null) !== pinName) {
     state.pin = pinName === null ? null : { name: pinName, sinceMs: nowMs }
+    state.tentativeRetryAtMs = 0
   }
 }
 

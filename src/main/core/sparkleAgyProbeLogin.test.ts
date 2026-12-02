@@ -1,8 +1,8 @@
-// [INPUT] sparkleAgyCli::requestNativeAgy · sparkleAgyGroupControl::probeSingleNode（经 sparkleAgyProbeRig 装配：假 agy CLI / 假 security / 假时钟，真实临时文件）
-// [OUTPUT] 探测登录（Agy 管家备份同步 · 授权页拦截 · 没登录原因归类 · 巡检怎样对待它们）四块行为断言
+// [INPUT] sparkleAgyCli::requestNativeAgy（经 sparkleAgyProbeRig 装配：假 agy CLI / 假 security / 假时钟，真实临时文件）
+// [OUTPUT] 探测登录（Agy 管家备份同步 · 授权页拦截 · 没登录原因归类）行为断言
 // [POS] 直接驱动 requestNativeAgy：指定探测账号时槽位怎样同步、取不到登录时怎样不启动 CLI、
 // CLI 拉起授权页时怎样立刻收场并按日志区分原因；没指定探测账号时把登录交给 CLI 自己、并清掉托管时留下的槽位。
-// 再经 probeSingleNode 钉死巡检的态度：没登录整轮中止并写明原因、不怪节点；刷新令牌出错不中止、只记这个节点这次没跑通。
+// 巡检怎样对待这些登录问题见 sparkleAgyProbeLoginRound.test.ts。
 
 import assert from 'node:assert/strict'
 import { mkdirSync, readdirSync, readFileSync, statSync, utimesSync, writeFileSync } from 'node:fs'
@@ -13,7 +13,6 @@ import {
   assertLog,
   assertNoLog,
   drive,
-  groupControl,
   HANG,
   HOUR_MS,
   LOGIN_REJECTED_LOG,
@@ -29,8 +28,6 @@ import {
   probeTrapDir,
   REFRESH_INTERNAL_FAILURE_LOG,
   REFRESH_NETWORK_FAILED_LOG,
-  snapshot,
-  syncSnapshot,
   useAgyRig,
   useProbeAccount,
   world
@@ -353,47 +350,5 @@ describe('probe login: authorization page trap', () => {
       readdirSync(logDir).filter((name) => name.endsWith('.oauth')),
       ['probe-2-2.oauth']
     )
-  })
-})
-
-describe('probe login: how a node probe treats it', () => {
-  const probe = () => drive(groupControl().probeSingleNode('台湾-1', 90_000))
-
-  it('stops the whole round with the reason in the log, when the probe account was rejected', async () => {
-    useProbeAccount()
-    world.defaultOutcome = oauthPrompt(LOGIN_REJECTED_LOG)
-
-    const outcome = await probe()
-
-    assert.deepEqual(outcome, { verdict: 'unknown', rttMs: 0, fatal: true })
-    assertLog(
-      `agy CLI is not signed in (probe account ${PROBE_ACCOUNT}: Google rejected the saved login, sign in to it again in Agy 管家)`
-    )
-  })
-
-  it('stops the whole round without blaming the node, when the probe login cannot be had', async () => {
-    useProbeAccount()
-    world.managerBackups = {}
-
-    const outcome = await probe()
-    syncSnapshot()
-
-    assert.deepEqual(outcome, { verdict: 'unknown', rttMs: 0, fatal: true })
-    assert.equal(world.spawns.length, 0)
-    assert.equal(snapshot()['台湾-1'], undefined)
-    assertLog(`agy CLI is not signed in (Agy 管家 has no saved login for ${PROBE_ACCOUNT})`)
-  })
-
-  it('does not stop the round when the login merely could not be refreshed through the node', async () => {
-    world.defaultOutcome = oauthPrompt(REFRESH_NETWORK_FAILED_LOG)
-
-    const outcome = await probe()
-    syncSnapshot()
-
-    assert.equal(outcome.verdict, 'unknown')
-    assert.equal(outcome.fatal, false)
-    assert.equal(snapshot()['台湾-1'].state, 'failed')
-    assert.equal(snapshot()['台湾-1'].reason, '登录刷新失败')
-    assertNoLog('not signed in')
   })
 })

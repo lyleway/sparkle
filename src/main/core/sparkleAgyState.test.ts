@@ -20,6 +20,7 @@ describe('sparkleAgyState', () => {
       pin: null,
       lastPinCheckMs: 0,
       lastUpgradeScanMs: 0,
+      tentativeRetryAtMs: 0,
       phase: 'healthy',
       emptyRounds: 0,
       repairSkipUntilMs: 0,
@@ -53,6 +54,7 @@ describe('sparkleAgyState', () => {
     first.state.pin = { name: 'node-a', sinceMs: NOW - 20 * MINUTE_MS }
     first.state.lastPinCheckMs = NOW - 10 * MINUTE_MS
     first.state.lastUpgradeScanMs = NOW - 2 * HOUR_MS
+    first.state.tentativeRetryAtMs = NOW + MINUTE_MS
     first.state.evidenceRepairs = [NOW - 30 * MINUTE_MS]
     await first.commit()
 
@@ -75,6 +77,7 @@ describe('sparkleAgyState', () => {
         pin: { name: '', sinceMs: NOW },
         lastPinCheckMs: -5,
         lastUpgradeScanMs: 'yesterday',
+        tentativeRetryAtMs: 'soon',
         evidenceRepairs: [NOW - MINUTE_MS, 'recently', null, Number.NaN]
       }),
       'utf8'
@@ -91,6 +94,7 @@ describe('sparkleAgyState', () => {
     assert.equal(state.pin, null)
     assert.equal(state.lastPinCheckMs, 0)
     assert.equal(state.lastUpgradeScanMs, 0)
+    assert.equal(state.tentativeRetryAtMs, 0)
     assert.deepEqual(state.evidenceRepairs, [NOW - MINUTE_MS])
   })
 
@@ -149,6 +153,21 @@ describe('sparkleAgyState', () => {
     const { state } = await rig.store.openAgyState(NOW)
 
     assert.deepEqual([...state.attempts], [['skewed', NOW]])
+  })
+
+  it('clears the repair backoff, the unknown streak and a pending retry together', async () => {
+    const { state } = await rig.store.openAgyState(NOW)
+    state.emptyRounds = 3
+    state.repairSkipUntilMs = NOW + HOUR_MS
+    state.pinUnknownStreak = 1
+    state.tentativeRetryAtMs = NOW + MINUTE_MS
+
+    rig.store.clearAgyRepairBackoff(state)
+
+    assert.equal(state.emptyRounds, 0)
+    assert.equal(state.repairSkipUntilMs, 0)
+    assert.equal(state.pinUnknownStreak, 0)
+    assert.equal(state.tentativeRetryAtMs, 0)
   })
 
   it('writes nothing when nothing changed, and only once per change', async () => {
@@ -260,6 +279,7 @@ describe('sparkleAgyState', () => {
       pin: { name: 'node-a', sinceMs: NOW - HOUR_MS },
       lastPinCheckMs: NOW - MINUTE_MS,
       lastUpgradeScanMs: NOW - 2 * MINUTE_MS,
+      tentativeRetryAtMs: NOW + MINUTE_MS,
       phase: 'exhausted',
       emptyRounds: 4,
       repairSkipUntilMs: NOW + 90 * MINUTE_MS,
@@ -282,6 +302,7 @@ describe('sparkleAgyState', () => {
         const { state } = await rig.store.openAgyState(NOW)
 
         assert.equal(state.lastPinCheckMs, 0)
+        assert.equal(state.tentativeRetryAtMs, 0)
         assert.equal(state.phase, 'healthy')
         assert.equal(state.emptyRounds, 0)
         assert.equal(state.repairSkipUntilMs, 0)
@@ -307,6 +328,7 @@ describe('sparkleAgyState', () => {
       const { state } = await rig.store.openAgyState(NOW)
 
       assert.equal(state.lastPinCheckMs, NOW - MINUTE_MS)
+      assert.equal(state.tentativeRetryAtMs, NOW + MINUTE_MS)
       assert.equal(state.phase, 'exhausted')
       assert.equal(state.emptyRounds, 4)
       assert.equal(state.repairSkipUntilMs, NOW + 90 * MINUTE_MS)

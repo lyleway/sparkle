@@ -1,5 +1,5 @@
 // [INPUT] 订阅里的候选节点 · agy 探测缓存 · 被拒证据（节点名 → 判定时间）· 地区优先级 · mihomo provider 列表 · 调用方注入的时钟 ·
-//         mihomoProxyDelayCore::resolveProviderNameForLeaf (POS: 节点延迟探测判定) ·
+//         mihomoProxyDelayCore::resolveProviderNameForLeaf/ProviderLeafListing (POS: 节点延迟探测判定) ·
 //         proxyNodeFingerprintCore::computeProxyNodeFingerprint (POS: 节点指纹) ·
 //         sparkleAgyProviderCore::AGY_NODE_PROVIDER_ID/agyProxyName/collectEligibleAgyProxies/orderAgyRepairProxies/AgyNodeProbeCache/AgyProxyRecord (POS: agy provider 与分组配置) ·
 //         sparkleAgyReputation::partitionByReputation (POS: agy 节点被拒记忆)
@@ -9,7 +9,7 @@
 // 所以它采纳的节点是未经验证的：候选先挑已通过真实请求的节点，再按地区优先级挑没测过的，
 // 被拒证据里的节点（Google 刚拒过这个出口的地区：被拒记忆，或 Gemini 地区探测已确认锁区）一律不当候选。
 
-import { resolveProviderNameForLeaf } from './mihomoProxyDelayCore'
+import { resolveProviderNameForLeaf, type ProviderLeafListing } from './mihomoProxyDelayCore'
 import { computeProxyNodeFingerprint } from './proxyNodeFingerprintCore'
 import {
   AGY_NODE_PROVIDER_ID,
@@ -66,7 +66,7 @@ export function pickLivenessCandidates(input: LivenessCandidateInput): string[] 
  * 在 agy provider 里的优先用它——真实流量走的正是这份节点实例。哪个 provider 都没收录的节点返回 undefined。
  */
 export function createLeafProviderResolver(
-  providers: ControllerProxyProviders | undefined
+  providers: ProviderLeafListing | undefined
 ): (node: string) => string | undefined {
   const agyMembers = new Set<string>(
     providers?.providers[AGY_NODE_PROVIDER_ID]?.proxies?.map((proxy) => proxy.name) ?? []

@@ -7,7 +7,7 @@
 //         sparkleAgyEvidenceCore::AGY_EVIDENCE_WINDOW_MS/canRepairOnEvidence/discountHealthyByDialFailures/judgeAgyPinByProduction/recentEvidenceRepairs (POS: agy 出口生产证据) ·
 //         sparkleAgyLiveness::reviveAgyExit (POS: agy 出口存活守卫) ·
 //         sparkleAgyPinCheck::checkPin/keepPin (POS: agy pin 就地复测) ·
-//         sparkleAgyProbeCore::AGY_DUTY_TICK_MS/isPinCheckDue/shouldRepairAgyPin (POS: agy 巡检状态机) ·
+//         sparkleAgyProbeCore::AGY_DUTY_TICK_MS/AGY_TENTATIVE_RETRY_MS/isPinCheckDue/isTentativeRetryDue/shouldRepairAgyPin/shouldRetryTentativePin (POS: agy 巡检状态机) ·
 //         sparkleAgyRepair::repairPin (POS: agy 修复扫描) · sparkleAgyRound::openRound/recordPinRejection/AgyRound (POS: agy 一轮巡检上下文) ·
 //         sparkleAgyUpgrade::upgradePinToPreferredRegion (POS: agy 首选地区升级) ·
 //         tcpDialFailureCore::createTcpDialFailureWatch (POS: 内核「TCP 拨号失败」告警的纯解析与按组观察) ·
@@ -22,7 +22,9 @@
 // 两条互补的路径：定时 / 证据路径回答「Google 认不认这个出口」，需要探测账号登录，节奏以分钟到小时计；
 // 存活守卫回答「出口失联还是降级（连得通、真实流量却大面积失败）」，由内核的拨号失败告警驱动、不需要登录，几十秒内换掉坏掉的出口（sparkleAgyLiveness）。
 // 守卫采纳的出口只确认过连得通：告警接线在守卫换了出口之后紧接着跑一次到期巡检，新出口立刻被真实请求定性（被拒就由修复路径接手），
-// 不等下一个节拍；守卫没换出口时不接力，不因告警多发任何请求。所有入口都经开关门控：`🎯 agy 专用` 关闭则整轮跳过、不发任何请求。
+// 不等下一个节拍；守卫没换出口时不接力，不因告警多发任何请求。这次复测若没出结论（超时、令牌刷新出错），出口仍没被定性，
+// 一分钟后再测一次，而不是空等满一个复测周期；两次都没结论就走修复扫描的严格模式。已验证的 pin 照旧按周期复测。
+// 所有入口都经开关门控：`🎯 agy 专用` 关闭则整轮跳过、不发任何请求。
 // pin 复测可用且不在首选地区时，限频尝试把出口迁到首选地区（sparkleAgyUpgrade）：粘性的 pin 不会自己换过去。
 
 import { appendAppLog } from '../utils/log'
@@ -49,7 +51,14 @@ import {
 } from './sparkleAgyEvidenceCore'
 import { reviveAgyExit } from './sparkleAgyLiveness'
 import { checkPin, keepPin } from './sparkleAgyPinCheck'
-import { AGY_DUTY_TICK_MS, isPinCheckDue, shouldRepairAgyPin } from './sparkleAgyProbeCore'
+import {
+  AGY_DUTY_TICK_MS,
+  AGY_TENTATIVE_RETRY_MS,
+  isPinCheckDue,
+  isTentativeRetryDue,
+  shouldRepairAgyPin,
+  shouldRetryTentativePin
+} from './sparkleAgyProbeCore'
 import { repairPin } from './sparkleAgyRepair'
 import { openRound, recordPinRejection, type AgyRound } from './sparkleAgyRound'
 import { openAgyState, type AgyState } from './sparkleAgyState'
@@ -90,6 +99,12 @@ async function runExclusiveRound(run: (state: AgyState) => Promise<void>): Promi
   }
 }
 
+/** 记下「刚复测过」：复测时间前移，上一次无结论留下的重试作废（这一次仍没结论的话再排）。 */
+function markPinChecked(state: AgyState): void {
+  state.lastPinCheckMs = Date.now()
+  state.tentativeRetryAtMs = 0
+}
+
 /**
  * 生产流量自己证明 pin 被拒：不等定时复测，直接修复。
  * 先占一个限速名额再动手 —— 修复中途抛错也不会逐拍重复整轮扫描；没真正扫描（没时间）就退还。
@@ -119,7 +134,7 @@ async function repairOnEvidence(
   if (outcome === 'probe-unavailable') {
     return
   }
-  state.lastPinCheckMs = Date.now()
+  markPinChecked(state)
   if (!canRepairOnEvidence(state.evidenceRepairs, Date.now())) {
     await appendAppLog(
       `[SparkleAgyProbe]: WARN production rejections persist after ${AGY_EVIDENCE_REPAIR_LIMIT} repairs within ${AGY_EVIDENCE_REPAIR_WINDOW_MS / 60_000}min; evidence-triggered repair paused, scheduled checks continue\n`
@@ -134,18 +149,27 @@ async function checkAndRepair(
   deadlineAtMs: number
 ): Promise<void> {
   const { state } = round
-  const checkedBeforeMs = state.lastPinCheckMs
+  const dueBefore = { checkedMs: state.lastPinCheckMs, retryAtMs: state.tentativeRetryAtMs }
   const pin = await checkPin(round, production, deadlineAtMs)
   if (pin.kind === 'no-time') {
     return
   }
   // 复测一出结论就记下：后面的收敛 / 修复抛错也不会每一拍重测一次（每次探测都耗官方账号配额）。
-  state.lastPinCheckMs = Date.now()
+  markPinChecked(state)
   if (pin.kind === 'fatal') {
     return
   }
 
   if (!shouldRepairAgyPin({ pinVerdict: pin.verdict, unknownStreak: state.pinUnknownStreak })) {
+    if (
+      shouldRetryTentativePin({
+        pinVerdict: pin.verdict,
+        tentative: state.pin?.tentative === true,
+        unknownStreak: state.pinUnknownStreak
+      })
+    ) {
+      state.tentativeRetryAtMs = Date.now() + AGY_TENTATIVE_RETRY_MS
+    }
     await keepPin(round, pin.verdict)
     if (pin.verdict === 'usable') {
       await upgradePinToPreferredRegion(round, deadlineAtMs)
@@ -159,7 +183,9 @@ async function checkAndRepair(
     deadlineAtMs
   })
   if (outcome === 'no-time') {
-    state.lastPinCheckMs = checkedBeforeMs
+    // 修复没来得及动手，这次复测相当于没做完：到期状态（周期复测与待办的重试）原样退还，下一次接着做。
+    state.lastPinCheckMs = dueBefore.checkedMs
+    state.tentativeRetryAtMs = dueBefore.retryAtMs
   }
 }
 
@@ -189,7 +215,10 @@ async function runDuty(state: AgyState, mode: DutyMode): Promise<void> {
     canRepairOnEvidence(state.evidenceRepairs, nowMs) &&
     nowMs >= state.repairSkipUntilMs
 
-  const due = mode.forced || isPinCheckDue(state.lastPinCheckMs, nowMs)
+  const due =
+    mode.forced ||
+    isPinCheckDue(state.lastPinCheckMs, nowMs) ||
+    isTentativeRetryDue(state.tentativeRetryAtMs, nowMs)
   if (!due && !repairableOnEvidence(judge())) {
     return
   }

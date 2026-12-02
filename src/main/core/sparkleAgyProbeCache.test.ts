@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { after, afterEach, before, beforeEach, describe, it, mock } from 'node:test'
@@ -22,11 +22,19 @@ describe('sparkleAgyProbeCache', () => {
   let root = ''
   let dataDir = ''
   let cache: typeof AgyCache
+  const logs: string[] = []
   const cacheFile = (): string => path.join(dataDir, 'sparkle-agy-nodes.json')
 
   before(() => {
     root = mkdtempSync(path.join(tmpdir(), 'sparkle-agy-cache-'))
     mock.module('../utils/dirs', { exports: { dataDir: () => dataDir } })
+    mock.module('../utils/log', {
+      exports: {
+        appendAppLog: async (line: string): Promise<void> => {
+          logs.push(line)
+        }
+      }
+    })
     cache = require('./sparkleAgyProbeCache') as typeof AgyCache
   })
 
@@ -38,14 +46,16 @@ describe('sparkleAgyProbeCache', () => {
     dataDir = path.join(root, 'data')
     rmSync(dataDir, { recursive: true, force: true })
     mkdirSync(dataDir, { recursive: true })
+    logs.length = 0
   })
 
   afterEach(() => {
     mock.timers.reset()
   })
 
-  it('starts empty when there is no cache file', async () => {
+  it('starts empty without a word when there is no cache file', async () => {
     assert.equal((await cache.loadSparkleAgyProbeCache(NOW)).size, 0)
+    assert.deepEqual(logs, [])
   })
 
   it('keeps well-formed fresh records and drops stale or malformed ones', async () => {
@@ -71,12 +81,23 @@ describe('sparkleAgyProbeCache', () => {
       [...loaded.keys()].sort(),
       ['unusableFresh', 'unusableJustInsideTtl', 'usableFresh', 'usableJustInsideTtl'].sort()
     )
+    assert.deepEqual(logs, [], 'dropping a stale record is routine, not a failure')
   })
 
-  it('treats an unreadable cache file as empty', async () => {
+  it('treats a corrupt cache file as empty and says so once', async () => {
     writeFileSync(cacheFile(), '{not json')
 
     assert.equal((await cache.loadSparkleAgyProbeCache(NOW)).size, 0)
+    assert.equal(logs.length, 1)
+    assert.match(logs[0], /^\[SparkleAgyProbe\]: probe cache unreadable, starting empty: .+\n$/)
+  })
+
+  it('says so when the cache file cannot be read at all', async () => {
+    mkdirSync(cacheFile())
+
+    assert.equal((await cache.loadSparkleAgyProbeCache(NOW)).size, 0)
+    assert.equal(logs.length, 1)
+    assert.match(logs[0], /probe cache unreadable.*EISDIR/)
   })
 
   it('judges freshness by the clock when no time is given', async () => {
@@ -101,5 +122,17 @@ describe('sparkleAgyProbeCache', () => {
       [...(await cache.loadSparkleAgyProbeCache(NOW)).entries()],
       [['台湾-1|ss|tw1.example.com|443', saved]]
     )
+    assert.equal(existsSync(`${cacheFile()}.tmp`), false, 'no temporary file is left behind')
+  })
+
+  it('replaces the stored cache whole or not at all', async () => {
+    const stored = JSON.stringify({ kept: record(true, MINUTE_MS) })
+    writeFileSync(cacheFile(), stored)
+    // 临时文件建不出来：原子写在这一步就失败，已存的文件原样留着；直接覆写的话这里会成功并改掉它。
+    mkdirSync(`${cacheFile()}.tmp`)
+
+    await assert.rejects(cache.saveSparkleAgyProbeCache(new Map([['other', record(false)]])))
+
+    assert.equal(readFileSync(cacheFile(), 'utf8'), stored)
   })
 })

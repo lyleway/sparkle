@@ -2,6 +2,7 @@
 //         utils/atomicFile::writeFileAtomic (POS: 持久化状态的落盘原语) ·
 //         utils/bestEffortLog::bestEffortLog (POS: 永不 reject 的日志包装) ·
 //         utils/dirs::dataDir (POS: 应用目录与路径常量) ·
+//         utils/errorMessage::describeError/isMissingFileError (POS: 失败路径上的异常文本化与分类) ·
 //         utils/log::appendAppLog (POS: 应用日志与内核日志) ·
 //         sparkleGeminiStabilityCore::canRecordPenalty/isInPenaltyPeriod/isNodeStable/parseStabilityLedger/recordSample/PENALTY_BURST_LIMIT/PENALTY_BURST_WINDOW_MS/GeminiStabilityEntry/GeminiStabilityLedger (POS: Gemini 节点稳定度台账的纯规则)
 // [OUTPUT] loadGeminiStabilityLedger · noteGeminiRegionSample
@@ -14,6 +15,7 @@ import path from 'path'
 import { writeFileAtomic } from '../utils/atomicFile'
 import { bestEffortLog } from '../utils/bestEffortLog'
 import { dataDir } from '../utils/dirs'
+import { describeError, isMissingFileError } from '../utils/errorMessage'
 import { appendAppLog } from '../utils/log'
 import {
   canRecordPenalty,
@@ -41,19 +43,11 @@ function ledgerFilePath(): string {
   return path.join(dataDir(), LEDGER_FILENAME)
 }
 
-function describeError(error: unknown): string {
-  return error instanceof Error ? error.message : String(error)
-}
-
-function isMissingFile(error: unknown): boolean {
-  return typeof error === 'object' && error !== null && 'code' in error && error.code === 'ENOENT'
-}
-
 async function readLedger(): Promise<Map<string, GeminiStabilityEntry>> {
   try {
     return parseStabilityLedger(JSON.parse(await readFile(ledgerFilePath(), 'utf8')), Date.now())
   } catch (error) {
-    if (!isMissingFile(error)) {
+    if (!isMissingFileError(error)) {
       await writeLog(
         `[SparkleGeminiStability]: ledger unreadable, starting empty: ${describeError(error)}\n`
       )

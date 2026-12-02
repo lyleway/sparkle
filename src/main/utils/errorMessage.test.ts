@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import vm from 'node:vm'
-import { describeError } from './errorMessage'
+import { describeError, isMissingFileError } from './errorMessage'
+import { readFile } from 'node:fs/promises'
 
 describe('describeError', () => {
   it('reads the message of an Error', () => {
@@ -40,5 +41,38 @@ describe('describeError', () => {
 
     assert.equal(describeError(unprintable), '[object Object]')
     assert.equal(describeError(hostile), '[object Object]')
+  })
+})
+
+describe('isMissingFileError', () => {
+  it('recognises the failure of reading a file that does not exist', async () => {
+    const failure = await readFile('/sparkle-test/no/such/file.json').catch(
+      (error: unknown) => error
+    )
+
+    assert.equal(isMissingFileError(failure), true)
+  })
+
+  it('does not take other read failures for a missing file', async () => {
+    const readingADirectory = await readFile(process.cwd()).catch((error: unknown) => error)
+
+    assert.equal(isMissingFileError(readingADirectory), false)
+    assert.equal(isMissingFileError(new SyntaxError('Unexpected end of JSON input')), false)
+    assert.equal(isMissingFileError(Object.assign(new Error('denied'), { code: 'EACCES' })), false)
+  })
+
+  it('reads the code of an error created in another realm', () => {
+    const foreign = vm.runInNewContext(
+      'Object.assign(new Error("gone"), { code: "ENOENT" })'
+    ) as unknown
+
+    assert.equal(foreign instanceof Error, false)
+    assert.equal(isMissingFileError(foreign), true)
+  })
+
+  it('has no answer for values that are not error objects', () => {
+    for (const value of [null, undefined, 'ENOENT', 2, {}, { code: 2 }]) {
+      assert.equal(isMissingFileError(value), false, String(value))
+    }
   })
 })

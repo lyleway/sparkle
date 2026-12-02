@@ -92,7 +92,12 @@ describe('agy probe alert: the probe login is unavailable', () => {
 
     const outcome = await probe()
 
-    assert.deepEqual(outcome, { verdict: 'unknown', rttMs: 0, fatal: true })
+    assert.deepEqual(outcome, {
+      verdict: 'unknown',
+      rttMs: 0,
+      fatal: true,
+      cause: 'not-signed-in'
+    })
     assertLog('agy CLI is not signed in')
   })
 
@@ -244,7 +249,7 @@ describe('agy probe alert: the CLI rejects the probe invocation', () => {
     const first = await probe()
     await probe()
 
-    assert.deepEqual(first, { verdict: 'unknown', rttMs: 0, fatal: true })
+    assert.deepEqual(first, { verdict: 'unknown', rttMs: 0, fatal: true, cause: 'probe-rejected' })
     assert.equal(channel.shown.length, 1)
     assert.equal(channel.shown[0].id, BLIND_NOTICE_ID)
     assert.equal(channel.shown[0].title, 'agy 自检已暂停')

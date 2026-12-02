@@ -9,12 +9,16 @@
 //         sparkleAgyReputation::recordAgyRejection (POS: agy 节点被拒记忆) ·
 //         sparkleAgyRound::convergeRoundProvider/selectPin/AgyRound (POS: agy 一轮巡检上下文) ·
 //         sparkleAgyState::clearAgyRepairBackoff/confirmAgyPin (POS: agy 巡检状态持久化) ·
+//         utils/bestEffortLog::bestEffortLog (POS: 永不 reject 的日志包装) ·
 //         utils/log::appendAppLog (POS: 应用日志与内核日志)
 // [OUTPUT] checkPin · keepPin · PinCheck
 // [POS] pin 就地复测与保留：不切组、不关连接、不影响正在进行的会话。
 // 复测结论写入探测缓存与被拒记忆（出了定论即清除存活守卫采纳出口的「未验证」标记）；
 // 复测只是超时、而生产流量刚证明这个出口没问题时，这一轮不计入连续超时。
+// 每次真实复测都留一行日志（结论、没出结论的原因、出口是否未验证、生产证据、连续无结论的轮数）：
+// 事后要还原复测做了几次、几次没出结论、为什么没出结论，只能读它。
 
+import { bestEffortLog } from '../utils/bestEffortLog'
 import { appendAppLog } from '../utils/log'
 import { computeProxyNodeFingerprint } from './proxyNodeFingerprintCore'
 import type { AgyProductionVerdict } from './sparkleAgyEvidenceCore'
@@ -32,6 +36,9 @@ import { clearAgyRepairBackoff, confirmAgyPin } from './sparkleAgyState'
  * 慢 ≠ 坏；超时只记 unknown，不把节点判死。
  */
 const PIN_PROBE_TIMEOUT_MS = 90_000
+
+// 日志只用于诊断：写不出（磁盘满 / 权限）不能让复测的记账与后续修复跟着中断。
+const writeLog = bestEffortLog(appendAppLog)
 
 /**
  * pin 复测结论：
@@ -83,6 +90,20 @@ function recordPinOutcome(
   return !previous || previous.usable !== usable
 }
 
+/** 一次真实复测留一行：`tentative` 是复测时出口是否还没被真实请求定性，`streak` 是记账之后连续无结论的轮数。 */
+async function logPinCheck(
+  pinName: string,
+  outcome: AgyAuditOutcome,
+  context: { tentative: boolean; production: AgyProductionVerdict; streak: number }
+): Promise<void> {
+  const result = outcome.fatal ? 'fatal' : outcome.verdict
+  const cause = outcome.cause ? ` cause=${outcome.cause}` : ''
+  const { tentative, production, streak } = context
+  await writeLog(
+    `[SparkleAgyProbe]: pin check ${pinName} result=${result}${cause} rtt=${outcome.rttMs}ms tentative=${tentative ? 'yes' : 'no'} production=${production} streak=${streak}\n`
+  )
+}
+
 /**
  * pin 就地复测；超时不复测，按轮次累计（上游整体变慢时不能反复把生产出口拖去扫一遍）。
  * 否决权只给含糊的超时：生产流量刚在这个出口上正常工作（`healthy`）时，探测超时只说明探测没跑通，累计清零；
@@ -103,7 +124,10 @@ export async function checkPin(
   if (!outcome) {
     return { kind: 'no-time' }
   }
+  // 定论会清掉未验证标记，日志要记复测当时的样子。
+  const tentative = state.pin?.tentative === true
   if (outcome.fatal) {
+    await logPinCheck(pinName, outcome, { tentative, production, streak: state.pinUnknownStreak })
     return { kind: 'fatal' }
   }
   if (outcome.verdict !== 'unknown') {
@@ -117,6 +141,7 @@ export async function checkPin(
   syncAgyProbeSnapshot(cache, proxies)
   state.pinUnknownStreak =
     outcome.verdict === 'unknown' && production !== 'healthy' ? state.pinUnknownStreak + 1 : 0
+  await logPinCheck(pinName, outcome, { tentative, production, streak: state.pinUnknownStreak })
   return { kind: 'verdict', verdict: outcome.verdict }
 }
 
