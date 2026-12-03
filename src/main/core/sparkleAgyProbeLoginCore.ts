@@ -1,9 +1,10 @@
 // [INPUT] 官方 agy CLI 的登录文件形状 · Agy 管家写进钥匙串的备份文本 · CLI 日志里刷新令牌失败的文案
-// [OUTPUT] AGY_PROBE_ACCOUNT_FILENAME · AGY_TOKEN_SLOT_FILENAME · MANAGER_BACKUP_SERVICE · StoredLogin · SignInFailure · parseProbeAccount · decodeStoredLogin · toSlotText · slotNeedsSync · classifySignInFailure · describeSignInFailure
-// [POS] 探测登录的纯逻辑（无 I/O）：探测账号文件解析、Agy 管家备份与 CLI 登录文件互转、「槽位要不要同步」的判定，
-// 以及 CLI 没登录上时按日志区分三种原因（没有登录 / 被 Google 拒绝 / 刷新时出错，后者与登录本身无关）。
+// [OUTPUT] AGY_PROBE_ACCOUNT_FILENAME · AGY_TOKEN_SLOT_FILENAME · MANAGER_BACKUP_SERVICE · StoredLogin · SignInFailure · parseProbeAccounts · decodeStoredLogin · toSlotText · slotNeedsSync · classifySignInFailure · describeSignInFailure · describeAccountIneligible
+// [POS] 探测登录的纯逻辑（无 I/O）：探测账号文件解析（首选 + 备选）、Agy 管家备份与 CLI 登录文件互转、「槽位要不要同步」的判定，
+// CLI 没登录上时按日志区分三种原因（没有登录 / 被 Google 拒绝 / 刷新时出错，后者与登录本身无关），
+// 以及账号被 Google 拒绝使用时写进日志的原因。
 
-/** Sparkle 数据目录里指定探测账号的文件，内容是一个邮箱；没有这个文件就沿用 CLI 自己的登录。 */
+/** Sparkle 数据目录里指定探测账号的文件，每行一个邮箱：第一个是首选，其余是备选；没有这个文件就沿用 CLI 自己的登录。 */
 export const AGY_PROBE_ACCOUNT_FILENAME = 'agy-probe-account.txt'
 /** 官方 CLI 在 `<--gemini_dir>/antigravity-cli/` 里存放登录的文件；强制文件存储时登录只读写这一处。 */
 export const AGY_TOKEN_SLOT_FILENAME = 'antigravity-oauth-token'
@@ -23,13 +24,18 @@ export interface StoredLogin extends Record<string, unknown> {
   token: Record<string, unknown> & { refresh_token: string }
 }
 
-/** 探测账号文件的第一个非空行就是账号；不是邮箱返回 undefined。 */
-export function parseProbeAccount(text: string): string | undefined {
-  const line = text
+/**
+ * 探测账号文件逐行列出账号（保序去重）：第一个是首选，其余是备选，首选用不了时才轮到它们。
+ * 有任何一行不是邮箱就整份无效，空文件同样无效：写错的备选不能悄悄跳过，否则以为有后备其实没有。
+ */
+export function parseProbeAccounts(text: string): readonly string[] | undefined {
+  const lines = text
     .split(/\r?\n/)
     .map((item) => item.trim())
-    .find((item) => item !== '')
-  return line !== undefined && ACCOUNT_EMAIL.test(line) ? line : undefined
+    .filter((item) => item !== '')
+  return lines.length > 0 && lines.every((line) => ACCOUNT_EMAIL.test(line))
+    ? [...new Set(lines)]
+    : undefined
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -116,4 +122,11 @@ export function describeSignInFailure(
   return failure === 'rejected'
     ? `probe account ${account}: Google rejected the saved login, sign in to it again in Agy 管家`
     : `probe account ${account}: no saved login`
+}
+
+/** 账号被 Google 拒绝使用时写进 WARN 日志的原因；探测账号由 Agy 管家管理，要告诉用户去哪里处理。 */
+export function describeAccountIneligible(account: string | undefined): string {
+  return account === undefined
+    ? 'the signed-in account needs Google verification or is refused'
+    : `probe account ${account}: needs Google verification or is refused, check it in Agy 管家`
 }

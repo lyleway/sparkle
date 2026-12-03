@@ -23,7 +23,9 @@ export const TIER0_DIRECT_CN_SUFFIXES = [
   '+.apple.com',
   '+.itunes.apple.com',
   '+.weixin.qq.com',
-  '+.wx.qq.com'
+  '+.wx.qq.com',
+  '+.dingtalk.com',
+  '+.dingtalkapps.com'
 ] as const
 
 const FAKE_IP_DIRECT_CIDR_TARGETS = ['198.18.0.0/16', '198.19.0.0/16'] as const

@@ -241,7 +241,15 @@ describe('probe login: probe account from the Agy 管家 backup', () => {
       arrange: () => {
         writeFileSync(probeAccountFile(), 'somebody\n')
       },
-      reason: 'agy-probe-account.txt does not hold an email address'
+      reason: 'agy-probe-account.txt must list one email address per line'
+    },
+    {
+      name: 'a backup account line of the account file is not an email address',
+      arrange: () => {
+        useProbeAccount()
+        writeFileSync(probeAccountFile(), `${PROBE_ACCOUNT}\nsomebody\n`)
+      },
+      reason: 'agy-probe-account.txt must list one email address per line'
     }
   ]
   for (const { name, arrange, reason } of cannotLogIn) {

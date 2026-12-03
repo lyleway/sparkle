@@ -2,8 +2,9 @@
 //         cursorProxyGroup::AGY_DEDICATED_GROUP_NAME (POS: Sparkle 分组名常量与判定谓词) ·
 //         localProbeChannel::withLocalProbeChannelLock/LOCAL_PROBE_PROXY_URL (POS: 本地隐藏探测通道) ·
 //         mihomoApi::mihomoChangeProxy/mihomoCloseConnections/mihomoGroupDetail/mihomoUpdateProxyProviders (POS: mihomo 控制器访问层) ·
-//         sparkleAgyCli::requestNativeAgy/NativeAgyResponse (POS: 官方 agy CLI 请求) ·
-//         sparkleAgyProbeAlert::reportProbeBlind/reportProbeLoginLost/reportProbeWorking (POS: agy 探测不可用的提醒) ·
+//         sparkleAgyCli::requestNativeAgy (POS: 官方 agy CLI 请求) ·
+//         sparkleAgyCliClassify::NativeAgyResponse (POS: agy CLI 运行结果的归类) ·
+//         sparkleAgyProbeAlert::reportProbeAccountIneligible/reportProbeBlind/reportProbeLoginLost/reportProbeWorking (POS: agy 探测不可用的提醒) ·
 //         sparkleAgyProbeCore::AgyAuditOutcome (POS: agy 巡检状态机) ·
 //         sparkleAgyProbeSnapshot::recordAgyAttempt (POS: agy 展示快照) ·
 //         sparkleAgyProviderCore::AGY_NODE_PROVIDER_FILENAME/AGY_NODE_PROVIDER_ID/agyProxyName/buildSparkleAgyProviderDocument… (POS: agy provider 与分组配置) ·
@@ -29,8 +30,14 @@ import {
   mihomoGroupDetail,
   mihomoUpdateProxyProviders
 } from './mihomoApi'
-import { requestNativeAgy, type NativeAgyResponse } from './sparkleAgyCli'
-import { reportProbeBlind, reportProbeLoginLost, reportProbeWorking } from './sparkleAgyProbeAlert'
+import { requestNativeAgy } from './sparkleAgyCli'
+import type { NativeAgyResponse } from './sparkleAgyCliClassify'
+import {
+  reportProbeAccountIneligible,
+  reportProbeBlind,
+  reportProbeLoginLost,
+  reportProbeWorking
+} from './sparkleAgyProbeAlert'
 import { recordAgyAttempt } from './sparkleAgyProbeSnapshot'
 import {
   AGY_NODE_PROVIDER_FILENAME,
@@ -67,8 +74,11 @@ export async function probeSingleNode(node: string, timeoutMs: number): Promise<
   let measured: { response: NativeAgyResponse; rttMs: number }
   try {
     measured = await withLocalProbeChannelLock(node, async () => {
-      const startMs = performance.now()
-      const response = await requestNativeAgy(timeoutMs, LOCAL_PROBE_PROXY_URL)
+      // 换账号重跑时 CLI 会被起多次：只给最后一次运行计时，在被拒账号上白跑的那几秒不能算进这个节点的往返耗时。
+      let startMs = performance.now()
+      const response = await requestNativeAgy(timeoutMs, LOCAL_PROBE_PROXY_URL, () => {
+        startMs = performance.now()
+      })
       return { response, rttMs: Math.max(1, Math.round(performance.now() - startMs)) }
     })
   } catch {
@@ -87,6 +97,15 @@ export async function probeSingleNode(node: string, timeoutMs: number): Promise<
     )
     reportProbeLoginLost(response.reason)
     return { verdict: 'unknown', rttMs: 0, fatal: true, cause: 'not-signed-in' }
+  }
+  if (response.kind === 'account-ineligible') {
+    // 与登录不可用同理：账号是探测手段的前提，与这个节点无关。候选账号都被 Google 拒绝使用（要先验证）时
+    // 不登记失败、不下结论，整轮中止；账号在 Agy 管家里处理好后，下一次复测自然接上。
+    await appendAppLog(
+      `[SparkleAgyProbe]: WARN agy probe account cannot be used (${response.reason}); probing is paused until it can\n`
+    )
+    reportProbeAccountIneligible()
+    return { verdict: 'unknown', rttMs: 0, fatal: true, cause: 'account-ineligible' }
   }
   if (response.kind === 'blind') {
     // 探测手段失效：CLI 拒绝了调用本身，对任何节点都得不出结论。不登记失败、不下结论，整轮中止并报告，

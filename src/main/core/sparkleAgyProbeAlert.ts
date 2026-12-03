@@ -1,10 +1,11 @@
 // [INPUT] sparkleAgyProbeCore::AGY_PIN_CHECK_INTERVAL_MS (POS: agy 巡检状态机) ·
 //         utils/errorMessage::describeError (POS: 失败路径上的异常文本化) ·
 //         utils/log::appendAppLog (POS: 应用日志与内核日志)
-// [OUTPUT] AgyProbeNotice · AgyProbeNotifier · setAgyProbeNotifier · reportProbeLoginLost · reportProbeBlind · reportProbeWorking
+// [OUTPUT] AgyProbeNotice · AgyProbeNotifier · setAgyProbeNotifier · reportProbeLoginLost · reportProbeAccountIneligible · reportProbeBlind · reportProbeWorking
 // [POS] agy 探测不可用的提醒：探测手段不可用时探测整轮中止，WARN 只写在日志里没人会翻，所以常驻进程里再弹一次系统通知。
-// 两种原因各自成段、各提醒一次：登录不可用（修好登录即可）、探测手段失效（官方 CLI 不再接受探测的调用方式，需要更新 Sparkle）。
-// 有一次探测拿到可用 / 地区被拒的结论（登录是通的、手段也是通的）就收回全部提醒并重新计。
+// 三种原因各自成段、各提醒一次：登录不可用（修好登录即可）、探测账号被 Google 拒绝使用（要先在 Agy 管家里验证）、
+// 探测手段失效（官方 CLI 不再接受探测的调用方式，需要更新 Sparkle）。
+// 有一次探测拿到可用 / 地区被拒的结论（登录是通的、账号能用、手段也是通的）就收回全部提醒并重新计。
 // 状态只存内存，常驻进程重启后仍不可用会再提醒一次。通知通道由常驻进程注入（通知依赖 electron）；没注入时什么也不做、
 // 只剩 WARN 日志：无头调度进程每次都是新进程、撑不过一段，注入了就会每个复测周期弹一次。
 
@@ -24,11 +25,12 @@ export interface AgyProbeNotifier {
   dismiss: (id: string) => void
 }
 
-type NoticeKind = 'login' | 'blind'
+type NoticeKind = 'login' | 'account' | 'blind'
 
 /** 同一种原因同一个 id：下一段的提醒顶替还留在屏幕上的上一条，恢复时按它收回。 */
 const NOTICE_IDS: Readonly<Record<NoticeKind, string>> = {
   login: 'agy-probe-login',
+  account: 'agy-probe-account',
   blind: 'agy-probe-blind'
 }
 /** 通知会停留在锁屏与通知中心：原因只取开头一段，细节留在日志里。 */
@@ -56,6 +58,15 @@ function buildLoginNotice(reason: string): AgyProbeNotice {
     id: NOTICE_IDS.login,
     title: 'agy 探测已暂停',
     body: `探测用的 agy 登录不可用，节点出问题时不会自动切换：${brief}。修好后下一轮复测（约 ${recheckMinutes()} 分钟内）自动恢复。`
+  }
+}
+
+/** 通知里不放技术原文也不带邮箱：账号在 Agy 管家里处理，细节写在日志里。 */
+function buildAccountNotice(): AgyProbeNotice {
+  return {
+    id: NOTICE_IDS.account,
+    title: 'agy 探测账号需要处理',
+    body: `探测用的 agy 账号暂时不能使用，节点出问题时不会自动切换。请打开 Agy 管家的账号管理查看，需要验证时点「去验证」。处理后下一轮复测（约 ${recheckMinutes()} 分钟内）自动恢复。`
   }
 }
 
@@ -94,6 +105,11 @@ function announce(kind: NoticeKind, notice: () => AgyProbeNotice): void {
 /** 探测发现登录不可用。 */
 export function reportProbeLoginLost(reason: string): void {
   announce('login', () => buildLoginNotice(reason))
+}
+
+/** 探测发现候选账号都被 Google 拒绝使用（要先验证）。 */
+export function reportProbeAccountIneligible(): void {
+  announce('account', buildAccountNotice)
 }
 
 /** 探测发现手段失效：官方 CLI 拒绝了探测的调用方式。 */

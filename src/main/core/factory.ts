@@ -74,6 +74,7 @@ import { resolveEffectiveRegionPriority } from './regionPriority'
 import { ensureVpsDirectBypass } from './vpsDirectBypass'
 import { injectCursorDomainRules } from './cursorRuleInjection'
 import { ensureCorporateDirectRules, ensureCorporateDnsPolicy } from './corporateDirectRules'
+import { ensureDomesticDirectRules } from './domesticDirectRules'
 import { ensureFakeIpRoutingIntegrity } from './fakeIpRoutingIntegrity'
 import { ensureDnsFallbackIntegrity, ensureTunStrictRoute } from './dnsFallbackIntegrity'
 import { applyVlessVisionMuxGuard, summarizeVlessVisionMuxGuard } from './vlessVisionMuxGuardCore'
@@ -294,6 +295,7 @@ async function generateProfileImpl(): Promise<void> {
   }
   await logGenerateProfileStep('cursor_rules', stepStartedAtMs)
   ensureCorporateDirectRules(profile)
+  ensureDomesticDirectRules(profile)
   await ensureCorporateDnsPolicy(profile)
   await logGenerateProfileStep('corporate_dns', stepStartedAtMs)
   ensureFakeIpRoutingIntegrity(profile)
