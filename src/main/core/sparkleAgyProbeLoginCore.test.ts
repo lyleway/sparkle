@@ -3,8 +3,9 @@ import { describe, it } from 'node:test'
 import {
   classifySignInFailure,
   decodeStoredLogin,
+  describeAccountIneligible,
   describeSignInFailure,
-  parseProbeAccount,
+  parseProbeAccounts,
   slotNeedsSync,
   toSlotText
 } from './sparkleAgyProbeLoginCore'
@@ -19,20 +20,31 @@ import {
 
 const ACCOUNT = 'probe@gmail.com'
 
-describe('parseProbeAccount', () => {
-  it('takes the first non-empty line as the account', () => {
-    assert.equal(parseProbeAccount(`${ACCOUNT}\n`), ACCOUNT)
-    assert.equal(parseProbeAccount(`\r\n  ${ACCOUNT}  \r\nother@gmail.com\r\n`), ACCOUNT)
+describe('parseProbeAccounts', () => {
+  it('lists the accounts line by line, the first being the preferred one', () => {
+    assert.deepEqual(parseProbeAccounts(`${ACCOUNT}\n`), [ACCOUNT])
+    assert.deepEqual(parseProbeAccounts(`\r\n  ${ACCOUNT}  \r\nother@gmail.com\r\n`), [
+      ACCOUNT,
+      'other@gmail.com'
+    ])
+  })
+
+  it('lists an account once however often it is written, keeping the first position', () => {
+    assert.deepEqual(parseProbeAccounts(`${ACCOUNT}\nother@gmail.com\n${ACCOUNT}\n`), [
+      ACCOUNT,
+      'other@gmail.com'
+    ])
   })
 
   it('rejects anything that cannot be a mailbox name', () => {
     for (const text of ['', '   \n\n', 'probe', 'probe@gmail', 'a b@gmail.com', 'a/b@gmail.com']) {
-      assert.equal(parseProbeAccount(text), undefined, JSON.stringify(text))
+      assert.equal(parseProbeAccounts(text), undefined, JSON.stringify(text))
     }
   })
 
-  it('does not fall through to a later line when the first one is not an account', () => {
-    assert.equal(parseProbeAccount(`not an account\n${ACCOUNT}`), undefined)
+  it('rejects the whole file when any line is not an account, so a mistyped backup is never skipped silently', () => {
+    assert.equal(parseProbeAccounts(`not an account\n${ACCOUNT}`), undefined)
+    assert.equal(parseProbeAccounts(`${ACCOUNT}\nnot an account`), undefined)
   })
 })
 
@@ -206,5 +218,21 @@ describe('describeSignInFailure', () => {
   it('stays short for the login the CLI manages itself', () => {
     assert.equal(describeSignInFailure('rejected', undefined), 'Google rejected the saved login')
     assert.equal(describeSignInFailure('missing', undefined), 'no saved login')
+  })
+})
+
+describe('describeAccountIneligible', () => {
+  it('names the probe account and where to deal with it when one is in use', () => {
+    assert.equal(
+      describeAccountIneligible(ACCOUNT),
+      `probe account ${ACCOUNT}: needs Google verification or is refused, check it in Agy 管家`
+    )
+  })
+
+  it('stays short for the login the CLI manages itself', () => {
+    assert.equal(
+      describeAccountIneligible(undefined),
+      'the signed-in account needs Google verification or is refused'
+    )
   })
 })

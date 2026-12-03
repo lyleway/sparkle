@@ -3,7 +3,7 @@
 //         sparkleAgyProbeMethod::AGY_PROBE_METHOD (POS: 探测手段的唯一定义) ·
 //         sparkleAgyProviderCore::AGY_NODE_PROVIDER_FILENAME (POS: agy provider 与分组配置) ·
 //         sparkleAgyProbeWorld::NOW/Proxy/world/cacheKey/loginPayload/managerBackup (POS: sparkleAgyProbe 行为测试的共享状态与夹具数据)
-// [OUTPUT] homeDir/dataDirPath/profilesDirPath/probeDir/probeCliDir/probeTrapDir/probeSlotFile/probeAccountFile · PROBE_ACCOUNT/useProbeAccount · resetAgyDirs · writeCache/readCache/cacheFileExists · readState/writeState/persistedPin/blockStateWrites · readProviderMembers · markGeminiBlocked/corruptGeminiRegionCache
+// [OUTPUT] homeDir/dataDirPath/profilesDirPath/probeDir/probeCliDir/probeTrapDir/probeSlotFile/probeAccountFile · PROBE_ACCOUNT/BACKUP_ACCOUNT/useProbeAccount/useProbeAccounts · resetAgyDirs · writeCache/readCache/cacheFileExists · readState/writeState/persistedPin/blockStateWrites · readProviderMembers · markGeminiBlocked/corruptGeminiRegionCache
 // [POS] sparkleAgy 行为测试的临时文件系统：整个测试进程共用一个临时根目录，用例之间各自重建 home / data / profiles；
 // 探测缓存、Gemini 地区探测缓存、provider 文件与探测目录都是这里的真实文件。仅供测试使用。
 
@@ -127,6 +127,8 @@ export function readProviderMembers(): string[] | undefined {
 }
 
 export const PROBE_ACCOUNT = 'probe@gmail.com'
+/** 探测账号文件里排在首选后面的备选账号。 */
+export const BACKUP_ACCOUNT = 'backup@gmail.com'
 
 /** 指定探测账号：写探测账号文件，并让 Agy 管家的钥匙串备份里有它的登录（刷新令牌为 `refreshToken`）。 */
 export function useProbeAccount(
@@ -137,6 +139,14 @@ export function useProbeAccount(
   world.managerBackups[PROBE_ACCOUNT] = managerBackup(
     loginPayload(PROBE_ACCOUNT, refreshToken, extra)
   )
+}
+
+/** 指定多个探测账号（首选在前）：每个账号在钥匙串备份里都有登录，刷新令牌是 `rt-<邮箱>`，探测目录里的登录文件据此看得出是谁的。 */
+export function useProbeAccounts(...accounts: string[]): void {
+  writeFileSync(probeAccountFile(), `${accounts.join('\n')}\n`, 'utf8')
+  for (const account of accounts) {
+    world.managerBackups[account] = managerBackup(loginPayload(account, `rt-${account}`))
+  }
 }
 
 /** 每个用例从空目录开始（巡检状态只有「不做升级扫描」的默认值），并让真实 HOME 指向其中的 home。 */

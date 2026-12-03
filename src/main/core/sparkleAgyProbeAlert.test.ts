@@ -1,12 +1,14 @@
 // [INPUT] sparkleAgyGroupControl::probeSingleNode · sparkleAgyProbeAlert（经 sparkleAgyProbeRig 装配：假 agy CLI / 假 security / 假时钟，真实临时文件）
-// [OUTPUT] agy 探测不可用提醒的行为断言：每种原因每段只提醒一次、邮箱与 CLI 原文不进通知、探测证明登录与手段都通就收回并重新计、没有通知通道时只写日志、通道出错或挂住都不拖住探测
-// [POS] 经 probeSingleNode 驱动：探测账号的登录取不到（备份不存在 / 被拒等）、或官方 CLI 拒绝了探测的调用方式时提醒一次；刷新令牌出错这类没否定登录与手段的情形不提醒。
+// [OUTPUT] agy 探测不可用提醒的行为断言：每种原因每段只提醒一次、邮箱与 CLI 原文不进通知、探测证明登录、账号与手段都通就收回并重新计、没有通知通道时只写日志、通道出错或挂住都不拖住探测
+// [POS] 经 probeSingleNode 驱动：探测账号的登录取不到（备份不存在 / 被拒等）、探测账号被 Google 拒绝使用（要先验证）、或官方 CLI 拒绝了探测的调用方式时提醒一次；刷新令牌出错这类没否定登录与手段的情形不提醒。
 
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import type { AgyProbeNotice } from './sparkleAgyProbeAlert'
 import {
+  ACCOUNT_INELIGIBLE,
   assertLog,
+  BACKUP_ACCOUNT,
   type CliOutcome,
   drive,
   groupControl,
@@ -20,6 +22,7 @@ import {
   settle,
   useAgyRig,
   useProbeAccount,
+  useProbeAccounts,
   world
 } from './sparkleAgyProbeRig'
 
@@ -289,5 +292,76 @@ describe('agy probe alert: the CLI rejects the probe invocation', () => {
     await probe()
 
     assert.deepEqual([...channel.dismissed].sort(), [BLIND_NOTICE_ID, NOTICE_ID].sort())
+  })
+})
+
+describe('agy probe alert: the probe account is refused by Google', () => {
+  const ACCOUNT_NOTICE_ID = 'agy-probe-account'
+
+  it('notifies once, sending the user to Agy 管家 without the address or the CLI text', async () => {
+    const channel = installChannel()
+    useProbeAccount()
+    world.defaultOutcome = ACCOUNT_INELIGIBLE
+
+    await probe()
+    await probe()
+
+    assert.equal(channel.shown.length, 1)
+    const [notice] = channel.shown
+    assert.equal(notice.id, ACCOUNT_NOTICE_ID)
+    assert.equal(notice.title, 'agy 探测账号需要处理')
+    assert.ok(notice.body.includes('Agy 管家'))
+    assert.ok(notice.body.includes('去验证'))
+    assert.ok(notice.body.includes('30 分钟'))
+    assert.ok(!notice.body.includes(PROBE_ACCOUNT))
+    assert.ok(!/eligib|verify your account/i.test(notice.body))
+  })
+
+  it('takes the notice back once an account works again, then announces the next refusal', async () => {
+    const channel = installChannel()
+    useProbeAccount()
+    world.defaultOutcome = ACCOUNT_INELIGIBLE
+    await probe()
+
+    world.defaultOutcome = OK
+    await probe()
+    assert.deepEqual(channel.dismissed, [ACCOUNT_NOTICE_ID])
+
+    world.defaultOutcome = ACCOUNT_INELIGIBLE
+    await probe()
+    assert.equal(channel.shown.length, 2)
+  })
+
+  it('keeps it apart from the lost-login notice, and takes both back when the probe works again', async () => {
+    const channel = installChannel()
+    useProbeAccount()
+    world.defaultOutcome = ACCOUNT_INELIGIBLE
+    await probe()
+    loseLogin()
+    await probe()
+    assert.deepEqual(
+      channel.shown.map((notice) => notice.id),
+      [ACCOUNT_NOTICE_ID, NOTICE_ID]
+    )
+
+    useProbeAccount()
+    world.defaultOutcome = OK
+    await probe()
+
+    assert.deepEqual([...channel.dismissed].sort(), [ACCOUNT_NOTICE_ID, NOTICE_ID].sort())
+  })
+
+  it('tells the refused account first when another account has lost its login', async () => {
+    const channel = installChannel()
+    useProbeAccounts(PROBE_ACCOUNT, BACKUP_ACCOUNT)
+    world.managerBackups = { [BACKUP_ACCOUNT]: world.managerBackups[BACKUP_ACCOUNT] }
+    world.defaultOutcome = ACCOUNT_INELIGIBLE
+
+    await probe()
+
+    assert.deepEqual(
+      channel.shown.map((notice) => notice.id),
+      [ACCOUNT_NOTICE_ID]
+    )
   })
 })

@@ -1,21 +1,16 @@
 // [INPUT] 官方 agy CLI（路径见 sparkleAgyProbeMethod::agyBinPath）· 探测专用干净目录 · 调用方给的出口代理地址 ·
+//         sparkleAgyCliClassify::classifyCliRun/NativeAgyResponse (POS: agy CLI 运行结果的归类) ·
 //         sparkleAgyOauthTrap::OAUTH_MARKER_ENV/installOauthTrap (POS: 探测进程的授权页拦截) ·
-//         sparkleAgyProbeLogin::prepareProbeLogin (POS: 探测登录的准备) ·
-//         sparkleAgyProbeLoginCore::classifySignInFailure/describeSignInFailure (POS: 探测登录的纯逻辑) ·
+//         sparkleAgyProbeAccounts::withProbeAccounts (POS: 探测账号的换号) ·
 //         sparkleAgyProbeMethod::agyBinPath/buildAgyProbeArgs (POS: 探测手段的唯一定义) ·
-//         sparkleAgyProviderCore::AGY_LOCATION_REJECTION (POS: agy provider 与分组配置) ·
 //         utils/dirs::dataDir (POS: 应用目录与路径常量)
-// [OUTPUT] AGY_PROBE_DIR · requestNativeAgy · NativeAgyResponse
-// [POS] 跑一次官方 agy CLI 的真实请求，把这次运行归类成 HTTP 状态：地区被拒 → 400，退出码 0 → 200，
-// 生成请求被限流 → 429（请求已到达 Google，链路是通的），登录问题 → 403，其余 → 500。
-// 没登录上不归类、单独报告（请求没发出去）：按日志分成「没有可用登录 / 被 Google 拒绝」（`unauthenticated`，与出口无关）
-// 与「刷新令牌时出错」（`refresh-failed`：出口连不上令牌端点或 Google 瞬时故障，登录本身没被否定，只是这个出口这次没跑通）。
-// CLI 拒绝了这次调用本身（参数或取值不被接受，请求没发出去）同样不归类：`blind`——探测手段失效，对任何出口都测不出结论，
-// 与出口好坏无关；把它当成「出口没跑通」会让每个候选都「测不出」，巡检据此空转。
-// 登录来源：探测账号文件指定了账号，就用 Agy 管家里该账号的登录（同步进探测目录自己的登录文件、强制只用它）；没指定就沿用 CLI 自己的登录。
+// [OUTPUT] AGY_PROBE_DIR · requestNativeAgy
+// [POS] 跑一次官方 agy CLI 的真实请求，把这次运行交给 sparkleAgyCliClassify 归类。
+// 登录来源：探测账号文件指定了账号，就用 Agy 管家里该账号的登录（同步进探测目录自己的登录文件、强制只用它），
+// 首选账号用不了时换备选账号重跑（见 sparkleAgyProbeAccounts）；没指定就沿用 CLI 自己的登录。
 // 没登录上时 CLI 会拉起授权页然后干等，授权页拦截一看到拉起就立刻杀掉进程收场。
 // 地区被拒有两处证据：生成请求的 400 在 CLI 输出里；aicode 的 403 `LOCATION_NOT_ELIGIBLE` 只写进 CLI 日志，
-// 此时生成请求常常仍返回 200，所以每次运行都指定独立的日志文件并读取它；生成请求的 429 与没登录的终态同样只在日志里。
+// 此时生成请求常常仍返回 200，所以每次运行都指定独立的日志文件并读取它；生成请求的 429、没登录与账号被拒的终态同样只在日志里。
 // 干净目录不加载用户的 skills / MCP / 全局规则（34k → 6.9k input），同时保留官方客户端的全部请求特征。
 // 出口由调用方用环境变量代理指定：探测进程的全部连接经这个代理出站，不碰用户正在使用的 TUN 路由。
 
@@ -25,11 +20,10 @@ import { homedir } from 'node:os'
 import { copyFile, mkdir, readdir, readFile, stat, unlink } from 'fs/promises'
 import path from 'path'
 import { dataDir } from '../utils/dirs'
+import { classifyCliRun, type NativeAgyResponse } from './sparkleAgyCliClassify'
 import { installOauthTrap, OAUTH_MARKER_ENV } from './sparkleAgyOauthTrap'
-import { prepareProbeLogin } from './sparkleAgyProbeLogin'
-import { classifySignInFailure, describeSignInFailure } from './sparkleAgyProbeLoginCore'
+import { withProbeAccounts } from './sparkleAgyProbeAccounts'
 import { agyBinPath, buildAgyProbeArgs } from './sparkleAgyProbeMethod'
-import { AGY_LOCATION_REJECTION } from './sparkleAgyProviderCore'
 
 /**
  * 探测专用数据目录：只保留官方 CLI 的最小状态（登录或来自 CLI 自己的存储，或是下面登录文件里同步来的探测账号）。
@@ -53,42 +47,6 @@ const AGY_PROBE_ARTIFACTS = [
   { dir: 'conversations', pattern: /\.db(?:-(?:wal|shm))?$/ },
   { dir: AGY_PROBE_LOG_SUBDIR, pattern: /\.(?:log|oauth)$/ }
 ] as const
-/** 判定依据截取命中处前后各多少字符：既要让命中的文案留在里面，又不把整份日志带出去。 */
-const EVIDENCE_CONTEXT_CHARS = 120
-/** 输出里的登录 / 权限问题：与出口无关，不能怪到节点头上。 */
-const AUTH_PROBLEM = /FAILED_PRECONDITION|PERMISSION_DENIED|not logged|sign in|authentication/i
-
-/**
- * 生成请求自己被 Google 限流（账号额度用尽）：请求已经经出口到达 Google 并得到了回应。
- * 只认生成请求这一条：拉实验配置、模型列表等其它请求被限流，说明不了生成接口是通的。
- */
-const GENERATION_RATE_LIMITED =
-  /generating and executing: transport error \(ResourceExhausted, HTTP 429\)/
-
-/**
- * 没登录、交互式 OAuth 一直等不到授权：CLI 在日志里留下的终态，请求根本没发出去。
- * 已登录的运行在启动瞬间也会打印「未登录」（静默登录成功之前 token 还没就绪），所以只认这条终态。
- */
-const AUTH_TIMED_OUT = /Print mode: auth timed out/
-
-/**
- * CLI 自己拒绝了这次调用（取值不被接受：`invalid model selection`；参数不存在：`flags provided but not defined`），
- * 请求没发出去。两句都是 CLI 的原文，实测于每种非法参数的真实运行。
- */
-const INVOCATION_REJECTED = /invalid model selection|flags? provided but not defined/
-
-/**
- * 一次 agy CLI 探测的原始结果：拿到响应（已归类成 HTTP 状态）、CLI 起不来、没登录（`reason` 写进日志）、
- * 刷新登录令牌时出错（令牌没被否定，见 `classifySignInFailure` 的 `transient`）、调用本身被 CLI 拒绝
- * （`blind`：探测手段失效，`evidence` 是 CLI 的原文片段），或超时被杀。
- */
-export type NativeAgyResponse =
-  | { kind: 'response'; status: number; body: string }
-  | { kind: 'unreachable' }
-  | { kind: 'unauthenticated'; reason: string }
-  | { kind: 'refresh-failed' }
-  | { kind: 'blind'; evidence: string }
-  | { kind: 'timeout' }
 
 /** 清掉目录里超过保留期、且名字符合 `pattern` 的文件；目录不存在或单个文件删不掉都不影响探测。 */
 async function pruneStaleFiles(dir: string, pattern: RegExp): Promise<void> {
@@ -168,66 +126,6 @@ async function readProbeLog(file: string): Promise<string> {
   }
 }
 
-interface CliRun {
-  code: number | null
-  /** stdout + stderr。 */
-  output: string
-  /** 本次运行的 CLI 日志；读不到时为空串。 */
-  log: string
-  /** CLI 拉起过授权页（被授权页拦截发现并杀掉）：没登录上，请求没发出去。 */
-  prompted: boolean
-}
-
-/** `pattern` 先在输出里、再在日志里命中时，返回命中处前后的一小段原文作为判定依据；没命中返回 undefined。 */
-function evidenceIn(pattern: RegExp, { output, log }: CliRun): string | undefined {
-  for (const text of [output, log]) {
-    const hit = pattern.exec(text)
-    if (hit) {
-      return text.slice(
-        Math.max(0, hit.index - EVIDENCE_CONTEXT_CHARS),
-        hit.index + hit[0].length + EVIDENCE_CONTEXT_CHARS
-      )
-    }
-  }
-  return undefined
-}
-
-/**
- * 一次运行归类，先命中的先算：
- * 1. 地区被拒 → 400：先于退出码，因为 aicode 拒绝的出口上生成请求常常仍然成功；
- * 2. 退出码 0 → 200；
- * 3. 生成请求被限流 → 429：请求已经到达 Google，链路是通的，只是账号没有额度；
- * 4. 没登录上（拉起过授权页，或日志终态是等不到授权）→ 不是响应：请求没发出去；
- *    登录问题与出口无关（`unauthenticated`），刷新令牌时出错但登录没被否定的算这个出口这次没跑通（`refresh-failed`）；
- * 5. CLI 拒绝了调用本身 → `blind`：同样没发请求；排在登录之后，没登录的 CLI 也可能顺带报别的错；
- * 6. 输出里的登录 / 权限问题 → 403，其余 → 500。
- * `account` 是探测账号（没指定探测账号就是 undefined），只用来让没登录的原因说得清楚。
- */
-function classifyCliRun(run: CliRun, account: string | undefined): NativeAgyResponse {
-  const rejection = evidenceIn(AGY_LOCATION_REJECTION, run)
-  if (rejection !== undefined) {
-    return { kind: 'response', status: 400, body: rejection }
-  }
-  if (run.code === 0) {
-    return { kind: 'response', status: 200, body: run.output }
-  }
-  const rateLimited = evidenceIn(GENERATION_RATE_LIMITED, run)
-  if (rateLimited !== undefined) {
-    return { kind: 'response', status: 429, body: rateLimited }
-  }
-  if (run.prompted || AUTH_TIMED_OUT.test(run.log)) {
-    const failure = classifySignInFailure(run.log)
-    return failure === 'transient'
-      ? { kind: 'refresh-failed' }
-      : { kind: 'unauthenticated', reason: describeSignInFailure(failure, account) }
-  }
-  const rejectedInvocation = evidenceIn(INVOCATION_REJECTED, run)
-  if (rejectedInvocation !== undefined) {
-    return { kind: 'blind', evidence: rejectedInvocation }
-  }
-  return { kind: 'response', status: AUTH_PROBLEM.test(run.output) ? 403 : 500, body: run.output }
-}
-
 /** 会改变请求目标或绕过出口代理的环境变量：探测必须只经指定出口、只打官方端点。 */
 const BYPASS_ENV_NAMES = [
   'GEMINI_API_KEY',
@@ -273,22 +171,29 @@ function buildProbeEnv(
 /** 授权页标记与本次运行的日志同名不同后缀：一次运行一份，互不串。 */
 const oauthMarkerOf = (logFile: string): string => logFile.replace(/\.log$/, '.oauth')
 
-export async function requestNativeAgy(
-  timeoutMs: number,
+interface AgyRunOptions {
+  timeoutMs: number
   proxyUrl: string
-): Promise<NativeAgyResponse> {
-  await ensureAgyProbeDir()
-  const login = await prepareProbeLogin(AGY_PROBE_CLI_DIR)
-  if (login.kind === 'unavailable') {
-    return { kind: 'unauthenticated', reason: login.reason }
-  }
-  const account = login.kind === 'managed' ? login.account : undefined
+  /** 探测账号（探测目录里已是它的登录）；undefined 是沿用 CLI 自己的登录。 */
+  account: string | undefined
+  /** 起 CLI 之前调用。 */
+  onSpawn: (() => void) | undefined
+}
+
+/** 用 `account` 的登录起一次 CLI，等它收场（退出 / 超时 / 拉起授权页）并归类。 */
+function runAgy({
+  timeoutMs,
+  proxyUrl,
+  account,
+  onSpawn
+}: AgyRunOptions): Promise<NativeAgyResponse> {
   return new Promise((resolve) => {
     const printTimeoutSec = Math.max(15, Math.floor(timeoutMs / 1000) - 5)
     const logFile = nextProbeLogFile()
     const trap =
       oauthTrapDir === undefined ? undefined : { dir: oauthTrapDir, marker: oauthMarkerOf(logFile) }
     const env = buildProbeEnv(proxyUrl, account !== undefined, trap)
+    onSpawn?.()
     let child
     try {
       child = spawn(
@@ -368,4 +273,19 @@ export async function requestNativeAgy(
       }
     })
   })
+}
+
+/**
+ * 跑一次探测请求并归类：先按探测账号文件准备登录，首选账号用不了就换备选账号重跑（见 `withProbeAccounts`）。
+ * `onSpawn` 在每次起 CLI 之前调用：换账号重跑时会调用多次，调用方据此只给最后一次运行计时。
+ */
+export async function requestNativeAgy(
+  timeoutMs: number,
+  proxyUrl: string,
+  onSpawn?: () => void
+): Promise<NativeAgyResponse> {
+  await ensureAgyProbeDir()
+  return withProbeAccounts(AGY_PROBE_CLI_DIR, (account) =>
+    runAgy({ timeoutMs, proxyUrl, account, onSpawn })
+  )
 }

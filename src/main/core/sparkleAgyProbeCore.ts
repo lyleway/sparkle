@@ -18,7 +18,8 @@ import { recordAgyRejection, type AgyRejectionMemory } from './sparkleAgyReputat
 /**
  * 没出结论（`unknown`）或探测手段不可用（`fatal`）的原因：写进日志，事后能分清同样是「没结论」的几种情形。
  * - `channel`：探测通道切不到这个节点（订阅里没有它、控制器不可用）；
- * - `cli-unavailable` / `not-signed-in` / `probe-rejected`：agy CLI 起不来 / 探测账号没登录 / CLI 拒绝了探测的调用方式；
+ * - `cli-unavailable` / `not-signed-in` / `account-ineligible` / `probe-rejected`：agy CLI 起不来 / 探测账号没登录 /
+ *   探测账号被 Google 拒绝使用（要先验证）/ CLI 拒绝了探测的调用方式；
  * - `token-refresh`：刷新登录令牌时出错，登录本身没被否定（出口连不上令牌端点，或 Google 瞬时故障）；
  * - `timeout`：探测超时；
  * - `http-<状态码>`：拿到了响应，但不是可定性的结论。
@@ -27,6 +28,7 @@ export type AgyInconclusiveCause =
   | 'channel'
   | 'cli-unavailable'
   | 'not-signed-in'
+  | 'account-ineligible'
   | 'probe-rejected'
   | 'token-refresh'
   | 'timeout'
@@ -35,7 +37,7 @@ export type AgyInconclusiveCause =
 export interface AgyAuditOutcome {
   verdict: AgyProbeVerdict
   rttMs: number
-  /** 探测手段本身不可用（agy CLI 起不来、没登录、CLI 拒绝了探测的调用方式，或响应被判 `fatal`），继续巡检没有意义。 */
+  /** 探测手段本身不可用（agy CLI 起不来、没登录、账号被拒绝使用、CLI 拒绝了探测的调用方式，或响应被判 `fatal`），继续巡检没有意义。 */
   fatal: boolean
   /** 没出结论或手段不可用时的原因；有结论（`usable` / `unusable`）时没有。 */
   cause?: AgyInconclusiveCause
