@@ -339,7 +339,7 @@ async function reviveAndVerify(isEnabled: DedicatedGroupGate): Promise<void> {
 let agyProbeTimer: NodeJS.Timeout | undefined
 
 /**
- * 启动常驻巡检，并订阅内核告警以便出口失联时不等下一拍；重复调用无副作用。
+ * 启动常驻巡检，并订阅内核告警以便出口失联或降级时不等下一拍；重复调用无副作用。
  * 巡检与告警触发的存活核实都先问开关：agy 组被关闭时整轮跳过，不发任何请求。
  */
 export function startSparkleAgyProbeLoop(isEnabled: DedicatedGroupGate): void {

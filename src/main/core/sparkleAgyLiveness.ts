@@ -9,7 +9,7 @@
 //         sparkleAgyRound::AgyRound/convergeRoundProvider/isRoundCurrent/roundRejections/selectPin (POS: agy 一轮巡检上下文) ·
 //         sparkleAgyState::clearAgyRepairBackoff/markAgyPinTentative (POS: agy 巡检状态持久化) ·
 //         tcpDialFailureCore::TcpDialFailureWatch (POS: 内核「TCP 拨号失败」告警的纯解析与按组观察) ·
-//         utils/bestEffortLog::bestEffortLog · utils/log::appendAppLog (POS: 应用日志与内核日志)
+//         utils/bestEffortLog::bestEffortLog (POS: 永不 reject 的日志包装) · utils/log::appendAppLog (POS: 应用日志与内核日志)
 // [OUTPUT] reviveAgyExit · AgyLivenessOutcome
 // [POS] agy 出口存活守卫：真实流量在 agy 出口上失败时，核实 pin 出了什么问题，换到连得通的节点。
 // `🎯 agy 专用` 是粘性 select 组，内核不会替它换节点；定时复测靠官方 CLI 采样，既依赖探测账号登录、间隔又长，

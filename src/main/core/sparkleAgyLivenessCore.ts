@@ -7,7 +7,7 @@
 // [POS] agy 出口存活守卫的纯规则（无 I/O）：候选顺序与拨测通道归属。触发冷却、拨测参数、换出口的限频与隔离与 gemini 共用（见 dedicatedLivenessCore）。
 // 守卫只回答「出口连不连得通」，不回答「Google 认不认这个出口」——后者只有真实 agy 请求能定性（见 sparkleAgyProbe）。
 // 所以它采纳的节点是未经验证的：候选先挑已通过真实请求的节点，再按地区优先级挑没测过的，
-// 被拒证据里的节点（Google 刚拒过这个出口的地区：被拒记忆，或 Gemini 地区探测已确认锁区）一律不当候选。
+// 被拒证据里的节点——Google 刚拒过这个出口的地区（被拒记忆，或 Gemini 地区探测已确认锁区），或这个出口刚被判过卡死（2 小时内的卡死记忆）——一律不当候选。
 
 import { resolveProviderNameForLeaf, type ProviderLeafListing } from './mihomoProxyDelayCore'
 import { computeProxyNodeFingerprint } from './proxyNodeFingerprintCore'
@@ -28,7 +28,7 @@ export interface LivenessCandidateInput {
   proxies: readonly AgyProxyRecord[]
   regionPriority: readonly string[]
   cache: AgyNodeProbeCache
-  /** 被拒证据：节点名 → Google 判定这个出口地区被拒的时间。 */
+  /** 被拒证据：节点名 → 判定该出口要回避的时间（地区被拒，或 2 小时内判过卡死），由 `roundRejections` 并成一份视图。 */
   rejections: ReadonlyMap<string, number>
   /** 不当候选的节点：正在被怀疑的出口与被隔离的节点。 */
   excluded: (name: string) => boolean

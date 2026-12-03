@@ -1,5 +1,7 @@
-// [INPUT] agyHealthCore（记录的形状）· src/main/core/sparkleAgyEvidenceFixtures::glogStamp（agy 日志的时间戳写法）
-// [OUTPUT] 验收脚本三份测试共用的夹具：固定起点 ONSET、换节点与卡死段的构造器、agy 在出口上发请求时写下的起始记录
+// [INPUT] agyHealthCore::PinChange/StallEpisode (POS: agy 出口卡死的事后验收) ·
+//         src/main/core/sparkleAgyEvidenceFixtures::glogStamp (POS: agy 生产证据测试的日志夹具)
+// [OUTPUT] SECOND_MS: 一秒的毫秒数 · ONSET: 真实卡死时间线的起点（2026-12-03 15:06:21）· change: 换节点记录的构造器 ·
+//          episode: 卡死段的构造器 · requestStart: agy 在出口上发请求时写下的起始记录（成功与失败的请求都有这一行）
 // [POS] 只被 agyHealth*.test.ts 引用。放在一处是为了让「真实日志里请求起始记录长什么样」只有一份，
 //       计数规则（countExitRequests）与端到端用例用的永远是同一行文字。
 import { createRequire } from 'node:module'
