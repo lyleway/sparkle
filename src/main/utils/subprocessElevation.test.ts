@@ -21,7 +21,7 @@ esac
 `
 
 async function until(condition: () => boolean, what: string): Promise<void> {
-  const deadline = Date.now() + 5_000
+  const deadline = Date.now() + 30_000
   while (!condition()) {
     assert.ok(Date.now() < deadline, `timed out waiting for: ${what}`)
     await sleep(20)

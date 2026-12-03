@@ -54,7 +54,7 @@ async function startService(responder?: ServiceResponder): Promise<void> {
 async function waitFor(
   condition: () => boolean,
   description: string,
-  timeoutMs = 4000
+  timeoutMs = 20_000
 ): Promise<void> {
   const deadline = Date.now() + timeoutMs
   while (!condition()) {

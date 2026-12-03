@@ -6,10 +6,13 @@
 //          macOs26Release · Scenario · ChainModules
 // [POS] 测试专用：「服务不可用」整条真实链路（service/api 拦截器 → 可用性监视器 → 回退政策 → 执行者 → core/manager）
 //       接在 unix socket 的假 sparkle-service 上运行，只替换进程边界（electron、配置、日志、通知、事件流、内核进程）
-//       与时间（虚拟延时 + 模拟 Date）；world 是替身读写的唯一状态，所有副作用按发生顺序记入 world.calls。
+//       与时间（虚拟延时 + 模拟 Date；真实请求按在途计数判定落定，不靠固定等待）；world 是替身读写的唯一状态，
+//       所有副作用按发生顺序记入 world.calls。
 import assert from 'node:assert/strict'
+import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
+import { performance } from 'node:perf_hooks'
 import { mock } from 'node:test'
 import { setImmediate as settle, setTimeout as realSleep } from 'node:timers/promises'
 import { startFakeService } from '../../../scripts/testing/fakeSparkleService'
@@ -23,8 +26,8 @@ export const macOs26Release = '25.5.0'
 
 /** 虚拟时间的起点：取一个真实的墙钟量级，签名的时间戳窗口校验才有意义。 */
 const virtualEpochMs = 1_800_000_000_000
-/** 每次推进虚拟时间后留给 unix socket 往返与微任务排空的真实时间。 */
-const ioQuiesceMs = 10
+/** 在途的真实请求迟迟不结束时放弃等待并判失败，而不是让测试挂起。 */
+const ioBudgetMs = 30_000
 
 export type ChainModules = {
   manager: typeof import('./manager')
@@ -246,6 +249,22 @@ function clearChainModuleCache(): void {
 
 let originalPlatform: PropertyDescriptor | undefined
 let releaseMock: { mock: { restore(): void } } | undefined
+let httpRequestMock: { mock: { restore(): void } } | undefined
+let httpInFlight = 0
+
+/** 记录在途的真实 HTTP 请求（含探测用的独立 axios）：请求以 close 事件收尾，成功、失败、超时都会触发。 */
+function trackHttpRequests(): void {
+  httpInFlight = 0
+  const nativeRequest = http.request
+  httpRequestMock = mock.method(http, 'request', (...args: Parameters<typeof http.request>) => {
+    const request = nativeRequest(...args)
+    httpInFlight += 1
+    request.once('close', () => {
+      httpInFlight -= 1
+    })
+    return request
+  })
+}
 
 export async function beginScenario(options: {
   osRelease: string
@@ -270,6 +289,7 @@ export async function beginScenario(options: {
   originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform')
   Object.defineProperty(process, 'platform', { value: 'darwin' })
   releaseMock = mock.method(os, 'release', () => world.osRelease)
+  trackHttpRequests()
 
   const fake = await startFakeService(options.responder)
   world.fake = fake
@@ -289,16 +309,29 @@ export async function endScenario(): Promise<void> {
   mock.timers.reset()
   // 不能用 mock.restoreAll()：它会把 mock.module 注册的进程边界替身一并撤掉。
   releaseMock?.mock.restore()
+  httpRequestMock?.mock.restore()
   if (originalPlatform) Object.defineProperty(process, 'platform', originalPlatform)
   world.pendingDelays = []
   await world.fake?.close()
   world.fake = null
 }
 
-/** 等 unix socket 往返与微任务排空：这是真实 I/O，没有可订阅的完成事件，只能让出事件循环。 */
+/**
+ * 等真实 I/O 与微任务排空：在途请求归零后，连续两轮让出事件循环仍无新请求才算落定。
+ * 不用固定时长的等待：机器满载时 unix socket 往返可以远超任何固定值，等多久够取决于负载。
+ */
 async function quiesce(): Promise<void> {
-  await realSleep(ioQuiesceMs)
-  await settle()
+  const startedAt = performance.now()
+  for (let quietRounds = 0; quietRounds < 2; ) {
+    await settle()
+    if (httpInFlight === 0) {
+      quietRounds += 1
+      continue
+    }
+    quietRounds = 0
+    assert.ok(performance.now() - startedAt < ioBudgetMs, `真实请求在 ${ioBudgetMs} ms 内没有完成`)
+    await realSleep(1)
+  }
 }
 
 /** 把虚拟时间推进 ms：按到期顺序逐个放行延时，每放行一个就先让它引发的真实 I/O 完成。 */
