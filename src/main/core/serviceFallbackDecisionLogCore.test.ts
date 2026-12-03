@@ -116,4 +116,24 @@ describe('formatServiceFallbackDecisionLog', () => {
     assert.equal(line.indexOf('\n'), line.length - 1)
     assert.doesNotMatch(line, /authorization|signature|token|secret/i)
   })
+
+  it('reads only the message of a failed request, never the request or response it carries', () => {
+    const failedRequest = Object.assign(new Error('Request failed with status code 503'), {
+      config: { headers: { Authorization: 'SPARKLE-AUTH-V2 key-id:deadbeef-signature' } },
+      response: { status: 503, data: { token: 'hunter2' } }
+    })
+
+    const line = formatServiceFallbackDecisionLog({
+      decision: 'refuse',
+      reason: 'macos26-service-installed',
+      source: 'async',
+      trigger: failedRequest,
+      probes: 3,
+      elapsedMs: 10_000,
+      environment: { platform: 'darwin', osRelease: '25.0.0', installState: 'running' }
+    })
+
+    assert.match(line, /trigger="Request failed with status code 503"/)
+    assert.doesNotMatch(line, /SPARKLE-AUTH|deadbeef|hunter2/)
+  })
 })
