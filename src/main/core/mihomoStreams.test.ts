@@ -70,7 +70,7 @@ describe('mihomoStreams wiring', () => {
     mock.module('../resolve/floatingWindow', {
       exports: { floatingWindow: windowStub('floating') }
     })
-    mock.module('../service/api', {
+    mock.module('../service/serviceAuth', {
       exports: {
         getServiceAuthHeaders: (method: string, path: string): Record<string, string> => ({
           authorization: `${method} ${path}`

@@ -1,5 +1,5 @@
 // [INPUT] config::getAppConfig/getControledMihomoConfig · utils/dirs::mihomoIpcPath/serviceIpcPath ·
-//         service/api::getServiceAuthHeaders · index::mainWindow · resolve/tray · resolve/floatingWindow · utils/log::publishMihomoLog ·
+//         service/serviceAuth::getServiceAuthHeaders · index::mainWindow · resolve/tray · resolve/floatingWindow · utils/log::publishMihomoLog ·
 //         managedStream::createManagedStream (POS: 数据流连接生命周期) · listenerHub::createListenerHub (POS: 订阅者广播) ·
 //         utils/calc::calcTraffic (POS: 流量数值格式化)
 // [OUTPUT] startMihomoTraffic · stopMihomoTraffic · startMihomoMemory · stopMihomoMemory · startMihomoLogs · stopMihomoLogs ·
@@ -13,7 +13,7 @@ import { mainWindow } from '..'
 import { getAppConfig, getControledMihomoConfig } from '../config'
 import { tray } from '../resolve/tray'
 import { floatingWindow } from '../resolve/floatingWindow'
-import { getServiceAuthHeaders } from '../service/api'
+import { getServiceAuthHeaders } from '../service/serviceAuth'
 import { calcTraffic } from '../utils/calc'
 import { mihomoIpcPath, serviceIpcPath } from '../utils/dirs'
 import { publishMihomoLog } from '../utils/log'

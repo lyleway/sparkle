@@ -4,15 +4,13 @@ import { promisify } from 'util'
 import { execFile, execFileSync } from 'child_process'
 import { servicePath } from '../utils/dirs'
 import { net } from 'electron'
+import { disableProxy, setPac, setProxy } from '../service/api'
 import {
-  disableProxy,
-  setPac,
-  setProxy,
   startServiceSysproxyEventStream,
   stopServiceSysproxyEventStream,
   subscribeServiceSysproxyEvents
-} from '../service/api'
-import type { ServiceSysproxyEvent } from '../service/api'
+} from '../service/serviceEventStreams'
+import type { ServiceSysproxyEvent } from '../service/serviceEventStreams'
 import { appendAppLog } from '../utils/log'
 import { showNotification } from '../utils/notification'
 import { timeSwitchOperation } from '../utils/switchTiming'

@@ -10,6 +10,9 @@
 //         resolve/gistApi::uploadRuntimeConfig (POS: Gist 运行时配置上传) ·
 //         resolve/trafficMonitor::startMonitor (POS: 流量监视子进程) ·
 //         service/api::getCoreStatus/startCore/restartCore/stopCore… (POS: service 模式签名 API) ·
+//         service/serviceAvailability::setServiceUnavailableFallbackHandler (POS: 服务不可用的触发与探测) ·
+//         service/serviceErrors::isServiceConnectionError/isServiceUnavailableError (POS: service API 失败的表示与分类) ·
+//         service/serviceEventStreams::startServiceCoreEventStream/stopServiceCoreEventStream/stopServiceSysproxyEventStream/subscribeServiceCoreEvents… (POS: service 事件流) ·
 //         service/fallback::clearAppUpdateServiceFallbackPause/getServiceFallbackPolicy/shouldSkipServiceUnavailableFallback (POS: service 不可用时的回退策略) ·
 //         service/manager::serviceStatus (POS: service 密钥管理与初始化) ·
 //         serviceCoreProviderParityCore::resolveExpectedProxyProviderIds/collectRunningProxyProviderIds/formatProviderParityMismatchLog/shouldRestartServiceCoreForProviderParity (POS: service 内核 provider 一致性判定) ·
@@ -55,17 +58,18 @@ import {
   startCore as startServiceCore,
   restartCore as restartServiceCoreApi,
   stopCore as stopServiceCore,
+  type ServiceCoreLaunchProfile
+} from '../service/api'
+import {
   startServiceCoreEventStream,
   stopServiceCoreEventStream,
   stopServiceSysproxyEventStream,
   subscribeServiceCoreEvents,
   subscribeServiceCoreEventStream,
-  setServiceUnavailableFallbackHandler,
-  isServiceConnectionError,
-  isServiceUnavailableError,
-  type ServiceCoreEvent,
-  type ServiceCoreLaunchProfile
-} from '../service/api'
+  type ServiceCoreEvent
+} from '../service/serviceEventStreams'
+import { setServiceUnavailableFallbackHandler } from '../service/serviceAvailability'
+import { isServiceConnectionError, isServiceUnavailableError } from '../service/serviceErrors'
 import { serviceStatus } from '../service/manager'
 import {
   clearAppUpdateServiceFallbackPause,

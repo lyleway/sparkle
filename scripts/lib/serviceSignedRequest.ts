@@ -4,7 +4,7 @@
 //          buildCanonicalRequest · signServiceRequest: SPARKLE-AUTH-V2 规范串与签名 · loadServiceAuth ·
 //          requestOverSocket: 经 unix socket 发 HTTP 请求（不签名）· callService: 带签名调用服务 ·
 //          ServiceAuth · ServiceResponse · SigningClock · CanonicalRequestInput · SocketRequest · ServiceCall
-// [POS] 脚本侧调用 sparkle-service 的唯一 SPARKLE-AUTH-V2 签名实现。规范串与 src/main/service/api.ts
+// [POS] 脚本侧调用 sparkle-service 的唯一 SPARKLE-AUTH-V2 签名实现。规范串与 src/main/service/serviceAuth.ts
 // 逐字段一致（由 serviceSignedRequest.test.ts 用 App 自己的签名反向验证）；脚本不得各自再复制一份。
 
 import crypto from 'node:crypto'
