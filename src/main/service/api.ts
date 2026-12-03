@@ -1,6 +1,6 @@
 // [INPUT] key::KeyManager (POS: service 通信的密钥对与签名) ·
 //         serviceAuth::setServiceKeyManager/attachServiceAuth (POS: SPARKLE-AUTH-V2 请求签名) ·
-//         serviceErrors::createServiceAPIError/isServiceUnavailableError (POS: service API 失败的表示与分类) ·
+//         serviceErrors::createServiceAPIError/isServiceUnavailableSignal (POS: service API 失败的表示与分类) ·
 //         serviceAvailability::scheduleServiceUnavailableFallback (POS: 服务不可用的触发与探测) ·
 //         utils/dirs::serviceIpcPath (POS: 应用目录与路径常量) · axios
 // [OUTPUT] ServiceCoreLaunchProfile · initServiceAPI · createSignedServiceAxios · getServiceAxios · ping · test ·
@@ -12,14 +12,14 @@ import { KeyManager } from './key'
 import { serviceIpcPath } from '../utils/dirs'
 import { scheduleServiceUnavailableFallback } from './serviceAvailability'
 import { attachServiceAuth, setServiceKeyManager } from './serviceAuth'
-import { createServiceAPIError, isServiceUnavailableError } from './serviceErrors'
+import { createServiceAPIError, isServiceUnavailableSignal } from './serviceErrors'
 
 let serviceAxios: AxiosInstance | null = null
 
 function handleServiceAxiosError(error: unknown): Promise<never> {
   const serviceError = createServiceAPIError(error)
 
-  if (isServiceUnavailableError(error) || isServiceUnavailableError(serviceError)) {
+  if (isServiceUnavailableSignal(error) || isServiceUnavailableSignal(serviceError)) {
     scheduleServiceUnavailableFallback(serviceError)
   }
 

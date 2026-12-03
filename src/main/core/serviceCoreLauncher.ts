@@ -3,7 +3,7 @@
 //         service/api::getCoreStatus/startCore/restartCore/ServiceCoreLaunchProfile (POS: service 模式签名 API) ·
 //         service/fallback::clearAppUpdateServiceFallbackPause/getServiceFallbackPolicy (POS: service 不可用时的回退策略) ·
 //         service/manager::serviceStatus (POS: service 密钥管理与初始化) ·
-//         service/serviceErrors::isServiceConnectionError/isServiceUnavailableError (POS: service API 失败的表示与分类) ·
+//         service/serviceErrors::hasServiceRefusalStatus/isServiceConnectionError/isServiceUnavailableSignal (POS: service API 失败的表示与分类) ·
 //         serviceCoreProviderParityCore::resolveExpectedProxyProviderIds/collectRunningProxyProviderIds/formatProviderParityMismatchLog/shouldRestartServiceCoreForProviderParity (POS: service 内核 provider 一致性判定) ·
 //         utils/delay::delay · utils/log::appendAppLog (POS: 应用日志与内核日志)
 // [OUTPUT] probeServiceCoreBeforeStart · waitForServiceCoreConnection · launchServiceCore ·
@@ -19,7 +19,11 @@ import {
 import type { ServiceCoreLaunchProfile } from '../service/api'
 import { clearAppUpdateServiceFallbackPause, getServiceFallbackPolicy } from '../service/fallback'
 import { serviceStatus } from '../service/manager'
-import { isServiceConnectionError, isServiceUnavailableError } from '../service/serviceErrors'
+import {
+  hasServiceRefusalStatus,
+  isServiceConnectionError,
+  isServiceUnavailableSignal
+} from '../service/serviceErrors'
 import { delay } from '../utils/delay'
 import { appendAppLog } from '../utils/log'
 import { getRuntimeConfig } from './factory'
@@ -46,7 +50,7 @@ export async function probeServiceCoreBeforeStart(): Promise<ServiceCoreStartPro
     await getCoreStatus()
     return { available: true, running: await probeMihomoCoreLive() }
   } catch (error) {
-    if (!isServiceUnavailableError(error)) {
+    if (!isServiceUnavailableSignal(error)) {
       return { available: true, running: false }
     }
     const probe = await waitForServiceCoreConnection(error)
@@ -93,7 +97,7 @@ export async function waitForServiceCoreConnection(
       return { reachable: true, running: true, error: lastError }
     } catch (error) {
       lastError = error
-      if (isServiceUnavailableError(error) && !isServiceConnectionError(error)) {
+      if (hasServiceRefusalStatus(error) && !isServiceConnectionError(error)) {
         if (!pausedForAppUpdate) {
           return { reachable: false, running: false, error }
         }

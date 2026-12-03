@@ -3,7 +3,7 @@
 //         coreLogNotifications::notifyCoreLog (POS: 内核日志驱动的用户通知) ·
 //         mihomoApi::getAxios (POS: mihomo 控制器访问层) ·
 //         service/api::getCoreStatus/stopCore/ServiceCoreLaunchProfile (POS: service 模式签名 API) ·
-//         service/serviceErrors::isServiceConnectionError/isServiceUnavailableError (POS: service API 失败的表示与分类) ·
+//         service/serviceErrors::isServiceConnectionError/isServiceUnavailableSignal (POS: service API 失败的表示与分类) ·
 //         service/serviceEventStreams::startServiceCoreEventStream/stopServiceCoreEventStream/subscribeServiceCoreEvents/subscribeServiceCoreEventStream/ServiceCoreEvent (POS: service 事件流) ·
 //         serviceCoreLauncher::launchServiceCore/waitForServiceCoreConnection (POS: service 内核的启动前探测与拉起) ·
 //         utils/delay::delay · utils/log::appendAppLog/setMihomoLogSource (POS: 应用日志与内核日志)
@@ -17,7 +17,7 @@ import { mainWindow } from '..'
 import { getAppConfig } from '../config'
 import { getCoreStatus, stopCore as stopServiceCore } from '../service/api'
 import type { ServiceCoreLaunchProfile } from '../service/api'
-import { isServiceConnectionError, isServiceUnavailableError } from '../service/serviceErrors'
+import { isServiceConnectionError, isServiceUnavailableSignal } from '../service/serviceErrors'
 import {
   startServiceCoreEventStream,
   stopServiceCoreEventStream,
@@ -274,7 +274,7 @@ export function createServiceCoreSession(host: ServiceCoreSessionHost): ServiceC
       await launchServiceCore(serviceProfile, serviceCoreRunning)
       serviceCoreManaged = true
     } catch (error) {
-      if (!isServiceUnavailableError(error)) {
+      if (!isServiceUnavailableSignal(error)) {
         throw error
       }
       const probe = await waitForServiceCoreConnection(error)

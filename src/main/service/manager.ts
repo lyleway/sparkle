@@ -3,7 +3,7 @@ import { execWithElevation } from '../utils/elevation'
 import { UserCancelledError, isUserCancelledError } from '../utils/userCancelledError'
 import { KeyManager, type KeyPair, computeKeyId } from './key'
 import { initServiceAPI, getServiceAxios, ping, test } from './api'
-import { ServiceAPIError } from './serviceErrors'
+import { ServiceAPIError, hasServiceRefusalStatus } from './serviceErrors'
 import { getAppConfig, patchAppConfig } from '../config/app'
 import { execFile } from 'child_process'
 import { promisify } from 'util'
@@ -342,11 +342,7 @@ export async function serviceStatus(): Promise<
         await test()
         return 'running'
       } catch (error) {
-        if (
-          error instanceof ServiceAPIError &&
-          error.status !== undefined &&
-          [401, 403, 409, 503].includes(error.status)
-        ) {
+        if (error instanceof ServiceAPIError && hasServiceRefusalStatus(error)) {
           return 'need-init'
         }
         return 'unknown'
