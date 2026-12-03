@@ -4,6 +4,7 @@ import { existsSync } from 'node:fs'
 import path from 'node:path'
 import { afterEach, before, describe, it, mock } from 'node:test'
 import { makeTempDir } from '../../../scripts/testing/tempDirs'
+import { createCoreHookWaiter } from './coreHookWaiter'
 
 type StartupHookModule = typeof import('./startupHook')
 
@@ -46,5 +47,9 @@ describe('createCoreStartupHook', () => {
     const hook = await startupHook.createCoreStartupHook()
 
     assert.equal(hook.postUpCommand, `type nul > ${hook.upFile}`)
+  })
+
+  it('hands out the hook waiter of coreHookWaiter itself, so callers wait with the tested implementation', () => {
+    assert.equal(startupHook.createCoreHookWaiter, createCoreHookWaiter)
   })
 })

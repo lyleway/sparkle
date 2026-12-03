@@ -287,4 +287,51 @@ describe('network detection', () => {
       '[Network]: network detection failed, Error: core would not stop\n'
     ])
   })
+
+  describe('stopping the detection', () => {
+    const probingController = (probes: boolean[]): NetworkCoreController =>
+      controllerOf({
+        shouldStartCore: (networkDownHandled) => {
+          probes.push(networkDownHandled)
+          return false
+        }
+      })
+
+    it('ends the periodic checks', async () => {
+      const probes: boolean[] = []
+      const network = loadNetwork()
+      await network.startNetworkDetection(probingController(probes))
+      await tick()
+      assert.equal(probes.length, 1)
+
+      await network.stopNetworkDetection()
+      await tick(3)
+
+      assert.equal(probes.length, 1)
+    })
+
+    it('ends the detection with one stop even if it was started twice', async () => {
+      const probes: boolean[] = []
+      const network = loadNetwork()
+      const controller = probingController(probes)
+      await network.startNetworkDetection(controller)
+      await network.startNetworkDetection(controller)
+
+      await network.stopNetworkDetection()
+      await tick(2)
+
+      assert.equal(probes.length, 0)
+    })
+
+    it('is harmless without a running detection, which can still be started afterwards', async () => {
+      const probes: boolean[] = []
+      const network = loadNetwork()
+
+      await network.stopNetworkDetection()
+      await network.startNetworkDetection(probingController(probes))
+      await tick()
+
+      assert.equal(probes.length, 1)
+    })
+  })
 })
