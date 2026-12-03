@@ -1,10 +1,12 @@
 // [INPUT] corporateDefaultInterface::readDefaultInterface (POS: 默认网卡读取) ·
-//         corporateDnsCore::buildCorporateNameservers (POS: 公司 DNS 解析器纯逻辑)
+//         corporateDnsCore::buildCorporateNameservers (POS: 公司 DNS 解析器纯逻辑) ·
+//         prependDirectRules::prependDirectRules (POS: 直连规则前置去重)
 // [OUTPUT] ensureCorporateDirectRules · ensureCorporateDnsPolicy
 // [POS] 公司内网域名的直连规则与 DNS 策略：内网域名规则前置为 DIRECT；DNS 启用时，这些域名改用默认网卡的 DHCP 解析器加办公室静态解析器。
 
 import { readDefaultInterface } from './corporateDefaultInterface'
 import { buildCorporateNameservers } from './corporateDnsCore'
+import { prependDirectRules } from './prependDirectRules'
 
 const CORPORATE_DIRECT_RULES = [
   'DOMAIN,gitlab.staff.xdf.cn,DIRECT',
@@ -23,21 +25,9 @@ const CORPORATE_NAMESERVER_SUFFIXES = [
   '+.staff.xdf.cn'
 ] as const
 
-function hasRule(rules: string[], candidate: string): boolean {
-  return rules.some((entry) => {
-    const trimmed = entry.trim()
-    return trimmed === candidate || trimmed.startsWith(`${candidate},`)
-  })
-}
-
 /** Prepend corporate intranet hosts so they bypass proxy groups like 全球直连 → 自动选择. */
 export function ensureCorporateDirectRules(profile: MihomoConfig): void {
-  const existing = (profile.rules as string[] | undefined) ?? []
-  const additions = CORPORATE_DIRECT_RULES.filter((rule) => !hasRule(existing, rule))
-  if (additions.length === 0) {
-    return
-  }
-  ;(profile as MihomoConfig).rules = [...additions, ...existing]
+  prependDirectRules(profile, CORPORATE_DIRECT_RULES)
 }
 
 function applyCorporateNameserverPolicy(profile: MihomoConfig, servers: readonly string[]): void {
