@@ -1,32 +1,17 @@
 import assert from 'node:assert/strict'
 import { afterEach, beforeEach, describe, it, mock } from 'node:test'
 import { setImmediate as settle } from 'node:timers/promises'
-import type { ServiceFallbackInput } from './serviceFallbackPolicyCore'
-
-interface AppConfigFixture {
-  corePermissionMode?: 'service' | 'elevated'
-  sysProxy?: { enable: boolean; settingMode?: 'service' | 'exec'; guard?: boolean }
-  autoSetDNSMode?: 'service' | 'exec' | 'none'
-}
-
-const macOs15: ServiceFallbackInput = {
-  platform: 'darwin',
-  osRelease: '24.6.0',
-  installState: 'running'
-}
-const macOs26ServiceRunning: ServiceFallbackInput = {
-  platform: 'darwin',
-  osRelease: '25.5.0',
-  installState: 'running'
-}
-const macOs26ServiceStopped: ServiceFallbackInput = {
-  ...macOs26ServiceRunning,
-  installState: 'stopped'
-}
-const macOs26NoService: ServiceFallbackInput = {
-  ...macOs26ServiceRunning,
-  installState: 'not-installed'
-}
+import {
+  createFallback as createFallbackFor,
+  decisionLogs,
+  loadServiceModeFallback,
+  macOs26NoService,
+  macOs26ServiceRunning,
+  macOs26ServiceStopped,
+  resetWorld,
+  world,
+  type ServiceModeFallbackModule
+} from './serviceModeFallbackWorld'
 
 const report = {
   trigger: new Error('core events websocket disconnected'),
@@ -36,134 +21,15 @@ const report = {
 
 const refusalCooldownMs = 10 * 60_000
 
-const world: {
-  appConfig: AppConfigFixture
-  skipForAppUpdate: boolean
-  environment: ServiceFallbackInput
-  environmentReads: number
-  calls: string[]
-  logs: string[]
-  notifications: string[]
-  patches: unknown[]
-  startCoreImpl: () => Promise<Promise<void>[]>
-  openRecoveryChannelImpl: () => Promise<void>
-} = {
-  appConfig: {},
-  skipForAppUpdate: false,
-  environment: macOs15,
-  environmentReads: 0,
-  calls: [],
-  logs: [],
-  notifications: [],
-  patches: [],
-  startCoreImpl: async () => [],
-  openRecoveryChannelImpl: async () => undefined
-}
+let subject: ServiceModeFallbackModule
 
-let moduleMocked = false
-
-function loadModule(): typeof import('./serviceModeFallback') {
-  if (!moduleMocked) {
-    const windowStub = (name: string): unknown => ({
-      webContents: {
-        send: (channel: string) => world.calls.push(`${name}.send:${channel}`),
-        reload: () => world.calls.push(`${name}.reload`)
-      }
-    })
-    mock.module('..', { exports: { mainWindow: windowStub('mainWindow') } })
-    mock.module('../resolve/floatingWindow', {
-      exports: { floatingWindow: windowStub('floatingWindow') }
-    })
-    mock.module('../config', {
-      exports: {
-        getAppConfig: async () => world.appConfig,
-        patchAppConfig: async (patch: unknown) => {
-          world.calls.push('config.patch')
-          world.patches.push(patch)
-        }
-      }
-    })
-    mock.module('../service/fallback', {
-      exports: { shouldSkipServiceUnavailableFallback: () => world.skipForAppUpdate }
-    })
-    mock.module('../service/serviceEventStreams', {
-      exports: {
-        stopServiceSysproxyEventStream: () => {
-          world.calls.push('sysproxyStream.stop')
-        }
-      }
-    })
-    mock.module('../utils/log', {
-      exports: {
-        appendAppLog: async (line: string) => {
-          world.logs.push(line)
-        },
-        setMihomoLogSource: (source: string) => {
-          world.calls.push(`logSource:${source}`)
-        }
-      }
-    })
-    mock.module('../utils/notification', {
-      exports: {
-        showNotification: async ({ title }: { title: string }) => {
-          world.calls.push(`notify:${title}`)
-          world.notifications.push(title)
-        }
-      }
-    })
-    moduleMocked = true
-  }
-  delete require.cache[require.resolve('./serviceModeFallback')]
-  return require('./serviceModeFallback')
-}
-
-/** 每个测试一份全新的模块实例，并让错误类与执行者来自同一份，instanceof 才有意义。 */
-let subject: typeof import('./serviceModeFallback')
-
-function createFallback(): ReturnType<
-  typeof import('./serviceModeFallback').createServiceModeFallback
-> {
-  return subject.createServiceModeFallback({
-    startCore: async (detached) => {
-      world.calls.push(`startCore:${detached}`)
-      return world.startCoreImpl()
-    },
-    session: {
-      suspendStreams: () => {
-        world.calls.push('session.suspendStreams')
-      },
-      releaseChannel: () => {
-        world.calls.push('session.releaseChannel')
-      },
-      openRecoveryChannel: async () => {
-        world.calls.push('session.openRecoveryChannel')
-        await world.openRecoveryChannelImpl()
-      }
-    },
-    environment: async () => {
-      world.environmentReads++
-      return world.environment
-    }
-  })
-}
-
-const decisionLogs = (): string[] =>
-  world.logs.filter((line) => line.startsWith('[ServiceFallback]'))
+const createFallback = (): ReturnType<typeof createFallbackFor> => createFallbackFor(subject)
 
 beforeEach(() => {
-  world.appConfig = { corePermissionMode: 'service' }
-  world.skipForAppUpdate = false
-  world.environment = macOs15
-  world.environmentReads = 0
-  world.calls = []
-  world.logs = []
-  world.notifications = []
-  world.patches = []
-  world.startCoreImpl = async () => []
-  world.openRecoveryChannelImpl = async () => undefined
+  resetWorld()
   mock.timers.enable({ apis: ['Date'] })
   mock.timers.setTime(1_000_000)
-  subject = loadModule()
+  subject = loadServiceModeFallback()
 })
 
 afterEach(() => {
