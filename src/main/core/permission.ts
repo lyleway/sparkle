@@ -1,33 +1,41 @@
 import { execFile } from 'child_process'
 import { promisify } from 'util'
 import { mihomoCorePath } from '../utils/dirs'
+import { execWithElevation, type ElevationOptions } from '../utils/elevation'
+import { UserCancelledError, isUserCancelledError } from '../utils/userCancelledError'
 import { checkCorePermissionPathSync, hasSetuidPermission } from './permission-check'
+import { buildCorePermissionScript, type CorePermissionAction } from './permissionScriptCore'
 import { createElevateTask } from '../sys/misc'
 
 type CoreName = 'mihomo' | 'mihomo-alpha'
 
-class UserCancelledError extends Error {
-  constructor(message = '用户取消操作') {
-    super(message)
-    this.name = 'UserCancelledError'
+const allCores: CoreName[] = ['mihomo', 'mihomo-alpha']
+
+/** macOS / Linux：一次授权框处理全部目标内核（不会为每个内核各弹一个）。 */
+async function applyCorePermission(
+  action: CorePermissionAction,
+  cores: CoreName[],
+  options: ElevationOptions
+): Promise<void> {
+  const { platform } = process
+  if (platform !== 'darwin' && platform !== 'linux') {
+    return
+  }
+  const script = buildCorePermissionScript(action, platform)
+  try {
+    await execWithElevation('sh', ['-c', script, 'sh', ...cores.map(mihomoCorePath)], options)
+  } catch (error) {
+    if (isUserCancelledError(error)) {
+      throw new UserCancelledError()
+    }
+    throw error
   }
 }
 
-function isUserCancelledError(error: unknown): boolean {
-  if (error instanceof UserCancelledError) {
-    return true
-  }
-  const errorMsg = error instanceof Error ? error.message : String(error)
-  return (
-    errorMsg.includes('用户已取消') ||
-    errorMsg.includes('User canceled') ||
-    errorMsg.includes('(-128)') ||
-    errorMsg.includes('user cancelled') ||
-    errorMsg.includes('dismissed')
-  )
-}
-
-export async function manualGrantCorePermition(cores?: CoreName[]): Promise<void> {
+export async function manualGrantCorePermition(
+  cores: CoreName[] = allCores,
+  options: ElevationOptions = {}
+): Promise<void> {
   if (process.platform === 'win32') {
     try {
       await createElevateTask()
@@ -40,34 +48,7 @@ export async function manualGrantCorePermition(cores?: CoreName[]): Promise<void
     return
   }
 
-  const execFilePromise = promisify(execFile)
-
-  const grantPermission = async (coreName: CoreName): Promise<void> => {
-    const corePath = mihomoCorePath(coreName)
-    try {
-      if (process.platform === 'darwin') {
-        const escapedPath = corePath.replace(/"/g, '\\"')
-        const shell = `chown root:admin \\"${escapedPath}\\" && chmod +sx \\"${escapedPath}\\"`
-        const command = `do shell script "${shell}" with administrator privileges`
-        await execFilePromise('osascript', ['-e', command])
-      }
-      if (process.platform === 'linux') {
-        await execFilePromise('pkexec', [
-          'bash',
-          '-c',
-          `chown root:root "${corePath}" && chmod +sx "${corePath}"`
-        ])
-      }
-    } catch (error) {
-      if (isUserCancelledError(error)) {
-        throw new UserCancelledError()
-      }
-      throw error
-    }
-  }
-
-  const targetCores = cores || ['mihomo', 'mihomo-alpha']
-  await Promise.all(targetCores.map((core) => grantPermission(core)))
+  await applyCorePermission('grant', cores, options)
 }
 
 export function checkCorePermissionSync(coreName: CoreName): boolean {
@@ -99,29 +80,9 @@ export async function checkCorePermission(): Promise<{ mihomo: boolean; 'mihomo-
   }
 }
 
-export async function revokeCorePermission(cores?: CoreName[]): Promise<void> {
-  const execFilePromise = promisify(execFile)
-
-  const revokePermission = async (coreName: CoreName): Promise<void> => {
-    const corePath = mihomoCorePath(coreName)
-    try {
-      if (process.platform === 'darwin') {
-        const escapedPath = corePath.replace(/"/g, '\\"')
-        const shell = `chmod a-s \\"${escapedPath}\\"`
-        const command = `do shell script "${shell}" with administrator privileges`
-        await execFilePromise('osascript', ['-e', command])
-      }
-      if (process.platform === 'linux') {
-        await execFilePromise('pkexec', ['bash', '-c', `chmod a-s "${corePath}"`])
-      }
-    } catch (error) {
-      if (isUserCancelledError(error)) {
-        throw new UserCancelledError()
-      }
-      throw error
-    }
-  }
-
-  const targetCores = cores || ['mihomo', 'mihomo-alpha']
-  await Promise.all(targetCores.map((core) => revokePermission(core)))
+export async function revokeCorePermission(
+  cores: CoreName[] = allCores,
+  options: ElevationOptions = {}
+): Promise<void> {
+  await applyCorePermission('revoke', cores, options)
 }

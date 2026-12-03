@@ -3,8 +3,8 @@
 //         permission (POS: 内核 setuid 检查与手动授权) · 配置里的 TUN 开关、内核名与权限模式 · sysproxy
 // [OUTPUT] ensureTunCorePermissionBeforeStart: 启动内核前补齐 TUN 所需权限 · watchTunStartupLogLine: 由内核日志
 //          驱动恢复 · verifyTunAfterCoreReady: 内核就绪后复核 TUN · resetTunStartupGuardState / getTunStartupGuardState
-// [POS] TUN 启动守卫：只有内核确实需要 setuid（TUN 开启且不走 service）而缺失时才弹授权框；TUN 监听失败时
-//       有限次数地重启内核恢复，仍失败就切到系统代理兜底。
+// [POS] TUN 启动守卫：只有内核确实需要 setuid（TUN 开启且不走 service）而缺失时才弹授权框，框最多停留
+//       TUN_PERMISSION_TIMEOUT_MS，之后即被关闭；TUN 监听失败时有限次数地重启内核恢复，仍失败就切到系统代理兜底。
 
 import { getAppConfig, getControledMihomoConfig, patchAppConfig } from '../config'
 import { appendAppLog } from '../utils/log'
@@ -76,6 +76,31 @@ async function readTunCoreContext(): Promise<TunCoreContext> {
   }
 }
 
+/**
+ * 授权框最多等 TUN_PERMISSION_TIMEOUT_MS。无论超时、失败还是成功都中止授权请求：
+ * 没人再等的授权框会被关掉，不会残留在屏幕上被下一次请求叠成多个，也不会无限等待。
+ * 授权先完成时必须撤掉定时器，否则它会对已结算的 Promise 白白触发一次。
+ */
+async function grantCorePermissionWithinDeadline(
+  coreName: TunCoreContext['coreName']
+): Promise<void> {
+  const grant = new AbortController()
+  let deadline: NodeJS.Timeout | undefined
+  try {
+    await Promise.race([
+      manualGrantCorePermition([coreName], { signal: grant.signal }),
+      new Promise<never>((_, reject) => {
+        deadline = setTimeout(() => {
+          reject(new Error('TUN_PERMISSION_TIMEOUT'))
+        }, TUN_PERMISSION_TIMEOUT_MS)
+      })
+    ])
+  } finally {
+    clearTimeout(deadline)
+    grant.abort()
+  }
+}
+
 export async function ensureTunCorePermissionBeforeStart(): Promise<void> {
   if (process.platform === 'win32') {
     return
@@ -114,17 +139,8 @@ export async function ensureTunCorePermissionBeforeStart(): Promise<void> {
     )
   }, TUN_PERMISSION_LOG_INTERVAL_MS)
 
-  // 授权先完成时必须撤掉超时定时器，否则它会在 60 秒后对已结算的 Promise 白白触发一次。
-  let permissionTimeout: NodeJS.Timeout | undefined
   try {
-    await Promise.race([
-      manualGrantCorePermition([coreName]),
-      new Promise<never>((_, reject) => {
-        permissionTimeout = setTimeout(() => {
-          reject(new Error('TUN_PERMISSION_TIMEOUT'))
-        }, TUN_PERMISSION_TIMEOUT_MS)
-      })
-    ])
+    await grantCorePermissionWithinDeadline(coreName)
     clearInterval(logInterval)
     await appendAppLog('[TunStartupGuard]: core permission granted before start\n')
     await appendAppLog(formatCoreReadinessPhaseLog('tun', 'permission_granted'))
@@ -141,8 +157,6 @@ export async function ensureTunCorePermissionBeforeStart(): Promise<void> {
     }
     await appendAppLog(`[TunStartupGuard]: pre-start permission grant skipped, ${message}\n`)
     await enableSysProxyFallback()
-  } finally {
-    clearTimeout(permissionTimeout)
   }
 }
 
@@ -190,7 +204,7 @@ async function scheduleTunPermissionRecovery(source: 'log' | 'preflight'): Promi
 
   try {
     if (!setuidSatisfied) {
-      await manualGrantCorePermition([coreName])
+      await grantCorePermissionWithinDeadline(coreName)
       await appendAppLog('[TunStartupGuard]: permission granted — restarting core\n')
       guardState = createTunStartupGuardState()
       const { restartCore } = await import('./manager')

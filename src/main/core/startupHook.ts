@@ -2,12 +2,9 @@ import { mkdir, rm } from 'fs/promises'
 import path from 'path'
 import { randomUUID } from 'crypto'
 import { dataDir } from '../utils/dirs'
+import { shellQuote } from '../utils/shellQuote'
 export type { CoreHookWaiter } from './coreHookWaiter'
 export { createCoreHookWaiter } from './coreHookWaiter'
-
-function shellQuote(value: string): string {
-  return `'${value.replace(/'/g, "'\\''")}'`
-}
 
 function hookTouchCommand(file: string): string {
   return process.platform === 'win32' ? `type nul > ${file}` : `: > ${shellQuote(file)}`

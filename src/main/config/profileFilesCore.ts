@@ -1,9 +1,10 @@
-// [INPUT] node:path
+// [INPUT] node:path · shellQuote (POS: POSIX sh 单引号转义)
 // [OUTPUT] FILE_PERMISSION_ELEVATION_REQUIRED · resolveEditablePath · isManagedPath · isPermissionError ·
 //          buildPermissionRepairCommand · writeWithPermissionRecovery
 // [POS] 可编辑文件访问的纯决策层：路径解析与归属判定、提权修复命令的转义、写入遇权限错误时的恢复流程。不含任何 IO。
 
 import { dirname, isAbsolute, join, relative, resolve } from 'path'
+import { shellQuote } from '../utils/shellQuote'
 
 /** 渲染进程按该字符串识别「需要提权后重试」，两端必须一致。 */
 export const FILE_PERMISSION_ELEVATION_REQUIRED = 'FILE_PERMISSION_ELEVATION_REQUIRED'
@@ -33,10 +34,6 @@ export function isPermissionError(error: unknown): boolean {
   }
   const { code } = error as { code?: unknown }
   return code === 'EACCES' || code === 'EPERM'
-}
-
-function shellQuote(value: string): string {
-  return `'${value.replace(/'/g, `'\\''`)}'`
 }
 
 /** 把受管文件及其所在目录的属主与权限还给当前用户；路径经单引号转义，文件名里的引号 / 空格 / `$()` 不会被 shell 解释。 */

@@ -1,5 +1,6 @@
 import { servicePath } from '../utils/dirs'
 import { execWithElevation } from '../utils/elevation'
+import { UserCancelledError, isUserCancelledError } from '../utils/userCancelledError'
 import { KeyManager, type KeyPair, computeKeyId } from './key'
 import { initServiceAPI, getServiceAxios, ping, test } from './api'
 import { ServiceAPIError } from './serviceErrors'
@@ -11,6 +12,9 @@ import { getCurrentUserSid } from '@uruhalushia/sparkle-native'
 
 let keyManager: KeyManager | null = null
 const execFilePromise = promisify(execFile)
+
+/** `service status` 在服务端卡住时不会自行返回；超时按命令失败处理，状态记为 unknown。 */
+const serviceStatusCommandTimeoutMs = 5_000
 
 function delay(ms: number): Promise<void> {
   return new Promise((resolve) => {
@@ -127,27 +131,6 @@ export function getKeyManager(): KeyManager {
 
 export function getPublicKey(): string {
   return getKeyManager().getPublicKey()
-}
-
-class UserCancelledError extends Error {
-  constructor(message = '用户取消操作') {
-    super(message)
-    this.name = 'UserCancelledError'
-  }
-}
-
-function isUserCancelledError(error: unknown): boolean {
-  if (error instanceof UserCancelledError) {
-    return true
-  }
-  const errorMsg = error instanceof Error ? error.message : String(error)
-  return (
-    errorMsg.includes('用户已取消') ||
-    errorMsg.includes('User canceled') ||
-    errorMsg.includes('(-128)') ||
-    errorMsg.includes('user cancelled') ||
-    errorMsg.includes('dismissed')
-  )
 }
 
 interface ServiceLogEntry {
@@ -347,7 +330,9 @@ export async function serviceStatus(): Promise<
   const execPath = servicePath()
 
   try {
-    const { stdout, stderr } = await execFilePromise(execPath, ['service', 'status'])
+    const { stdout, stderr } = await execFilePromise(execPath, ['service', 'status'], {
+      timeout: serviceStatusCommandTimeoutMs
+    })
     if (parseServiceLog(`${stdout}\n${stderr}`)?.status?.state === 'not-installed') {
       return 'not-installed'
     }
