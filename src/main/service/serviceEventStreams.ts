@@ -136,29 +136,25 @@ export async function startServiceCoreEventStream(): Promise<void> {
 
   serviceCoreEventsWs = ws
   ws.on('open', () => {
-    dispatchServiceCoreEventStreamState('connected').catch((error) => {
-      appendAppLog(`[Service]: handle core event stream state failed, ${error}\n`).catch(() => {})
-    })
+    void dispatchServiceCoreEventStreamState('connected')
   })
   ws.on('message', (data) => {
     dispatchServiceCoreEvent(data).catch((error) => {
-      appendAppLog(`[Service]: handle core event failed, ${error}\n`).catch(() => {})
+      void appendAppLog(`[Service]: handle core event failed, ${error}\n`)
     })
   })
   ws.on('close', () => {
     if (serviceCoreEventsWs === ws) {
       serviceCoreEventsWs = null
     }
-    dispatchServiceCoreEventStreamState('disconnected').catch((error) => {
-      appendAppLog(`[Service]: handle core event stream state failed, ${error}\n`).catch(() => {})
-    })
+    void dispatchServiceCoreEventStreamState('disconnected')
     if (!serviceCoreEventsManualClose) {
       scheduleServiceUnavailableFallback(new Error('core events websocket disconnected'))
       scheduleServiceCoreEventReconnect()
     }
   })
   ws.on('error', (error) => {
-    appendAppLog(`[Service]: core events ws error, ${error}\n`).catch(() => {})
+    void appendAppLog(`[Service]: core events ws error, ${error}\n`)
     if (!serviceCoreEventsManualClose) {
       scheduleServiceUnavailableFallback(error)
     }
@@ -207,7 +203,7 @@ export async function startServiceSysproxyEventStream(): Promise<void> {
   serviceSysproxyEventsWs = ws
   ws.on('message', (data) => {
     dispatchServiceSysproxyEvent(data).catch((error) => {
-      appendAppLog(`[Service]: handle sysproxy event failed, ${error}\n`).catch(() => {})
+      void appendAppLog(`[Service]: handle sysproxy event failed, ${error}\n`)
     })
   })
   ws.on('close', () => {
@@ -220,7 +216,7 @@ export async function startServiceSysproxyEventStream(): Promise<void> {
     }
   })
   ws.on('error', (error) => {
-    appendAppLog(`[Service]: sysproxy events ws error, ${error}\n`).catch(() => {})
+    void appendAppLog(`[Service]: sysproxy events ws error, ${error}\n`)
     if (!serviceSysproxyEventsManualClose) {
       scheduleServiceUnavailableFallback(error)
     }
@@ -246,7 +242,7 @@ function scheduleServiceCoreEventReconnect(): void {
   serviceCoreEventsReconnectTimer = setTimeout(() => {
     serviceCoreEventsReconnectTimer = null
     startServiceCoreEventStream().catch((error) => {
-      appendAppLog(`[Service]: reconnect core events ws failed, ${error}\n`).catch(() => {})
+      void appendAppLog(`[Service]: reconnect core events ws failed, ${error}\n`)
     })
   }, 1000)
 }
@@ -256,7 +252,7 @@ function scheduleServiceSysproxyEventReconnect(): void {
   serviceSysproxyEventsReconnectTimer = setTimeout(() => {
     serviceSysproxyEventsReconnectTimer = null
     startServiceSysproxyEventStream().catch((error) => {
-      appendAppLog(`[Service]: reconnect sysproxy events ws failed, ${error}\n`).catch(() => {})
+      void appendAppLog(`[Service]: reconnect sysproxy events ws failed, ${error}\n`)
     })
   }, 1000)
 }
@@ -288,7 +284,7 @@ function detachAndClose(ws: WebSocket): void {
   ws.close()
 }
 
-/** 逐个通知订阅者；同步抛错与异步拒绝一视同仁，只记日志，不影响其他订阅者。 */
+/** 逐个通知订阅者；同步抛错与异步拒绝一视同仁，只记日志，不影响其他订阅者。订阅者的错误全在循环内兜住，调用方可以放心 void。 */
 async function notifyHandlers<T>(
   handlers: Iterable<(value: T) => void | Promise<void>>,
   value: T,
@@ -298,7 +294,7 @@ async function notifyHandlers<T>(
     try {
       await handler(value)
     } catch (error) {
-      appendAppLog(`[Service]: ${failureLabel} failed, ${error}\n`).catch(() => {})
+      void appendAppLog(`[Service]: ${failureLabel} failed, ${error}\n`)
     }
   }
 }
