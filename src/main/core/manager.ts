@@ -9,6 +9,7 @@
 //         profileCheckRetry::checkProfileWithRetry (POS: 内核启动前的配置校验重试) ·
 //         resolve/trafficMonitor::startMonitor (POS: 流量监视子进程) ·
 //         service/api::ServiceCoreLaunchProfile (POS: service 模式签名 API) ·
+//         service/manager::serviceStatus (POS: service 密钥管理与初始化) ·
 //         service/serviceAvailability::setServiceUnavailableFallbackHandler (POS: 服务不可用的触发与探测) ·
 //         serviceCoreLauncher::probeServiceCoreBeforeStart (POS: service 内核的启动前探测与拉起) ·
 //         serviceCoreSession::createServiceCoreSession (POS: service 内核的会话) ·
@@ -30,10 +31,12 @@ import { getAppConfig, getControledMihomoConfig, getProfileConfig, patchAppConfi
 import { app } from 'electron'
 import { getAxios } from './mihomoApi'
 import { readFile, rm, writeFile } from 'fs/promises'
+import os from 'os'
 import path from 'path'
 import { existsSync } from 'fs'
 import { startMonitor } from '../resolve/trafficMonitor'
 import type { ServiceCoreLaunchProfile } from '../service/api'
+import { serviceStatus } from '../service/manager'
 import { setServiceUnavailableFallbackHandler } from '../service/serviceAvailability'
 import { delay } from '../utils/delay'
 import { appendAppLog, setMihomoLogSource } from '../utils/log'
@@ -69,15 +72,20 @@ const ctlParam = process.platform === 'win32' ? '-ext-ctl-pipe' : '-ext-ctl-unix
 const session = createServiceCoreSession({ startCore: () => startCore() })
 const serviceModeFallback = createServiceModeFallback({
   startCore: (detached) => startCore(detached),
-  session
+  session,
+  environment: async () => ({
+    platform: process.platform,
+    osRelease: os.release(),
+    installState: await serviceStatus().catch((): 'unknown' => 'unknown')
+  })
 })
 const directCore = createDirectCoreProcess({
   startCore: () => startCore(),
   stopCore,
   restartCore: () => restartCore()
 })
-setServiceUnavailableFallbackHandler((reason) =>
-  serviceModeFallback.handleServiceUnavailable(reason)
+setServiceUnavailableFallbackHandler((report) =>
+  serviceModeFallback.handleServiceUnavailable(report)
 )
 
 export async function startCore(detached = false): Promise<Promise<void>[]> {

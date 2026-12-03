@@ -9,7 +9,8 @@
 //         utils/delay::delay · utils/log::appendAppLog/setMihomoLogSource (POS: 应用日志与内核日志)
 // [OUTPUT] createServiceCoreSession · ServiceCoreSession · ServiceCoreSessionHost · ServiceCoreStartOutcome
 // [POS] service 内核的会话：持有「是否由 App 管理」「数据流是否已建立」「是否启动中」等会话状态，订阅服务的内核事件与事件流连断；
-//       事件流重连后若服务在而内核不在，经宿主重新启动内核。不决定「服务不可用时怎么办」（那是 serviceModeFallback 的事）。
+//       事件流重连后若服务在而内核不在，经宿主重新启动内核；服务暂时连不上又不回退时，可先建好恢复通道（openRecoveryChannel）。
+//       不决定「服务不可用时怎么办」（那是 serviceModeFallback 的事）。
 
 import { ipcMain } from 'electron'
 import { mainWindow } from '..'
@@ -53,6 +54,11 @@ export interface ServiceCoreSession {
   suspendStreams(): void
   /** 断开 service 事件流并撤销订阅。 */
   releaseChannel(): void
+  /**
+   * 服务暂时连不上、又决定不回退时调用：保证事件流在持续重连，服务一回来就按需重新拉起内核。
+   * 启动阶段的探测先于事件通道建立，不调用它的话「拒绝回退」之后就没有任何东西会等服务回来。
+   */
+  openRecoveryChannel(): Promise<void>
 }
 
 export function createServiceCoreSession(host: ServiceCoreSessionHost): ServiceCoreSession {
@@ -290,6 +296,11 @@ export function createServiceCoreSession(host: ServiceCoreSessionHost): ServiceC
     releaseServiceCoreEventHandler()
   }
 
+  async function openRecoveryChannel(): Promise<void> {
+    ensureServiceCoreEventHandler()
+    await startServiceCoreEventStream()
+  }
+
   async function stopManagedCore(): Promise<void> {
     const { corePermissionMode = 'elevated' } = await getAppConfig()
     if (!serviceCoreManaged && corePermissionMode !== 'service') return
@@ -310,5 +321,5 @@ export function createServiceCoreSession(host: ServiceCoreSessionHost): ServiceC
     clearStreamsRestartTimer()
   }
 
-  return { start, stopManagedCore, suspendStreams, releaseChannel }
+  return { start, stopManagedCore, suspendStreams, releaseChannel, openRecoveryChannel }
 }

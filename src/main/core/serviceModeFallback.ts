@@ -1,43 +1,95 @@
 // [INPUT] index::mainWindow · config::getAppConfig/patchAppConfig (POS: 应用 / 内核 / 订阅 / 覆写配置读写) ·
 //         resolve/floatingWindow::floatingWindow (POS: 悬浮窗) ·
 //         service/fallback::shouldSkipServiceUnavailableFallback (POS: service 不可用时的回退策略) ·
+//         service/serviceAvailabilityMonitorCore::ServiceUnavailableReport (POS: 「服务可能不可用」的取证流程) ·
 //         service/serviceEventStreams::stopServiceSysproxyEventStream (POS: service 事件流) ·
 //         serviceCoreSession::ServiceCoreSession (POS: service 内核的会话) ·
+//         serviceFallbackDecisionLogCore::describeServiceFallbackTrigger/formatServiceFallbackDecisionLog (POS: 「服务不可用后怎么办」的决策日志) ·
+//         serviceFallbackPolicyCore::decideServiceFallback/ServiceFallbackInput/ServiceFallbackRefusalReason (POS: 「service 不可用时能否改回非服务模式」的政策) ·
 //         utils/log::appendAppLog/setMihomoLogSource (POS: 应用日志与内核日志) ·
 //         utils/notification::showNotification (POS: 应用通知)
-// [OUTPUT] createServiceModeFallback · ServiceModeFallback · ServiceModeFallbackHost
-// [POS] 「服务不可用」之后的执行者：把仍指向服务的内核、系统代理、DNS 模式改回非服务模式并重启内核，通知并重载窗口。
-//       是否真的不可用由 service/ 的触发层判定，本模块只执行。
+// [OUTPUT] createServiceModeFallback · ServiceFallbackRefusedError · ServiceModeFallback · ServiceModeFallbackHost
+// [POS] 「服务不可用」之后的执行者：先按政策判断能不能改回非服务模式，能才把仍指向服务的内核、系统代理、DNS 模式改回非服务模式并重启内核，
+//       通知并重载窗口；不能就保持服务模式，启动路径下先建好恢复通道再抛出面向用户的拒绝错误，确认路径下只记日志。
+//       服务是否真的不可用由 service/ 的取证流程判定，本模块只执行。
 
 import { mainWindow } from '..'
 import { getAppConfig, patchAppConfig } from '../config'
 import { floatingWindow } from '../resolve/floatingWindow'
 import { shouldSkipServiceUnavailableFallback } from '../service/fallback'
+import type { ServiceUnavailableReport } from '../service/serviceAvailabilityMonitorCore'
 import { stopServiceSysproxyEventStream } from '../service/serviceEventStreams'
 import { appendAppLog, setMihomoLogSource } from '../utils/log'
 import { showNotification } from '../utils/notification'
 import type { ServiceCoreSession } from './serviceCoreSession'
+import {
+  describeServiceFallbackTrigger,
+  formatServiceFallbackDecisionLog
+} from './serviceFallbackDecisionLogCore'
+import {
+  decideServiceFallback,
+  type ServiceFallbackInput,
+  type ServiceFallbackRefusalReason
+} from './serviceFallbackPolicyCore'
+
+/** 同一个拒绝结论的有效期：期间的重复确认直接跳过，不再读环境、不再写日志。 */
+const refusalCooldownMs = 10 * 60_000
+
+/** 拒绝改回非服务模式。文案会被调用方原样拼进通知，所以 toString 只给用户看的那句话。 */
+export class ServiceFallbackRefusedError extends Error {
+  constructor(readonly reason: ServiceFallbackRefusalReason) {
+    super('服务暂时无法连接，已保持服务模式；服务恢复后会自动重新连接')
+    this.name = 'ServiceFallbackRefusedError'
+  }
+
+  override toString(): string {
+    return this.message
+  }
+}
 
 export interface ServiceModeFallbackHost {
   startCore(detached?: boolean): Promise<Promise<void>[]>
-  session: Pick<ServiceCoreSession, 'suspendStreams' | 'releaseChannel'>
+  session: Pick<ServiceCoreSession, 'suspendStreams' | 'releaseChannel' | 'openRecoveryChannel'>
+  /** 做政策判断所需的环境：系统版本与服务安装状态。 */
+  environment(): Promise<ServiceFallbackInput>
 }
 
 export interface ServiceModeFallback {
-  /** 启动内核时发现 service 不可用：改为非服务模式并以 elevated 重新启动。 */
+  /**
+   * 启动内核时发现 service 连不上：政策允许就改为非服务模式并以 elevated 重新启动；
+   * 不允许就保持服务模式、建好恢复通道，并抛出 ServiceFallbackRefusedError。
+   */
   fallbackToElevatedCore(detached: boolean, reason: unknown): Promise<Promise<void>[]>
-  /** 服务不可用触发层的处理器：把所有仍指向服务的模式改回非服务模式；同一时刻只执行一次。 */
-  handleServiceUnavailable(reason: unknown): Promise<void>
+  /** 取证确认服务不可用后的处理器：政策允许才把所有仍指向服务的模式改回非服务模式；同一时刻只执行一次。 */
+  handleServiceUnavailable(report: ServiceUnavailableReport): Promise<void>
 }
 
 export function createServiceModeFallback(host: ServiceModeFallbackHost): ServiceModeFallback {
   let serviceUnavailableModeFallbackPromise: Promise<void> | null = null
+  let refusalCooldown: { until: number; suppressed: number } | null = null
 
   async function fallbackToElevatedCore(
     detached: boolean,
     reason: unknown
   ): Promise<Promise<void>[]> {
-    await appendAppLog(`[Manager]: Service unavailable, fallback to elevated core, ${reason}\n`)
+    const environment = await host.environment()
+    const verdict = decideServiceFallback(environment)
+    const entry = { source: 'start-core', trigger: reason, environment } as const
+
+    if (!verdict.allowed) {
+      await appendAppLog(
+        formatServiceFallbackDecisionLog({ ...entry, decision: 'refuse', reason: verdict.reason })
+      )
+      await host.session
+        .openRecoveryChannel()
+        .catch((error) => appendAppLog(`[Manager]: open recovery channel failed, ${error}\n`))
+      throw new ServiceFallbackRefusedError(verdict.reason)
+    }
+
+    await appendAppLog(formatServiceFallbackDecisionLog({ ...entry, decision: 'fallback' }))
+    await appendAppLog(
+      `[Manager]: Service unavailable, fallback to elevated core, ${describeServiceFallbackTrigger(reason)}\n`
+    )
     host.session.releaseChannel()
     await patchAppConfig({ corePermissionMode: 'elevated' })
     mainWindow?.webContents.send('appConfigUpdated')
@@ -46,7 +98,42 @@ export function createServiceModeFallback(host: ServiceModeFallbackHost): Servic
     return host.startCore(detached)
   }
 
-  async function fallbackUnavailableServiceModes(reason: unknown): Promise<void> {
+  /** 确认路径的政策关口：返回 true 才允许继续降级；拒绝结论在冷却期内不重复评估与记录。 */
+  async function isFallbackAllowed(report: ServiceUnavailableReport): Promise<boolean> {
+    if (refusalCooldown && Date.now() < refusalCooldown.until) {
+      refusalCooldown.suppressed++
+      return false
+    }
+
+    const environment = await host.environment()
+    const verdict = decideServiceFallback(environment)
+    const entry = {
+      source: 'async',
+      trigger: report.trigger,
+      probes: report.probes,
+      elapsedMs: report.elapsedMs,
+      environment
+    } as const
+
+    if (verdict.allowed) {
+      refusalCooldown = null
+      await appendAppLog(formatServiceFallbackDecisionLog({ ...entry, decision: 'fallback' }))
+      return true
+    }
+
+    await appendAppLog(
+      formatServiceFallbackDecisionLog({
+        ...entry,
+        decision: 'refuse',
+        reason: verdict.reason,
+        suppressed: refusalCooldown?.suppressed
+      })
+    )
+    refusalCooldown = { until: Date.now() + refusalCooldownMs, suppressed: 0 }
+    return false
+  }
+
+  async function fallbackUnavailableServiceModes(report: ServiceUnavailableReport): Promise<void> {
     const appConfig = await getAppConfig()
     const { sysProxy, corePermissionMode = 'elevated', autoSetDNSMode = 'none' } = appConfig
     const useServiceCore = corePermissionMode === 'service'
@@ -57,7 +144,13 @@ export function createServiceModeFallback(host: ServiceModeFallbackHost): Servic
       return
     }
 
-    await appendAppLog(`[Manager]: Service unavailable, fallback service modes, ${reason}\n`)
+    if (!(await isFallbackAllowed(report))) {
+      return
+    }
+
+    await appendAppLog(
+      `[Manager]: Service unavailable, fallback service modes, ${describeServiceFallbackTrigger(report.trigger)}\n`
+    )
 
     if (useServiceCore) {
       host.session.suspendStreams()
@@ -100,16 +193,16 @@ export function createServiceModeFallback(host: ServiceModeFallbackHost): Servic
     }
   }
 
-  async function handleServiceUnavailable(reason: unknown): Promise<void> {
+  async function handleServiceUnavailable(report: ServiceUnavailableReport): Promise<void> {
     if (shouldSkipServiceUnavailableFallback()) {
       await appendAppLog(
-        `[Manager]: skip service unavailable fallback during app update, ${reason}\n`
+        `[Manager]: skip service unavailable fallback during app update, ${describeServiceFallbackTrigger(report.trigger)}\n`
       )
       return
     }
 
     if (!serviceUnavailableModeFallbackPromise) {
-      serviceUnavailableModeFallbackPromise = fallbackUnavailableServiceModes(reason).finally(
+      serviceUnavailableModeFallbackPromise = fallbackUnavailableServiceModes(report).finally(
         () => {
           serviceUnavailableModeFallbackPromise = null
         }
