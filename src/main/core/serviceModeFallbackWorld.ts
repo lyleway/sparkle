@@ -1,12 +1,14 @@
-// [INPUT] node:test · serviceFallbackPolicyCore::ServiceFallbackInput (POS: 「service 不可用时能否改回非服务模式」的政策)
+// [INPUT] node:test · serviceFallbackPolicyCore::ServiceFallbackInput (POS: 「service 不可用时能否改回非服务模式」的政策) ·
+//         tunStartupGuardCore::ElevatedCorePermission (POS: TUN 启动守卫的纯判定层)
 // [OUTPUT] world · resetWorld · loadServiceModeFallback · createFallback · decisionLogs · macOs15 ·
 //          macOs26ServiceRunning · macOs26ServiceStopped · macOs26NoService · AppConfigFixture ·
 //          ServiceModeFallbackModule
-// [POS] serviceModeFallback 行为测试的共享状态与替身：world 是替身（配置、窗口、通知、日志、会话、环境）读写的唯一状态，
-//       所有副作用按发生顺序记入 world.calls，用例通过它编排场景、读取观察结果。仅供测试使用。
+// [POS] serviceModeFallback 行为测试的共享状态与替身：world 是替身（配置、窗口、通知、日志、会话、环境、内核存活与授权）
+//       读写的唯一状态，所有副作用按发生顺序记入 world.calls，用例通过它编排场景、读取观察结果。仅供测试使用。
 
 import { mock } from 'node:test'
 import type { ServiceFallbackInput } from './serviceFallbackPolicyCore'
+import type { ElevatedCorePermission } from './tunStartupGuardCore'
 
 export type ServiceModeFallbackModule = typeof import('./serviceModeFallback')
 
@@ -40,6 +42,10 @@ export const world: {
   skipForAppUpdate: boolean
   environment: ServiceFallbackInput
   environmentReads: number
+  /** 服务内核是否仍在响应；探测次数单独计数，不进 calls（只有授权这个会弹框的动作进 calls）。 */
+  coreServing: boolean
+  coreProbes: number
+  authorizeImpl: () => Promise<ElevatedCorePermission>
   calls: string[]
   logs: string[]
   notifications: string[]
@@ -51,6 +57,9 @@ export const world: {
   skipForAppUpdate: false,
   environment: macOs15,
   environmentReads: 0,
+  coreServing: false,
+  coreProbes: 0,
+  authorizeImpl: async () => 'ready',
   calls: [],
   logs: [],
   notifications: [],
@@ -64,6 +73,9 @@ export function resetWorld(): void {
   world.skipForAppUpdate = false
   world.environment = macOs15
   world.environmentReads = 0
+  world.coreServing = false
+  world.coreProbes = 0
+  world.authorizeImpl = async () => 'ready'
   world.calls = []
   world.logs = []
   world.notifications = []
@@ -153,6 +165,14 @@ export function createFallback(
     environment: async () => {
       world.environmentReads++
       return world.environment
+    },
+    isCoreServing: async () => {
+      world.coreProbes++
+      return world.coreServing
+    },
+    authorizeElevatedCore: async () => {
+      world.calls.push('host.authorizeElevatedCore')
+      return world.authorizeImpl()
     }
   })
 }

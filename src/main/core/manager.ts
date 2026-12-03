@@ -11,12 +11,12 @@
 //         service/api::ServiceCoreLaunchProfile (POS: service 模式签名 API) ·
 //         service/manager::serviceStatus (POS: service 密钥管理与初始化) ·
 //         service/serviceAvailability::setServiceUnavailableFallbackHandler (POS: 服务不可用的触发与探测) ·
-//         serviceCoreLauncher::probeServiceCoreBeforeStart (POS: service 内核的启动前探测与拉起) ·
+//         serviceCoreLauncher::probeServiceCoreBeforeStart/probeMihomoCoreLive (POS: service 内核的启动前探测与拉起) ·
 //         serviceCoreSession::createServiceCoreSession (POS: service 内核的会话) ·
 //         serviceModeFallback::createServiceModeFallback/ignoreServiceFallbackRefusal (POS: 「服务不可用」之后的执行者) ·
 //         startup-chain::createCoreEnvironment/createCoreSpawnArgs (POS: 内核启动参数、环境与启动日志判定) ·
 //         startupHook::createCoreHookWaiter/createCoreStartupHook (POS: 内核启动钩子文件) ·
-//         tunStartupGuard::ensureTunCorePermissionBeforeStart/resetTunStartupGuardState (POS: TUN 启动守卫) ·
+//         tunStartupGuard::ensureTunCorePermissionBeforeStart/requestElevatedCorePermission/resetTunStartupGuardState (POS: TUN 启动守卫) ·
 //         utils/delay::delay · utils/dirs::dataDir/coreLogPath/ensureLogDir/mihomoCorePath… (POS: 应用目录与路径常量) ·
 //         utils/log::appendAppLog/setMihomoLogSource (POS: 应用日志与内核日志) ·
 //         utils/notification::showNotification (POS: 应用通知) ·
@@ -54,11 +54,15 @@ import { setPendingCoreReadyReason } from './coreLifecycle'
 import { completeCoreInitialization } from './coreInitialization'
 import { clearTailscaleAuthNotifications } from './coreLogNotifications'
 import { createDirectCoreProcess } from './directCoreProcess'
-import { probeServiceCoreBeforeStart } from './serviceCoreLauncher'
+import { probeMihomoCoreLive, probeServiceCoreBeforeStart } from './serviceCoreLauncher'
 import { createServiceCoreSession } from './serviceCoreSession'
 import { createServiceModeFallback, ignoreServiceFallbackRefusal } from './serviceModeFallback'
 import { createCoreEnvironment, createCoreSpawnArgs } from './startup-chain'
-import { ensureTunCorePermissionBeforeStart, resetTunStartupGuardState } from './tunStartupGuard'
+import {
+  ensureTunCorePermissionBeforeStart,
+  requestElevatedCorePermission,
+  resetTunStartupGuardState
+} from './tunStartupGuard'
 export {
   checkCorePermission,
   checkCorePermissionSync,
@@ -69,6 +73,9 @@ export { getDefaultDevice } from './network'
 
 const ctlParam = process.platform === 'win32' ? '-ext-ctl-pipe' : '-ext-ctl-unix'
 
+/** 回退前判断旧内核是否仍在服务：漏判会让回退退回「先停内核再弹授权框」的旧顺序，所以比启动前探测等得更久。 */
+const coreServingProbeMs = 3_000
+
 const session = createServiceCoreSession({ startCore: () => startCore() })
 const serviceModeFallback = createServiceModeFallback({
   startCore: (detached) => startCore(detached),
@@ -77,7 +84,9 @@ const serviceModeFallback = createServiceModeFallback({
     platform: process.platform,
     osRelease: os.release(),
     installState: await serviceStatus().catch((): 'unknown' => 'unknown')
-  })
+  }),
+  isCoreServing: () => probeMihomoCoreLive(coreServingProbeMs),
+  authorizeElevatedCore: requestElevatedCorePermission
 })
 const directCore = createDirectCoreProcess({
   startCore: () => startCore(),

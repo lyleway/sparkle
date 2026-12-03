@@ -6,7 +6,7 @@
 //         service/serviceErrors::hasServiceRefusalStatus/isServiceConnectionError/isServiceUnavailableSignal (POS: service API 失败的表示与分类) ·
 //         serviceCoreProviderParityCore::resolveExpectedProxyProviderIds/collectRunningProxyProviderIds/formatProviderParityMismatchLog/shouldRestartServiceCoreForProviderParity (POS: service 内核 provider 一致性判定) ·
 //         utils/delay::delay · utils/log::appendAppLog (POS: 应用日志与内核日志)
-// [OUTPUT] probeServiceCoreBeforeStart · waitForServiceCoreConnection · launchServiceCore ·
+// [OUTPUT] probeServiceCoreBeforeStart · waitForServiceCoreConnection · launchServiceCore · probeMihomoCoreLive ·
 //          ServiceCoreStartProbe · ServiceCoreConnectionProbe
 // [POS] service 内核的启动前探测与拉起（无状态）：探测服务是否可达、内核是否已在运行；服务暂时连不上时按回退策略等待恢复；
 //       按「内核已在跑且 provider 一致就接管，否则启动或重启」决定如何拉起。「服务确认不可用后怎么办」不在这里决定。
@@ -129,7 +129,7 @@ async function getServiceStatusAfterConnectionError(): Promise<
 type ServiceCoreLaunchAction = 'start' | 'restart' | 'keep'
 
 /** 内核控制器是否已在响应（短探测）。 */
-async function probeMihomoCoreLive(maxWaitMs = 800): Promise<boolean> {
+export async function probeMihomoCoreLive(maxWaitMs = 800): Promise<boolean> {
   const { waitForMihomoControllerReady } = await import('./postCoreBootstrap')
   return waitForMihomoControllerReady(maxWaitMs)
 }

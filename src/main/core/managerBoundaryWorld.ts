@@ -54,6 +54,11 @@ export const world: {
   streamStateHandler: ((state: StreamState) => void | Promise<void>) | null
   recoverDnsError: Error | null
   axiosRefreshError: Error | null
+  /** 内核控制器是否在响应：决定回退时旧内核「是否值得保住」；探测每次愿意等多久也记下来。 */
+  controllerLive: boolean
+  controllerProbeWaits: Array<number | undefined>
+  /** 改回非服务模式前预先授权的结果。 */
+  elevatedPermission: 'ready' | 'declined'
   pendingDelays: PendingDelay[]
 } = {
   fake: null,
@@ -74,6 +79,9 @@ export const world: {
   streamStateHandler: null,
   recoverDnsError: null,
   axiosRefreshError: null,
+  controllerLive: false,
+  controllerProbeWaits: [],
+  elevatedPermission: 'ready',
   pendingDelays: []
 }
 
@@ -95,6 +103,9 @@ export function resetWorld(init: WorldInit): void {
   world.streamStateHandler = null
   world.recoverDnsError = null
   world.axiosRefreshError = null
+  world.controllerLive = false
+  world.controllerProbeWaits = []
+  world.elevatedPermission = 'ready'
   world.pendingDelays = []
 }
 
@@ -256,7 +267,12 @@ function mockCoreInternals(): void {
     }
   })
   mock.module('./postCoreBootstrap', {
-    exports: { waitForMihomoControllerReady: async () => false }
+    exports: {
+      waitForMihomoControllerReady: async (maxWaitMs?: number) => {
+        world.controllerProbeWaits.push(maxWaitMs)
+        return world.controllerLive
+      }
+    }
   })
   mock.module('./profileCheckRetry', { exports: { checkProfileWithRetry: async () => undefined } })
   mock.module('./startupHook', {
@@ -268,6 +284,10 @@ function mockCoreInternals(): void {
   mock.module('./tunStartupGuard', {
     exports: {
       ensureTunCorePermissionBeforeStart: async () => undefined,
+      requestElevatedCorePermission: async () => {
+        world.calls.push('tun.authorize')
+        return world.elevatedPermission
+      },
       resetTunStartupGuardState: () => undefined
     }
   })

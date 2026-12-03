@@ -195,6 +195,56 @@ describe('a real outage', () => {
     assert.match(decisionLogs()[0], /decision=fallback source=async .* probes=3 elapsed_ms=10000 /)
   })
 
+  it('on macOS 15 with a running core: the password prompt comes first, and declining it leaves service mode exactly as it was', async () => {
+    world.environment = macOs15
+    world.coreServing = true
+    world.authorizeImpl = async () => 'declined'
+    const chain = buildChain(() => false)
+
+    await chain.signal(new Error('core events websocket disconnected'))
+
+    assert.deepEqual(world.calls, ['host.authorizeElevatedCore'])
+    assert.deepEqual(world.patches, [])
+    assert.deepEqual(world.notifications, [])
+    assert.equal(decisionLogs().length, 1)
+    assert.match(
+      decisionLogs()[0],
+      /decision=refuse reason=authorization-declined source=async trigger="core events websocket disconnected" probes=3 elapsed_ms=10000 /
+    )
+  })
+
+  it('on macOS 15 with a running core: agreeing to the prompt lets the fallback go ahead, prompt first', async () => {
+    world.environment = macOs15
+    world.coreServing = true
+    const chain = buildChain(() => false)
+
+    await chain.signal(new Error('core events websocket disconnected'))
+
+    assert.equal(world.calls[0], 'host.authorizeElevatedCore')
+    assert.deepEqual(world.patches, [{ corePermissionMode: 'elevated' }])
+    assert.equal(decisionLogs().length, 1)
+    assert.match(decisionLogs()[0], /decision=fallback source=async /)
+  })
+
+  it('a prompt left unanswered through an hour-long outage is asked once per cooldown, not once per investigation', async () => {
+    world.environment = macOs15
+    world.coreServing = true
+    world.authorizeImpl = async () => 'declined'
+    const chain = buildChain(() => false)
+    await chain.signal(new Error('core events websocket disconnected'))
+
+    const startedAt = Date.now()
+    while (Date.now() - startedAt < oneHourMs) {
+      mock.timers.tick(15_000)
+      await chain.signal(new Error('core events websocket disconnected'))
+    }
+
+    const prompts = world.calls.filter((call) => call === 'host.authorizeElevatedCore').length
+    assert.ok(prompts <= maxRefusalLinesPerHour, `prompts: ${prompts}`)
+    assert.ok(decisionLogs().length <= maxRefusalLinesPerHour, `lines: ${decisionLogs().length}`)
+    assert.deepEqual(world.patches, [])
+  })
+
   it('on macOS 26 without any installed service the fallback still happens', async () => {
     world.environment = macOs26NoService
     const chain = buildChain(() => false)

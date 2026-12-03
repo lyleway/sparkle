@@ -6,13 +6,15 @@
 //         serviceCoreSession::ServiceCoreSession (POS: service 内核的会话) ·
 //         serviceFallbackDecisionLogCore::describeServiceFallbackTrigger/formatServiceFallbackDecisionLog (POS: 「服务不可用后怎么办」的决策日志) ·
 //         serviceFallbackPolicyCore::decideServiceFallback/ServiceFallbackInput/ServiceFallbackRefusalReason (POS: 「service 不可用时能否改回非服务模式」的政策) ·
+//         tunStartupGuardCore::ElevatedCorePermission (POS: TUN 启动守卫的纯判定层) ·
 //         utils/log::appendAppLog/setMihomoLogSource (POS: 应用日志与内核日志) ·
 //         utils/notification::showNotification (POS: 应用通知)
 // [OUTPUT] createServiceModeFallback · ignoreServiceFallbackRefusal · ServiceFallbackRefusedError · ServiceModeFallback ·
 //          ServiceModeFallbackHost
 // [POS] 「服务不可用」之后的执行者：先按政策判断能不能改回非服务模式，能才把仍指向服务的内核、系统代理、DNS 模式改回非服务模式并重启内核，
 //       通知并重载窗口；不能就保持服务模式，启动路径下先建好恢复通道再抛出面向用户的拒绝错误，确认路径下只记日志。
-//       服务是否真的不可用由 service/ 的取证流程判定，本模块只执行。
+//       确认路径要顶替一个仍在服务的内核时，先取得 elevated 内核所需的授权，授权被拒绝同样保持原样：授权框可能无人应答，
+//       在用户回应之前旧内核与配置都不能动。服务是否真的不可用由 service/ 的取证流程判定，本模块只执行。
 
 import { mainWindow } from '..'
 import { getAppConfig, patchAppConfig } from '../config'
@@ -32,8 +34,9 @@ import {
   type ServiceFallbackInput,
   type ServiceFallbackRefusalReason
 } from './serviceFallbackPolicyCore'
+import type { ElevatedCorePermission } from './tunStartupGuardCore'
 
-/** 同一个拒绝结论的有效期：期间的重复确认直接跳过，不再读环境、不再写日志。 */
+/** 同一个拒绝结论的有效期：期间的重复确认直接跳过，不再读环境、不再写日志、不再弹授权框。 */
 const refusalCooldownMs = 10 * 60_000
 
 /** 拒绝改回非服务模式。文案会被调用方原样拼进通知，所以 toString 只给用户看的那句话。 */
@@ -69,6 +72,10 @@ export interface ServiceModeFallbackHost {
   session: Pick<ServiceCoreSession, 'suspendStreams' | 'releaseChannel' | 'openRecoveryChannel'>
   /** 做政策判断所需的环境：系统版本与服务安装状态。 */
   environment(): Promise<ServiceFallbackInput>
+  /** 服务内核是否仍在响应：只有仍在服务的内核才值得在降级前保护。 */
+  isCoreServing(): Promise<boolean>
+  /** 取得 elevated 内核所需的权限；被拒绝、超时或失败返回 `declined`，且不改任何配置。 */
+  authorizeElevatedCore(): Promise<ElevatedCorePermission>
 }
 
 export interface ServiceModeFallback {
@@ -77,7 +84,10 @@ export interface ServiceModeFallback {
    * 不允许就保持服务模式、建好恢复通道，并抛出 ServiceFallbackRefusedError。
    */
   fallbackToElevatedCore(detached: boolean, reason: unknown): Promise<Promise<void>[]>
-  /** 取证确认服务不可用后的处理器：政策允许才把所有仍指向服务的模式改回非服务模式；同一时刻只执行一次。 */
+  /**
+   * 取证确认服务不可用后的处理器：政策允许、且（要顶替仍在服务的内核时）授权通过，
+   * 才把所有仍指向服务的模式改回非服务模式；同一时刻只执行一次。
+   */
   handleServiceUnavailable(report: ServiceUnavailableReport): Promise<void>
 }
 
@@ -115,8 +125,28 @@ export function createServiceModeFallback(host: ServiceModeFallbackHost): Servic
     return host.startCore(detached)
   }
 
-  /** 确认路径的政策关口：返回 true 才允许继续降级；拒绝结论在冷却期内不重复评估与记录。 */
-  async function isFallbackAllowed(report: ServiceUnavailableReport): Promise<boolean> {
+  /**
+   * 要顶替一个仍在服务的内核时，先让用户完成 elevated 内核所需的授权：授权框可能无人应答，
+   * 在用户回应之前旧内核必须还在、配置必须没动。没有仍在服务的内核就没有要保护的东西，
+   * 此时授权留给之后启动内核的 TUN 守卫。
+   */
+  async function authorizationRefusal(
+    replacesServiceCore: boolean
+  ): Promise<'authorization-declined' | null> {
+    if (!replacesServiceCore || !(await host.isCoreServing())) {
+      return null
+    }
+    return (await host.authorizeElevatedCore()) === 'ready' ? null : 'authorization-declined'
+  }
+
+  /**
+   * 确认路径的关口：返回 true 才允许继续降级。依次过政策与授权两关，任何一关拒绝都进入冷却期：
+   * 期间的重复确认不再评估、不再记录，也不再弹授权框。放行结论在授权通过之后才记录。
+   */
+  async function isFallbackAllowed(
+    report: ServiceUnavailableReport,
+    replacesServiceCore: boolean
+  ): Promise<boolean> {
     if (refusalCooldown && Date.now() < refusalCooldown.until) {
       refusalCooldown.suppressed++
       return false
@@ -131,8 +161,11 @@ export function createServiceModeFallback(host: ServiceModeFallbackHost): Servic
       elapsedMs: report.elapsedMs,
       environment
     } as const
+    const refusal = verdict.allowed
+      ? await authorizationRefusal(replacesServiceCore)
+      : verdict.reason
 
-    if (verdict.allowed) {
+    if (!refusal) {
       refusalCooldown = null
       await appendAppLog(formatServiceFallbackDecisionLog({ ...entry, decision: 'fallback' }))
       return true
@@ -142,7 +175,7 @@ export function createServiceModeFallback(host: ServiceModeFallbackHost): Servic
       formatServiceFallbackDecisionLog({
         ...entry,
         decision: 'refuse',
-        reason: verdict.reason,
+        reason: refusal,
         suppressed: refusalCooldown?.suppressed
       })
     )
@@ -161,7 +194,7 @@ export function createServiceModeFallback(host: ServiceModeFallbackHost): Servic
       return
     }
 
-    if (!(await isFallbackAllowed(report))) {
+    if (!(await isFallbackAllowed(report, useServiceCore))) {
       return
     }
 

@@ -10,6 +10,7 @@ import {
   macOs26Release,
   runUntilSettled
 } from './serviceOutageWorld'
+import type { Scenario } from './serviceOutageWorld'
 
 const delayTestFailure = JSON.stringify({ message: 'An error occurred in the delay test' })
 const controllerPath = '/core/controller/proxies/node/delay'
@@ -23,6 +24,23 @@ const healthyServiceWithFailingControllerProxy: ServiceResponder = (request) =>
 
 const hasNotification = (): boolean => world.calls.some((call) => call.startsWith('notify:'))
 const hasWindowReload = (): boolean => world.calls.some((call) => call.endsWith('.reload'))
+const authorizations = (): number => world.calls.filter((call) => call === 'tun.authorize').length
+
+/** 服务模式下内核已正常运行，随后服务整个消失；返回时已有一个服务不可用的信号交给确认路径。 */
+async function serviceGoneAfterStart(options: {
+  coreAlive: boolean
+  permission?: 'ready' | 'declined'
+}): Promise<Scenario> {
+  const scenario = await beginScenario({ osRelease: macOs15Release })
+  await Promise.all(await runUntilSettled(scenario.manager.startCore()))
+  world.controllerLive = options.coreAlive
+  world.elevatedPermission = options.permission ?? 'ready'
+  world.calls.length = 0
+  world.controllerProbeWaits = []
+  await scenario.fake.close()
+  await assert.rejects(scenario.api.getServiceAxios().get('/core'))
+  return scenario
+}
 
 afterEach(endScenario)
 
@@ -178,6 +196,58 @@ describe('服务不可用链路（真实 api 拦截器 → 监视器 → 政策 
       await Promise.all(await runUntilSettled(manager.startCore()))
 
       assert.deepEqual(world.patches, [{ corePermissionMode: 'elevated' }])
+    })
+  })
+
+  describe('持续故障：运行中的内核遇上服务不可用（macOS 15，政策允许降级）', () => {
+    it('授权框先于一切：拒绝后没有任何东西被停、被改，冷却期内不再弹框', async () => {
+      const { api } = await serviceGoneAfterStart({ coreAlive: true, permission: 'declined' })
+
+      await advance(60_000)
+
+      assert.deepEqual(world.calls, ['tun.authorize'], '拒绝之后没有停流、断连、改配置或重启')
+      assert.deepEqual(
+        world.controllerProbeWaits,
+        [3_000],
+        '判断旧内核是否还在服务，比启动前探测等得更久'
+      )
+      assert.deepEqual(world.patches, [])
+      assert.equal(decisionLogs().length, 1)
+      assert.match(
+        decisionLogs()[0],
+        /decision=refuse reason=authorization-declined source=async .* probes=3 .* install_state=running os=darwin-24/
+      )
+
+      await assert.rejects(api.getServiceAxios().get('/core'))
+      await advance(60_000)
+
+      assert.equal(authorizations(), 1, '冷却期内同一场故障不再弹框')
+      assert.deepEqual(world.controllerProbeWaits, [3_000], '冷却期内也不再探测内核')
+      assert.equal(decisionLogs().length, 1)
+      assert.deepEqual(world.patches, [])
+    })
+
+    it('授权通过后才开始降级：先授权，再改成 elevated 并直接启动内核', async () => {
+      await serviceGoneAfterStart({ coreAlive: true, permission: 'ready' })
+
+      await advance(60_000)
+
+      assert.equal(world.calls[0], 'tun.authorize', '授权先于任何停内核或改配置的动作')
+      assert.equal(authorizations(), 1)
+      assert.deepEqual(world.patches, [{ corePermissionMode: 'elevated' }])
+      assert.ok(world.calls.includes('direct.launch'))
+      assert.equal(decisionLogs().length, 1)
+      assert.match(decisionLogs()[0], /decision=fallback source=async/)
+    })
+
+    it('内核已经不在运行：没有要保护的东西，不预先授权，直接降级', async () => {
+      await serviceGoneAfterStart({ coreAlive: false })
+
+      await advance(60_000)
+
+      assert.equal(authorizations(), 0)
+      assert.deepEqual(world.patches, [{ corePermissionMode: 'elevated' }])
+      assert.ok(world.calls.includes('direct.launch'))
     })
   })
 

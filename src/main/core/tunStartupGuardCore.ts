@@ -3,7 +3,7 @@
 //          applyTunStartupLogLine / createTunStartupGuardState: 守卫状态的推进 ·
 //          requiresCoreSetuid: TUN 是否必须依赖内核自带 setuid · isCoreSetuidSatisfied ·
 //          shouldRecoverTunPermission: 是否触发一次恢复 ·
-//          TunStartupGuardState · CorePermissionMode · CoreSetuidRequirementInput
+//          TunStartupGuardState · CorePermissionMode · CoreSetuidRequirementInput · ElevatedCorePermission
 // [POS] TUN 启动守卫的纯判定层（无 I/O）；setuid 需求的口径与 scripts/lib/core-setuid.sh 一致，
 //       由 coreSetuidScriptParity.test.ts 逐格对齐。
 
@@ -55,6 +55,9 @@ export function applyTunStartupLogLine(
 
 /** 内核获得特权的方式：`elevated` 靠自带 setuid 自提权；`service` 由 root 服务拉起。 */
 export type CorePermissionMode = 'elevated' | 'service'
+
+/** 切到 elevated 之前的预授权结果：`ready` 表示无需授权或已授权；`declined` 表示被拒绝、超时或失败。 */
+export type ElevatedCorePermission = 'ready' | 'declined'
 
 export interface CoreSetuidRequirementInput {
   tunEnabled: boolean
