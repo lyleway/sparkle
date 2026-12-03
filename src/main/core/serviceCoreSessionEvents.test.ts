@@ -2,7 +2,13 @@ import assert from 'node:assert/strict'
 import { afterEach, beforeEach, describe, it, mock } from 'node:test'
 import { setImmediate as settle } from 'node:timers/promises'
 import type { ServiceCoreEvent } from '../service/serviceEventStreams'
-import { createSession, emitCoreEvent, resetWorld, world } from './serviceCoreSessionWorld'
+import {
+  createSession,
+  emitCoreEvent,
+  happenedBefore,
+  resetWorld,
+  world
+} from './serviceCoreSessionWorld'
 
 type EventOverrides = Partial<ServiceCoreEvent> & Pick<ServiceCoreEvent, 'type'>
 
@@ -101,7 +107,7 @@ describe('service core session event handling', () => {
     assert.match(world.logs.join(''), /Service core event: started, pid: 4242/)
     assert.equal(count('startMihomoStreams'), 1)
     assert.ok(world.calls.includes('logSource:ws'))
-    assert.ok(world.axiosRefreshes >= 1)
+    assert.ok(happenedBefore('refreshClient', 'send:core-started'))
   })
 
   it('does not start the data streams again while they are already running', async () => {
@@ -182,6 +188,7 @@ describe('service core session takeover and restart', () => {
         'groupsUpdated',
         'rulesUpdated'
       ])
+      assert.ok(happenedBefore('refreshClient', 'send:core-started'))
 
       mock.timers.tick(300)
       await drain()
@@ -228,6 +235,44 @@ describe('service core session takeover and restart', () => {
     await drain()
 
     assert.match(world.logs.join(''), /restart service core streams failed, Error: controller down/)
+  })
+})
+
+describe('service core session when the controller client cannot be refreshed', () => {
+  beforeEach(() => {
+    mock.timers.enable({ apis: ['setTimeout'] })
+    world.refreshControllerClient = () => Promise.reject(new Error('config unreadable'))
+  })
+
+  for (const type of ['started', 'takeover', 'ready'] as const) {
+    it(`${type}: still announces the core to the user`, async () => {
+      await openSession()
+
+      await emitCoreEvent(coreEvent({ type }))
+
+      assert.ok(world.sent.includes('core-started'))
+      assert.ok(count('refreshClient') >= 1)
+    })
+  }
+
+  it('still brings up the data streams of a started core', async () => {
+    await openSession()
+
+    await emitCoreEvent(coreEvent({ type: 'started' }))
+    await drain()
+
+    assert.equal(count('startMihomoStreams'), 1)
+    assert.ok(world.calls.includes('logSource:ws'))
+  })
+
+  it('still restarts the data streams after a takeover', async () => {
+    await openSession()
+    await emitCoreEvent(coreEvent({ type: 'takeover' }))
+
+    mock.timers.tick(300)
+    await drain()
+
+    assert.equal(count('startMihomoStreams'), 1)
   })
 })
 

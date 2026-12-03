@@ -5,6 +5,7 @@ import { ServiceAPIError } from '../service/serviceErrors'
 import {
   createSession,
   emitStreamState,
+  happenedBefore,
   resetWorld,
   serviceReportsNoCore,
   world
@@ -146,6 +147,24 @@ describe('service core session start', () => {
     assert.deepEqual(launches, [[profile, true]])
     assert.ok(world.calls.indexOf('startMihomoStreams') > world.calls.indexOf('startEventStream'))
     assert.ok(world.calls.includes('logSource:ws'))
+  })
+
+  it('refreshes the controller client before it brings up the data streams', async () => {
+    const { session } = createSession(async () => [])
+
+    await session.start(profile, false)
+
+    assert.ok(happenedBefore('refreshClient', 'startMihomoStreams'))
+  })
+
+  it('still brings up the data streams when the controller client cannot be refreshed', async () => {
+    world.refreshControllerClient = () => Promise.reject(new Error('config unreadable'))
+    const { session } = createSession(async () => [])
+
+    const outcome = await session.start(profile, false)
+
+    assert.deepEqual(outcome, { started: true })
+    assert.ok(world.calls.includes('startMihomoStreams'))
   })
 
   it('reports an unreachable service instead of throwing, so the caller decides what to do', async () => {

@@ -2,7 +2,7 @@
 //         service/serviceEventStreams::ServiceCoreEvent (POS: service 事件流) ·
 //         serviceCoreLauncher::ServiceCoreConnectionProbe (POS: service 内核的启动前探测与拉起) · node:test
 // [OUTPUT] world · resetWorld · loadModule · emitStreamState · emitCoreEvent · createSession · serviceReportsNoCore ·
-//          StreamState
+//          happenedBefore · StreamState
 // [POS] serviceCoreSession 行为测试的共享状态与替身：world 是替身（配置、服务 API、事件流、窗口、日志、内核初始化）
 //       读写的唯一状态，用例通过它编排场景、读取观察结果；每次 loadModule 都返回全新的会话模块实例。仅供测试使用。
 import { mock } from 'node:test'
@@ -21,10 +21,10 @@ export const world: {
   launchServiceCore: (profile: unknown, running: boolean) => Promise<void>
   waitForConnection: (error: unknown) => Promise<ServiceCoreConnectionProbe>
   startMihomoStreams: () => Promise<void>
+  refreshControllerClient: () => Promise<void>
   logs: string[]
   sent: string[]
   calls: string[]
-  axiosRefreshes: number
   eventHandlers: Set<CoreEventHandler>
   streamHandlers: Set<StreamStateHandler>
   unsubscribed: string[]
@@ -35,10 +35,10 @@ export const world: {
   launchServiceCore: async () => undefined,
   waitForConnection: async (error) => ({ reachable: false, running: false, error }),
   startMihomoStreams: async () => undefined,
+  refreshControllerClient: async () => undefined,
   logs: [],
   sent: [],
   calls: [],
-  axiosRefreshes: 0,
   eventHandlers: new Set(),
   streamHandlers: new Set(),
   unsubscribed: []
@@ -51,10 +51,10 @@ export function resetWorld(): void {
   world.launchServiceCore = async () => undefined
   world.waitForConnection = async (error) => ({ reachable: false, running: false, error })
   world.startMihomoStreams = async () => undefined
+  world.refreshControllerClient = async () => undefined
   world.logs = []
   world.sent = []
   world.calls = []
-  world.axiosRefreshes = 0
   world.eventHandlers = new Set()
   world.streamHandlers = new Set()
   world.unsubscribed = []
@@ -78,7 +78,10 @@ export function loadModule(): typeof import('./serviceCoreSession') {
       exports: {
         mainWindow: {
           webContents: {
-            send: (channel: string) => world.sent.push(channel),
+            send: (channel: string) => {
+              world.sent.push(channel)
+              world.calls.push(`send:${channel}`)
+            },
             reload: () => world.sent.push('reload')
           }
         }
@@ -151,7 +154,8 @@ export function loadModule(): typeof import('./serviceCoreSession') {
     mock.module('./mihomoApi', {
       exports: {
         getAxios: async () => {
-          world.axiosRefreshes++
+          world.calls.push('refreshClient')
+          await world.refreshControllerClient()
         }
       }
     })
@@ -195,6 +199,12 @@ export function createSession(startCore: () => Promise<Promise<void>[]>): {
     }
   })
   return { session, startCoreCalls: () => calls }
+}
+
+/** 调用记录里 first 出现在 second 之前（两者都必须出现过）。 */
+export function happenedBefore(first: string, second: string): boolean {
+  const firstAt = world.calls.indexOf(first)
+  return firstAt >= 0 && firstAt < world.calls.indexOf(second)
 }
 
 export const serviceReportsNoCore = (): Promise<never> =>

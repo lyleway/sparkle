@@ -96,6 +96,11 @@ export function createServiceCoreSession(host: ServiceCoreSessionHost): ServiceC
     }
   }
 
+  /** 刷新失败只是沿用旧的控制器客户端，不挡住通知用户与拉起数据流。 */
+  async function refreshControllerClient(): Promise<void> {
+    await getAxios(true).catch(() => undefined)
+  }
+
   async function handleServiceCoreEvent(event: ServiceCoreEvent): Promise<void> {
     if (event.type === 'log') {
       notifyCoreLog(event)
@@ -115,19 +120,19 @@ export function createServiceCoreSession(host: ServiceCoreSessionHost): ServiceC
     switch (event.type) {
       case 'started':
         serviceCoreManaged = true
-        await getAxios(true).catch(() => {})
+        await refreshControllerClient()
         mainWindow?.webContents.send('core-started', event)
         mainWindow?.webContents.send('groupsUpdated')
         mainWindow?.webContents.send('rulesUpdated')
         ipcMain.emit('updateTrayMenu')
         void ensureServiceCoreStreamsStarted().catch((error) => {
-          appendAppLog(`[Manager]: start service core streams failed, ${error}\n`).catch(() => {})
+          void appendAppLog(`[Manager]: start service core streams failed, ${error}\n`)
         })
         break
       case 'takeover':
       case 'ready':
         serviceCoreManaged = true
-        await getAxios(true).catch(() => {})
+        await refreshControllerClient()
         mainWindow?.webContents.send('core-started', event)
         mainWindow?.webContents.send('groupsUpdated')
         mainWindow?.webContents.send('rulesUpdated')
@@ -223,7 +228,7 @@ export function createServiceCoreSession(host: ServiceCoreSessionHost): ServiceC
     serviceCoreStreamsRestartTimer = setTimeout(() => {
       serviceCoreStreamsRestartTimer = null
       restartServiceCoreStreams().catch((error) => {
-        appendAppLog(`[Manager]: restart service core streams failed, ${error}\n`).catch(() => {})
+        void appendAppLog(`[Manager]: restart service core streams failed, ${error}\n`)
       })
     }, 300)
   }
@@ -251,7 +256,7 @@ export function createServiceCoreSession(host: ServiceCoreSessionHost): ServiceC
     }
 
     serviceCoreStreamsStarting = (async () => {
-      await getAxios(true).catch(() => {})
+      await refreshControllerClient()
       await startMihomoApiStreams()
       setMihomoLogSource('ws')
       serviceCoreStreamsActive = true
