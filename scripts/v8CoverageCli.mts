@@ -21,7 +21,8 @@ function fail(message: string): never {
   process.exit(1)
 }
 
-const args = process.argv.slice(2)
+// `pnpm run check:fn-coverage -- …` 会把分隔符 `--` 原样转交过来，它既不是目录也不是目标。
+const args = process.argv.slice(2).filter((arg) => arg !== '--')
 const minFlag = args.find((arg) => arg.startsWith(MIN_FLAG))
 const [directory, ...targets] = args.filter((arg) => arg !== minFlag)
 const minRatio = minFlag ? Number(minFlag.slice(MIN_FLAG.length)) : DEFAULT_MIN_RATIO

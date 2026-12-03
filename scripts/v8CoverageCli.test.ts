@@ -62,6 +62,13 @@ describe('v8CoverageCli.mts', () => {
     assert.doesNotMatch(result.stdout, /unusedConst/)
   })
 
+  it('pnpm 转交过来的分隔符 `--` 不会被当成目录', () => {
+    const result = runCli('--', coverageDir, '--min=0.3', target)
+
+    assert.equal(result.status, 0, result.stderr)
+    assert.match(result.stdout, /函数 1\/3 \(33\.3%\)/)
+  })
+
   it('低于默认阈值与没被任何测试加载的目标一起列出，并以 1 退出', () => {
     const result = runCli(coverageDir, target, 'src/never/loaded.ts')
 
