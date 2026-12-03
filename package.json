@@ -37,7 +37,8 @@
     "verify:anytls-reuse": "tsx scripts/verify-anytls-reuse-option.mts",
     "check:drift": "tsx scripts/check-build-drift.ts",
     "check:docs": "tsx scripts/docDrift/docDriftCli.mts",
-    "check:ci": "tsx scripts/ciStatusCli.mts"
+    "check:ci": "tsx scripts/ciStatusCli.mts",
+    "check:fn-coverage": "tsx scripts/v8CoverageCli.mts"
   },
   "dependencies": {
     "@electron-toolkit/preload": "^3.0.2",
