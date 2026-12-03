@@ -1,13 +1,12 @@
 // [INPUT] scripts/testing/fakeSparkleService.ts::startFakeService (POS: 测试专用的假 sparkle-service，逐请求校验签名) ·
 //         scripts/testing/tempDirs.ts::makeTempDir (POS: 脚本测试共用的临时目录) ·
+//         managerBoundaryWorld::world/resetWorld/mockProcessBoundaries (POS: core/manager 装配链共用的进程边界替身与状态) ·
 //         serviceFallbackPolicyCore::ServiceInstallState (POS: 「service 不可用时能否改回非服务模式」的政策) ·
-//         service/key::KeyManager (POS: service 通信的密钥对与签名) · network::NetworkCoreController (POS: 默认网卡、公共 DNS 与网络状态检测) · node:test
-// [OUTPUT] world · beginScenario · endScenario · advance · runUntilSettled · decisionLogs · macOs15Release ·
-//          macOs26Release · Scenario · ChainModules
+//         service/key::KeyManager (POS: service 通信的密钥对与签名) · node:test
+// [OUTPUT] beginScenario · endScenario · advance · runUntilSettled · macOs15Release · macOs26Release · Scenario · ChainModules
 // [POS] 测试专用：「服务不可用」整条真实链路（service/api 拦截器 → 可用性监视器 → 回退政策 → 执行者 → core/manager）
-//       接在 unix socket 的假 sparkle-service 上运行，只替换进程边界（electron、配置、日志、通知、事件流、内核进程）
-//       与时间（虚拟延时 + 模拟 Date；真实请求按在途计数判定落定，不靠固定等待）；world 是替身读写的唯一状态，
-//       所有副作用按发生顺序记入 world.calls。
+//       接在 unix socket 的假 sparkle-service 上运行，进程边界替身来自 managerBoundaryWorld；本模块负责场景的开始与结束、
+//       时间（虚拟延时 + 模拟 Date；真实请求按在途计数判定落定，不靠固定等待）与每个场景从全新模块状态开始。
 import assert from 'node:assert/strict'
 import http from 'node:http'
 import os from 'node:os'
@@ -18,7 +17,8 @@ import { setImmediate as settle, setTimeout as realSleep } from 'node:timers/pro
 import { startFakeService } from '../../../scripts/testing/fakeSparkleService'
 import type { FakeService, ServiceResponder } from '../../../scripts/testing/fakeSparkleService'
 import { makeTempDir } from '../../../scripts/testing/tempDirs'
-import type { NetworkCoreController } from './network'
+import { mockProcessBoundaries, resetWorld, world } from './managerBoundaryWorld'
+import type { PendingDelay } from './managerBoundaryWorld'
 import type { ServiceInstallState } from './serviceFallbackPolicyCore'
 
 export const macOs15Release = '24.6.0'
@@ -37,202 +37,6 @@ export type ChainModules = {
 
 export interface Scenario extends ChainModules {
   fake: FakeService
-}
-
-interface PendingDelay {
-  due: number
-  resolve: () => void
-}
-
-export const world: {
-  fake: FakeService | null
-  dataDir: string
-  appConfig: Record<string, unknown>
-  appConfigError: Error | null
-  osRelease: string
-  installState: ServiceInstallState
-  calls: string[]
-  logs: string[]
-  patches: unknown[]
-  networkController: NetworkCoreController | null
-  pendingDelays: PendingDelay[]
-} = {
-  fake: null,
-  dataDir: '',
-  appConfig: {},
-  appConfigError: null,
-  osRelease: macOs26Release,
-  installState: 'running',
-  calls: [],
-  logs: [],
-  patches: [],
-  networkController: null,
-  pendingDelays: []
-}
-
-export const decisionLogs = (): string[] =>
-  world.logs.filter((line) => line.startsWith('[ServiceFallback]'))
-
-const recordCall = (name: string) => (): void => {
-  world.calls.push(name)
-}
-
-const windowStub = (name: string): unknown => ({
-  webContents: {
-    send: (channel: string) => world.calls.push(`${name}.send:${channel}`),
-    reload: () => world.calls.push(`${name}.reload`)
-  }
-})
-
-const directCoreStub = {
-  current: () => undefined,
-  stop: async () => {
-    world.calls.push('direct.stop')
-  },
-  launch: async () => {
-    world.calls.push('direct.launch')
-    return [Promise.resolve()]
-  }
-}
-
-let boundariesMocked = false
-
-/** 进程边界的替身只注册一次（mock.module 在进程内永久有效）；它们读写 world，每个场景的状态因此互相隔离。 */
-function mockProcessBoundaries(): void {
-  if (boundariesMocked) return
-  boundariesMocked = true
-
-  mock.module('electron', {
-    exports: { app: { exit: recordCall('app.exit') }, ipcMain: { emit: () => true } }
-  })
-  mock.module('..', { exports: { mainWindow: windowStub('mainWindow') } })
-  mock.module('../resolve/floatingWindow', {
-    exports: { floatingWindow: windowStub('floatingWindow') }
-  })
-  mock.module('../resolve/trafficMonitor', { exports: { startMonitor: async () => undefined } })
-  mock.module('../config', {
-    exports: {
-      getAppConfig: async () => {
-        if (world.appConfigError) throw world.appConfigError
-        return world.appConfig
-      },
-      getControledMihomoConfig: async () => ({}),
-      getProfileConfig: async () => ({ current: 'default' }),
-      patchAppConfig: async (patch: Record<string, unknown>) => {
-        world.calls.push('config.patch')
-        world.patches.push(patch)
-        Object.assign(world.appConfig, patch)
-      }
-    }
-  })
-  mock.module('../utils/dirs', {
-    exports: {
-      dataDir: () => world.dataDir,
-      serviceIpcPath: () => world.fake?.socketPath ?? path.join(world.dataDir, 'no-service.sock'),
-      mihomoCorePath: () => path.join(world.dataDir, 'mihomo'),
-      coreLogPath: () => path.join(world.dataDir, 'core.log'),
-      profilesDir: () => path.join(world.dataDir, 'profiles'),
-      ensureLogDir: () => undefined
-    }
-  })
-  mock.module('../utils/log', {
-    exports: {
-      appendAppLog: async (line: string) => {
-        world.logs.push(line)
-      },
-      setMihomoLogSource: (source: string) => {
-        world.calls.push(`logSource:${source}`)
-      }
-    }
-  })
-  mock.module('../utils/notification', {
-    exports: {
-      showNotification: async ({ title }: { title: string }) => {
-        world.calls.push(`notify:${title}`)
-      }
-    }
-  })
-  mock.module('../utils/switchTiming', {
-    exports: { timeSwitchOperation: (_name: string, run: () => Promise<void>) => run() }
-  })
-  mock.module('../utils/delay', {
-    exports: {
-      delay: (ms: number) =>
-        new Promise<void>((resolve) => {
-          world.pendingDelays.push({ due: Date.now() + ms, resolve })
-        })
-    }
-  })
-  mock.module('../service/manager', { exports: { serviceStatus: async () => world.installState } })
-  mock.module('../service/serviceEventStreams', {
-    exports: {
-      startServiceCoreEventStream: async () => {
-        world.calls.push('coreEventStream.start')
-      },
-      stopServiceCoreEventStream: recordCall('coreEventStream.stop'),
-      stopServiceSysproxyEventStream: recordCall('sysproxyEventStream.stop'),
-      subscribeServiceCoreEvents: () => () => undefined,
-      subscribeServiceCoreEventStream: () => () => undefined
-    }
-  })
-  mockCoreInternals()
-}
-
-/** core 目录内与「服务不可用」链路无关的协作者：启动流水线的各步骤、内核进程、网络与权限。 */
-function mockCoreInternals(): void {
-  mock.module('./factory', {
-    exports: {
-      generateProfile: async () => undefined,
-      getRuntimeConfig: async () => ({}),
-      loadRuntimeConfigFromDisk: async () => ({})
-    }
-  })
-  mock.module('./mihomoApi', {
-    exports: {
-      getAxios: async () => undefined,
-      mihomoProxyProviders: async () => ({ providers: {} })
-    }
-  })
-  mock.module('./postCoreBootstrap', {
-    exports: { waitForMihomoControllerReady: async () => false }
-  })
-  mock.module('./profileCheckRetry', { exports: { checkProfileWithRetry: async () => undefined } })
-  mock.module('./startupHook', {
-    exports: { createCoreStartupHook: async () => undefined, createCoreHookWaiter: () => undefined }
-  })
-  mock.module('./startup-chain', {
-    exports: { createCoreEnvironment: () => ({}), createCoreSpawnArgs: () => [] }
-  })
-  mock.module('./tunStartupGuard', {
-    exports: {
-      ensureTunCorePermissionBeforeStart: async () => undefined,
-      resetTunStartupGuardState: () => undefined
-    }
-  })
-  mock.module('./coreLifecycle', { exports: { setPendingCoreReadyReason: () => undefined } })
-  mock.module('./coreInitialization', {
-    exports: {
-      completeCoreInitialization: async () => undefined,
-      startMihomoApiStreams: async () => undefined,
-      stopMihomoApiStreams: () => undefined
-    }
-  })
-  mock.module('./coreLogNotifications', {
-    exports: { clearTailscaleAuthNotifications: () => undefined, notifyCoreLog: () => undefined }
-  })
-  mock.module('./directCoreProcess', { exports: { createDirectCoreProcess: () => directCoreStub } })
-  mock.module('./permission', { exports: {} })
-  mock.module('./network', {
-    exports: {
-      getDefaultDevice: async () => 'en0',
-      recoverDNS: async () => undefined,
-      setPublicDNS: async () => undefined,
-      stopNetworkDetection: async () => undefined,
-      startNetworkDetection: async (controller: NetworkCoreController) => {
-        world.networkController = controller
-      }
-    }
-  })
 }
 
 /** 链路上的模块都带单例状态（取证证据、冷却、会话、密钥）；清掉缓存才能让每个场景从全新状态开始。 */
@@ -273,16 +77,12 @@ export async function beginScenario(options: {
   appConfig?: Record<string, unknown>
 }): Promise<Scenario> {
   mockProcessBoundaries()
-  world.dataDir = makeTempDir('spk-outage-')
-  world.appConfig = { corePermissionMode: 'service', ...options.appConfig }
-  world.appConfigError = null
-  world.osRelease = options.osRelease
-  world.installState = options.installState ?? 'running'
-  world.calls = []
-  world.logs = []
-  world.patches = []
-  world.networkController = null
-  world.pendingDelays = []
+  resetWorld({
+    dataDir: makeTempDir('spk-outage-'),
+    osRelease: options.osRelease,
+    installState: options.installState ?? 'running',
+    appConfig: { corePermissionMode: 'service', ...options.appConfig }
+  })
 
   mock.timers.enable({ apis: ['Date'] })
   mock.timers.setTime(virtualEpochMs)

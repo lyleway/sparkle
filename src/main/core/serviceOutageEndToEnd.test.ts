@@ -1,15 +1,14 @@
 import assert from 'node:assert/strict'
 import { afterEach, describe, it } from 'node:test'
 import type { ServiceResponder } from '../../../scripts/testing/fakeSparkleService'
+import { decisionLogs, world } from './managerBoundaryWorld'
 import {
   advance,
   beginScenario,
-  decisionLogs,
   endScenario,
   macOs15Release,
   macOs26Release,
-  runUntilSettled,
-  world
+  runUntilSettled
 } from './serviceOutageWorld'
 
 const delayTestFailure = JSON.stringify({ message: 'An error occurred in the delay test' })
@@ -134,6 +133,23 @@ describe('服务不可用链路（真实 api 拦截器 → 监视器 → 政策 
         logs[1],
         /decision=refuse reason=macos26-service-installed source=async .* probes=3/
       )
+    })
+
+    it('服务安装状态读不出来：按 unknown 处理，macOS 26 上同样拒绝降级，不把未知当成「未安装」', async () => {
+      const { manager, fallback, fake } = await beginScenario({ osRelease: macOs26Release })
+      world.installStateError = new Error('launchctl unavailable')
+      await fake.close()
+
+      const outcome = await runUntilSettled(
+        manager.startCore().then(
+          () => 'started',
+          (error: unknown) => error
+        )
+      )
+
+      assert.ok(outcome instanceof fallback.ServiceFallbackRefusedError)
+      assert.deepEqual(world.patches, [])
+      assert.match(decisionLogs()[0], /decision=refuse .* install_state=unknown os=darwin-25/)
     })
 
     it('macOS 15：允许降级，改为 elevated 并直接启动内核，确认路径随后无事可做', async () => {
