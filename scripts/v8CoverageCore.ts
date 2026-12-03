@@ -112,7 +112,8 @@ function dropBodyWrapper(functions: MergedFunction[]): MergedFunction[] {
     (candidate) =>
       candidate.name === '' &&
       functions.every(
-        (other) => other === candidate || (candidate.start <= other.start && other.end <= candidate.end)
+        (other) =>
+          other === candidate || (candidate.start <= other.start && other.end <= candidate.end)
       )
   )
   const outermost = wrappers.reduce<MergedFunction | undefined>(

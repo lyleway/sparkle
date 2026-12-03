@@ -67,7 +67,10 @@ describe('v8CoverageCli.mts', () => {
 
     assert.equal(result.status, 1)
     assert.match(result.stdout, /没有任何测试加载过这个文件/)
-    assert.match(result.stderr, /函数覆盖率低于 0\.9 或未被加载：.*sample\.ts、src\/never\/loaded\.ts/)
+    assert.match(
+      result.stderr,
+      /函数覆盖率低于 0\.9 或未被加载：.*sample\.ts、src\/never\/loaded\.ts/
+    )
   })
 
   it('没有目标、阈值不合法、目录里没有覆盖率文件都不会静默通过', () => {

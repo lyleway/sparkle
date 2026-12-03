@@ -45,5 +45,7 @@ console.log(formatFunctionCoverage(reports))
 
 const below = reports.filter((report) => isBelowThreshold(report, minRatio))
 if (below.length > 0) {
-  fail(`\n函数覆盖率低于 ${minRatio} 或未被加载：${below.map((report) => report.target).join('、')}`)
+  fail(
+    `\n函数覆盖率低于 ${minRatio} 或未被加载：${below.map((report) => report.target).join('、')}`
+  )
 }

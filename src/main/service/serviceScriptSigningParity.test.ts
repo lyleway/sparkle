@@ -83,11 +83,7 @@ describe('script signer / app signer parity', () => {
 
   for (const [method, pathWithQuery, body] of requests) {
     it(`script canonical request verifies the app signature: ${method} ${pathWithQuery}`, () => {
-      const appHeaders = serviceAuth.getServiceAuthHeaders(
-        method,
-        pathWithQuery,
-        Buffer.from(body)
-      )
+      const appHeaders = serviceAuth.getServiceAuthHeaders(method, pathWithQuery, Buffer.from(body))
       const canonical = scriptSigner.buildCanonicalRequest({
         timestamp: appHeaders['X-Timestamp'],
         nonce: appHeaders['X-Nonce'],
