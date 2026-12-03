@@ -1,15 +1,19 @@
 // [INPUT] scripts/lib/serviceSignedRequest.ts::buildCanonicalRequest / computeKeyId (POS: 脚本侧 SPARKLE-AUTH-V2
-//         签名的唯一实现，规范串与 keyId 推导以它为准)
+//         签名的唯一实现，规范串与 keyId 推导以它为准) · ws
 // [OUTPUT] TestKeyPair · createTestKeyPair · FakeService · startFakeService · RecordedRequest · ServiceReply ·
 //          ServiceResponder · listenOnSocket · closeServer
 // [POS] 测试专用：unix socket 上的假 sparkle-service，逐请求校验 SPARKLE-AUTH-V2（版本、keyId、
-// 体哈希、时间窗、nonce 不可重放、ed25519 签名），并记录请求供断言。
+// 体哈希、时间窗、nonce 不可重放、ed25519 签名），并记录请求供断言；WebSocket 握手（Upgrade）走同一套校验与应答器，
+// 应答器回 4xx/5xx 即拒绝握手，通过后的连接收在 sockets 里供测试推送事件或断开。
 
 import crypto from 'node:crypto'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import http from 'node:http'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
+import type { Duplex } from 'node:stream'
+import { WebSocketServer } from 'ws'
+import type WebSocket from 'ws'
 import { buildCanonicalRequest, computeKeyId } from '../lib/serviceSignedRequest'
 
 const TIMESTAMP_WINDOW_MS = 60_000
@@ -54,6 +58,8 @@ export interface FakeService {
   authPath: string
   keyPair: TestKeyPair
   requests: RecordedRequest[]
+  /** 已完成握手、仍连着的 WebSocket 连接（按握手顺序）。 */
+  sockets: WebSocket[]
   setResponder: (responder: ServiceResponder) => void
   close: () => Promise<void>
 }
@@ -131,6 +137,8 @@ export async function startFakeService(
   await writeFile(authPath, JSON.stringify({ version: 2, storage: 'plain', ...keyPair }), 'utf8')
 
   const requests: RecordedRequest[] = []
+  const sockets: WebSocket[] = []
+  const unansweredUpgrades = new Set<Duplex>()
   const seenNonces = new Set<string>()
   let currentResponder = responder
 
@@ -155,6 +163,35 @@ export async function startFakeService(
       setTimeout(() => res.writeHead(reply.statusCode).end(reply.body ?? ''), reply.delayMs ?? 0)
     })
   })
+  const webSocketServer = new WebSocketServer({ noServer: true })
+  server.on('upgrade', (req, socket, head) => {
+    const empty = Buffer.alloc(0)
+    const recorded: RecordedRequest = {
+      method: req.method ?? '',
+      path: req.url ?? '/',
+      body: empty,
+      signatureValid: verifySignature(req, empty, keyPair, seenNonces)
+    }
+    requests.push(recorded)
+    const reply = recorded.signatureValid ? currentResponder(recorded) : { statusCode: 401 }
+    if (reply.delayMs === 'never') {
+      // 升级后的 socket 不再归 http 服务器管理，不主动销毁的话 close() 会一直等它。
+      unansweredUpgrades.add(socket)
+      socket.on('close', () => unansweredUpgrades.delete(socket))
+      return
+    }
+    if (reply.statusCode >= 400) {
+      socket.end(`HTTP/1.1 ${reply.statusCode} Rejected\r\nConnection: close\r\n\r\n`)
+      return
+    }
+    webSocketServer.handleUpgrade(req, socket, head, (client) => {
+      sockets.push(client)
+      client.on('close', () => {
+        const index = sockets.indexOf(client)
+        if (index >= 0) sockets.splice(index, 1)
+      })
+    })
+  })
   await listenOnSocket(server, socketPath)
 
   return {
@@ -162,10 +199,13 @@ export async function startFakeService(
     authPath,
     keyPair,
     requests,
+    sockets,
     setResponder: (next) => {
       currentResponder = next
     },
     close: async () => {
+      for (const client of [...sockets]) client.terminate()
+      for (const socket of unansweredUpgrades) socket.destroy()
       await closeServer(server)
       await rm(dir, { recursive: true, force: true })
     }

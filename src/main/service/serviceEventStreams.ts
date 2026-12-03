@@ -174,8 +174,7 @@ export function stopServiceCoreEventStream(): void {
     serviceCoreEventsReconnectTimer = null
   }
   if (serviceCoreEventsWs) {
-    serviceCoreEventsWs.removeAllListeners()
-    serviceCoreEventsWs.close()
+    detachAndClose(serviceCoreEventsWs)
     serviceCoreEventsWs = null
   }
 }
@@ -237,8 +236,7 @@ export function stopServiceSysproxyEventStream(): void {
     serviceSysproxyEventsReconnectTimer = null
   }
   if (serviceSysproxyEventsWs) {
-    serviceSysproxyEventsWs.removeAllListeners()
-    serviceSysproxyEventsWs.close()
+    detachAndClose(serviceSysproxyEventsWs)
     serviceSysproxyEventsWs = null
   }
 }
@@ -280,32 +278,54 @@ async function waitForServiceEventsSocket(ws: WebSocket): Promise<void> {
   })
 }
 
-async function dispatchServiceCoreEvent(data: WebSocket.RawData): Promise<void> {
-  const raw = Buffer.isBuffer(data) ? data.toString('utf8') : data.toString()
-  const event = JSON.parse(raw) as ServiceCoreEvent
-  for (const handler of serviceCoreEventHandlers) {
-    await Promise.resolve(handler(event)).catch((error) => {
-      appendAppLog(`[Service]: core event handler failed, ${error}\n`).catch(() => {})
-    })
+/**
+ * 主动关闭：先摘掉全部监听，关闭才不会引发断线上报与重连。握手尚未完成时 close() 会在下一个 tick 异步触发 error，
+ * 没有监听者的 error 事件会变成未捕获异常拖垮主进程，所以留一个空监听把它吞掉。
+ */
+function detachAndClose(ws: WebSocket): void {
+  ws.removeAllListeners()
+  ws.on('error', () => undefined)
+  ws.close()
+}
+
+/** 逐个通知订阅者；同步抛错与异步拒绝一视同仁，只记日志，不影响其他订阅者。 */
+async function notifyHandlers<T>(
+  handlers: Iterable<(value: T) => void | Promise<void>>,
+  value: T,
+  failureLabel: string
+): Promise<void> {
+  for (const handler of handlers) {
+    try {
+      await handler(value)
+    } catch (error) {
+      appendAppLog(`[Service]: ${failureLabel} failed, ${error}\n`).catch(() => {})
+    }
   }
 }
 
-async function dispatchServiceSysproxyEvent(data: WebSocket.RawData): Promise<void> {
+function parseEvent<T>(data: WebSocket.RawData): T {
   const raw = Buffer.isBuffer(data) ? data.toString('utf8') : data.toString()
-  const event = JSON.parse(raw) as ServiceSysproxyEvent
-  for (const handler of serviceSysproxyEventHandlers) {
-    await Promise.resolve(handler(event)).catch((error) => {
-      appendAppLog(`[Service]: sysproxy event handler failed, ${error}\n`).catch(() => {})
-    })
-  }
+  return JSON.parse(raw) as T
+}
+
+async function dispatchServiceCoreEvent(data: WebSocket.RawData): Promise<void> {
+  await notifyHandlers(
+    serviceCoreEventHandlers,
+    parseEvent<ServiceCoreEvent>(data),
+    'core event handler'
+  )
+}
+
+async function dispatchServiceSysproxyEvent(data: WebSocket.RawData): Promise<void> {
+  await notifyHandlers(
+    serviceSysproxyEventHandlers,
+    parseEvent<ServiceSysproxyEvent>(data),
+    'sysproxy event handler'
+  )
 }
 
 async function dispatchServiceCoreEventStreamState(
   state: ServiceCoreEventStreamState
 ): Promise<void> {
-  for (const handler of serviceCoreEventStreamHandlers) {
-    await Promise.resolve(handler(state)).catch((error) => {
-      appendAppLog(`[Service]: core event stream state handler failed, ${error}\n`).catch(() => {})
-    })
-  }
+  await notifyHandlers(serviceCoreEventStreamHandlers, state, 'core event stream state handler')
 }
