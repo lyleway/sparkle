@@ -1,159 +1,16 @@
 import assert from 'node:assert/strict'
-import { beforeEach, describe, it, mock } from 'node:test'
+import { beforeEach, describe, it } from 'node:test'
 import { setImmediate as settle } from 'node:timers/promises'
 import { ServiceAPIError } from '../service/serviceErrors'
+import {
+  createSession,
+  emitStreamState,
+  resetWorld,
+  serviceReportsNoCore,
+  world
+} from './serviceCoreSessionWorld'
 
-type StreamState = 'connected' | 'disconnected'
-type StreamStateHandler = (state: StreamState) => void | Promise<void>
-type ProbeResult =
-  | { reachable: true; running: boolean; error: unknown }
-  | { reachable: false; running: false; error: unknown }
-
-const world: {
-  mode: 'service' | 'elevated' | undefined
-  coreStatus: () => Promise<unknown>
-  stopServiceCore: () => Promise<unknown>
-  launchServiceCore: (profile: unknown, running: boolean) => Promise<void>
-  waitForConnection: (error: unknown) => Promise<ProbeResult>
-  logs: string[]
-  sent: string[]
-  calls: string[]
-  eventHandlers: Set<unknown>
-  streamHandlers: Set<StreamStateHandler>
-  unsubscribed: string[]
-} = {
-  mode: 'service',
-  coreStatus: async () => ({}),
-  stopServiceCore: async () => ({}),
-  launchServiceCore: async () => undefined,
-  waitForConnection: async (error) => ({ reachable: false, running: false, error }),
-  logs: [],
-  sent: [],
-  calls: [],
-  eventHandlers: new Set(),
-  streamHandlers: new Set(),
-  unsubscribed: []
-}
-
-let moduleMocked = false
-
-function loadModule(): typeof import('./serviceCoreSession') {
-  if (!moduleMocked) {
-    mock.module('electron', { exports: { ipcMain: { emit: () => true } } })
-    mock.module('..', {
-      exports: {
-        mainWindow: { webContents: { send: (channel: string) => world.sent.push(channel) } }
-      }
-    })
-    mock.module('../config', {
-      exports: { getAppConfig: async () => ({ corePermissionMode: world.mode }) }
-    })
-    mock.module('../service/api', {
-      exports: {
-        getCoreStatus: () => world.coreStatus(),
-        stopCore: () => world.stopServiceCore()
-      }
-    })
-    mock.module('../service/serviceEventStreams', {
-      exports: {
-        startServiceCoreEventStream: async () => {
-          world.calls.push('startEventStream')
-        },
-        stopServiceCoreEventStream: () => {
-          world.calls.push('stopEventStream')
-        },
-        subscribeServiceCoreEvents: (handler: unknown) => {
-          world.eventHandlers.add(handler)
-          world.calls.push('subscribeEvents')
-          return () => {
-            world.eventHandlers.delete(handler)
-            world.unsubscribed.push('events')
-          }
-        },
-        subscribeServiceCoreEventStream: (handler: StreamStateHandler) => {
-          world.streamHandlers.add(handler)
-          world.calls.push('subscribeStreamState')
-          return () => {
-            world.streamHandlers.delete(handler)
-            world.unsubscribed.push('streamState')
-          }
-        }
-      }
-    })
-    mock.module('../utils/delay', { exports: { delay: async () => undefined } })
-    mock.module('../utils/log', {
-      exports: {
-        appendAppLog: async (line: string) => {
-          world.logs.push(line)
-        },
-        setMihomoLogSource: (source: string) => {
-          world.calls.push(`logSource:${source}`)
-        }
-      }
-    })
-    mock.module('./coreInitialization', {
-      exports: {
-        startMihomoApiStreams: async () => {
-          world.calls.push('startMihomoStreams')
-        },
-        stopMihomoApiStreams: () => {
-          world.calls.push('stopMihomoStreams')
-        }
-      }
-    })
-    mock.module('./coreLogNotifications', { exports: { notifyCoreLog: () => undefined } })
-    mock.module('./mihomoApi', { exports: { getAxios: async () => undefined } })
-    mock.module('./serviceCoreLauncher', {
-      exports: {
-        launchServiceCore: (profile: unknown, running: boolean) =>
-          world.launchServiceCore(profile, running),
-        waitForServiceCoreConnection: (error: unknown) => world.waitForConnection(error)
-      }
-    })
-    moduleMocked = true
-  }
-  delete require.cache[require.resolve('./serviceCoreSession')]
-  return require('./serviceCoreSession')
-}
-
-/** 模拟事件流连上/断开：把状态派发给当前所有订阅者，和真实派发器一样逐个等待。 */
-async function emitStreamState(state: StreamState): Promise<void> {
-  for (const handler of [...world.streamHandlers]) {
-    await handler(state)
-  }
-}
-
-function createSession(startCore: () => Promise<Promise<void>[]>): {
-  session: ReturnType<ReturnType<typeof loadModule>['createServiceCoreSession']>
-  startCoreCalls: () => number
-} {
-  let calls = 0
-  const { createServiceCoreSession } = loadModule()
-  const session = createServiceCoreSession({
-    startCore: () => {
-      calls++
-      return startCore()
-    }
-  })
-  return { session, startCoreCalls: () => calls }
-}
-
-const serviceReportsNoCore = (): Promise<never> =>
-  Promise.reject(new ServiceAPIError('进程未运行', { status: 500 }))
-
-beforeEach(() => {
-  world.mode = 'service'
-  world.coreStatus = async () => ({})
-  world.stopServiceCore = async () => ({})
-  world.launchServiceCore = async () => undefined
-  world.waitForConnection = async (error) => ({ reachable: false, running: false, error })
-  world.logs = []
-  world.sent = []
-  world.calls = []
-  world.eventHandlers = new Set()
-  world.streamHandlers = new Set()
-  world.unsubscribed = []
-})
+beforeEach(resetWorld)
 
 describe('service core session recovery channel', () => {
   it('subscribes to core events and the stream state, then starts the event stream', async () => {
