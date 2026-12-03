@@ -134,6 +134,39 @@ describe('fallbackToElevatedCore (start-core path)', () => {
   })
 })
 
+describe('ignoreServiceFallbackRefusal', () => {
+  it('lets a successful start through untouched', async () => {
+    let starts = 0
+
+    await subject.ignoreServiceFallbackRefusal(async () => {
+      starts++
+    })
+
+    assert.equal(starts, 1)
+  })
+
+  it('treats a refused fallback as handled, because the recovery channel brings the core back', async () => {
+    world.environment = macOs26ServiceRunning
+    const fallback = createFallback()
+
+    await subject.ignoreServiceFallbackRefusal(async () => {
+      await fallback.fallbackToElevatedCore(false, new Error('Service Unavailable'))
+    })
+
+    assert.deepEqual(world.calls, ['session.openRecoveryChannel'])
+    assert.deepEqual(world.patches, [])
+  })
+
+  it('still reports every other startup failure', async () => {
+    await assert.rejects(
+      subject.ignoreServiceFallbackRefusal(async () => {
+        throw new Error('port already in use')
+      }),
+      /port already in use/
+    )
+  })
+})
+
 describe('handleServiceUnavailable (confirmed outage path)', () => {
   it('does nothing, and reads no environment, when nothing still points at the service', async () => {
     world.appConfig = {

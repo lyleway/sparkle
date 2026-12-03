@@ -6,6 +6,7 @@ import { getAppConfig, getControledMihomoConfig, patchAppConfig } from '../confi
 import { PUBLIC_DNS_SERVERS, shouldPersistOriginDns } from './networkPublicDnsCore'
 import { setSysDns } from '../service/api'
 import { triggerSysProxy } from '../sys/sysproxy'
+import { appendAppLog } from '../utils/log'
 
 export interface NetworkCoreController {
   shouldStartCore: (networkDownHandled: boolean) => boolean
@@ -17,6 +18,8 @@ let setPublicDNSTimer: NodeJS.Timeout | null = null
 let recoverDNSTimer: NodeJS.Timeout | null = null
 let networkDetectionTimer: NodeJS.Timeout | null = null
 let networkDownHandled = false
+let detectionTickRunning = false
+let lastDetectionFailure: string | null = null
 
 export async function getDefaultDevice(): Promise<string> {
   const execFilePromise = promisify(execFile)
@@ -121,21 +124,70 @@ export async function startNetworkDetection(controller: NetworkCoreController): 
     [device, 'lo', 'docker0', 'utun'].filter((item): item is string => item !== undefined)
   )
 
-  networkDetectionTimer = setInterval(async () => {
-    if (isAnyNetworkInterfaceUp(extendedBypass) && net.isOnline()) {
-      if (controller.shouldStartCore(networkDownHandled)) {
-        await controller.startCore()
-        if (sysProxy.enable) triggerSysProxy(true, onlyActiveDevice)
-        networkDownHandled = false
-      }
-    } else {
-      if (!networkDownHandled) {
-        if (sysProxy.enable) triggerSysProxy(false, onlyActiveDevice, true)
-        await controller.stopCore()
-        networkDownHandled = true
-      }
+  networkDetectionTimer = setInterval(
+    () => runDetectionTick(controller, extendedBypass, onlyActiveDevice, sysProxy.enable),
+    networkDetectionInterval * 1000
+  )
+}
+
+/** 系统代理开关不阻塞网络判定；失败只记日志，不能变成未处理的 Promise 拒绝。 */
+function applySysProxyInBackground(
+  enable: boolean,
+  onlyActiveDevice: boolean,
+  useRegistry?: boolean
+): void {
+  triggerSysProxy(enable, onlyActiveDevice, useRegistry).catch((error) =>
+    appendAppLog(`[Network]: ${enable ? 'enable' : 'disable'} system proxy failed, ${error}\n`)
+  )
+}
+
+/** 网络回来而内核没在跑就拉起内核，网络断了就停内核。 */
+async function detectNetworkChange(
+  controller: NetworkCoreController,
+  excludedInterfaces: string[],
+  onlyActiveDevice: boolean,
+  sysProxyEnabled: boolean
+): Promise<void> {
+  if (isAnyNetworkInterfaceUp(excludedInterfaces) && net.isOnline()) {
+    if (controller.shouldStartCore(networkDownHandled)) {
+      await controller.startCore()
+      if (sysProxyEnabled) applySysProxyInBackground(true, onlyActiveDevice)
+      networkDownHandled = false
     }
-  }, networkDetectionInterval * 1000)
+  } else if (!networkDownHandled) {
+    if (sysProxyEnabled) applySysProxyInBackground(false, onlyActiveDevice, true)
+    await controller.stopCore()
+    networkDownHandled = true
+  }
+}
+
+/**
+ * 定时器回调里抛出的拒绝没有任何调用者接住，会变成未处理的 Promise 拒绝，所以每一轮自己收口。
+ * 上一轮没结束就不开始下一轮（拉起内核可能比探测间隔更久，并发拉起会互相踩）；
+ * 同一个失败原因只记一次日志，成功后重新计数，持续失败时日志也不会随探测次数增长。
+ */
+async function runDetectionTick(
+  controller: NetworkCoreController,
+  excludedInterfaces: string[],
+  onlyActiveDevice: boolean,
+  sysProxyEnabled: boolean
+): Promise<void> {
+  if (detectionTickRunning) {
+    return
+  }
+  detectionTickRunning = true
+  try {
+    await detectNetworkChange(controller, excludedInterfaces, onlyActiveDevice, sysProxyEnabled)
+    lastDetectionFailure = null
+  } catch (error) {
+    const reason = String(error)
+    if (reason !== lastDetectionFailure) {
+      lastDetectionFailure = reason
+      await appendAppLog(`[Network]: network detection failed, ${reason}\n`)
+    }
+  } finally {
+    detectionTickRunning = false
+  }
 }
 
 export async function stopNetworkDetection(): Promise<void> {

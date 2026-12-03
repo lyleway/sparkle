@@ -13,7 +13,7 @@
 //         service/serviceAvailability::setServiceUnavailableFallbackHandler (POS: 服务不可用的触发与探测) ·
 //         serviceCoreLauncher::probeServiceCoreBeforeStart (POS: service 内核的启动前探测与拉起) ·
 //         serviceCoreSession::createServiceCoreSession (POS: service 内核的会话) ·
-//         serviceModeFallback::createServiceModeFallback (POS: 「服务不可用」之后的执行者) ·
+//         serviceModeFallback::createServiceModeFallback/ignoreServiceFallbackRefusal (POS: 「服务不可用」之后的执行者) ·
 //         startup-chain::createCoreEnvironment/createCoreSpawnArgs (POS: 内核启动参数、环境与启动日志判定) ·
 //         startupHook::createCoreHookWaiter/createCoreStartupHook (POS: 内核启动钩子文件) ·
 //         tunStartupGuard::ensureTunCorePermissionBeforeStart/resetTunStartupGuardState (POS: TUN 启动守卫) ·
@@ -56,7 +56,7 @@ import { clearTailscaleAuthNotifications } from './coreLogNotifications'
 import { createDirectCoreProcess } from './directCoreProcess'
 import { probeServiceCoreBeforeStart } from './serviceCoreLauncher'
 import { createServiceCoreSession } from './serviceCoreSession'
-import { createServiceModeFallback } from './serviceModeFallback'
+import { createServiceModeFallback, ignoreServiceFallbackRefusal } from './serviceModeFallback'
 import { createCoreEnvironment, createCoreSpawnArgs } from './startup-chain'
 import { ensureTunCorePermissionBeforeStart, resetTunStartupGuardState } from './tunStartupGuard'
 export {
@@ -299,10 +299,11 @@ export async function startNetworkDetection(): Promise<void> {
       const child = directCore.current()
       return (networkDownHandled && !child) || Boolean(child?.killed)
     },
-    startCore: async () => {
-      const promises = await startCore()
-      await Promise.all(promises)
-    },
+    startCore: () =>
+      ignoreServiceFallbackRefusal(async () => {
+        const promises = await startCore()
+        await Promise.all(promises)
+      }),
     stopCore
   })
 }

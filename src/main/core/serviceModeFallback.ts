@@ -8,7 +8,8 @@
 //         serviceFallbackPolicyCore::decideServiceFallback/ServiceFallbackInput/ServiceFallbackRefusalReason (POS: 「service 不可用时能否改回非服务模式」的政策) ·
 //         utils/log::appendAppLog/setMihomoLogSource (POS: 应用日志与内核日志) ·
 //         utils/notification::showNotification (POS: 应用通知)
-// [OUTPUT] createServiceModeFallback · ServiceFallbackRefusedError · ServiceModeFallback · ServiceModeFallbackHost
+// [OUTPUT] createServiceModeFallback · ignoreServiceFallbackRefusal · ServiceFallbackRefusedError · ServiceModeFallback ·
+//          ServiceModeFallbackHost
 // [POS] 「服务不可用」之后的执行者：先按政策判断能不能改回非服务模式，能才把仍指向服务的内核、系统代理、DNS 模式改回非服务模式并重启内核，
 //       通知并重载窗口；不能就保持服务模式，启动路径下先建好恢复通道再抛出面向用户的拒绝错误，确认路径下只记日志。
 //       服务是否真的不可用由 service/ 的取证流程判定，本模块只执行。
@@ -44,6 +45,20 @@ export class ServiceFallbackRefusedError extends Error {
 
   override toString(): string {
     return this.message
+  }
+}
+
+/**
+ * 被拒绝改回非服务模式，意味着服务模式保持、恢复通道已建好：服务回来后内核由会话自动拉起。
+ * 自动重试的调用方（网络恢复探测）不该把它当作失败，也不必再试——再试只会得到同一个拒绝。
+ */
+export async function ignoreServiceFallbackRefusal(start: () => Promise<void>): Promise<void> {
+  try {
+    await start()
+  } catch (error) {
+    if (!(error instanceof ServiceFallbackRefusedError)) {
+      throw error
+    }
   }
 }
 
