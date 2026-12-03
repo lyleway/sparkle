@@ -30,6 +30,7 @@ import {
   type CliOutcome
 } from './sparkleAgyProbeRig'
 import { AGY_PIN_CHECK_INTERVAL_MS } from './sparkleAgyProbeCore'
+import { STALLED_EXIT_MODEL_REJECTED } from './sparkleAgyProbeStallFixtures'
 
 const agy = useAgyRig()
 
@@ -74,7 +75,9 @@ describe('agy pin 复测日志：每次真实复测恰好一行', () => {
           code: 1
         },
         'http-500'
-      ]
+      ],
+      // 出口卡死时 CLI 拿不到模型目录，以「模型选择被拒」收场：文案与探针失明一样，但这是出口的问题。
+      ['出口卡死：CLI 拿不到模型目录', STALLED_EXIT_MODEL_REJECTED, 'http-500']
     ]
 
     for (const [label, outcome, cause] of noConclusion) {

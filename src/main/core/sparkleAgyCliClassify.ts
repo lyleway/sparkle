@@ -1,5 +1,6 @@
 // [INPUT] sparkleAgyProbeLoginCore::classifySignInFailure/describeAccountIneligible/describeSignInFailure (POS: 探测登录的纯逻辑) ·
-//         sparkleAgyProviderCore::AGY_LOCATION_REJECTION (POS: agy provider 与分组配置)
+//         sparkleAgyProviderCore::AGY_LOCATION_REJECTION (POS: agy provider 与分组配置) ·
+//         sparkleAgyStallCore::hasAgyExitTransportFailure (POS: agy 出口卡死的日志证据)
 // [OUTPUT] CliRun · NativeAgyResponse · classifyCliRun
 // [POS] 把一次官方 agy CLI 运行归类成 HTTP 状态（纯逻辑，无 I/O）：地区被拒 → 400，退出码 0 → 200，
 // 生成请求被限流 → 429（请求已到达 Google，链路是通的），登录问题 → 403，其余 → 500。
@@ -11,6 +12,8 @@
 // 但资格检查没过不一定是账号的问题：出口连不上资格端点时同样收场，那才是出口的问题，所以要有 Google 明确判定账号不合格的证据才归这一类。
 // CLI 拒绝了这次调用本身（参数或取值不被接受，请求没发出去）同样不归类：`blind`——探测手段失效，对任何出口都测不出结论，
 // 与出口好坏无关；把它当成「出口没跑通」会让每个候选都「测不出」，巡检据此空转。
+// 取值被拒有一个例外：出口卡死（握手一直超时）时 CLI 拿不到模型目录，同样以这句收场，那是这个出口没跑通，
+// 日志里有出口的传输失败就是这种情形；参数不存在不受出口影响，始终是探测手段失效。
 // 地区被拒有两处证据：生成请求的 400 在 CLI 输出里；aicode 的 403 `LOCATION_NOT_ELIGIBLE` 只写进 CLI 日志，
 // 此时生成请求常常仍返回 200，所以每次运行都要读它的日志；生成请求的 429 与没登录、账号被拒的终态同样只在日志里。
 
@@ -20,6 +23,7 @@ import {
   describeSignInFailure
 } from './sparkleAgyProbeLoginCore'
 import { AGY_LOCATION_REJECTION } from './sparkleAgyProviderCore'
+import { hasAgyExitTransportFailure } from './sparkleAgyStallCore'
 
 /** 判定依据截取命中处前后各多少字符：既要让命中的文案留在里面，又不把整份日志带出去。 */
 const EVIDENCE_CONTEXT_CHARS = 120
@@ -51,10 +55,12 @@ const ACCOUNT_INELIGIBLE_TERMINAL = /Print mode: eligibility check failed/
 const ACCOUNT_INELIGIBLE_VERDICT = /Account ineligible:/
 
 /**
- * CLI 自己拒绝了这次调用（取值不被接受：`invalid model selection`；参数不存在：`flags provided but not defined`），
- * 请求没发出去。两句都是 CLI 的原文，实测于每种非法参数的真实运行。
+ * CLI 自己拒绝了这次调用，请求没发出去。两句都是 CLI 的原文，实测于每种非法参数的真实运行：
+ * 参数不存在（`flags provided but not defined`）在启动时就拒绝，与出口无关；
+ * 取值不被接受（`invalid model selection`）要对照模型目录，目录没拿到时（出口卡死）同样会报，见 `classifyCliRun`。
  */
-const INVOCATION_REJECTED = /invalid model selection|flags? provided but not defined/
+const FLAG_REJECTED = /flags? provided but not defined/
+const MODEL_REJECTED = /invalid model selection/
 
 /**
  * 一次 agy CLI 运行的原始结果：拿到响应（已归类成 HTTP 状态）、CLI 起不来、没登录（`reason` 写进日志）、
@@ -104,6 +110,7 @@ function evidenceIn(pattern: RegExp, { output, log }: CliRun): string | undefine
  * 5. 账号被 Google 拒绝使用 → `account-ineligible`：资格检查先于生成请求，请求没发出去；排在没登录之后，没登录就谈不上资格；
  *    资格检查因出口网络错误没过的不算（见 `ACCOUNT_INELIGIBLE_VERDICT`），落进最后一条；
  * 6. CLI 拒绝了调用本身 → `blind`：同样没发请求；排在登录与资格之后，那两种运行也可能顺带报别的错；
+ *    取值被拒但日志里有出口的传输失败时不算：模型目录是经出口取的，出口卡死时取不到，那是出口的问题，落进最后一条；
  * 7. 输出里的登录 / 权限问题 → 403，其余 → 500。
  * `account` 是探测账号（没指定探测账号就是 undefined），只用来让原因说得清楚。
  */
@@ -128,7 +135,9 @@ export function classifyCliRun(run: CliRun, account: string | undefined): Native
   if (ACCOUNT_INELIGIBLE_VERDICT.test(run.log) && ACCOUNT_INELIGIBLE_TERMINAL.test(run.log)) {
     return { kind: 'account-ineligible', reason: describeAccountIneligible(account) }
   }
-  const rejectedInvocation = evidenceIn(INVOCATION_REJECTED, run)
+  const rejectedInvocation =
+    evidenceIn(FLAG_REJECTED, run) ??
+    (hasAgyExitTransportFailure(run.log) ? undefined : evidenceIn(MODEL_REJECTED, run))
   if (rejectedInvocation !== undefined) {
     return { kind: 'blind', evidence: rejectedInvocation }
   }

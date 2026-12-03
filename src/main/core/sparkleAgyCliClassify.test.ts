@@ -5,6 +5,7 @@ import {
   ELIGIBILITY_FAILED_LOG,
   ELIGIBILITY_NETWORK_FAILED_LOG
 } from './sparkleAgyProbeAccountFixtures'
+import { STALLED_EXIT_PROBE_LOG } from './sparkleAgyProbeStallFixtures'
 import { NO_LOGIN_PROMPT_LOG, SIGNED_IN_STARTUP_LOG } from './sparkleAgyProbeWorld'
 
 const ACCOUNT = 'probe@gmail.com'
@@ -83,5 +84,49 @@ describe('classifyCliRun: an account Google refuses to serve', () => {
       status: 500,
       body: 'boom'
     })
+  })
+})
+
+describe('classifyCliRun: a CLI that could not reach Google through the exit', () => {
+  const MODEL_REJECTED =
+    'E1203 17:56:26.380827       1 printmode.go:311] Print mode: invalid model selection (--model "" --effort "low"): --effort is not supported for the current model'
+
+  it('holds the stalled exit against the node, not against the probe: the model list never arrived', () => {
+    assert.deepEqual(classifyCliRun(run({ log: STALLED_EXIT_PROBE_LOG }), ACCOUNT), {
+      kind: 'response',
+      status: 500,
+      body: ''
+    })
+  })
+
+  it('still calls a rejected model blind when the exit was reachable', () => {
+    assert.equal(classifyCliRun(run({ log: MODEL_REJECTED }), ACCOUNT).kind, 'blind')
+  })
+
+  it('does not take failures on other hosts for a stalled exit: telemetry and token endpoints time out on healthy exits too', () => {
+    const log = [
+      'E1203 17:55:43.640801      72 client.go:148] Post "https://play.googleapis.com/log": net/http: TLS handshake timeout',
+      'W1203 17:55:39.127152     290 cache.go:269] Cache(peopleInfo): Singleflight refresh failed: Get "https://www.googleapis.com/oauth2/v2/userinfo": net/http: TLS handshake timeout',
+      MODEL_REJECTED
+    ].join('\n')
+
+    assert.equal(classifyCliRun(run({ log }), ACCOUNT).kind, 'blind')
+  })
+
+  it('still calls an undefined flag blind: no exit can make a flag defined', () => {
+    const log = `${STALLED_EXIT_PROBE_LOG}\nE1203 17:56:26.380900       1 main.go:12] flags provided but not defined: -no-such-flag`
+
+    assert.equal(classifyCliRun(run({ log }), ACCOUNT).kind, 'blind')
+  })
+
+  it('reads the stall from the CLI log, which is where the CLI records what its requests met', () => {
+    const output = 'Print mode: invalid model selection (--model "" --effort "low")'
+
+    assert.deepEqual(classifyCliRun(run({ output, log: STALLED_EXIT_PROBE_LOG }), ACCOUNT), {
+      kind: 'response',
+      status: 500,
+      body: output
+    })
+    assert.equal(classifyCliRun(run({ output }), ACCOUNT).kind, 'blind')
   })
 })

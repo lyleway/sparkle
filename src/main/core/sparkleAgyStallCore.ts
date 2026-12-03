@@ -1,6 +1,6 @@
 // [INPUT] 官方 agy CLI 的运行日志文本（glog 格式）· 当前时间 · pin 上任时间 ·
 //         sparkleAgyEvidenceCore::AGY_EVIDENCE_CLOCK_SKEW_MS/AGY_EVIDENCE_GRACE_MS/AGY_EVIDENCE_WINDOW_MS/parseGlogLineTime/AgyProductionJudgement (POS: agy 出口生产证据)
-// [OUTPUT] AGY_STALL_WINDOW_MS · AGY_STALL_MIN_EVENTS · AGY_STALL_MIN_SPAN_MS · AGY_STALL_FRESH_MS · extractAgyStalls · judgeAgyStall · discountHealthyByStalls · AgyStallJudgement
+// [OUTPUT] AGY_STALL_WINDOW_MS · AGY_STALL_MIN_EVENTS · AGY_STALL_MIN_SPAN_MS · AGY_STALL_FRESH_MS · extractAgyStalls · hasAgyExitTransportFailure · judgeAgyStall · discountHealthyByStalls · AgyStallJudgement
 // [POS] agy 出口「卡死」的生产证据（纯函数，无 I/O）：出口能连得通、拨号也不失败，真实请求却在握手 / 传输阶段一直失败——
 // 对通用地址的探测和内核的拨号告警都看不见它，唯一的证据是用户真实请求自己在日志里留下的传输失败。
 // 只认「请求落在 agy 出口所承载的接口（cloudcode-pa / aicode）上，错误是传输层的」这一种记录：令牌端点与日志上报走 `🔍 Google`、
@@ -49,6 +49,14 @@ export function extractAgyStalls(text: string, nowMs: number): number[] {
     }
   }
   return stalls
+}
+
+/**
+ * 这份日志里有没有「请求在出口上传输失败」的记录（不看时间）。出口卡死时官方 CLI 拿不到模型目录，
+ * 会以「invalid model selection」收场，与探测手段失效时的文案一模一样；只有这类记录能把两者分开。
+ */
+export function hasAgyExitTransportFailure(log: string): boolean {
+  return log.split('\n').some((line) => STALL_RECORD.test(line))
 }
 
 export interface AgyStallJudgement {

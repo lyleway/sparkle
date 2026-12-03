@@ -7,6 +7,7 @@
 import assert from 'node:assert/strict'
 import { describe, it, mock } from 'node:test'
 import { AGY_PIN_CHECK_INTERVAL_MS } from './sparkleAgyProbeCore'
+import { STALLED_EXIT_MODEL_REJECTED } from './sparkleAgyProbeStallFixtures'
 import {
   AICODE_REJECTION_LOG,
   assertLog,
@@ -97,6 +98,14 @@ describe('agy probe blindness: how a CLI run is classified', () => {
     assert.ok(response.kind === 'response' && response.status === 400)
   })
 
+  it('does not call it blind when the exit stalled the CLI: the model list never arrived through it', async () => {
+    world.defaultOutcome = STALLED_EXIT_MODEL_REJECTED
+
+    const response = await request()
+
+    assert.ok(response.kind === 'response' && response.status === 500)
+  })
+
   it('never calls a successful run blind, whatever its reply happens to say', async () => {
     world.defaultOutcome = printed(
       'stdout',
@@ -125,6 +134,30 @@ describe('agy probe blindness: what a round does when it cannot measure', () => 
     assertLog('scan aborted because the probe is unavailable; keep 台湾-2')
     assertNoLog('no node passed the real agy check')
     assert.equal(world.selection, '台湾-2')
+  })
+
+  it('holds a candidate whose exit stalls the CLI against that node and scans on, without pausing', async () => {
+    const shown: string[] = []
+    probeAlert().setAgyProbeNotifier({
+      show: async (notice) => {
+        shown.push(notice.id)
+      },
+      dismiss: () => {}
+    })
+    world.outcomes = [LOCATION, LOCATION]
+    world.outcomeByNode = { '台湾-2': STALLED_EXIT_MODEL_REJECTED }
+
+    await runBootstrap(agy())
+
+    assertNoLog('rejected the probe invocation')
+    assertNoLog('scan aborted because the probe is unavailable')
+    assert.deepEqual(shown, [])
+    assertLog('repaired pin 台湾-1 -> 台湾-AnyTLS')
+    assert.equal(world.selection, '台湾-AnyTLS', 'the scan went past the stalled exit')
+    assert.ok(
+      cacheKey(TW2) in (readState()?.attempts as Record<string, number>),
+      'the stalled exit counts as tried'
+    )
   })
 
   it('does not count the round as empty and starts no back-off', async () => {

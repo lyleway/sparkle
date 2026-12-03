@@ -17,6 +17,7 @@ import {
   AGY_STALL_WINDOW_MS,
   discountHealthyByStalls,
   extractAgyStalls,
+  hasAgyExitTransportFailure,
   judgeAgyStall
 } from './sparkleAgyStallCore'
 import {
@@ -133,6 +134,28 @@ describe('extractAgyStalls', () => {
 
   it('returns nothing for empty text', () => {
     assert.deepEqual(extractAgyStalls('', NOW), [])
+  })
+})
+
+describe('hasAgyExitTransportFailure', () => {
+  const longAgo = at(11, 20, 3, 0)
+  const bare =
+    'Post "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist": net/http: TLS handshake timeout'
+
+  it('sees the exit failing in the records extractAgyStalls counts, whenever they were written', () => {
+    assert.equal(hasAgyExitTransportFailure(generationAttemptRecord(longAgo)), true)
+    assert.equal(hasAgyExitTransportFailure(connectionResetRecord(longAgo)), true)
+  })
+
+  it('does not see failures that were not the exit failing', () => {
+    assert.equal(hasAgyExitTransportFailure(playLogRecord(longAgo)), false)
+    assert.equal(hasAgyExitTransportFailure(oauthWrappedRecord(longAgo)), false)
+    assert.equal(hasAgyExitTransportFailure(''), false)
+  })
+
+  it('sees a failure on a line that lost its header: here the text is what matters, not the time', () => {
+    assert.equal(hasAgyExitTransportFailure(bare), true)
+    assert.deepEqual(extractAgyStalls(bare, NOW), [])
   })
 })
 
