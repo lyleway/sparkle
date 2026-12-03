@@ -187,6 +187,7 @@ export function installMocks(): void {
           throw new Error('log file is not writable')
         }
         world.logs.push(line)
+        world.logTimes.push(Date.now())
       }
     }
   })
@@ -205,7 +206,8 @@ export function installMocks(): void {
   })
   mock.module('./sparkleAgyEvidence', {
     exports: {
-      collectAgyProductionEvidence: async () => structuredClone(world.evidence)
+      collectAgyProductionEvidence: async (nowMs: number) =>
+        world.evidenceAt?.(nowMs) ?? structuredClone(world.evidence)
     }
   })
   mock.module('./provider', {

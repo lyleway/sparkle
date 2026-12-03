@@ -1,5 +1,5 @@
 // [INPUT] node:assert · proxyNodeFingerprintCore::computeProxyNodeFingerprint (POS: 节点指纹) · sparkleAgyEvidence::AgyProductionEvidence (POS: agy 出口生产证据采集)
-// [OUTPUT] NOW · 时间常量 · AGY_GROUP · Proxy · 节点夹具（TW1…US1/HK1/ANYTLS/JP1/JP2/NODES/POOL，默认订阅没有日本节点，日本节点经 addJapanNodes 加入）· cacheKey/cacheRecord · LeafTest/leafTested/killNodes（provider 单点拨测的记录与让节点拨测超时）· CliOutcome 及常用结局（含只有 CLI 日志里才看得出的结局：aicode 拒绝 / 超时、生成请求被限流 429、CLI 没登录，及其真实形状的日志；没登录上的几种原因：没有登录 / 被 Google 拒绝 / 刷新令牌出错，它们在拉起授权页后干等的结局 oauthPrompt）· managerBackup（Agy 管家钥匙串备份的文本）· dialFailureLine · productionEvidence · world · Spawned（假 CLI 的一次启动记录）· resetWorld · addJapanNodes · callsStarting · outcomesByNode · assertLog/assertNoLog
+// [OUTPUT] NOW · 时间常量 · AGY_GROUP · Proxy · 节点夹具（TW1…US1/HK1/ANYTLS/JP1/JP2/NODES/POOL，默认订阅没有日本节点，日本节点经 addJapanNodes 加入）· cacheKey/cacheRecord · LeafTest/leafTested/killNodes（provider 单点拨测的记录与让节点拨测超时）· CliOutcome 及常用结局（含只有 CLI 日志里才看得出的结局：aicode 拒绝 / 超时、生成请求被限流 429、CLI 没登录，及其真实形状的日志；没登录上的几种原因：没有登录 / 被 Google 拒绝 / 刷新令牌出错，它们在拉起授权页后干等的结局 oauthPrompt）· managerBackup（Agy 管家钥匙串备份的文本）· dialFailureLine · productionEvidence（含请求在出口上传输失败的 stalls；world.evidenceAt 按读取时刻回放时间线）· world · Spawned（假 CLI 的一次启动记录）· resetWorld · addJapanNodes · callsStarting · outcomesByNode · assertLog/assertNoLog
 // [POS] sparkleAgyProbe 行为测试的共享状态与夹具数据：world 是替身（配置、mihomo 控制器、假 agy CLI）读写的唯一状态，
 // 用例通过它编排场景、读取观察结果。仅供测试使用。
 
@@ -213,12 +213,16 @@ export const managerBackup = (payload: Record<string, unknown>): string =>
 export const dialFailureLine = (group: string, source = '198.18.0.1:62341(agy)'): string =>
   `[TCP] dial ${group} (match DomainKeyword/cloudcode-pa) ${source} --> daily-cloudcode-pa.googleapis.com:443 error: 36.232.22.213:18115 connect error: dial tcp 36.232.22.213:18115: i/o timeout`
 
-/** 用户真实 agy 会话的生产证据：`rejections` 是生成请求被拒的记录时间，`lastActivityMs` 是最近一次会话写日志的时间。 */
+/**
+ * 用户真实 agy 会话的生产证据：`rejections` 是生成请求被拒的记录时间，`stalls` 是请求在出口上传输失败
+ * （TLS 握手超时、连接被断、拨号超时）的记录时间，`lastActivityMs` 是最近一次会话写日志的时间。
+ */
 export function productionEvidence(
-  input: { rejections?: number[]; lastActivityMs?: number | null } = {}
+  input: { rejections?: number[]; stalls?: number[]; lastActivityMs?: number | null } = {}
 ): AgyProductionEvidence {
   return {
     rejections: { generation: input.rejections ?? [], aicode: [] },
+    stalls: input.stalls ?? [],
     lastActivityMs: input.lastActivityMs ?? null
   }
 }
@@ -286,6 +290,8 @@ export const world = {
   providersFailure: false,
   /** 用户真实 agy 会话日志里的生产证据；collectAgyProductionEvidence 的替身读它。 */
   evidence: productionEvidence(),
+  /** 按「读证据的那一刻」给出证据（回放真实时间线用）；设了就优先于静态的 `evidence`。 */
+  evidenceAt: undefined as undefined | ((nowMs: number) => AgyProductionEvidence),
   /** Agy 管家的钥匙串备份：账号（邮箱）→ `security -w` 打印的文本；没有的账号就是条目不存在。 */
   managerBackups: {} as Record<string, string>,
   /** `security` 整体失败（比如钥匙串被锁）时的退出码；不给就正常读。 */
@@ -294,6 +300,8 @@ export const world = {
   securityCalls: [] as string[][],
   calls: [] as string[],
   logs: [] as string[],
+  /** 每条日志写下的时刻，与 `logs` 一一对应。 */
+  logTimes: [] as number[],
   logFailure: false
 }
 
@@ -330,11 +338,13 @@ export function resetWorld(): void {
   world.onLeafTest = undefined
   world.providersFailure = false
   world.evidence = productionEvidence()
+  world.evidenceAt = undefined
   world.managerBackups = {}
   world.securityFailureCode = undefined
   world.securityCalls = []
   world.calls = []
   world.logs = []
+  world.logTimes = []
   world.logFailure = false
 }
 

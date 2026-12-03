@@ -1,5 +1,5 @@
 // [INPUT] 官方 agy CLI 的运行日志文本（glog 格式）· agy 进程命令行文本 · 当前时间 · pin 上任时间 · 内核在 agy 出口上报的拨号失败条数
-// [OUTPUT] AGY_EVIDENCE_* · extractAgyRejections · parseAgyLogFilePaths · judgeAgyPinByProduction · discountHealthyByDialFailures · recentEvidenceRepairs · canRepairOnEvidence · AgyRejections · AgyProductionVerdict · AgyProductionJudgement
+// [OUTPUT] AGY_EVIDENCE_* · parseGlogLineTime · extractAgyRejections · parseAgyLogFilePaths · judgeAgyPinByProduction · discountHealthyByDialFailures · recentEvidenceRepairs · canRepairOnEvidence · AgyRejections · AgyProductionVerdict · AgyProductionJudgement
 // [POS] agy 出口的生产证据（纯函数，无 I/O）：用户真实 agy 会话自己的日志逐条记着 Google 对出口地区的每一次拒绝，
 // 这比任何探测都直接 —— 探测是对节点抽样，日志是用户流量本身。
 // 判定是无状态的（只看最近一个窗口），不依赖进程内记忆：GUI 重启、无头调度进程每次从头判定，结论一致。
@@ -17,7 +17,7 @@ export const AGY_EVIDENCE_ACTIVITY_MS = 10 * 60_000
 /** pin 至少在位这么久，「窗口内没有拒绝」才算它被生产流量验证过。 */
 export const AGY_EVIDENCE_MIN_TENURE_MS = 10 * 60_000
 /** 日志时间戳超前当前时间多少以内按时钟误差处理，更超前的不是这个窗口里的记录。 */
-const CLOCK_SKEW_TOLERANCE_MS = 60_000
+export const AGY_EVIDENCE_CLOCK_SKEW_MS = 60_000
 /** glog 时间戳没有年份：解析出来比现在晚超过一天，就是去年的记录（跨年）。 */
 const YEAR_ROLLOVER_MS = 24 * 60 * 60_000
 
@@ -44,6 +44,12 @@ function parseGlogTimestamp(header: RegExpExecArray, nowMs: number): number | nu
   return at > nowMs + YEAR_ROLLOVER_MS
     ? new Date(year - 1, month - 1, day, hour, minute, second).getTime()
     : at
+}
+
+/** 一行日志的时间：没有 glog 行头（续行、被尾部读取截断的残段）或日期不合法返回 null。 */
+export function parseGlogLineTime(line: string, nowMs: number): number | null {
+  const header = GLOG_HEADER.exec(line)
+  return header ? parseGlogTimestamp(header, nowMs) : null
 }
 
 /**
@@ -120,7 +126,7 @@ export function judgeAgyPinByProduction(input: {
 }): AgyProductionJudgement {
   const { rejections, lastActivityMs, nowMs, pinSinceMs } = input
   const earliest = Math.max(pinSinceMs + AGY_EVIDENCE_GRACE_MS, nowMs - AGY_EVIDENCE_WINDOW_MS)
-  const latest = nowMs + CLOCK_SKEW_TOLERANCE_MS
+  const latest = nowMs + AGY_EVIDENCE_CLOCK_SKEW_MS
   const inWindow = (at: number): boolean => at >= earliest && at <= latest
   const records =
     rejections.generation.filter(inWindow).length + rejections.aicode.filter(inWindow).length

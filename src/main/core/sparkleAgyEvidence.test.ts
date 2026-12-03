@@ -9,6 +9,14 @@ import {
   fetchConfigRejectionRecord,
   generationRejectionRecord
 } from './sparkleAgyEvidenceFixtures'
+import {
+  aicodeDeadlineRecord,
+  backgroundPollRecord,
+  dnsFailureRecord,
+  generationAttemptRecord,
+  oauthWrappedRecord,
+  playLogRecord
+} from './sparkleAgyStallReplayWorld'
 
 const SECOND_MS = 1000
 const MINUTE_MS = 60 * SECOND_MS
@@ -158,6 +166,7 @@ describe('collectAgyProductionEvidence', () => {
 
     assert.deepEqual(await evidence.collectAgyProductionEvidence(now), {
       rejections: { generation: [], aicode: [] },
+      stalls: [],
       lastActivityMs: null
     })
   })
@@ -177,6 +186,72 @@ describe('collectAgyProductionEvidence', () => {
 
     assert.equal(found.rejections.generation.length, 0)
     assert.equal(found.rejections.aicode.length, 1)
+  })
+
+  it('collects the failed requests of every session it reads, next to the rejections', async () => {
+    const now = Date.now()
+    writeLog(
+      path.join(defaultLogDir(), 'cli-1.log'),
+      [
+        generationAttemptRecord(now - 3 * MINUTE_MS),
+        generationRejectionRecord(now - 2 * MINUTE_MS)
+      ].join('\n'),
+      now,
+      MINUTE_MS
+    )
+    writeLog(
+      launcherLog('session-1.log'),
+      backgroundPollRecord(now - MINUTE_MS),
+      now,
+      30 * SECOND_MS
+    )
+    ps.output = agyProcess(launcherLog('session-1.log'))
+
+    const found = await evidence.collectAgyProductionEvidence(now)
+
+    // 同一次轮询失败被三层日志各写一条：这里只收集，按秒去重是判定的事。
+    const poll = expectedSecond(now - MINUTE_MS)
+    assert.deepEqual(
+      [...found.stalls].sort((a, b) => a - b),
+      [expectedSecond(now - 3 * MINUTE_MS), poll, poll, poll]
+    )
+    assert.deepEqual(found.rejections.generation, [expectedSecond(now - 2 * MINUTE_MS)])
+  })
+
+  it('does not take failures that did not happen on the exit for stalls, yet the session stays active', async () => {
+    const now = Date.now()
+    writeLog(
+      path.join(defaultLogDir(), 'cli-1.log'),
+      [
+        playLogRecord(now - MINUTE_MS),
+        oauthWrappedRecord(now - MINUTE_MS),
+        dnsFailureRecord(now - MINUTE_MS),
+        aicodeDeadlineRecord(now - MINUTE_MS),
+        benignAicodeTimeoutRecord(now - MINUTE_MS)
+      ].join('\n'),
+      now,
+      SECOND_MS
+    )
+
+    const found = await evidence.collectAgyProductionEvidence(now)
+
+    assert.deepEqual(found.stalls, [])
+    assert.notEqual(found.lastActivityMs, null)
+  })
+
+  it('reads the failed requests from the tail only, like the rejections', async () => {
+    const now = Date.now()
+    const filler = benignAicodeTimeoutRecord(now - 5 * MINUTE_MS)
+    const body = [
+      generationAttemptRecord(now - 8 * MINUTE_MS),
+      ...new Array<string>(Math.ceil((700 * 1024) / filler.length)).fill(filler),
+      generationAttemptRecord(now - MINUTE_MS)
+    ].join('\n')
+    writeLog(path.join(defaultLogDir(), 'cli-big.log'), body, now, SECOND_MS)
+
+    const found = await evidence.collectAgyProductionEvidence(now)
+
+    assert.deepEqual(found.stalls, [expectedSecond(now - MINUTE_MS)])
   })
 
   it('reads at most the sixteen most recently written logs', async () => {
@@ -216,6 +291,7 @@ describe('collectAgyProductionEvidence', () => {
 
     assert.deepEqual(await evidence.collectAgyProductionEvidence(now), {
       rejections: { generation: [], aicode: [] },
+      stalls: [],
       lastActivityMs: null
     })
   })
@@ -224,10 +300,12 @@ describe('collectAgyProductionEvidence', () => {
     const now = Date.now()
     const first = await evidence.collectAgyProductionEvidence(now)
     first.rejections.generation.push(now)
+    first.stalls.push(now)
 
     const second = await evidence.collectAgyProductionEvidence(now)
 
     assert.deepEqual(second.rejections.generation, [])
+    assert.deepEqual(second.stalls, [])
   })
 })
 

@@ -1,20 +1,20 @@
 // [INPUT] dataDir()/sparkle-agy-state.json ·
 //         sparkleAgyEvidenceCore::recentEvidenceRepairs (POS: agy 出口生产证据) ·
 //         sparkleAgyProbeMethod::AGY_PROBE_METHOD (POS: 探测手段的唯一定义) ·
-//         sparkleAgyReputation::AGY_REJECTION_MEMORY_MS/AgyRejectionMemory (POS: agy 节点被拒记忆) ·
+//         sparkleAgyReputation::AGY_REJECTION_MEMORY_MS/AGY_STALL_MEMORY_MS/AgyRejectionMemory/AgyStallMemory (POS: agy 节点被拒记忆) ·
 //         utils/atomicFile::writeFileAtomic (POS: 持久化状态的落盘原语) ·
 //         utils/bestEffortLog::bestEffortLog (POS: 永不 reject 的日志包装) ·
 //         utils/errorMessage::describeError/isMissingFileError (POS: 失败路径上的异常文本化与分类) ·
 //         utils/log::appendAppLog (POS: 应用日志与内核日志)
 // [OUTPUT] openAgyState · clearAgyRepairBackoff · markAgyPinTentative · confirmAgyPin · retainedExitNames · loadAgyRetainedExits · AgyState · AgyPin · AgyStateHandle · AgyPhase
 // [POS] agy 巡检编排状态的唯一读写入口：pin 的上任时间与是否仍未经真实请求验证（存活守卫采纳的出口）、
-// 上次复测与上次升级扫描时间、未验证出口复测无结论后的重试时间、退避、超时累计、修复扫描的「已试」记录、生产证据修复的限速记录与节点被拒记忆都落盘。
+// 上次复测与上次升级扫描时间、未验证出口复测无结论后的重试时间、退避、超时累计、修复扫描的「已试」记录、生产证据修复的限速记录、节点被拒记忆与卡死记忆都落盘。
 // 为什么落盘：无头调度任务每次都是新进程，内存里的状态活不过一轮；状态一丢，退避失效、同一批坏节点被反复重试。
 // 状态只是巡检的辅助记忆，不是真相：文件缺失、损坏或字段不合法都退回默认值（损坏与读不了留一行日志），最坏结果是多做一轮探测，不会卡住巡检；
 // 写盘走原子写，进程中途退出不会留下写了一半的文件、把 24 小时的被拒记忆一次丢光。
 // 复测时间、阶段、退避、超时累计、重试时间与「已试」都是某一种探测手段得出的：文件里记的手段与当前不同就全部作废、立刻用新手段重测
-// （旧手段失效时空转出来的退避不能让修好的新手段白等）。被拒记忆与证据修复记录来自真实流量与明确的地区拒绝，与手段无关，保留。
-// 被拒记忆落盘在 `rejections`（节点名键）。时间戳都夹到当前时刻以内：来自未来的时间戳（时钟回拨）否则会让记录超过保留时长仍不过期。
+// （旧手段失效时空转出来的退避不能让修好的新手段白等）。被拒记忆、卡死记忆与证据修复记录来自真实流量，与手段无关，保留。
+// 被拒记忆落盘在 `rejections`、卡死记忆落盘在 `stalls`（都是节点名键）。时间戳都夹到当前时刻以内：来自未来的时间戳（时钟回拨）否则会让记录超过保留时长仍不过期。
 
 import { readFile } from 'fs/promises'
 import path from 'path'
@@ -25,7 +25,12 @@ import { describeError, isMissingFileError } from '../utils/errorMessage'
 import { appendAppLog } from '../utils/log'
 import { recentEvidenceRepairs } from './sparkleAgyEvidenceCore'
 import { AGY_PROBE_METHOD } from './sparkleAgyProbeMethod'
-import { AGY_REJECTION_MEMORY_MS, type AgyRejectionMemory } from './sparkleAgyReputation'
+import {
+  AGY_REJECTION_MEMORY_MS,
+  AGY_STALL_MEMORY_MS,
+  type AgyRejectionMemory,
+  type AgyStallMemory
+} from './sparkleAgyReputation'
 
 const STATE_FILENAME = 'sparkle-agy-state.json'
 
@@ -65,6 +70,8 @@ export interface AgyState {
   attempts: Map<string, number>
   /** 节点被拒记忆（节点名 → 时间）：只有落盘，无头调度的每个新进程才记得住 24 小时前谁出过问题。 */
   rejections: AgyRejectionMemory
+  /** 节点卡死记忆（节点名 → 时间）：真实请求在它身上持续传输失败过；落盘的原因同上，升级与修复据此不把 agy 迁回刚卡死过的出口。 */
+  stalls: AgyStallMemory
   /** 最近由生产证据触发的修复时间（限速用，见 canRepairOnEvidence）。 */
   evidenceRepairs: number[]
 }
@@ -88,6 +95,7 @@ interface SerializedAgyState {
   pinUnknownStreak: number
   attempts: Record<string, number>
   rejections: Record<string, number>
+  stalls: Record<string, number>
   evidenceRepairs: number[]
 }
 
@@ -164,6 +172,7 @@ function parseState(raw: unknown, nowMs: number): AgyState {
     pinUnknownStreak: nonNegativeNumber(source.pinUnknownStreak),
     attempts: parseTimestamps(source.attempts, nowMs, ATTEMPT_RETENTION_MS),
     rejections: parseTimestamps(source.rejections, nowMs, AGY_REJECTION_MEMORY_MS),
+    stalls: parseTimestamps(source.stalls, nowMs, AGY_STALL_MEMORY_MS),
     evidenceRepairs: Array.isArray(source.evidenceRepairs)
       ? recentEvidenceRepairs(source.evidenceRepairs.filter(isFiniteNumber), nowMs)
       : []
@@ -184,6 +193,7 @@ function serialize(state: AgyState): string {
     pinUnknownStreak: state.pinUnknownStreak,
     attempts: Object.fromEntries(state.attempts),
     rejections: Object.fromEntries(state.rejections),
+    stalls: Object.fromEntries(state.stalls),
     evidenceRepairs: state.evidenceRepairs
   }
   return JSON.stringify(document)

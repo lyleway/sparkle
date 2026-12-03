@@ -1,4 +1,5 @@
 // [INPUT] 一轮巡检上下文 · agy 组操作 · 探测缓存 ·
+//         sparkleAgyLogLines::formatRepairLog (POS: agy 出口换节点与守卫告警的日志行) ·
 //         sparkleAgyProbeMethod::AGY_PROBE_EFFORT (POS: 探测手段的唯一定义) ·
 //         sparkleAgyProbeCore::AGY_PIN_CHECK_INTERVAL_MS/resolveAgyAuditBackoffMs/AgyAuditResult (POS: agy 巡检状态机) ·
 //         sparkleAgyProviderCore::agyProxyName/collectEligibleAgyProxies (POS: agy provider 与分组配置) ·
@@ -15,6 +16,7 @@
 // 扫描中每次探测的超时都收紧到截止之前，来不及的候选留给下一次。
 
 import { appendAppLog } from '../utils/log'
+import { formatRepairLog } from './sparkleAgyLogLines'
 import {
   AGY_PIN_CHECK_INTERVAL_MS,
   resolveAgyAuditBackoffMs,
@@ -80,7 +82,11 @@ async function settleRepair(round: AgyRound, audit: AgyAuditResult): Promise<voi
     clearAgyRepairBackoff(state)
     state.phase = 'healthy'
     await appendAppLog(
-      `[SparkleAgyProbe]: repaired pin ${pinName ?? 'n/a'} -> ${audit.usableNode} probed=${audit.probed} usable=${audit.usable} pool=${ordered.length}\n`
+      formatRepairLog(pinName ?? 'n/a', audit.usableNode, {
+        probed: audit.probed,
+        usable: audit.usable,
+        pool: ordered.length
+      })
     )
     return
   }

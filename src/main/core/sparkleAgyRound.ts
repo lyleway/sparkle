@@ -9,11 +9,11 @@
 //         sparkleAgyProbeCache::loadSparkleAgyProbeCache (POS: agy 探测缓存读写) ·
 //         sparkleAgyProbeSnapshot::syncAgyProbeSnapshot (POS: agy 展示快照) ·
 //         sparkleAgyProviderCore::agyProxyName/AgyNodeProbeRecord/AgyProxyRecord (POS: agy provider 与分组配置) ·
-//         sparkleAgyReputation::recordAgyRejection/mergeRejections (POS: agy 节点被拒记忆) ·
+//         sparkleAgyReputation::activeStalls/mergeRejections/recordAgyRejection/recordAgyStall (POS: agy 节点被拒记忆) ·
 //         sparkleAgyState::AgyState/retainedExitNames (POS: agy 巡检状态持久化) ·
 //         sparkleGeminiProbeCore::resolveGeminiBlockedSince (POS: Gemini 地区判定纯函数) ·
 //         sparkleGeminiRegionCache::loadSparkleGeminiRegionCache (POS: Gemini 地区判定缓存)
-// [OUTPUT] AgyRound · openRound · isRoundCurrent · countUsable · recordPinRejection · roundRejections · convergeRoundProvider · selectPin
+// [OUTPUT] AgyRound · openRound · isRoundCurrent · countUsable · recordPinRejection · recordPinStall · roundRejections · convergeRoundProvider · selectPin
 // [POS] 一轮巡检的共用上下文：订阅里的候选节点、探测缓存、巡检状态与当前 pin；
 // 没有可巡检的对象（未选订阅 / 订阅无节点 / 组未生成）时没有上下文，整轮跳过。
 // pin 的上任时间在这里维护：每轮开头对齐观察到的选择，自己切换时记下落点；节点一变就重新计时。
@@ -21,6 +21,7 @@
 // 排序与筛候选用的被拒证据也统一从这里取（`roundRejections`）：被拒记忆之外还有 Gemini 地区探测已确认锁区的节点
 // ——两者问的是同一个 Google GeoIP，被判锁区的出口 agy 大概率也被拒，比「没测过」是更强的先验。
 // 它只是先验、不是定论，也从不反过来当作放行的正证据：Gemini 判合格的出口 agy 照样会拒。
+// 仍在有效期内的卡死记忆也并在这里：刚在真实请求上卡死过的出口，升级、修复与存活守卫的候选都要回避它，各处不必各自再查一遍。
 
 import { getAppConfig, getProfile, getProfileConfig } from '../config'
 import { AGY_DEDICATED_GROUP_NAME } from './cursorProxyGroup'
@@ -40,7 +41,12 @@ import {
   type AgyNodeProbeRecord,
   type AgyProxyRecord
 } from './sparkleAgyProviderCore'
-import { mergeRejections, recordAgyRejection } from './sparkleAgyReputation'
+import {
+  activeStalls,
+  mergeRejections,
+  recordAgyRejection,
+  recordAgyStall
+} from './sparkleAgyReputation'
 import { retainedExitNames, type AgyState } from './sparkleAgyState'
 import { resolveGeminiBlockedSince } from './sparkleGeminiProbeCore'
 import { loadSparkleGeminiRegionCache } from './sparkleGeminiRegionCache'
@@ -124,12 +130,22 @@ export function recordPinRejection(round: AgyRound, nowMs: number): void {
   }
 }
 
+/** 把当前 pin 记入卡死记忆；pin 不在订阅里时没有可记的对象。 */
+export function recordPinStall(round: AgyRound, nowMs: number): void {
+  if (round.pinProxy) {
+    recordAgyStall(round.state.stalls, round.pinProxy, nowMs)
+  }
+}
+
 /**
- * 排序与筛候选用的被拒证据（节点名 → 判定时间）：被拒记忆并上 Gemini 锁区结论。
- * 每次现合：扫描途中新记进被拒记忆的节点，后面的步骤立刻就能看到。
+ * 排序与筛候选用的被拒证据（节点名 → 判定时间）：被拒记忆并上 Gemini 锁区结论与仍有效的卡死记忆。
+ * 每次现合：扫描途中新记进记忆的节点，后面的步骤立刻就能看到；到期的卡死记忆自然退出。
  */
 export function roundRejections(round: AgyRound): ReadonlyMap<string, number> {
-  return mergeRejections(round.state.rejections, round.regionRestricted)
+  return mergeRejections(
+    mergeRejections(round.state.rejections, round.regionRestricted),
+    activeStalls(round.state.stalls, Date.now())
+  )
 }
 
 /**

@@ -10,7 +10,7 @@
 //         sparkleAgyProbeDirs::resetAgyDirs/writeCache/writeState (POS: sparkleAgy 行为测试的临时文件系统) ·
 //         sparkleAgyProbeWorld::NOW/TW1/cacheKey/cacheRecord/resetWorld/world/Proxy (POS: sparkleAgyProbe 行为测试的共享状态与夹具数据) ·
 //         sparkleAgyProbeAccountFixtures (POS: 探测账号被拒绝使用的 CLI 日志与结局夹具)
-// [OUTPUT] useAgyRig · restartProbe · snapshot/syncSnapshot/groupControl/agyCli/probeChannel/probeAlert · runBootstrap/runDueDuty/runDialFailureRevive/adoptTaiwan2/emitAlerts/drive/expireHangingProbe/settle · 重导出 sparkleAgyProbeDirs、sparkleAgyProbeWorld 与 sparkleAgyProbeAccountFixtures 的全部夹具
+// [OUTPUT] useAgyRig · restartProbe · snapshot/syncSnapshot/groupControl/agyCli/probeChannel/probeAlert · runBootstrap/runDueDuty/runResidentDuty/runDialFailureRevive/adoptTaiwan2/emitAlerts/drive/expireHangingProbe/settle · 重导出 sparkleAgyProbeDirs、sparkleAgyProbeWorld 与 sparkleAgyProbeAccountFixtures 的全部夹具
 // [POS] sparkleAgyProbe 行为测试夹具的入口：装配模块替身、把平台固定成 macOS（探测账号与授权页拦截只在 macOS 生效）、每个用例重建临时目录与被测模块，并提供驱动被测代码的异步辅助。
 // 替身见 sparkleAgyProbeMocks，临时文件系统见 sparkleAgyProbeDirs，场景状态见 sparkleAgyProbeWorld。仅供测试使用。
 
@@ -79,6 +79,11 @@ export function runBootstrap(agy: typeof AgyProbe): Promise<void> {
 /** 跑完一次到期巡检（常驻进程每分钟一拍 / 无头调度进程每次被唤起一次）；deadlineAtMs 省略表示不设限。 */
 export function runDueDuty(agy: typeof AgyProbe, deadlineAtMs?: number): Promise<void> {
   return drive(agy.runSparkleAgyDueDuty({ deadlineAtMs }))
+}
+
+/** 跑完常驻进程的一拍：与到期巡检相同，另外开着出口卡死守卫（无头调度进程不开）。 */
+export function runResidentDuty(agy: typeof AgyProbe): Promise<void> {
+  return drive(agy.runSparkleAgyDueDuty({ reviveOnStall: true }))
 }
 
 /** 跑完一次存活核实（agy 出口上拨号失败时触发）；返回守卫是否换了出口。 */

@@ -1,5 +1,6 @@
 // [INPUT] 一轮巡检上下文 · 巡检状态 ·
 //         regionPriority::AI_DEDICATED_PREFERRED_REGION/nodeMatchesRegion (POS: 地区优先级与地区匹配) ·
+//         sparkleAgyLogLines::formatUpgradeLog (POS: agy 出口换节点与守卫告警的日志行) ·
 //         sparkleAgyProbeCore::isUpgradeScanDue (POS: agy 巡检状态机) ·
 //         sparkleAgyProviderCore::agyProxyName (POS: agy provider 与分组配置) ·
 //         sparkleAgyRound::AgyRound/convergeRoundProvider/isRoundCurrent/selectPin (POS: agy 一轮巡检上下文) ·
@@ -15,6 +16,7 @@
 
 import { appendAppLog } from '../utils/log'
 import { AI_DEDICATED_PREFERRED_REGION, nodeMatchesRegion } from './regionPriority'
+import { formatUpgradeLog } from './sparkleAgyLogLines'
 import { isUpgradeScanDue } from './sparkleAgyProbeCore'
 import { agyProxyName } from './sparkleAgyProviderCore'
 import { convergeRoundProvider, isRoundCurrent, selectPin, type AgyRound } from './sparkleAgyRound'
@@ -66,7 +68,7 @@ export async function upgradePinToPreferredRegion(
   const landed = await selectPin(round, ordered, audit.usableNode, { closeStale: false })
   await appendAppLog(
     landed === audit.usableNode
-      ? `[SparkleAgyProbe]: upgraded pin ${pinName} -> ${landed} probed=${audit.probed} pool=${ordered.length}\n`
+      ? formatUpgradeLog(pinName, landed, { probed: audit.probed, pool: ordered.length })
       : `[SparkleAgyProbe]: WARN switching to ${audit.usableNode} failed; keep ${landed ?? 'none'}\n`
   )
 }

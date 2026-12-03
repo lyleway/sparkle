@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { describe, it } from 'node:test'
 import { AGY_PROBE_METHOD } from './sparkleAgyProbeMethod'
+import { AGY_STALL_MEMORY_MS } from './sparkleAgyReputation'
 import type * as AgyState from './sparkleAgyState'
 import { useAgyStateRig } from './sparkleAgyStateRig'
 
@@ -27,6 +28,7 @@ describe('sparkleAgyState', () => {
       pinUnknownStreak: 0,
       attempts: new Map(),
       rejections: new Map(),
+      stalls: new Map(),
       evidenceRepairs: []
     })
   })
@@ -51,6 +53,7 @@ describe('sparkleAgyState', () => {
     first.state.pinUnknownStreak = 1
     first.state.attempts.set('node-a', NOW - 5 * MINUTE_MS)
     first.state.rejections.set('node-b', NOW - 3 * HOUR_MS)
+    first.state.stalls.set('node-d', NOW - 20 * MINUTE_MS)
     first.state.pin = { name: 'node-a', sinceMs: NOW - 20 * MINUTE_MS }
     first.state.lastPinCheckMs = NOW - 10 * MINUTE_MS
     first.state.lastUpgradeScanMs = NOW - 2 * HOUR_MS
@@ -74,6 +77,7 @@ describe('sparkleAgyState', () => {
         pinUnknownStreak: 3,
         attempts: { good: NOW - MINUTE_MS, text: 'yesterday', missing: null },
         rejections: ['not', 'a', 'map'],
+        stalls: 'unknown',
         pin: { name: '', sinceMs: NOW },
         lastPinCheckMs: -5,
         lastUpgradeScanMs: 'yesterday',
@@ -91,6 +95,7 @@ describe('sparkleAgyState', () => {
     assert.equal(state.pinUnknownStreak, 3)
     assert.deepEqual([...state.attempts], [['good', NOW - MINUTE_MS]])
     assert.equal(state.rejections.size, 0)
+    assert.equal(state.stalls.size, 0)
     assert.equal(state.pin, null)
     assert.equal(state.lastPinCheckMs, 0)
     assert.equal(state.lastUpgradeScanMs, 0)
@@ -153,6 +158,29 @@ describe('sparkleAgyState', () => {
     const { state } = await rig.store.openAgyState(NOW)
 
     assert.deepEqual([...state.attempts], [['skewed', NOW]])
+  })
+
+  it('forgets a stall once it is older than the stall memory, and counts one from the future as now', async () => {
+    writeFileSync(
+      stateFile(),
+      JSON.stringify({
+        stalls: {
+          fresh: NOW - 1,
+          insideMemory: NOW - AGY_STALL_MEMORY_MS + 1,
+          outsideMemory: NOW - AGY_STALL_MEMORY_MS,
+          skewed: NOW + 5 * HOUR_MS
+        }
+      }),
+      'utf8'
+    )
+
+    const { state } = await rig.store.openAgyState(NOW)
+
+    assert.deepEqual(Object.fromEntries(state.stalls), {
+      fresh: NOW - 1,
+      insideMemory: NOW - AGY_STALL_MEMORY_MS + 1,
+      skewed: NOW
+    })
   })
 
   it('clears the repair backoff, the unknown streak and a pending retry together', async () => {
@@ -286,6 +314,7 @@ describe('sparkleAgyState', () => {
       pinUnknownStreak: 2,
       attempts: { 'node-b': NOW - MINUTE_MS },
       rejections: { 'node-c': NOW - MINUTE_MS },
+      stalls: { 'node-d': NOW - MINUTE_MS },
       evidenceRepairs: [NOW - MINUTE_MS]
     }
 
@@ -318,6 +347,7 @@ describe('sparkleAgyState', () => {
         assert.deepEqual(state.pin, { name: 'node-a', sinceMs: NOW - HOUR_MS })
         assert.equal(state.lastUpgradeScanMs, NOW - 2 * MINUTE_MS)
         assert.deepEqual([...state.rejections], [['node-c', NOW - MINUTE_MS]])
+        assert.deepEqual([...state.stalls], [['node-d', NOW - MINUTE_MS]])
         assert.deepEqual(state.evidenceRepairs, [NOW - MINUTE_MS])
       })
     }

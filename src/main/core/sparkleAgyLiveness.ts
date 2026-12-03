@@ -2,6 +2,7 @@
 //         cursorProxyGroup::GEMINI_REACHABILITY_PROBE_URL (POS: Sparkle 分组名常量与判定谓词) ·
 //         dedicatedLivenessCore::LIVENESS_*/createLogGate/createQuarantine/createSwitchLimiter/isExitDegraded (POS: 专用组存活层共用规则) ·
 //         livenessWalkCore::findFirstAlive/LivenessWalk (POS: 按给定顺序找第一个活着的节点的纯编排) ·
+//         sparkleAgyLogLines::formatGuardSwitchLog/formatGuardWarnLog/AgyGuardCause (POS: agy 出口换节点与守卫告警的日志行) ·
 //         mihomoApi::mihomoProviderLeafDelay/mihomoProxyProviders (POS: mihomo 控制器访问层) ·
 //         sparkleAgyLivenessCore::createLeafProviderResolver/pickLivenessCandidates (POS: agy 出口存活守卫的纯规则) ·
 //         sparkleAgyProviderCore::AGY_NODE_PROVIDER_ID (POS: agy provider 与分组配置) ·
@@ -10,11 +11,12 @@
 //         tcpDialFailureCore::TcpDialFailureWatch (POS: 内核「TCP 拨号失败」告警的纯解析与按组观察) ·
 //         utils/bestEffortLog::bestEffortLog · utils/log::appendAppLog (POS: 应用日志与内核日志)
 // [OUTPUT] reviveAgyExit · AgyLivenessOutcome
-// [POS] agy 出口存活守卫：真实流量在 agy 出口上拨号失败时，核实 pin 出了什么问题，换到连得通的节点。
+// [POS] agy 出口存活守卫：真实流量在 agy 出口上失败时，核实 pin 出了什么问题，换到连得通的节点。
 // `🎯 agy 专用` 是粘性 select 组，内核不会替它换节点；定时复测靠官方 CLI 采样，既依赖探测账号登录、间隔又长，
-// 出口坏了要等几十分钟甚至一直换不掉。守卫只用内核的单点拨测，不需要登录。出口有两种失效形态：
+// 出口坏了要等几十分钟甚至一直换不掉。守卫只用内核的单点拨测，不需要登录。出口有三种失效形态：
 // 失联——pin 两次拨测都不通（协议层故障、服务器停摆）；降级——pin 连得通、真实流量却在大面积失败
-// （对真实目标的选择性故障，通用地址的拨测测不出，失败条数是唯一证据），两种都换出口。
+// （对真实目标的选择性故障，通用地址的拨测测不出，失败条数是唯一证据）；卡死——pin 连得通、拨号也不失败，
+// 真实请求却在握手 / 传输阶段持续失败（拨号告警看不见，证据只有请求自己在日志里留下的失败，由巡检判定后交给守卫），三种都换出口。
 // 它只判断连通性，不替 Google 做地区定论：采纳的节点标记为「未验证」，下一拍的 pin 复测用真实 agy 请求定性，
 // 被拒就由既有的修复路径接手。没有连得通的候选、或换出口的次数用完时留在原出口，什么都不动。
 
@@ -36,6 +38,7 @@ import {
 import { findFirstAlive, type LivenessWalk } from './livenessWalkCore'
 import { mihomoProviderLeafDelay, mihomoProxyProviders } from './mihomoApi'
 import { createLeafProviderResolver, pickLivenessCandidates } from './sparkleAgyLivenessCore'
+import { formatGuardSwitchLog, formatGuardWarnLog, type AgyGuardCause } from './sparkleAgyLogLines'
 import { AGY_NODE_PROVIDER_ID } from './sparkleAgyProviderCore'
 import {
   convergeRoundProvider,
@@ -50,8 +53,8 @@ import type { TcpDialFailureWatch } from './tcpDialFailureCore'
 /**
  * - `no-pin`：组里没有选中节点，没有可核实的对象；
  * - `pin-reachable`：pin 连得通，真实流量也没有在它身上大面积失败，失败不是出口造成的，什么都不动；
- * - `rate-limited`：pin 失联或降级，但守卫在窗口内换出口的次数已用完；
- * - `no-candidate`：pin 失联或降级，候选也都连不通（常见于整网故障），留在原出口；
+ * - `rate-limited`：pin 失联、降级或卡死，但守卫在窗口内换出口的次数已用完；
+ * - `no-candidate`：pin 失联、降级或卡死，候选也都连不通（常见于整网故障），留在原出口；
  * - `round-stale`：核实期间订阅被切走，本轮的节点清单作废，什么都不动；
  * - `switch-failed`：找到了连得通的候选，但控制器没能切过去；
  * - `switched`：已换到连得通的节点。
@@ -111,27 +114,39 @@ async function findReachableCandidate(candidates: readonly string[]): Promise<Li
 
 async function warnOnce(outcome: AgyLivenessOutcome, detail: string): Promise<void> {
   if (logGate.allow(outcome, Date.now())) {
-    await writeLog(`[SparkleAgyLiveness]: WARN ${detail}\n`)
+    await writeLog(formatGuardWarnLog(detail))
   }
 }
 
+/**
+ * 核实 pin 并在它失联、降级或卡死时换出口。`stalled` 是巡检已经从真实请求的失败记录里判定出的卡死：
+ * 证据就是请求自己，通用地址的拨测通过说明不了出口好，所以不再为它多测两次。
+ */
 export async function reviveAgyExit(
   round: AgyRound,
-  failures: Pick<TcpDialFailureWatch, 'recentFailures'>
+  failures: Pick<TcpDialFailureWatch, 'recentFailures'>,
+  options: { stalled?: boolean } = {}
 ): Promise<AgyLivenessOutcome> {
   const { pinName, state } = round
   if (!pinName) {
     return 'no-pin'
   }
-  const unreachable = await isPinUnreachable(pinName)
+  const stalled = options.stalled === true
+  const unreachable = !stalled && (await isPinUnreachable(pinName))
   const checkedAtMs = Date.now()
   // 失败条数只数这个 pin 上任以来的：之前的失败属于被换下的出口，算到新出口头上会把好出口也换掉。
   const degraded =
-    !unreachable && isExitDegraded(failures, checkedAtMs, state.pin?.sinceMs ?? checkedAtMs)
-  if (!unreachable && !degraded) {
+    !stalled &&
+    !unreachable &&
+    isExitDegraded(failures, checkedAtMs, state.pin?.sinceMs ?? checkedAtMs)
+  if (!stalled && !unreachable && !degraded) {
     return 'pin-reachable'
   }
-  const cause = unreachable ? 'unreachable' : 'failing real traffic'
+  const cause: AgyGuardCause = stalled
+    ? 'stalling real requests'
+    : unreachable
+      ? 'unreachable'
+      : 'failing real traffic'
 
   if (!switchLimiter.canSwitch(checkedAtMs)) {
     await warnOnce(
@@ -180,9 +195,7 @@ export async function reviveAgyExit(
   markAgyPinTentative(state)
   clearAgyRepairBackoff(state)
   state.lastPinCheckMs = 0
-  await writeLog(
-    `[SparkleAgyLiveness]: pin ${pinName} ${cause}, switched to ${walk.alive} (tested ${walk.tested}); real agy check next\n`
-  )
+  await writeLog(formatGuardSwitchLog(pinName, cause, walk.alive, walk.tested))
   // 切换前为保险同时留着旧的未验证 pin；现在组已经离开它，按新 pin 重新收敛，别让连不通的旧出口滞留在池里。
   await convergeRoundProvider(round)
   return 'switched'

@@ -8,7 +8,8 @@
 //         sparkleAgyLiveness::reviveAgyExit (POS: agy 出口存活守卫) ·
 //         sparkleAgyPinCheck::checkPin/keepPin (POS: agy pin 就地复测) ·
 //         sparkleAgyProbeCore::AGY_DUTY_TICK_MS/AGY_TENTATIVE_RETRY_MS/isPinCheckDue/isTentativeRetryDue/shouldRepairAgyPin/shouldRetryTentativePin (POS: agy 巡检状态机) ·
-//         sparkleAgyRepair::repairPin (POS: agy 修复扫描) · sparkleAgyRound::openRound/recordPinRejection/AgyRound (POS: agy 一轮巡检上下文) ·
+//         sparkleAgyRepair::repairPin (POS: agy 修复扫描) · sparkleAgyRound::openRound/recordPinRejection/recordPinStall/AgyRound (POS: agy 一轮巡检上下文) ·
+//         sparkleAgyStallCore::discountHealthyByStalls/judgeAgyStall (POS: agy 出口卡死证据) ·
 //         sparkleAgyUpgrade::upgradePinToPreferredRegion (POS: agy 首选地区升级) ·
 //         tcpDialFailureCore::createTcpDialFailureWatch (POS: 内核「TCP 拨号失败」告警的纯解析与按组观察) ·
 //         utils/errorMessage::describeError (POS: 失败路径上的异常文本化) ·
@@ -21,6 +22,9 @@
 // 生产流量自己证明 pin 被拒就直接修复；否则只在 pin 复测到期时发探测 → 必要时修复扫描（sparkleAgyRepair）→ 收敛 provider。
 // 两条互补的路径：定时 / 证据路径回答「Google 认不认这个出口」，需要探测账号登录，节奏以分钟到小时计；
 // 存活守卫回答「出口失联还是降级（连得通、真实流量却大面积失败）」，由内核的拨号失败告警驱动、不需要登录，几十秒内换掉坏掉的出口（sparkleAgyLiveness）。
+// 还有第三种失效是拨号告警看不见的：出口连得通、拨号不失败，真实请求却在握手 / 传输阶段持续失败（卡死）。它的证据只有请求自己在日志里留下的失败，
+// 所以由每拍读到的生产证据判定（sparkleAgyStallCore），常驻进程判出卡死就交给存活守卫换出口；换出口的限速与被换下出口的隔离只记在进程内，
+// 一次性的调度进程记不住，所以只有常驻进程开这条路，调度进程只把卡死当作「会话有活动」不再算出口健康的旁证。
 // 守卫采纳的出口只确认过连得通：告警接线在守卫换了出口之后紧接着跑一次到期巡检，新出口立刻被真实请求定性（被拒就由修复路径接手），
 // 不等下一个节拍；守卫没换出口时不接力，不因告警多发任何请求。这次复测若没出结论（超时、令牌刷新出错），出口仍没被定性，
 // 一分钟后再测一次，而不是空等满一个复测周期；两次都没结论就走修复扫描的严格模式。已验证的 pin 照旧按周期复测。
@@ -60,8 +64,9 @@ import {
   shouldRetryTentativePin
 } from './sparkleAgyProbeCore'
 import { repairPin } from './sparkleAgyRepair'
-import { openRound, recordPinRejection, type AgyRound } from './sparkleAgyRound'
+import { openRound, recordPinRejection, recordPinStall, type AgyRound } from './sparkleAgyRound'
 import { openAgyState, type AgyState } from './sparkleAgyState'
+import { discountHealthyByStalls, judgeAgyStall } from './sparkleAgyStallCore'
 import { upgradePinToPreferredRegion } from './sparkleAgyUpgrade'
 import { createTcpDialFailureWatch } from './tcpDialFailureCore'
 
@@ -193,6 +198,23 @@ interface DutyMode {
   /** 不看复测是否到期，立刻复测：启动与开关重新打开时用。 */
   forced: boolean
   deadlineAtMs: number
+  /** 判定出口卡死就直接换出口：只有常驻进程开（换出口的限速与隔离只记在进程内）。 */
+  reviveOnStall: boolean
+}
+
+/** 一拍里对 pin 的判定：生产证据的判决，以及出口此刻是否正卡着。 */
+interface PinJudgement {
+  production: AgyProductionJudgement
+  stalled: boolean
+}
+
+/**
+ * 出口卡死：先记下它卡死过（升级、修复与候选据此回避），再交给存活守卫换出口，返回是否换了。
+ * 守卫共用换出口的限速、被换下出口的隔离与日志限速，没有连得通的候选时什么都不动。
+ */
+async function replaceStalledExit(round: AgyRound): Promise<boolean> {
+  recordPinStall(round, Date.now())
+  return (await reviveAgyExit(round, dialFailureWatch, { stalled: true })) === 'switched'
 }
 
 /**
@@ -202,51 +224,88 @@ interface DutyMode {
 async function runDuty(state: AgyState, mode: DutyMode): Promise<void> {
   const nowMs = Date.now()
   const evidence = await collectAgyProductionEvidence(nowMs)
-  const judge = (): AgyProductionJudgement =>
-    state.pin
-      ? discountHealthyByDialFailures(
-          judgeAgyPinByProduction({ ...evidence, nowMs, pinSinceMs: state.pin.sinceMs }),
-          dialFailureWatch.recentFailures(nowMs, AGY_EVIDENCE_WINDOW_MS)
-        )
-      : { verdict: 'unobserved', records: 0 }
+  const judge = (): PinJudgement => {
+    if (!state.pin) {
+      return { production: { verdict: 'unobserved', records: 0 }, stalled: false }
+    }
+    const pinSinceMs = state.pin.sinceMs
+    const stall = judgeAgyStall({ stalls: evidence.stalls, nowMs, pinSinceMs })
+    const rejection = judgeAgyPinByProduction({
+      rejections: evidence.rejections,
+      lastActivityMs: evidence.lastActivityMs,
+      nowMs,
+      pinSinceMs
+    })
+    // 会话有活动不等于出口没问题：拨号失败（内核告警）或传输失败（日志）够多就撤回「健康」。
+    const production = discountHealthyByStalls(
+      discountHealthyByDialFailures(
+        rejection,
+        dialFailureWatch.recentFailures(nowMs, AGY_EVIDENCE_WINDOW_MS)
+      ),
+      stall.events
+    )
+    return { production, stalled: stall.stalled }
+  }
   // 判决被拒、限速名额没用完、也不在全灭退避里：值得立刻修复。后两者不满足时修复会原地返回，不必为此打开一轮。
   const repairableOnEvidence = (production: AgyProductionJudgement): boolean =>
     production.verdict === 'rejected' &&
     canRepairOnEvidence(state.evidenceRepairs, nowMs) &&
     nowMs >= state.repairSkipUntilMs
-
-  const due =
+  // 卡死且没被判被拒：被拒的 pin 由证据修复用真实 agy 请求去找可用的出口，比守卫只看连通性的换法可靠。
+  const shouldReplaceStalledExit = ({ production, stalled }: PinJudgement): boolean =>
+    mode.reviveOnStall && stalled && production.verdict !== 'rejected'
+  // 换了出口后复测时间会被归零，所以到期要现算。
+  const isDue = (): boolean =>
     mode.forced ||
     isPinCheckDue(state.lastPinCheckMs, nowMs) ||
     isTentativeRetryDue(state.tentativeRetryAtMs, nowMs)
-  if (!due && !repairableOnEvidence(judge())) {
+
+  const initial = judge()
+  if (!isDue() && !repairableOnEvidence(initial.production) && !shouldReplaceStalledExit(initial)) {
     return
   }
-  const round = await openRound(state)
+  let round = await openRound(state)
   if (!round) {
     return
   }
 
-  const production = judge()
+  let judgement = judge()
+  if (shouldReplaceStalledExit(judgement) && (await replaceStalledExit(round))) {
+    // 换了出口：这一轮上下文里的 pin 已经作废，重新对齐后用真实 agy 请求给新出口定性。
+    round = await openRound(state)
+    if (!round) {
+      return
+    }
+    judgement = judge()
+  }
+  const { production } = judgement
   if (repairableOnEvidence(production)) {
     await repairOnEvidence(round, production.records, mode.deadlineAtMs)
-  } else if (due) {
+  } else if (isDue()) {
     await checkAndRepair(round, production.verdict, mode.deadlineAtMs)
   }
 }
 
 /** 启动 / 开关打开时的入口：不论是否到期，pin 就地复测一次（生产证据照常先看）。 */
 export async function bootstrapSparkleAgyProvider(): Promise<void> {
-  await runExclusiveRound((state) => runDuty(state, { forced: true, deadlineAtMs: NO_DEADLINE }))
+  await runExclusiveRound((state) =>
+    runDuty(state, { forced: true, deadlineAtMs: NO_DEADLINE, reviveOnStall: false })
+  )
 }
 
 /**
- * 到期巡检的入口：常驻进程每分钟调一次，无头调度进程每次被唤起调一次。
+ * 到期巡检的入口：常驻进程每分钟调一次（开卡死守卫），无头调度进程每次被唤起调一次（不开）。
  * 有截止时间时，来不及的步骤留给下一次（状态已落盘）。
  */
-export async function runSparkleAgyDueDuty(options: { deadlineAtMs?: number } = {}): Promise<void> {
+export async function runSparkleAgyDueDuty(
+  options: { deadlineAtMs?: number; reviveOnStall?: boolean } = {}
+): Promise<void> {
   await runExclusiveRound((state) =>
-    runDuty(state, { forced: false, deadlineAtMs: options.deadlineAtMs ?? NO_DEADLINE })
+    runDuty(state, {
+      forced: false,
+      deadlineAtMs: options.deadlineAtMs ?? NO_DEADLINE,
+      reviveOnStall: options.reviveOnStall === true
+    })
   )
 }
 
@@ -288,7 +347,9 @@ export function startSparkleAgyProbeLoop(isEnabled: DedicatedGroupGate): void {
     return
   }
   agyProbeTimer = setInterval(() => {
-    runWhenEnabled(isEnabled, () => runSparkleAgyDueDuty()).catch(() => undefined)
+    runWhenEnabled(isEnabled, () => runSparkleAgyDueDuty({ reviveOnStall: true })).catch(
+      () => undefined
+    )
   }, AGY_DUTY_TICK_MS)
   agyProbeTimer.unref()
 

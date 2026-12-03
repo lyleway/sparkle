@@ -14,10 +14,13 @@ import {
 } from './sparkleAgyProviderFixtures'
 import {
   AGY_REJECTION_MEMORY_MS,
+  AGY_STALL_MEMORY_MS,
+  activeStalls,
   agyAvoidedAt,
   mergeRejections,
   partitionByReputation,
-  recordAgyRejection
+  recordAgyRejection,
+  recordAgyStall
 } from './sparkleAgyReputation'
 
 /** 机场刷新订阅后同一条线路换了入口域名：名字不变，指纹变了。 */
@@ -139,6 +142,76 @@ describe('recordAgyRejection', () => {
     recordAgyRejection(rejections, { type: 'vmess', server: 's', port: 1 }, NOW)
 
     assert.equal(rejections.size, 0)
+  })
+})
+
+describe('recordAgyStall', () => {
+  const node = vmess('台湾-A')
+
+  it('records the time of the latest judgement', () => {
+    const stalls = new Map<string, number>()
+
+    recordAgyStall(stalls, node, NOW - HOUR_MS)
+    recordAgyStall(stalls, node, NOW)
+
+    assert.deepEqual([...stalls], [['台湾-A', NOW]])
+  })
+
+  it('files the node under the same name the rejection memory uses, so the two merge by name', () => {
+    const rejections = new Map<string, number>()
+    const stalls = new Map<string, number>()
+
+    recordAgyRejection(rejections, node, NOW - HOUR_MS)
+    recordAgyStall(stalls, rotated({ ...node, name: ' 台湾-A ' }), NOW)
+
+    assert.deepEqual(Object.fromEntries(mergeRejections(rejections, stalls)), { '台湾-A': NOW })
+  })
+
+  it('has nothing to remember for a node without a name', () => {
+    const stalls = new Map<string, number>()
+
+    recordAgyStall(stalls, { ...node, name: '   ' }, NOW)
+    recordAgyStall(stalls, { type: 'vmess', server: 's', port: 1 }, NOW)
+
+    assert.equal(stalls.size, 0)
+  })
+})
+
+describe('activeStalls', () => {
+  it('keeps a stall for two hours, exclusive of the last millisecond', () => {
+    const stalls = new Map([
+      ['台湾-A', NOW - AGY_STALL_MEMORY_MS + 1],
+      ['台湾-B', NOW - AGY_STALL_MEMORY_MS],
+      ['台湾-C', NOW]
+    ])
+
+    assert.deepEqual(Object.fromEntries(activeStalls(stalls, NOW)), {
+      '台湾-A': NOW - AGY_STALL_MEMORY_MS + 1,
+      '台湾-C': NOW
+    })
+  })
+
+  it('does not touch the memory it reads, which the state still persists until it ages out', () => {
+    const stalls = new Map([['台湾-B', NOW - AGY_STALL_MEMORY_MS]])
+
+    activeStalls(stalls, NOW)
+
+    assert.deepEqual([...stalls], [['台湾-B', NOW - AGY_STALL_MEMORY_MS]])
+  })
+
+  it('puts a stalled node among the avoided ones until the memory expires, then lets it back', () => {
+    const [a, b] = ['台湾-A', '台湾-B'].map(vmess)
+    const stalls = new Map([['台湾-A', NOW - AGY_STALL_MEMORY_MS + 1]])
+    const view = (nowMs: number): ReadonlyMap<string, number> =>
+      mergeRejections(new Map(), activeStalls(stalls, nowMs))
+
+    assert.deepEqual(names(partitionByReputation([a, b], undefined, view(NOW), NOW).avoided), [
+      '台湾-A'
+    ])
+    assert.deepEqual(
+      names(partitionByReputation([a, b], undefined, view(NOW + 1), NOW + 1).clean),
+      ['台湾-A', '台湾-B']
+    )
   })
 })
 
