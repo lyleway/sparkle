@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict'
+import { chmodSync, writeFileSync } from 'node:fs'
+import path from 'node:path'
 import { afterEach, before, beforeEach, describe, it, mock } from 'node:test'
+import { makeTempDir } from '../../../scripts/testing/tempDirs'
 import type { ElevationOptions } from '../utils/elevation'
 import { buildCorePermissionScript } from './permissionScriptCore'
 
@@ -11,11 +14,14 @@ interface ElevationCall {
   options: ElevationOptions | undefined
 }
 
+const defaultCoreDir = '/work dir'
+
 const world: {
+  coreDir: string
   elevations: ElevationCall[]
   elevationFailure: Error | undefined
   elevateTasks: number
-} = { elevations: [], elevationFailure: undefined, elevateTasks: 0 }
+} = { coreDir: defaultCoreDir, elevations: [], elevationFailure: undefined, elevateTasks: 0 }
 
 const realPlatform = Object.getOwnPropertyDescriptor(process, 'platform')!
 const setPlatform = (platform: NodeJS.Platform): void => {
@@ -27,7 +33,7 @@ describe('core permission', () => {
 
   before(() => {
     mock.module('../utils/dirs', {
-      exports: { mihomoCorePath: (name: string) => `/work dir/${name}` }
+      exports: { mihomoCorePath: (name: string) => `${world.coreDir}/${name}` }
     })
     mock.module('../utils/elevation', {
       exports: {
@@ -54,6 +60,7 @@ describe('core permission', () => {
   })
 
   beforeEach(() => {
+    world.coreDir = defaultCoreDir
     world.elevations = []
     world.elevationFailure = undefined
     world.elevateTasks = 0
@@ -155,5 +162,41 @@ describe('core permission', () => {
       permission.manualGrantCorePermition(['mihomo'], { signal: waiter.signal }),
       (error: unknown) => error === reason
     )
+  })
+  describe('permission check', () => {
+    const installCore = (dir: string, name: string, mode: number): void => {
+      const file = path.join(dir, name)
+      writeFileSync(file, '')
+      chmodSync(file, mode)
+    }
+
+    it('reports which cores carry the setuid bit', async () => {
+      world.coreDir = makeTempDir('spk-core-perm-')
+      installCore(world.coreDir, 'mihomo', 0o4755)
+      installCore(world.coreDir, 'mihomo-alpha', 0o755)
+
+      assert.deepEqual(await permission.checkCorePermission(), {
+        mihomo: true,
+        'mihomo-alpha': false
+      })
+      assert.equal(permission.checkCorePermissionSync('mihomo'), true)
+      assert.equal(permission.checkCorePermissionSync('mihomo-alpha'), false)
+    })
+
+    it('treats a core that is not installed as not permitted', async () => {
+      world.coreDir = makeTempDir('spk-core-perm-')
+
+      assert.deepEqual(await permission.checkCorePermission(), {
+        mihomo: false,
+        'mihomo-alpha': false
+      })
+      assert.equal(permission.checkCorePermissionSync('mihomo'), false)
+    })
+
+    it('needs no permission on Windows', () => {
+      setPlatform('win32')
+
+      assert.equal(permission.checkCorePermissionSync('mihomo'), true)
+    })
   })
 })
