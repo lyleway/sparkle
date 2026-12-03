@@ -232,3 +232,52 @@ describe('响应拦截器：失败翻成 ServiceAPIError，并按信号分类上
     await assert.rejects(api.getCoreStatus(), { message: 'Request failed with status code 500' })
   })
 })
+
+describe('请求体签名：哈希覆盖的就是实际发出的字节', () => {
+  const bytes = (...values: number[]): Buffer => Buffer.from(values)
+  const octetStream = 'application/octet-stream'
+  const cases: Array<{ name: string; data: unknown; contentType?: string; wire: Buffer }> = [
+    { name: '对象按 JSON 发出', data: { a: 1 }, wire: Buffer.from('{"a":1}') },
+    {
+      name: '字符串 + JSON 内容类型：axios 会再做一次 JSON 编码',
+      data: 'raw text',
+      wire: Buffer.from('"raw text"')
+    },
+    {
+      name: '字符串 + 其他内容类型：原样发出',
+      data: 'raw text',
+      contentType: 'text/plain',
+      wire: Buffer.from('raw text')
+    },
+    { name: 'Buffer', data: bytes(1, 2, 3), contentType: octetStream, wire: bytes(1, 2, 3) },
+    {
+      name: 'Uint8Array',
+      data: new Uint8Array([4, 5]),
+      contentType: octetStream,
+      wire: bytes(4, 5)
+    },
+    {
+      name: 'ArrayBuffer',
+      data: new Uint8Array([6, 7]).buffer,
+      contentType: octetStream,
+      wire: bytes(6, 7)
+    },
+    {
+      name: 'URLSearchParams',
+      data: new URLSearchParams({ a: '1', b: 'x y' }),
+      wire: Buffer.from('a=1&b=x+y')
+    }
+  ]
+
+  for (const { name, data, contentType, wire } of cases) {
+    it(name, async () => {
+      const config = contentType ? { headers: { 'Content-Type': contentType } } : undefined
+
+      await api.getServiceAxios().post('/body', data, config)
+
+      const request = lastRequest()
+      assert.deepEqual(request.body, wire)
+      assert.equal(request.signatureValid, true)
+    })
+  }
+})
