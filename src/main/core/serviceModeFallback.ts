@@ -39,7 +39,9 @@ const refusalCooldownMs = 10 * 60_000
 /** 拒绝改回非服务模式。文案会被调用方原样拼进通知，所以 toString 只给用户看的那句话。 */
 export class ServiceFallbackRefusedError extends Error {
   constructor(readonly reason: ServiceFallbackRefusalReason) {
-    super('服务暂时无法连接，已保持服务模式；服务恢复后会自动重新连接')
+    super(
+      '服务暂时无法连接，已保持服务模式；服务恢复后会自动重新连接。如长时间未恢复，请检查 Sparkle 服务是否在运行'
+    )
     this.name = 'ServiceFallbackRefusedError'
   }
 

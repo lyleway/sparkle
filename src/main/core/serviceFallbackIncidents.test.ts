@@ -210,7 +210,8 @@ describe('a real outage', () => {
 
     await assert.rejects(chain.startCorePath(), (error: unknown) => {
       assert.ok(error instanceof subject.ServiceFallbackRefusedError)
-      assert.equal(String(error), '服务暂时无法连接，已保持服务模式；服务恢复后会自动重新连接')
+      assert.equal(String(error), error.message)
+      assert.match(String(error), /^服务暂时无法连接，已保持服务模式/)
       return true
     })
 

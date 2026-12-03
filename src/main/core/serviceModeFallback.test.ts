@@ -101,7 +101,10 @@ describe('fallbackToElevatedCore (start-core path)', () => {
     const fallback = createFallback()
 
     await assert.rejects(fallback.fallbackToElevatedCore(false, 'x'), (error: unknown) => {
-      assert.equal(String(error), '服务暂时无法连接，已保持服务模式；服务恢复后会自动重新连接')
+      assert.equal(
+        String(error),
+        '服务暂时无法连接，已保持服务模式；服务恢复后会自动重新连接。如长时间未恢复，请检查 Sparkle 服务是否在运行'
+      )
       assert.equal(`${error}`.includes('Error'), false)
       return true
     })
