@@ -6,14 +6,15 @@
 //         sparkleAgyProbeCore::resolveProbeTimeoutMs/AgyAuditOutcome (POS: agy 巡检状态机) ·
 //         sparkleAgyProbeSnapshot::syncAgyProbeSnapshot (POS: agy 展示快照) ·
 //         sparkleAgyProviderCore::AgyProbeVerdict/AgyProxyRecord (POS: agy provider 与分组配置) ·
-//         sparkleAgyReputation::recordAgyRejection (POS: agy 节点被拒记忆) ·
+//         sparkleAgyReputation::recordAgyVerdict (POS: agy 节点声誉) ·
 //         sparkleAgyRound::convergeRoundProvider/selectPin/AgyRound (POS: agy 一轮巡检上下文) ·
 //         sparkleAgyState::clearAgyRepairBackoff/confirmAgyPin (POS: agy 巡检状态持久化) ·
 //         utils/bestEffortLog::bestEffortLog (POS: 永不 reject 的日志包装) ·
 //         utils/log::appendAppLog (POS: 应用日志与内核日志)
 // [OUTPUT] checkPin · keepPin · PinCheck
 // [POS] pin 就地复测与保留：不切组、不关连接、不影响正在进行的会话。
-// 复测结论写入探测缓存与被拒记忆（出了定论即清除存活守卫采纳出口的「未验证」标记）；
+// 复测结论写入探测缓存、实战台账与被拒记忆（出了定论即清除存活守卫采纳出口的「未验证」标记），出了定论就落盘缓存——
+// 每一轮都从磁盘重读缓存，通过了却没落盘的复测等于没做，缓存有效期不会从它算起；
 // 复测只是超时、而生产流量刚证明这个出口没问题时，这一轮不计入连续超时。
 // 每次真实复测都留一行日志（结论、没出结论的原因、出口是否未验证、生产证据、连续无结论的轮数）：
 // 事后要还原复测做了几次、几次没出结论、为什么没出结论，只能读它。
@@ -27,7 +28,7 @@ import { saveSparkleAgyProbeCache } from './sparkleAgyProbeCache'
 import { resolveProbeTimeoutMs, type AgyAuditOutcome } from './sparkleAgyProbeCore'
 import { syncAgyProbeSnapshot } from './sparkleAgyProbeSnapshot'
 import type { AgyProbeVerdict, AgyProxyRecord } from './sparkleAgyProviderCore'
-import { recordAgyRejection } from './sparkleAgyReputation'
+import { recordAgyVerdict } from './sparkleAgyReputation'
 import { convergeRoundProvider, selectPin, type AgyRound } from './sparkleAgyRound'
 import { clearAgyRepairBackoff, confirmAgyPin } from './sparkleAgyState'
 
@@ -69,25 +70,15 @@ async function probePin(
   return first?.verdict === 'unusable' ? probePinOnce(pinName, deadlineAtMs) : first
 }
 
-/** 写入 pin 的复测结论（被拒的同时记入被拒记忆）；返回结论相对缓存里的旧记录是否变了。 */
-function recordPinOutcome(
-  round: AgyRound,
-  proxy: AgyProxyRecord,
-  outcome: AgyAuditOutcome
-): boolean {
-  const { cache, state } = round
-  const fingerprint = computeProxyNodeFingerprint(proxy)
-  const previous = cache.get(fingerprint)
-  const usable = outcome.verdict === 'usable'
-  cache.set(fingerprint, {
-    usable,
+/** 写入 pin 的复测结论：探测缓存，以及声誉（可用刷新实战台账，被拒记入被拒记忆并撤销放行）。 */
+function recordPinOutcome(round: AgyRound, proxy: AgyProxyRecord, outcome: AgyAuditOutcome): void {
+  const nowMs = Date.now()
+  round.cache.set(computeProxyNodeFingerprint(proxy), {
+    usable: outcome.verdict === 'usable',
     rttMs: outcome.rttMs,
-    checkedAt: Date.now()
+    checkedAt: nowMs
   })
-  if (outcome.verdict === 'unusable') {
-    recordAgyRejection(state.rejections, proxy, Date.now())
-  }
-  return !previous || previous.usable !== usable
+  recordAgyVerdict(round.state, proxy, outcome.verdict, nowMs)
 }
 
 /** 一次真实复测留一行：`tentative` 是复测时出口是否还没被真实请求定性，`streak` 是记账之后连续无结论的轮数。 */
@@ -131,12 +122,10 @@ export async function checkPin(
     return { kind: 'fatal' }
   }
   if (outcome.verdict !== 'unknown') {
-    const changed = recordPinOutcome(round, pinProxy, outcome)
+    recordPinOutcome(round, pinProxy, outcome)
     // 真实 agy 请求给了定论：存活守卫采纳的出口到此不再是「只连得通」的未验证状态。
     confirmAgyPin(state)
-    if (changed) {
-      await saveSparkleAgyProbeCache(cache)
-    }
+    await saveSparkleAgyProbeCache(cache)
   }
   syncAgyProbeSnapshot(cache, proxies)
   state.pinUnknownStreak =

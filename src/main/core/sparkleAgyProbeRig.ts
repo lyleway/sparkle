@@ -8,9 +8,9 @@
 //         sparkleAgyProbeSnapshot::getSparkleAgyProbeSnapshot/syncAgyProbeSnapshot (POS: agy 展示快照) ·
 //         sparkleAgyProbeMocks::installMocks (POS: sparkleAgy 行为测试的模块替身) ·
 //         sparkleAgyProbeDirs::resetAgyDirs/writeCache/writeState (POS: sparkleAgy 行为测试的临时文件系统) ·
-//         sparkleAgyProbeWorld::NOW/TW1/cacheKey/cacheRecord/resetWorld/world/Proxy (POS: sparkleAgyProbe 行为测试的共享状态与夹具数据) ·
+//         sparkleAgyProbeWorld::NOT_SIGNED_IN/NOW/OK/TW1/cacheKey/cacheRecord/resetWorld/world/Proxy (POS: sparkleAgyProbe 行为测试的共享状态与夹具数据) ·
 //         sparkleAgyProbeAccountFixtures (POS: 探测账号被拒绝使用的 CLI 日志与结局夹具)
-// [OUTPUT] useAgyRig · restartProbe · snapshot/syncSnapshot/groupControl/agyCli/probeChannel/probeAlert · runBootstrap/runDueDuty/runResidentDuty/runDialFailureRevive/adoptTaiwan2/emitAlerts/drive/expireHangingProbe/settle · 重导出 sparkleAgyProbeDirs、sparkleAgyProbeWorld 与 sparkleAgyProbeAccountFixtures 的全部夹具
+// [OUTPUT] useAgyRig · restartProbe · snapshot/syncSnapshot/groupControl/agyCli/probeChannel/probeAlert · runBootstrap/runDueDuty/runResidentDuty/runDialFailureRevive/adoptTaiwan2/emitAlerts/drive/expireHangingProbe/settle/drain · 重导出 sparkleAgyProbeDirs、sparkleAgyProbeWorld 与 sparkleAgyProbeAccountFixtures 的全部夹具
 // [POS] sparkleAgyProbe 行为测试夹具的入口：装配模块替身、把平台固定成 macOS（探测账号与授权页拦截只在 macOS 生效）、每个用例重建临时目录与被测模块，并提供驱动被测代码的异步辅助。
 // 替身见 sparkleAgyProbeMocks，临时文件系统见 sparkleAgyProbeDirs，场景状态见 sparkleAgyProbeWorld。仅供测试使用。
 
@@ -25,7 +25,9 @@ import type * as AgySnapshot from './sparkleAgyProbeSnapshot'
 import { resetAgyDirs, writeCache, writeState } from './sparkleAgyProbeDirs'
 import { installMocks } from './sparkleAgyProbeMocks'
 import {
+  NOT_SIGNED_IN,
   NOW,
+  OK,
   TW1,
   cacheKey,
   cacheRecord,
@@ -42,6 +44,12 @@ export async function settle(): Promise<void> {
   for (let round = 0; round < 5; round++) {
     await flush()
   }
+}
+
+/** 订阅触发的核实是脱离调用方的后台任务：让它在假时钟下跑完。 */
+export async function drain(): Promise<void> {
+  await settle()
+  await settle()
 }
 
 /** 悬挂的假进程到点会被探测超时杀掉：推进时钟到它的超时点；没有悬挂的进程时返回 false。 */
@@ -92,16 +100,20 @@ export function runDialFailureRevive(agy: typeof AgyProbe): Promise<boolean> {
 }
 
 /**
- * 池已按「通过真实请求」的节点收窄到只剩台湾-1，而它连不通：存活守卫借订阅里的台湾-2 换出口，
- * 这个出口只确认过连得通、还没被真实 agy 请求验证（pin 带未验证标记）。
- * 复测时间预置成「刚做过」，用来观察守卫是否让下一拍立刻到期。
+ * 池已按「通过真实请求」的节点收窄到只剩台湾-1，而它连不通：存活守卫借订阅里的台湾-2 换出口。
+ * 验证台湾-2 的真实 agy 请求发不出去（探测账号没登录），守卫只能凭连得通接手，这个出口没被真实 agy 请求验证过（pin 带未验证标记）。
+ * 采纳时留下的探测痕迹（假进程、通道记录）清空，用例从采纳之后开始观察；复测时间预置成「刚做过」，用来观察守卫是否让下一拍立刻到期。
  */
 export async function adoptTaiwan2(agy: typeof AgyProbe): Promise<void> {
   writeCache({ [cacheKey(TW1)]: cacheRecord(true) })
   writeState({ lastPinCheckMs: NOW })
   world.members = ['台湾-1']
   world.unreachable.add('台湾-1')
+  world.defaultOutcome = NOT_SIGNED_IN
   await runDialFailureRevive(agy)
+  world.defaultOutcome = OK
+  world.spawns = []
+  world.probedVia = []
 }
 
 /** 向探针订阅的内核告警流投递 `count` 条同一 payload 的 warning；时间由假时钟决定，调用方自行推进。 */

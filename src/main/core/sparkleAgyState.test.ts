@@ -28,6 +28,7 @@ describe('sparkleAgyState', () => {
       pinUnknownStreak: 0,
       attempts: new Map(),
       rejections: new Map(),
+      proofs: new Map(),
       stalls: new Map(),
       evidenceRepairs: []
     })
@@ -53,6 +54,7 @@ describe('sparkleAgyState', () => {
     first.state.pinUnknownStreak = 1
     first.state.attempts.set('node-a', NOW - 5 * MINUTE_MS)
     first.state.rejections.set('node-b', NOW - 3 * HOUR_MS)
+    first.state.proofs.set('node-e', NOW - 2 * HOUR_MS)
     first.state.stalls.set('node-d', NOW - 20 * MINUTE_MS)
     first.state.pin = { name: 'node-a', sinceMs: NOW - 20 * MINUTE_MS }
     first.state.lastPinCheckMs = NOW - 10 * MINUTE_MS
@@ -77,6 +79,7 @@ describe('sparkleAgyState', () => {
         pinUnknownStreak: 3,
         attempts: { good: NOW - MINUTE_MS, text: 'yesterday', missing: null },
         rejections: ['not', 'a', 'map'],
+        proofs: 42,
         stalls: 'unknown',
         pin: { name: '', sinceMs: NOW },
         lastPinCheckMs: -5,
@@ -95,6 +98,7 @@ describe('sparkleAgyState', () => {
     assert.equal(state.pinUnknownStreak, 3)
     assert.deepEqual([...state.attempts], [['good', NOW - MINUTE_MS]])
     assert.equal(state.rejections.size, 0)
+    assert.equal(state.proofs.size, 0)
     assert.equal(state.stalls.size, 0)
     assert.equal(state.pin, null)
     assert.equal(state.lastPinCheckMs, 0)
@@ -291,12 +295,12 @@ describe('sparkleAgyState', () => {
     })
 
     it('is what the provider pipeline reads back from disk, without writing anything', async () => {
-      assert.deepEqual(await rig.store.loadAgyRetainedExits(), [])
+      assert.deepEqual((await rig.store.loadAgyProviderMemory(NOW)).retain, [])
 
       await (await adopt()).commit()
       const written = readFileSync(stateFile(), 'utf8')
 
-      assert.deepEqual(await rig.store.loadAgyRetainedExits(), ['node-a'])
+      assert.deepEqual((await rig.store.loadAgyProviderMemory(NOW)).retain, ['node-a'])
       assert.equal(readFileSync(stateFile(), 'utf8'), written)
     })
   })
@@ -314,6 +318,7 @@ describe('sparkleAgyState', () => {
       pinUnknownStreak: 2,
       attempts: { 'node-b': NOW - MINUTE_MS },
       rejections: { 'node-c': NOW - MINUTE_MS },
+      proofs: { 'node-e': NOW - MINUTE_MS },
       stalls: { 'node-d': NOW - MINUTE_MS },
       evidenceRepairs: [NOW - MINUTE_MS]
     }
@@ -337,6 +342,7 @@ describe('sparkleAgyState', () => {
         assert.equal(state.repairSkipUntilMs, 0)
         assert.equal(state.pinUnknownStreak, 0)
         assert.equal(state.attempts.size, 0)
+        assert.equal(state.proofs.size, 0)
       })
 
       it(`keeps what does not depend on the probe when the file comes from ${name}`, async () => {
@@ -364,6 +370,7 @@ describe('sparkleAgyState', () => {
       assert.equal(state.repairSkipUntilMs, NOW + 90 * MINUTE_MS)
       assert.equal(state.pinUnknownStreak, 2)
       assert.deepEqual([...state.attempts], [['node-b', NOW - MINUTE_MS]])
+      assert.deepEqual([...state.proofs], [['node-e', NOW - MINUTE_MS]])
     })
 
     it('writes the reset back on the first commit, so the next read does not reset it again', async () => {

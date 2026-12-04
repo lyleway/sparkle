@@ -83,7 +83,7 @@ const QUIET_AGY_LOG = Array.from({ length: 12 }, (_, index) =>
   requestStart(STALL_ONSET + index * MINUTE_MS)
 ).join('\n')
 /** 第 30 秒判得出卡死，第 100 秒守卫换出口：70 秒，在预算之内。 */
-const GUARD_SWITCH_LOG = `${new Date(STALL_ONSET + 100 * SECOND_MS).toISOString()} [SparkleAgyLiveness]: pin A stalling real requests, switched to B (tested 2); real agy check next`
+const GUARD_SWITCH_LOG = `${new Date(STALL_ONSET + 100 * SECOND_MS).toISOString()} [SparkleAgyLiveness]: pin A stalling real requests, switched to B (tested 2, proven); real agy check next`
 
 describe('agyHealthCli', { concurrency: true }, () => {
   it('exits 0 when the stall was handled within the budget', async () => {

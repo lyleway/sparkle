@@ -1,15 +1,12 @@
 // [INPUT] sparkleAgyStallCore（被测）· sparkleAgyStallReplayWorld（真实卡死时间线与日志记录形状）· sparkleAgyEvidenceFixtures::glogStamp · sparkleAgyEvidenceCore 的宽限与窗口常量
-// [OUTPUT] 出口卡死证据的纯规则断言：哪些日志记录算「请求在出口上传输失败」、什么样的时间线才判定卡死、健康的一天不能被吓到、最坏的处置延迟小于 agy 的重试预算
+// [OUTPUT] 出口卡死证据的纯规则断言：哪些日志记录算「请求在出口上传输失败」、什么样的时间线才判定卡死、健康的一天不能被吓到
 // [POS] 卡死的判据来自真实请求自己的失败，而不是对出口的抽样：规则的每个数字都用 2026-12-03 两个真实会话的日志校准过，
 // 这里用同样的时间线回放，把「什么时候判定」「什么时候绝不判定」钉成可重复的断言。
 
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
-import { LIVENESS_CONCURRENCY, LIVENESS_PROBE_TIMEOUT_MS } from './dedicatedLivenessCore'
 import { AGY_EVIDENCE_GRACE_MS, AGY_EVIDENCE_WINDOW_MS } from './sparkleAgyEvidenceCore'
 import { glogStamp } from './sparkleAgyEvidenceFixtures'
-import { AGY_LIVENESS_CANDIDATE_LIMIT } from './sparkleAgyLivenessCore'
-import { AGY_DUTY_TICK_MS } from './sparkleAgyProbeCore'
 import {
   AGY_STALL_FRESH_MS,
   AGY_STALL_MIN_EVENTS,
@@ -31,11 +28,11 @@ import {
   connectionResetRecord,
   dialTimeoutRecord,
   dnsFailureRecord,
+  firstStalledSecond,
   generationAttemptRecord,
+  judgeReplayAt,
   oauthWrappedRecord,
-  playLogRecord,
-  replayTimes,
-  type StallReplay
+  playLogRecord
 } from './sparkleAgyStallReplayWorld'
 
 const SECOND_MS = 1000
@@ -158,28 +155,6 @@ describe('hasAgyExitTransportFailure', () => {
     assert.deepEqual(extractAgyStalls(bare, NOW), [])
   })
 })
-
-/** 把真实时间线逐秒回放：第 `second` 秒时，日志里只有这一刻之前的记录。 */
-function judgeReplayAt(replay: StallReplay, second: number, pinAgeMs = 20 * MINUTE_MS) {
-  const onset = NOW
-  const nowMs = onset + second * SECOND_MS
-  return judgeAgyStall({
-    stalls: replayTimes(replay, onset).filter((time) => time <= nowMs),
-    nowMs,
-    pinSinceMs: onset - pinAgeMs
-  })
-}
-
-/** 第一个判定为卡死的秒；回放结束前一直没判定就是 null。 */
-function firstStalledSecond(replay: StallReplay): number | null {
-  const last = replay.offsetsSec[replay.offsetsSec.length - 1]
-  for (let second = 0; second <= last; second++) {
-    if (judgeReplayAt(replay, second).stalled) {
-      return second
-    }
-  }
-  return null
-}
 
 describe('judgeAgyStall: replays of real stalls', () => {
   it('judges the 16:03 stall the moment the fourth failure lands 33 seconds in', () => {
@@ -365,27 +340,5 @@ describe('discountHealthyByStalls', () => {
     discountHealthyByStalls(input, 100)
 
     assert.equal(input.verdict, 'healthy')
-  })
-})
-
-describe('the budget a stall has before the user sees an error', () => {
-  /** agy 对一个生成请求重试 9 次、共 234 秒后才报「网络问题」（实测：16:03:08 → 16:07:02，agy 1.5.23）。 */
-  const AGY_RETRY_BUDGET_MS = 234 * SECOND_MS
-  /** 候选分批拨测，最坏前面每一批都整批超时才轮到最后一批。 */
-  const WORST_PROBING_MS =
-    Math.ceil(AGY_LIVENESS_CANDIDATE_LIMIT / LIVENESS_CONCURRENCY) * LIVENESS_PROBE_TIMEOUT_MS
-  /** 写 provider、切组选择、断旧连接都是对本机控制器的调用。 */
-  const SWITCHING_MARGIN_MS = 5 * SECOND_MS
-
-  it('is detected, handled and switched well before the retry budget runs out, whatever the tick phase', () => {
-    for (const replay of [TLS_STALL_16_03, TLS_STALL_15_06]) {
-      const detectedAtMs = (firstStalledSecond(replay) ?? Infinity) * SECOND_MS
-      // 常驻进程每分钟一拍：最坏的相位是刚判定出来的那一刻恰好错过上一拍，要再等一整拍。
-      const worstHandledAtMs =
-        detectedAtMs + AGY_DUTY_TICK_MS + WORST_PROBING_MS + SWITCHING_MARGIN_MS
-
-      assert.ok(worstHandledAtMs < 2 * MINUTE_MS, `${replay.name}: ${worstHandledAtMs} ms`)
-      assert.ok(worstHandledAtMs < AGY_RETRY_BUDGET_MS, `${replay.name}: ${worstHandledAtMs} ms`)
-    }
   })
 })

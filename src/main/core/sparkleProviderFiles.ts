@@ -1,7 +1,8 @@
 // [INPUT] provider::extractProxies · regionPriority::AI_DEDICATED_PREFERRED_REGION/resolveAiDedicatedRegionPriority/resolveEffectiveRegionPriority (POS: 地区优先级与地区匹配) · sparkle-fast/mail/agy/grok/gemini provider 文档构建与探测缓存 ·
 //         sparkleAgyProbeCache::loadSparkleAgyProbeCache (POS: agy 探测缓存读写) ·
-//         sparkleAgyProviderCore::buildSparkleAgyProviderDocument/AGY_NODE_PROVIDER_FILENAME (POS: agy provider 与分组配置) ·
-//         sparkleAgyState::loadAgyRetainedExits (POS: agy 巡检状态持久化) ·
+//         sparkleAgyOrderCore::buildSparkleAgyProviderDocument (POS: agy 节点的成员与顺序规则) ·
+//         sparkleAgyProviderCore::AGY_NODE_PROVIDER_FILENAME (POS: agy provider 与分组配置) ·
+//         sparkleAgyState::loadAgyProviderMemory (POS: agy 巡检状态持久化) ·
 //         dedicatedGroups::DEDICATED_GROUP_IDS (POS: 可开关专用组注册表与开关解析) ·
 //         sparkleFastLatencyOrder::loadSparkleFastDelaySnapshot (POS: sparkle-fast 延迟序运行时) ·
 //         sparkleFastProviderCore::buildSparkleFastProviderDocument/FAST_NODE_PROVIDER_FILENAME (POS: sparkle-fast provider 文件生成) ·
@@ -88,13 +89,13 @@ const buildMailProviderFile: ProviderFileBuilder = async ({ proxies, regionPrior
 }
 
 const buildAgyProviderFile: ProviderFileBuilder = async ({ proxies, aiRegionPriority }) => {
-  const { buildSparkleAgyProviderDocument, AGY_NODE_PROVIDER_FILENAME } =
-    await import('./sparkleAgyProviderCore')
+  const { AGY_NODE_PROVIDER_FILENAME } = await import('./sparkleAgyProviderCore')
+  const { buildSparkleAgyProviderDocument } = await import('./sparkleAgyOrderCore')
   const { loadSparkleAgyProbeCache } = await import('./sparkleAgyProbeCache')
-  const { loadAgyRetainedExits } = await import('./sparkleAgyState')
-  const [probeCache, retain] = await Promise.all([
+  const { loadAgyProviderMemory } = await import('./sparkleAgyState')
+  const [probeCache, { retain, proofs, rejections }] = await Promise.all([
     loadSparkleAgyProbeCache(),
-    loadAgyRetainedExits()
+    loadAgyProviderMemory()
   ])
   return {
     filename: AGY_NODE_PROVIDER_FILENAME,
@@ -102,6 +103,9 @@ const buildAgyProviderFile: ProviderFileBuilder = async ({ proxies, aiRegionPrio
       proxies,
       regionPriority: aiRegionPriority,
       probeCache,
+      rejections,
+      // 实战台账：缓存到期不等于节点不再可信，重新生成不能把刚放行过的节点挤出 provider。
+      proofs,
       // 存活守卫刚采纳、还没经真实请求验证的出口：重新生成不能把组正在用的节点挤出 provider。
       retain
     })

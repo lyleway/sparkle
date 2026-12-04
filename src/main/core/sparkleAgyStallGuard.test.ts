@@ -29,29 +29,14 @@ import {
   world,
   writeState
 } from './sparkleAgyProbeRig'
-import { seedTenuredPin } from './sparkleAgyProbeScenes'
+import { replayStall, seedTenuredPin } from './sparkleAgyProbeScenes'
 import { AGY_STALL_MEMORY_MS } from './sparkleAgyReputation'
-import {
-  TLS_STALL_15_21,
-  TLS_STALL_16_03,
-  replayTimes,
-  type StallReplay
-} from './sparkleAgyStallReplayWorld'
+import { TLS_STALL_15_21, TLS_STALL_16_03, replayTimes } from './sparkleAgyStallReplayWorld'
 
 const agy = useAgyRig()
 
 const SECOND_MS = 1000
 const STALL_CAUSE = 'stalling real requests'
-
-/** 把真实卡死时间线当作 agy 日志回放：读证据的那一刻，日志里只有那一刻之前的记录，会话刚刚还在写日志。 */
-function replayStall(replay: StallReplay, onsetMs: number): void {
-  const times = replayTimes(replay, onsetMs)
-  world.evidenceAt = (nowMs) =>
-    productionEvidence({
-      stalls: times.filter((time) => time <= nowMs),
-      lastActivityMs: nowMs - 5 * SECOND_MS
-    })
-}
 
 const stallsOnDisk = (): Record<string, number> =>
   (readState()?.stalls ?? {}) as Record<string, number>

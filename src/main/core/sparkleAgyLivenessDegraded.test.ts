@@ -18,7 +18,6 @@ import {
   emitAlerts,
   killNodes,
   leafTested,
-  persistedPin,
   readState,
   runDialFailureRevive,
   useAgyRig,
@@ -42,28 +41,17 @@ describe('agy 存活守卫：pin 降级（连得通，真实流量却在大面�
   const unreachableExceptPin = (): string[] =>
     NODES.map((node) => String(node.name)).filter((name) => name !== '台湾-1')
 
-  it('失败够多：pin 单点拨测通也换到连得通的候选，不发任何 agy 请求', async () => {
+  it('失败够多：pin 单点拨测通也换到连得通的候选，先用真实 agy 请求验证它', async () => {
     failRealTraffic()
 
     await revive()
 
     assert.equal(world.selection, '台湾-2')
-    assert.equal(world.spawns.length, 0)
+    assert.deepEqual(world.probedVia, ['台湾-2'])
     assert.deepEqual(leafTested().slice(0, 2), ['sparkle-agy:台湾-1', 'sparkle-agy:台湾-2'])
     assertLog(
-      '[SparkleAgyLiveness]: pin 台湾-1 failing real traffic, switched to 台湾-2 (tested 4); real agy check next'
+      '[SparkleAgyLiveness]: pin 台湾-1 failing real traffic, switched to 台湾-2 (tested 4, verified); verified by real agy request'
     )
-  })
-
-  it('采纳的出口同样记为未验证，并让下一拍的 pin 复测立刻到期', async () => {
-    writeState({ lastPinCheckMs: NOW })
-    failRealTraffic()
-
-    await revive()
-
-    assert.equal(persistedPin()?.name, '台湾-2')
-    assert.equal(persistedPin()?.tentative, true)
-    assert.equal(readState()?.lastPinCheckMs, 0)
   })
 
   it('失败差一条不算降级：零星失败不为之换出口、断连接', async () => {

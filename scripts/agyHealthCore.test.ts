@@ -27,8 +27,8 @@ const {
 ) as typeof import('../src/main/core/sparkleAgyStallReplayWorld')
 
 describe('STALL_HANDLING_BUDGET_MS', () => {
-  it('is the takeover grace, one duty tick, a full candidate walk and slack: 165 s', () => {
-    assert.equal(STALL_HANDLING_BUDGET_MS, 165_000)
+  it('is the takeover grace, one duty tick, a full candidate walk, the verification budget and slack: 225 s', () => {
+    assert.equal(STALL_HANDLING_BUDGET_MS, 225_000)
   })
 
   it('stays under the time agy itself retries a generation request before telling the user', () => {

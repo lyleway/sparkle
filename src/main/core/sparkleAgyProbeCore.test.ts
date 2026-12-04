@@ -7,6 +7,7 @@ import {
   type AgyNodeProbeRecord,
   type AgyProxyRecord
 } from './sparkleAgyProviderCore'
+import type { AgyVerdictMemory } from './sparkleAgyReputation'
 
 const NODES: AgyProxyRecord[] = [
   { name: '新加坡-优化2-GPT', type: 'vmess', server: 'sg.example', port: 16618 },
@@ -244,61 +245,91 @@ describe('runAgyAudit', () => {
   })
 })
 
-describe('runAgyAudit remembers rejections', () => {
+describe('runAgyAudit remembers verdicts', () => {
   const [sg, us, jp] = NODES as [AgyProxyRecord, AgyProxyRecord, AgyProxyRecord]
+  const memoryOf = (
+    rejections: Array<[AgyProxyRecord, number]> = [],
+    proofs: Array<[AgyProxyRecord, number]> = []
+  ): AgyVerdictMemory => ({
+    rejections: new Map(rejections.map(([proxy, at]) => [agyProxyName(proxy), at])),
+    proofs: new Map(proofs.map(([proxy, at]) => [agyProxyName(proxy), at]))
+  })
   const verdictByNode = (verdicts: Record<string, AgyAuditOutcome['verdict']>) => ({
     now: () => 5000,
     probeNode: async (node: string): Promise<AgyAuditOutcome> =>
       outcomeOf(verdicts[node] ?? 'unknown')
   })
+  const audit = (pending: AgyProxyRecord[], reputation: AgyVerdictMemory | undefined) =>
+    ({ pending, cache: new Map(), budgetMs: 60_000, probeTimeoutMs: 60_000, reputation }) as const
 
-  it('records only the nodes whose exit was judged unusable, with the judgement time', async () => {
-    const rejections = new Map<string, number>()
+  it('records unusable exits as rejections and usable exits in the ledger, with the judgement time', async () => {
+    const reputation = memoryOf()
 
     await runAgyAudit(
-      { pending: NODES, cache: new Map(), budgetMs: 60_000, probeTimeoutMs: 60_000, rejections },
+      audit(NODES, reputation),
       verdictByNode({ '新加坡-优化2-GPT': 'unusable', '美国LA-优化2-GPT': 'usable' })
     )
 
-    assert.deepEqual([...rejections], [[agyProxyName(sg), 5000]])
+    assert.deepEqual([...reputation.rejections], [[agyProxyName(sg), 5000]])
+    assert.deepEqual([...reputation.proofs], [[agyProxyName(us), 5000]])
   })
 
-  it('lets a later passing probe leave an earlier rejection standing', async () => {
-    const rejections = new Map([[agyProxyName(us), 1000]])
+  it('lets a later passing probe leave an earlier rejection standing, and proves the node again', async () => {
+    const reputation = memoryOf([[us, 1000]])
 
-    await runAgyAudit(
-      { pending: [us], cache: new Map(), budgetMs: 60_000, probeTimeoutMs: 60_000, rejections },
-      verdictByNode({ '美国LA-优化2-GPT': 'usable' })
-    )
+    await runAgyAudit(audit([us], reputation), verdictByNode({ '美国LA-优化2-GPT': 'usable' }))
 
-    assert.equal(rejections.get(agyProxyName(us)), 1000)
+    assert.equal(reputation.rejections.get(agyProxyName(us)), 1000)
+    assert.equal(reputation.proofs.get(agyProxyName(us)), 5000)
   })
 
-  it('refreshes the record when a remembered node is judged unusable again', async () => {
-    const rejections = new Map([[agyProxyName(jp), 1000]])
+  it('refreshes the rejection when a remembered node is judged unusable again', async () => {
+    const reputation = memoryOf([[jp, 1000]])
 
-    await runAgyAudit(
-      { pending: [jp], cache: new Map(), budgetMs: 60_000, probeTimeoutMs: 60_000, rejections },
-      verdictByNode({ '🇯🇵 日本 02': 'unusable' })
-    )
+    await runAgyAudit(audit([jp], reputation), verdictByNode({ '🇯🇵 日本 02': 'unusable' }))
 
-    assert.equal(rejections.get(agyProxyName(jp)), 5000)
+    assert.equal(reputation.rejections.get(agyProxyName(jp)), 5000)
   })
 
-  it('does not record a node that only timed out', async () => {
-    const rejections = new Map<string, number>()
+  it('revokes the proof of a node that is judged unusable', async () => {
+    const reputation = memoryOf([], [[sg, 1000]])
 
-    await runAgyAudit(
-      { pending: NODES, cache: new Map(), budgetMs: 60_000, probeTimeoutMs: 60_000, rejections },
-      verdictByNode({})
-    )
+    await runAgyAudit(audit([sg], reputation), verdictByNode({ '新加坡-优化2-GPT': 'unusable' }))
 
-    assert.equal(rejections.size, 0)
+    assert.equal(reputation.proofs.size, 0)
+    assert.equal(reputation.rejections.get(agyProxyName(sg)), 5000)
   })
 
-  it('audits normally when no rejection memory is supplied', async () => {
+  it('does not record a node that only timed out, and keeps what it already had', async () => {
+    const reputation = memoryOf([[us, 1000]], [[jp, 2000]])
+
+    await runAgyAudit(audit(NODES, reputation), verdictByNode({}))
+
+    assert.deepEqual([...reputation.rejections], [[agyProxyName(us), 1000]])
+    assert.deepEqual([...reputation.proofs], [[agyProxyName(jp), 2000]])
+  })
+
+  it('stamps each verdict with the time it was reached, not with the time the audit started', async () => {
+    const reputation = memoryOf()
+    let clock = 5000
+
+    await runAgyAudit(audit([sg, us], reputation), {
+      now: () => clock,
+      probeNode: async () => {
+        clock += 20_000
+        return outcomeOf('usable')
+      }
+    })
+
+    assert.deepEqual(Object.fromEntries(reputation.proofs), {
+      [agyProxyName(sg)]: 25_000,
+      [agyProxyName(us)]: 45_000
+    })
+  })
+
+  it('audits normally when no memory is supplied', async () => {
     const result = await runAgyAudit(
-      { pending: [sg], cache: new Map(), budgetMs: 60_000, probeTimeoutMs: 60_000 },
+      audit([sg], undefined),
       verdictByNode({ '新加坡-优化2-GPT': 'unusable' })
     )
 

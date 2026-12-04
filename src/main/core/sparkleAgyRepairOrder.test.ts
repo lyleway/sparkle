@@ -1,11 +1,8 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import { computeProxyNodeFingerprint } from './proxyNodeFingerprintCore'
-import {
-  orderAgyRepairProxies,
-  type AgyNodeProbeRecord,
-  type AgyProxyRecord
-} from './sparkleAgyProviderCore'
+import { orderAgyRepairProxies } from './sparkleAgyOrderCore'
+import type { AgyNodeProbeRecord, AgyProxyRecord } from './sparkleAgyProviderCore'
 import { NODES, REGION_PRIORITY, cacheOf, names, record, vmess } from './sparkleAgyProviderFixtures'
 
 describe('orderAgyRepairProxies', () => {

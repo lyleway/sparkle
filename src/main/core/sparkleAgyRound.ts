@@ -9,7 +9,7 @@
 //         sparkleAgyProbeCache::loadSparkleAgyProbeCache (POS: agy 探测缓存读写) ·
 //         sparkleAgyProbeSnapshot::syncAgyProbeSnapshot (POS: agy 展示快照) ·
 //         sparkleAgyProviderCore::agyProxyName/AgyNodeProbeRecord/AgyProxyRecord (POS: agy provider 与分组配置) ·
-//         sparkleAgyReputation::activeStalls/mergeRejections/recordAgyRejection/recordAgyStall (POS: agy 节点被拒记忆) ·
+//         sparkleAgyReputation::activeStalls/mergeRejections/recordAgyStall/recordAgyVerdict (POS: agy 节点声誉) ·
 //         sparkleAgyState::AgyState/retainedExitNames (POS: agy 巡检状态持久化) ·
 //         sparkleGeminiProbeCore::resolveGeminiBlockedSince (POS: Gemini 地区判定纯函数) ·
 //         sparkleGeminiRegionCache::loadSparkleGeminiRegionCache (POS: Gemini 地区判定缓存)
@@ -17,7 +17,8 @@
 // [POS] 一轮巡检的共用上下文：订阅里的候选节点、探测缓存、巡检状态与当前 pin；
 // 没有可巡检的对象（未选订阅 / 订阅无节点 / 组未生成）时没有上下文，整轮跳过。
 // pin 的上任时间在这里维护：每轮开头对齐观察到的选择，自己切换时记下落点；节点一变就重新计时。
-// provider 收敛也统一从这里走：未经真实请求验证的 pin 必须留在 provider 里，各处自己拼参数迟早漏掉这一条。
+// provider 收敛也统一从这里走：未经真实请求验证的 pin 必须留在 provider 里，实战台账（`state.proofs`）必须一并交给它，
+// 各处自己拼参数迟早漏掉这些。
 // 排序与筛候选用的被拒证据也统一从这里取（`roundRejections`）：被拒记忆之外还有 Gemini 地区探测已确认锁区的节点
 // ——两者问的是同一个 Google GeoIP，被判锁区的出口 agy 大概率也被拒，比「没测过」是更强的先验。
 // 它只是先验、不是定论，也从不反过来当作放行的正证据：Gemini 判合格的出口 agy 照样会拒。
@@ -44,8 +45,8 @@ import {
 import {
   activeStalls,
   mergeRejections,
-  recordAgyRejection,
-  recordAgyStall
+  recordAgyStall,
+  recordAgyVerdict
 } from './sparkleAgyReputation'
 import { retainedExitNames, type AgyState } from './sparkleAgyState'
 import { resolveGeminiBlockedSince } from './sparkleGeminiProbeCore'
@@ -123,10 +124,10 @@ export function countUsable(round: AgyRound): number {
   ).length
 }
 
-/** 把当前 pin 记入被拒记忆；pin 不在订阅里时没有可记的对象。 */
+/** 生产流量证明当前 pin 被拒：记入被拒记忆并撤销它的放行；pin 不在订阅里时没有可记的对象。 */
 export function recordPinRejection(round: AgyRound, nowMs: number): void {
   if (round.pinProxy) {
-    recordAgyRejection(round.state.rejections, round.pinProxy, nowMs)
+    recordAgyVerdict(round.state, round.pinProxy, 'unusable', nowMs)
   }
 }
 
@@ -154,10 +155,14 @@ export function roundRejections(round: AgyRound): ReadonlyMap<string, number> {
  */
 export function convergeRoundProvider(round: AgyRound, adopting?: string): Promise<string[]> {
   const { proxies, regionPriority, cache, state } = round
-  return convergeAgyProvider(proxies, regionPriority, cache, roundRejections(round), [
-    ...retainedExitNames(state),
-    ...(adopting ? [adopting] : [])
-  ])
+  return convergeAgyProvider({
+    proxies,
+    regionPriority,
+    probeCache: cache,
+    rejections: roundRejections(round),
+    proofs: state.proofs,
+    retain: [...retainedExitNames(state), ...(adopting ? [adopting] : [])]
+  })
 }
 
 /** 切换（或保持）组选择，并把落点记为 pin；候选池为空、没有落点时不动记录。 */

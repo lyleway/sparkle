@@ -16,11 +16,16 @@ export const SECOND_MS = 1000
 /** 2026-12-03 15:06:21（本地时间）：真实卡死时间线的起点。 */
 export const ONSET = new Date(2026, 11, 3, 15, 6, 21).getTime()
 
-export const change = (atMs: number, patch: Partial<PinChange> = {}): PinChange => ({
+export const change = (
+  atMs: number,
+  patch: Partial<Extract<PinChange, { source: 'guard' }>> = {}
+): PinChange => ({
   atMs,
   from: 'A',
   to: 'B',
   source: 'guard',
+  cause: 'stalling real requests',
+  basis: 'proven',
   ...patch
 })
 

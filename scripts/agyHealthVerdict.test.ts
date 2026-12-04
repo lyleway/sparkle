@@ -18,12 +18,12 @@ import { ONSET, SECOND_MS, change, episode } from './agyHealthWorld'
 
 describe('parseSparkleAgyLog', () => {
   const LOG = [
-    '2026-12-03T07:23:05.735Z [SparkleAgyLiveness]: pin 🇯🇵 日本 02 unreachable, switched to 台湾-优化 (tested 4); real agy check next',
+    '2026-12-03T07:23:05.735Z [SparkleAgyLiveness]: pin 🇯🇵 日本 02 unreachable, switched to 台湾-优化 (tested 4, last-resort); real agy check next',
     '2026-12-03T07:23:28.279Z [SparkleAgyProbe]: pin check 台湾-优化 result=unusable rtt=7225ms tentative=yes production=unobserved streak=0',
     '2026-12-03T07:24:54.904Z [SparkleAgyProbe]: repaired pin 台湾-优化 -> 🇹🇼 台湾 01 probed=2 usable=1 pool=2',
     '2026-12-03T07:54:41.203Z [SparkleAgyProbe]: upgraded pin 🇹🇼 台湾 01 -> 🇯🇵 日本 02 probed=1 pool=2',
-    '2026-12-03T08:01:00.000Z [SparkleAgyLiveness]: pin 🇯🇵 日本 02 stalling real requests, switched to 🇹🇼 台湾 01 (tested 2); real agy check next',
-    '2026-12-03T08:10:00.000Z [SparkleAgyLiveness]: pin 🇹🇼 台湾 01 failing real traffic, switched to 🇯🇵 日本 02 (tested 1); real agy check next',
+    '2026-12-03T08:01:00.000Z [SparkleAgyLiveness]: pin 🇯🇵 日本 02 stalling real requests, switched to 🇹🇼 台湾 01 (tested 2, verified); verified by real agy request',
+    '2026-12-03T08:10:00.000Z [SparkleAgyLiveness]: pin 🇹🇼 台湾 01 failing real traffic, switched to 🇯🇵 日本 02 (tested 1, proven); real agy check next',
     '2026-12-03T08:20:00.000Z [SparkleAgyLiveness]: WARN pin 🇯🇵 日本 02 stalling real requests, none of 3 candidate(s) reachable; keep it',
     '2026-12-03T08:30:00.000Z [SparkleAgyLiveness]: WARN pin 🇯🇵 日本 02 stalling real requests, but 3 switches already happened within 30min; keep it',
     '2026-12-03T08:40:00.000Z [SparkleGeminiProbe]: audit finished probed=4 newly_evicted=1'
@@ -33,48 +33,43 @@ describe('parseSparkleAgyLog', () => {
     const { changes } = parseSparkleAgyLog(LOG)
 
     assert.deepEqual(
-      changes.map(({ atMs, from, to, source, cause }) => ({
-        at: new Date(atMs).toISOString(),
-        from,
-        to,
-        source,
-        cause
-      })),
+      changes.map(({ atMs, ...rest }) => ({ at: new Date(atMs).toISOString(), ...rest })),
       [
         {
           at: '2026-12-03T07:23:05.735Z',
           from: '🇯🇵 日本 02',
           to: '台湾-优化',
           source: 'guard',
-          cause: 'unreachable'
+          cause: 'unreachable',
+          basis: 'last-resort'
         },
         {
           at: '2026-12-03T07:24:54.904Z',
           from: '台湾-优化',
           to: '🇹🇼 台湾 01',
-          source: 'repair',
-          cause: undefined
+          source: 'repair'
         },
         {
           at: '2026-12-03T07:54:41.203Z',
           from: '🇹🇼 台湾 01',
           to: '🇯🇵 日本 02',
-          source: 'upgrade',
-          cause: undefined
+          source: 'upgrade'
         },
         {
           at: '2026-12-03T08:01:00.000Z',
           from: '🇯🇵 日本 02',
           to: '🇹🇼 台湾 01',
           source: 'guard',
-          cause: 'stalling real requests'
+          cause: 'stalling real requests',
+          basis: 'verified'
         },
         {
           at: '2026-12-03T08:10:00.000Z',
           from: '🇹🇼 台湾 01',
           to: '🇯🇵 日本 02',
           source: 'guard',
-          cause: 'failing real traffic'
+          cause: 'failing real traffic',
+          basis: 'proven'
         }
       ]
     )
@@ -185,7 +180,7 @@ describe('formatHealthReport', () => {
   const ENOUGH = MIN_OBSERVED_REQUESTS
   const handled = assessEpisodes(
     [episode(ONSET, ONSET + 300 * SECOND_MS)],
-    [change(ONSET + 70 * SECOND_MS, { cause: 'stalling real requests' })],
+    [change(ONSET + 70 * SECOND_MS)],
     []
   )
   const unhandled = assessEpisodes([episode(ONSET, ONSET + 300 * SECOND_MS)], [], [])
@@ -215,7 +210,7 @@ describe('formatHealthReport', () => {
         (line) =>
           line.includes('[handled]') &&
           line.includes('出口 A') &&
-          line.includes('70 秒后 guard（stalling real requests） A → B')
+          line.includes('70 秒后 guard（stalling real requests，proven） A → B')
       ),
       lines.join('\n')
     )
@@ -273,7 +268,7 @@ describe('formatHealthReport', () => {
     assert.match(
       lines[0],
       new RegExp(
-        `预算 165 秒（agy 自己放弃重试是 234 秒），窗口内 agy 在出口上的请求记录 ${ENOUGH} 条`
+        `预算 225 秒（agy 自己放弃重试是 234 秒），窗口内 agy 在出口上的请求记录 ${ENOUGH} 条`
       )
     )
   })

@@ -1,7 +1,8 @@
 // [INPUT] sparkleProviderFiles::writeSparkleProviderFiles (POS: 专用 provider 文件生成流水线) · 各探测缓存与落盘状态的读取（模块替身，真实临时目录）
-// [OUTPUT] agy provider 文件对「存活守卫采纳的出口」的保留断言
-// [POS] 订阅更新、配置重新生成这类不经巡检轮次的 provider 重建，也必须读到落盘状态里仍未验证的 pin：
-// 否则一次重建就把守卫刚切到的出口挤出 provider。其余 provider 的文件形状见 sparkleProviderFiles.test.ts。
+// [OUTPUT] agy provider 文件对「存活守卫采纳的出口」「实战台账」「被拒记忆」的读取断言
+// [POS] 订阅更新、配置重新生成这类不经巡检轮次的 provider 重建，也必须读到落盘状态里的记忆：
+// 仍未验证的 pin（否则一次重建就把守卫刚切到的出口挤出 provider）、实战台账（否则探测缓存一到期，刚放行过的节点就被挤出 provider）、
+// 被拒记忆（否则刚被拒的节点又排回第一）。其余 provider 的文件形状见 sparkleProviderFiles.test.ts。
 
 import assert from 'node:assert/strict'
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
@@ -23,10 +24,18 @@ const AGY_FILE = 'sparkle-agy-proxies.yaml'
 const FAST_FILE = 'sparkle-fast-proxies.yaml'
 const PREVIOUS = 'previous'
 
-/** 只有日本节点通过过真实 agy 请求；`retained` 是落盘状态里仍未验证的 pin，`unreadable` 模拟读不到它。 */
-const state = { retained: [] as string[], unreadable: false }
+/**
+ * 探测缓存里只有日本节点通过过真实 agy 请求；其余是落盘状态里的记忆：`retained` 是仍未验证的 pin，
+ * `proofs` 是实战台账，`rejections` 是被拒记忆；`unreadable` 模拟读不到落盘状态。
+ */
+const state = {
+  retained: [] as string[],
+  proofs: new Map<string, number>(),
+  rejections: new Map<string, number>(),
+  unreadable: false
+}
 
-describe('writeSparkleProviderFiles：agy provider 留住未验证的出口', () => {
+describe('writeSparkleProviderFiles：agy provider 读落盘状态里的记忆', () => {
   let write: typeof writeSparkleProviderFiles
   let profilesDir: string
 
@@ -61,11 +70,11 @@ describe('writeSparkleProviderFiles：agy provider 留住未验证的出口', ()
     })
     mock.module('./sparkleAgyState', {
       exports: {
-        loadAgyRetainedExits: async () => {
+        loadAgyProviderMemory: async () => {
           if (state.unreadable) {
             throw new Error('state unreadable')
           }
-          return state.retained
+          return { retain: state.retained, proofs: state.proofs, rejections: state.rejections }
         }
       }
     })
@@ -74,6 +83,8 @@ describe('writeSparkleProviderFiles：agy provider 留住未验证的出口', ()
 
   beforeEach(() => {
     state.retained = []
+    state.proofs = new Map()
+    state.rejections = new Map()
     state.unreadable = false
     rmSync(fileOf(AGY_FILE), { force: true })
     rmSync(fileOf(FAST_FILE), { force: true })
@@ -97,7 +108,24 @@ describe('writeSparkleProviderFiles：agy provider 留住未验证的出口', ()
     assert.deepEqual(agyNames(), ['日本 01'])
   })
 
-  it('keeps the previous agy file, and only that one, when the retained exits cannot be read', async () => {
+  it('keeps a node only the ledger proved next to the one the probe cache verified', async () => {
+    state.proofs = new Map([['台湾 01', Date.now() - 60_000]])
+
+    await write(profile, ['台湾', '日本'], ONLY_AGY)
+
+    assert.deepEqual(agyNames(), ['日本 01', '台湾 01'])
+  })
+
+  it('puts a node remembered as rejected behind the clean ones', async () => {
+    state.proofs = new Map([['台湾 01', Date.now() - 60_000]])
+    state.rejections = new Map([['日本 01', Date.now() - 60_000]])
+
+    await write(profile, ['台湾', '日本'], ONLY_AGY)
+
+    assert.deepEqual(agyNames(), ['台湾 01', '日本 01'])
+  })
+
+  it('keeps the previous agy file, and only that one, when the remembered state cannot be read', async () => {
     writeFileSync(fileOf(AGY_FILE), PREVIOUS, 'utf8')
     state.unreadable = true
 

@@ -224,14 +224,14 @@ describe('sparkleAgyProbe 跨轮状态：账号额度用尽（429）', () => {
 })
 
 describe('sparkleAgyProbe 缓存落盘与展示快照', () => {
-  it('pin 的结论变了才落盘；结论没变只更新内存', async () => {
+  it('pin 的每次定性结论都落盘：结论没变也刷新耗时，下一轮读到的是最新证据', async () => {
     world.defaultOutcome = okAfter(100)
     await runBootstrap(agy())
     assert.equal(readCache()[cacheKey(TW1)].rttMs, 100)
 
     world.defaultOutcome = okAfter(300)
     await runBootstrap(agy())
-    assert.equal(readCache()[cacheKey(TW1)].rttMs, 100)
+    assert.equal(readCache()[cacheKey(TW1)].rttMs, 300)
 
     world.defaultOutcome = LOCATION
     await runBootstrap(agy())

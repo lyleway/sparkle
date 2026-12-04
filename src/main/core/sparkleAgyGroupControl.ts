@@ -7,7 +7,8 @@
 //         sparkleAgyProbeAlert::reportProbeAccountIneligible/reportProbeBlind/reportProbeLoginLost/reportProbeWorking (POS: agy 探测不可用的提醒) ·
 //         sparkleAgyProbeCore::AgyAuditOutcome (POS: agy 巡检状态机) ·
 //         sparkleAgyProbeSnapshot::recordAgyAttempt (POS: agy 展示快照) ·
-//         sparkleAgyProviderCore::AGY_NODE_PROVIDER_FILENAME/AGY_NODE_PROVIDER_ID/agyProxyName/buildSparkleAgyProviderDocument… (POS: agy provider 与分组配置) ·
+//         sparkleAgyOrderCore::AgyProviderInput/buildSparkleAgyProviderDocument (POS: agy 节点的成员与顺序规则) ·
+//         sparkleAgyProviderCore::AGY_NODE_PROVIDER_FILENAME/AGY_NODE_PROVIDER_ID/agyProxyName/classifyAgyProbeResponse/AgyProxyRecord (POS: agy provider 与分组配置) ·
 //         utils/dirs::profilesDir (POS: 应用目录与路径常量) ·
 //         utils/log::appendAppLog (POS: 应用日志与内核日志) ·
 //         utils/yaml::stringifyYaml (POS: YAML 解析与序列化)
@@ -39,13 +40,12 @@ import {
   reportProbeWorking
 } from './sparkleAgyProbeAlert'
 import { recordAgyAttempt } from './sparkleAgyProbeSnapshot'
+import { buildSparkleAgyProviderDocument, type AgyProviderInput } from './sparkleAgyOrderCore'
 import {
   AGY_NODE_PROVIDER_FILENAME,
   AGY_NODE_PROVIDER_ID,
   agyProxyName,
-  buildSparkleAgyProviderDocument,
   classifyAgyProbeResponse,
-  type AgyNodeProbeCache,
   type AgyProxyRecord
 } from './sparkleAgyProviderCore'
 import type { AgyAuditOutcome } from './sparkleAgyProbeCore'
@@ -166,23 +166,11 @@ async function reloadAgyProvider(): Promise<void> {
 }
 
 /**
- * 把 `sparkle-agy` provider 收敛到目标集合（`retain` 是必须留住的出口，见 `buildSparkleAgyProviderDocument`）：
+ * 把 `sparkle-agy` provider 收敛到目标集合（成员与顺序的证据见 `AgyProviderInput`，`retain` 是必须留住的出口）：
  * 成员集合没变就不写盘、不热重载 —— 避免每轮都打断 provider（重载可能重置组选择）。
  */
-export async function convergeAgyProvider(
-  proxies: readonly AgyProxyRecord[],
-  regionPriority: readonly string[],
-  probeCache: AgyNodeProbeCache | undefined,
-  rejections?: ReadonlyMap<string, number>,
-  retain?: readonly string[]
-): Promise<string[]> {
-  const document = buildSparkleAgyProviderDocument({
-    proxies,
-    regionPriority,
-    probeCache,
-    rejections,
-    retain
-  })
+export async function convergeAgyProvider(input: AgyProviderInput): Promise<string[]> {
+  const document = buildSparkleAgyProviderDocument(input)
   const names = providerNames(document.proxies)
   if (names.length === 0) {
     return []

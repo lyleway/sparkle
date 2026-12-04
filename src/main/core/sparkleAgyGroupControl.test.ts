@@ -1,31 +1,26 @@
 // [INPUT] sparkleAgyGroupControl（经 sparkleAgyProbeRig 装配：假 agy CLI / mihomo / 配置，真实临时文件）
-// [OUTPUT] agy 组操作三个导出函数的行为断言
-// [POS] 直接驱动 probeSingleNode / convergeAgyProvider / selectAgyNode：探测只走隐藏通道且结论只归属通道上的节点、provider 收敛、选择切换。
-// 上层巡检编排（sparkleAgyProbe）只通过这三个函数碰组，这里把它们各自的分支钉死。
+// [OUTPUT] agy 组操作 probeSingleNode / selectAgyNode 的行为断言
+// [POS] 直接驱动 probeSingleNode / selectAgyNode：探测只走隐藏通道且结论只归属通道上的节点、选择切换。
+// 上层巡检编排（sparkleAgyProbe）只通过这两个函数和 convergeAgyProvider 碰组，这里把前两个的分支钉死，
+// convergeAgyProvider 见 sparkleAgyGroupControlConverge.test.ts。
 
 import assert from 'node:assert/strict'
 import { beforeEach, describe, it } from 'node:test'
 import {
   AGY_GROUP,
   HANG,
-  HK1,
   LOCATION,
-  NODES,
   NOT_SIGNED_IN,
   NOW,
-  POOL,
   RATE_LIMITED,
   TW1,
   addJapanNodes,
   assertLog,
-  cacheKey,
-  cacheRecord,
   callsStarting,
   drive,
   groupControl,
   okAfter,
   probeChannel,
-  readProviderMembers,
   settle,
   snapshot,
   syncSnapshot,
@@ -33,7 +28,6 @@ import {
   world
 } from './sparkleAgyProbeRig'
 
-const DEFAULT_PRIORITY = ['台湾', '日本', '韩国', '新加坡', '美国']
 const DETAIL = `detail:${AGY_GROUP}`
 const CLOSE = `close:${AGY_GROUP}`
 
@@ -238,74 +232,6 @@ describe('probeSingleNode：把 agy 的结局变成结论', () => {
     syncSnapshot()
 
     assert.equal(snapshot()['台湾-1'], undefined)
-  })
-})
-
-describe('convergeAgyProvider：provider 收敛到目标集合', () => {
-  it('没有任何节点有资格进 agy 池：返回空数组，不写盘不重载', async () => {
-    const names = await groupControl().convergeAgyProvider([HK1], DEFAULT_PRIORITY, undefined)
-
-    assert.deepEqual(names, [])
-    assert.deepEqual(callsStarting('update:'), [])
-    assert.equal(readProviderMembers(), undefined)
-  })
-
-  it('成员集合没变：不写盘不重载', async () => {
-    const names = await groupControl().convergeAgyProvider(NODES, DEFAULT_PRIORITY, undefined)
-
-    assert.deepEqual(names, POOL)
-    assert.deepEqual(callsStarting('update:'), [])
-    assert.equal(readProviderMembers(), undefined)
-  })
-
-  it('成员数一样但有一个不同：照样写盘并重载', async () => {
-    world.members = [...POOL.slice(0, 5), '旧节点']
-
-    const names = await groupControl().convergeAgyProvider(NODES, DEFAULT_PRIORITY, undefined)
-
-    assert.deepEqual(names, POOL)
-    assert.deepEqual(readProviderMembers(), POOL)
-    assert.deepEqual(callsStarting('update:'), ['update:sparkle-agy'])
-    assert.deepEqual(world.members, POOL)
-  })
-
-  it('重载让组选择变了：断开旧连接', async () => {
-    const cache = new Map([[cacheKey(TW1), cacheRecord(false)]])
-
-    const names = await groupControl().convergeAgyProvider(NODES, DEFAULT_PRIORITY, cache)
-
-    // 台湾-1 被移出池子，mihomo 把选择落到第一个成员 台湾-2。
-    assert.deepEqual(names, POOL.slice(1))
-    assert.equal(world.selection, '台湾-2')
-    assert.deepEqual(world.calls, [DETAIL, DETAIL, 'update:sparkle-agy', DETAIL, CLOSE])
-  })
-
-  it('重载没改变组选择：不断连', async () => {
-    world.members = POOL.slice(0, 5)
-
-    await groupControl().convergeAgyProvider(NODES, DEFAULT_PRIORITY, undefined)
-
-    assert.deepEqual(callsStarting('close:'), [])
-  })
-
-  it('重载后断连失败不影响结果', async () => {
-    const cache = new Map([[cacheKey(TW1), cacheRecord(false)]])
-    world.closeFailure = true
-
-    const names = await groupControl().convergeAgyProvider(NODES, DEFAULT_PRIORITY, cache)
-
-    assert.deepEqual(names, POOL.slice(1))
-    assert.deepEqual(callsStarting('close:'), [CLOSE])
-  })
-
-  it('provider 重载失败会抛给调用方（由巡检统一记日志）', async () => {
-    world.members = POOL.slice(0, 5)
-    world.updateFailure = { reason: new Error('mihomo is down') }
-
-    await assert.rejects(
-      groupControl().convergeAgyProvider(NODES, DEFAULT_PRIORITY, undefined),
-      /mihomo is down/
-    )
   })
 })
 

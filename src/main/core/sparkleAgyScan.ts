@@ -3,8 +3,9 @@
 //         sparkleAgyProbeCache::saveSparkleAgyProbeCache (POS: agy 探测缓存读写) ·
 //         sparkleAgyProbeCore::resolveProbeTimeoutMs/runAgyAudit/AgyAuditResult (POS: agy 巡检状态机) ·
 //         sparkleAgyProbeSnapshot::syncAgyProbeSnapshot (POS: agy 展示快照) ·
-//         sparkleAgyProviderCore::orderAgyRepairProxies/AgyProxyRecord (POS: agy provider 与分组配置) ·
-//         sparkleAgyReputation::partitionByReputation (POS: agy 节点被拒记忆) ·
+//         sparkleAgyOrderCore::orderAgyRepairProxies (POS: agy 节点的成员与顺序规则) ·
+//         sparkleAgyProviderCore::AgyProxyRecord (POS: agy provider 与分组配置) ·
+//         sparkleAgyReputation::partitionByReputation (POS: agy 节点声誉) ·
 //         sparkleAgyRound::AgyRound/roundRejections (POS: agy 一轮巡检上下文)
 // [OUTPUT] pickScanCandidates · hasTimeToScan · scanCandidates
 // [POS] 候选节点扫描的共用原语：修复扫描（pin 不可用）与首选地区升级扫描（pin 健康）都按它挑候选、逐个实测。
@@ -14,7 +15,8 @@ import { probeSingleNode } from './sparkleAgyGroupControl'
 import { saveSparkleAgyProbeCache } from './sparkleAgyProbeCache'
 import { resolveProbeTimeoutMs, runAgyAudit, type AgyAuditResult } from './sparkleAgyProbeCore'
 import { syncAgyProbeSnapshot } from './sparkleAgyProbeSnapshot'
-import { orderAgyRepairProxies, type AgyProxyRecord } from './sparkleAgyProviderCore'
+import { orderAgyRepairProxies } from './sparkleAgyOrderCore'
+import type { AgyProxyRecord } from './sparkleAgyProviderCore'
 import { partitionByReputation } from './sparkleAgyReputation'
 import { roundRejections, type AgyRound } from './sparkleAgyRound'
 
@@ -44,7 +46,8 @@ export function pickScanCandidates(
     MAX_PROBES_PER_SCAN,
     nowMs,
     state.attempts,
-    rejections
+    rejections,
+    state.proofs
   )
 }
 
@@ -69,7 +72,7 @@ export async function scanCandidates(
       deadlineAtMs,
       stopOnUsable: true,
       attempted: state.attempts,
-      rejections: state.rejections
+      reputation: state
     },
     { probeNode: probeSingleNode }
   )

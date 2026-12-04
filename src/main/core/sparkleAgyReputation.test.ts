@@ -19,9 +19,14 @@ import {
   agyAvoidedAt,
   mergeRejections,
   partitionByReputation,
-  recordAgyRejection,
-  recordAgyStall
+  recordAgyStall,
+  recordAgyVerdict
 } from './sparkleAgyReputation'
+
+/** 被拒记忆的写入口：真实请求判定出口「不可用」。 */
+function reject(rejections: Map<string, number>, proxy: AgyProxyRecord, nowMs: number): void {
+  recordAgyVerdict({ rejections, proofs: new Map() }, proxy, 'unusable', nowMs)
+}
 
 /** 机场刷新订阅后同一条线路换了入口域名：名字不变，指纹变了。 */
 const rotated = (proxy: AgyProxyRecord): AgyProxyRecord => ({
@@ -95,14 +100,14 @@ describe('agyAvoidedAt', () => {
   })
 })
 
-describe('recordAgyRejection', () => {
+describe('recordAgyVerdict: an unusable verdict feeds the rejection memory', () => {
   const node = vmess('台湾-A')
 
   it('records the time of the latest judgement', () => {
     const rejections = new Map<string, number>()
 
-    recordAgyRejection(rejections, node, NOW - HOUR_MS)
-    recordAgyRejection(rejections, node, NOW)
+    reject(rejections, node, NOW - HOUR_MS)
+    reject(rejections, node, NOW)
 
     assert.deepEqual([...rejections], [['台湾-A', NOW]])
   })
@@ -110,7 +115,7 @@ describe('recordAgyRejection', () => {
   it('writes the key the readers look up, wherever the node record comes from', () => {
     const rejections = new Map<string, number>()
 
-    recordAgyRejection(rejections, node, NOW)
+    reject(rejections, node, NOW)
 
     assert.equal(agyAvoidedAt(node, undefined, rejections, NOW), NOW)
     assert.equal(agyAvoidedAt(rotated(node), undefined, rejections, NOW), NOW)
@@ -119,8 +124,8 @@ describe('recordAgyRejection', () => {
   it('files the rotated entry of the same line under the same record', () => {
     const rejections = new Map<string, number>()
 
-    recordAgyRejection(rejections, node, NOW - HOUR_MS)
-    recordAgyRejection(rejections, rotated(node), NOW)
+    reject(rejections, node, NOW - HOUR_MS)
+    reject(rejections, rotated(node), NOW)
 
     assert.deepEqual([...rejections], [['台湾-A', NOW]])
   })
@@ -128,7 +133,7 @@ describe('recordAgyRejection', () => {
   it('trims the name the same way the readers do', () => {
     const rejections = new Map<string, number>()
 
-    recordAgyRejection(rejections, { ...node, name: ' 台湾-A ' }, NOW)
+    reject(rejections, { ...node, name: ' 台湾-A ' }, NOW)
 
     assert.deepEqual([...rejections], [['台湾-A', NOW]])
     assert.equal(agyAvoidedAt(node, undefined, rejections, NOW), NOW)
@@ -137,9 +142,9 @@ describe('recordAgyRejection', () => {
   it('has nothing to remember for a node without a name', () => {
     const rejections = new Map<string, number>()
 
-    recordAgyRejection(rejections, { ...node, name: '' }, NOW)
-    recordAgyRejection(rejections, { ...node, name: '   ' }, NOW)
-    recordAgyRejection(rejections, { type: 'vmess', server: 's', port: 1 }, NOW)
+    reject(rejections, { ...node, name: '' }, NOW)
+    reject(rejections, { ...node, name: '   ' }, NOW)
+    reject(rejections, { type: 'vmess', server: 's', port: 1 }, NOW)
 
     assert.equal(rejections.size, 0)
   })
@@ -161,7 +166,7 @@ describe('recordAgyStall', () => {
     const rejections = new Map<string, number>()
     const stalls = new Map<string, number>()
 
-    recordAgyRejection(rejections, node, NOW - HOUR_MS)
+    reject(rejections, node, NOW - HOUR_MS)
     recordAgyStall(stalls, rotated({ ...node, name: ' 台湾-A ' }), NOW)
 
     assert.deepEqual(Object.fromEntries(mergeRejections(rejections, stalls)), { '台湾-A': NOW })

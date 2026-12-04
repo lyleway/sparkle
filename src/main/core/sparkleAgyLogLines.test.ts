@@ -5,6 +5,7 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import {
+  AGY_ADMISSION_BASES,
   AGY_GUARD_CAUSES,
   formatGuardSwitchLog,
   formatGuardWarnLog,
@@ -18,10 +19,18 @@ import {
 const NODES = ['台湾-1', '🇯🇵 日本 02', '日本JP-HY2', '台湾-优化2-GPT']
 
 describe('log text', () => {
-  it('writes the guard switch line the way operators have always read it', () => {
+  it('writes the guard switch line with the basis the exit was admitted on', () => {
     assert.equal(
-      formatGuardSwitchLog('台湾-1', 'unreachable', '台湾-2', 4),
-      '[SparkleAgyLiveness]: pin 台湾-1 unreachable, switched to 台湾-2 (tested 4); real agy check next\n'
+      formatGuardSwitchLog('台湾-1', 'unreachable', '台湾-2', 4, 'proven'),
+      '[SparkleAgyLiveness]: pin 台湾-1 unreachable, switched to 台湾-2 (tested 4, proven); real agy check next\n'
+    )
+    assert.equal(
+      formatGuardSwitchLog('台湾-1', 'stalling real requests', '台湾-2', 4, 'verified'),
+      '[SparkleAgyLiveness]: pin 台湾-1 stalling real requests, switched to 台湾-2 (tested 4, verified); verified by real agy request\n'
+    )
+    assert.equal(
+      formatGuardSwitchLog('台湾-1', 'failing real traffic', '台湾-2', 4, 'last-resort'),
+      '[SparkleAgyLiveness]: pin 台湾-1 failing real traffic, switched to 台湾-2 (tested 4, last-resort); real agy check next\n'
     )
   })
 
@@ -48,16 +57,19 @@ describe('log text', () => {
 
 describe('reading back what was written', () => {
   for (const cause of AGY_GUARD_CAUSES) {
-    it(`reads a guard switch caused by "${cause}"`, () => {
-      for (const from of NODES) {
-        for (const to of NODES.filter((node) => node !== from)) {
-          const line = formatGuardSwitchLog(from, cause, to, 7)
+    for (const basis of AGY_ADMISSION_BASES) {
+      it(`reads a guard switch caused by "${cause}" and admitted as "${basis}"`, () => {
+        for (const from of NODES) {
+          for (const to of NODES.filter((node) => node !== from)) {
+            const line = formatGuardSwitchLog(from, cause, to, 7, basis)
+            const change = { source: 'guard', from, cause, to, basis }
 
-          assert.deepEqual(parsePinChangeLog(line), { source: 'guard', from, cause, to })
-          assert.deepEqual(parsePinChangeLog(line.trimEnd()), { source: 'guard', from, cause, to })
+            assert.deepEqual(parsePinChangeLog(line), change)
+            assert.deepEqual(parsePinChangeLog(line.trimEnd()), change)
+          }
         }
-      }
-    })
+      })
+    }
   }
 
   it('reads repairs, including the one that had no pin to leave', () => {
@@ -88,15 +100,17 @@ describe('reading back what was written', () => {
   })
 })
 
-describe('lines that are not exit changes', () => {
+describe('lines that are not exit changes of the current format', () => {
   const NOT_CHANGES = [
     '',
     'something unrelated',
     '[SparkleAgyProbe]: scan aborted because the probe is unavailable; keep 台湾-1',
     '[SparkleAgyProbe]: WARN switching to 日本-1 failed; keep 台湾-1',
     '[SparkleAgyLiveness]: WARN pin 台湾-1 unreachable, none of 5 candidate(s) reachable; keep it',
-    '[SparkleAgyLiveness]: pin 台湾-1 exploding, switched to 台湾-2 (tested 4); real agy check next',
-    '[SparkleAgyLiveness]: pin 台湾-1 unreachable, switched to 台湾-2 (tested 4)',
+    '[SparkleAgyLiveness]: pin 台湾-1 exploding, switched to 台湾-2 (tested 4, proven); real agy check next',
+    '[SparkleAgyLiveness]: pin 台湾-1 unreachable, switched to 台湾-2 (tested 4, guessed); real agy check next',
+    '[SparkleAgyLiveness]: pin 台湾-1 unreachable, switched to 台湾-2 (tested 4, proven)',
+    '[SparkleAgyLiveness]: pin 台湾-1 unreachable, switched to 台湾-2 (tested 4); real agy check next',
     '[SparkleAgyProbe]: repaired pin 台湾-1 -> 台湾-2',
     '2026-12-03T10:00:00.000Z [SparkleAgyProbe]: repaired pin 台湾-1 -> 台湾-2 probed=1 usable=1 pool=1'
   ]
@@ -109,7 +123,7 @@ describe('lines that are not exit changes', () => {
 
   it('does not take anything but the guard warning for a guard warning', () => {
     assert.equal(
-      parseGuardWarnLog(formatGuardSwitchLog('台湾-1', 'unreachable', '台湾-2', 4)),
+      parseGuardWarnLog(formatGuardSwitchLog('台湾-1', 'unreachable', '台湾-2', 4, 'proven')),
       undefined
     )
     assert.equal(

@@ -2,23 +2,29 @@
 //         cursorProxyGroup::GEMINI_REACHABILITY_PROBE_URL (POS: Sparkle 分组名常量与判定谓词) ·
 //         dedicatedLivenessCore::LIVENESS_*/createLogGate/createQuarantine/createSwitchLimiter/isExitDegraded (POS: 专用组存活层共用规则) ·
 //         livenessWalkCore::findFirstAlive/LivenessWalk (POS: 按给定顺序找第一个活着的节点的纯编排) ·
-//         sparkleAgyLogLines::formatGuardSwitchLog/formatGuardWarnLog/AgyGuardCause (POS: agy 出口换节点与守卫告警的日志行) ·
+//         sparkleAgyLogLines::formatGuardSwitchLog/formatGuardWarnLog/AgyAdmissionBasis/AgyGuardCause (POS: agy 出口换节点与守卫告警的日志行) ·
 //         mihomoApi::mihomoProviderLeafDelay/mihomoProxyProviders (POS: mihomo 控制器访问层) ·
-//         sparkleAgyLivenessCore::createLeafProviderResolver/pickLivenessCandidates (POS: agy 出口存活守卫的纯规则) ·
-//         sparkleAgyProviderCore::AGY_NODE_PROVIDER_ID (POS: agy provider 与分组配置) ·
+//         proxyNodeFingerprintCore::computeProxyNodeFingerprint (POS: 节点指纹) ·
+//         sparkleAgyLivenessCore::AGY_GUARD_VERIFY_BUDGET_MS/createLeafProviderResolver/pickLastResort/pickLivenessCandidates/LivenessCandidate (POS: agy 出口存活守卫的纯规则) ·
+//         sparkleAgyProviderCore::AGY_NODE_PROVIDER_ID/agyProxyName/AgyProxyRecord (POS: agy provider 与分组配置) ·
 //         sparkleAgyRound::AgyRound/convergeRoundProvider/isRoundCurrent/roundRejections/selectPin (POS: agy 一轮巡检上下文) ·
+//         sparkleAgyScan::scanCandidates (POS: agy 候选节点扫描) ·
 //         sparkleAgyState::clearAgyRepairBackoff/markAgyPinTentative (POS: agy 巡检状态持久化) ·
 //         tcpDialFailureCore::TcpDialFailureWatch (POS: 内核「TCP 拨号失败」告警的纯解析与按组观察) ·
 //         utils/bestEffortLog::bestEffortLog (POS: 永不 reject 的日志包装) · utils/log::appendAppLog (POS: 应用日志与内核日志)
 // [OUTPUT] reviveAgyExit · AgyLivenessOutcome
-// [POS] agy 出口存活守卫：真实流量在 agy 出口上失败时，核实 pin 出了什么问题，换到连得通的节点。
+// [POS] agy 出口存活守卫：真实流量在 agy 出口上失败时，核实 pin 出了什么问题，换到出口。
 // `🎯 agy 专用` 是粘性 select 组，内核不会替它换节点；定时复测靠官方 CLI 采样，既依赖探测账号登录、间隔又长，
-// 出口坏了要等几十分钟甚至一直换不掉。守卫只用内核的单点拨测，不需要登录。出口有三种失效形态：
+// 出口坏了要等几十分钟甚至一直换不掉。守卫用内核的单点拨测找「连得通」的节点。出口有三种失效形态：
 // 失联——pin 两次拨测都不通（协议层故障、服务器停摆）；降级——pin 连得通、真实流量却在大面积失败
 // （对真实目标的选择性故障，通用地址的拨测测不出，失败条数是唯一证据）；卡死——pin 连得通、拨号也不失败，
 // 真实请求却在握手 / 传输阶段持续失败（拨号告警看不见，证据只有请求自己在日志里留下的失败，由巡检判定后交给守卫），三种都换出口。
-// 它只判断连通性，不替 Google 做地区定论：采纳的节点标记为「未验证」，下一拍的 pin 复测用真实 agy 请求定性，
-// 被拒就由既有的修复路径接手。没有连得通的候选、或换出口的次数用完时留在原出口，什么都不动。
+// 连得通不等于 Google 认：只凭连通性挑出口，换到被拒地区的节点是实测里最常见的坏落点，用户得到的是一串 400。
+// 所以守卫采纳出口有资格：只有被真实 agy 请求放行过的节点（缓存里有效的结论或实战台账）才直接接手（采纳后马上复测）；
+// 连得通却没被放行过的，先用真实请求验证（走隐藏通道，线上出口不动），通过才采纳——验证与巡检的 pin 复测是同一种请求，不多耗额度。
+// 验证出了明确的否定、却没有一个通过（验证手段是好的）就留在原出口，下一次触发接着验证没试过的节点，绝不把流量交给已知被拒的出口；
+// 验证手段不可用（探测账号没登录之类）或一个明确结论也没出时，真实请求给不出依据，才只凭连得通硬换（优先这次验证没试过的节点），并在日志里标明是 `last-resort`。
+// 没有连得通的候选、或换出口的次数用完时留在原出口，什么都不动。
 
 import { bestEffortLog } from '../utils/bestEffortLog'
 import { appendAppLog } from '../utils/log'
@@ -37,9 +43,21 @@ import {
 } from './dedicatedLivenessCore'
 import { findFirstAlive, type LivenessWalk } from './livenessWalkCore'
 import { mihomoProviderLeafDelay, mihomoProxyProviders } from './mihomoApi'
-import { createLeafProviderResolver, pickLivenessCandidates } from './sparkleAgyLivenessCore'
-import { formatGuardSwitchLog, formatGuardWarnLog, type AgyGuardCause } from './sparkleAgyLogLines'
-import { AGY_NODE_PROVIDER_ID } from './sparkleAgyProviderCore'
+import { computeProxyNodeFingerprint } from './proxyNodeFingerprintCore'
+import {
+  AGY_GUARD_VERIFY_BUDGET_MS,
+  createLeafProviderResolver,
+  pickLastResort,
+  pickLivenessCandidates,
+  type LivenessCandidate
+} from './sparkleAgyLivenessCore'
+import {
+  formatGuardSwitchLog,
+  formatGuardWarnLog,
+  type AgyAdmissionBasis,
+  type AgyGuardCause
+} from './sparkleAgyLogLines'
+import { AGY_NODE_PROVIDER_ID, agyProxyName, type AgyProxyRecord } from './sparkleAgyProviderCore'
 import {
   convergeRoundProvider,
   isRoundCurrent,
@@ -47,6 +65,7 @@ import {
   selectPin,
   type AgyRound
 } from './sparkleAgyRound'
+import { scanCandidates } from './sparkleAgyScan'
 import { clearAgyRepairBackoff, markAgyPinTentative } from './sparkleAgyState'
 import type { TcpDialFailureWatch } from './tcpDialFailureCore'
 
@@ -55,15 +74,17 @@ import type { TcpDialFailureWatch } from './tcpDialFailureCore'
  * - `pin-reachable`：pin 连得通，真实流量也没有在它身上大面积失败，失败不是出口造成的，什么都不动；
  * - `rate-limited`：pin 失联、降级或卡死，但守卫在窗口内换出口的次数已用完；
  * - `no-candidate`：pin 失联、降级或卡死，候选也都连不通（常见于整网故障），留在原出口；
+ * - `no-verified-candidate`：有连得通的候选，但真实 agy 请求验证出了被拒、却没有一个通过，留在原出口等下一次触发；
  * - `round-stale`：核实期间订阅被切走，本轮的节点清单作废，什么都不动；
- * - `switch-failed`：找到了连得通的候选，但控制器没能切过去；
- * - `switched`：已换到连得通的节点。
+ * - `switch-failed`：选定了出口，但控制器没能切过去；
+ * - `switched`：已换到新的出口。
  */
 export type AgyLivenessOutcome =
   | 'no-pin'
   | 'pin-reachable'
   | 'rate-limited'
   | 'no-candidate'
+  | 'no-verified-candidate'
   | 'round-stale'
   | 'switch-failed'
   | 'switched'
@@ -118,6 +139,54 @@ async function warnOnce(outcome: AgyLivenessOutcome, detail: string): Promise<vo
   }
 }
 
+/** 守卫的决定：采纳哪个出口、依据是什么；或者一个能采纳的都没有（`probed` 是这次验证出了明确结论的节点数）。 */
+type Admission =
+  | { kind: 'admit'; name: string; basis: AgyAdmissionBasis }
+  | { kind: 'refuse'; probed: number }
+
+/**
+ * 在连得通的候选里决定采纳谁（`alive` 是顺序上第一个连得通的，`walk` 是这次拨测）：
+ * 被放行过的候选排在没被放行过的前面，所以第一个连得通的就是被放行过的时，直接接手，不必现测；
+ * 否则连得通的候选都没被放行过，用真实 agy 请求按序验证，拿到第一个通过的就采纳。
+ * 验证出了明确的否定、却没有一个通过：留在原出口。这个「不动」每次都往前推进——被判不可用的节点进了被拒记忆，
+ * 下一次触发不会再验证它们；而一个明确结论也没有（探测手段不可用，或全是超时、取不到模型目录这类没结论），
+ * 留下来不会让下一次触发多知道什么，只能凭连得通硬换（`pickLastResort`）。
+ */
+async function admit(
+  round: AgyRound,
+  candidates: readonly LivenessCandidate[],
+  walk: LivenessWalk,
+  alive: string
+): Promise<Admission> {
+  if (candidates.find((candidate) => candidate.name === alive)?.proven) {
+    return { kind: 'admit', name: alive, basis: 'proven' }
+  }
+  const dead = new Set(walk.dead)
+  const byName = new Map(round.proxies.map((proxy) => [agyProxyName(proxy), proxy] as const))
+  const reachable = candidates
+    .slice(0, walk.tested)
+    .filter(({ name }) => !dead.has(name))
+    .map(({ name }) => byName.get(name))
+    .filter((proxy): proxy is AgyProxyRecord => proxy !== undefined)
+
+  const verifyStartedMs = Date.now()
+  const audit = await scanCandidates(round, reachable, verifyStartedMs + AGY_GUARD_VERIFY_BUDGET_MS)
+  if (audit.usableNode !== null) {
+    return { kind: 'admit', name: audit.usableNode, basis: 'verified' }
+  }
+  if (audit.probed > 0 && !audit.fatal) {
+    return { kind: 'refuse', probed: audit.probed }
+  }
+  const fallback = pickLastResort(
+    reachable,
+    (proxy) =>
+      (round.state.attempts.get(computeProxyNodeFingerprint(proxy)) ?? 0) >= verifyStartedMs
+  )
+  return fallback
+    ? { kind: 'admit', name: agyProxyName(fallback), basis: 'last-resort' }
+    : { kind: 'refuse', probed: audit.probed }
+}
+
 /**
  * 核实 pin 并在它失联、降级或卡死时换出口。`stalled` 是巡检已经从真实请求的失败记录里判定出的卡死：
  * 证据就是请求自己，通用地址的拨测通过说明不了出口好，所以不再为它多测两次。
@@ -161,10 +230,12 @@ export async function reviveAgyExit(
     regionPriority: round.regionPriority,
     cache: round.cache,
     rejections: roundRejections(round),
+    proofs: state.proofs,
+    attempted: state.attempts,
     excluded: (name) => name === pinName || quarantine.has(name, checkedAtMs),
     nowMs: checkedAtMs
   })
-  const walk = await findReachableCandidate(candidates)
+  const walk = await findReachableCandidate(candidates.map(({ name }) => name))
   if (walk.alive === undefined) {
     await warnOnce(
       'no-candidate',
@@ -172,7 +243,15 @@ export async function reviveAgyExit(
     )
     return 'no-candidate'
   }
-  // 拨测跨了几十秒，期间订阅可能已被切走：用旧订阅的节点写 provider 会污染新配置。
+  const admission = await admit(round, candidates, walk, walk.alive)
+  if (admission.kind === 'refuse') {
+    await warnOnce(
+      'no-verified-candidate',
+      `pin ${pinName} ${cause}, reachable candidate(s) were rejected by real agy requests (${admission.probed} judged); keep it`
+    )
+    return 'no-verified-candidate'
+  }
+  // 拨测与验证跨了几十秒到一分多钟，期间订阅可能已被切走：用旧订阅的节点写 provider 会污染新配置。
   if (!(await isRoundCurrent(round))) {
     await warnOnce(
       'round-stale',
@@ -181,21 +260,30 @@ export async function reviveAgyExit(
     return 'round-stale'
   }
 
-  const ordered = await convergeRoundProvider(round, walk.alive)
-  const landed = await selectPin(round, ordered, walk.alive)
-  if (landed !== walk.alive) {
-    await warnOnce('switch-failed', `switching to ${walk.alive} failed; keep ${landed ?? 'none'}`)
+  const ordered = await convergeRoundProvider(round, admission.name)
+  const landed = await selectPin(round, ordered, admission.name)
+  if (landed !== admission.name) {
+    await warnOnce(
+      'switch-failed',
+      `switching to ${admission.name} failed; keep ${landed ?? 'none'}`
+    )
     return 'switch-failed'
   }
 
   const switchedAtMs = Date.now()
   switchLimiter.record(switchedAtMs)
   quarantine.add(pinName, switchedAtMs)
-  // 旧 pin 的超时累计与全灭退避不属于新出口；归零复测时间让下一拍就用真实 agy 请求给它定性。
-  markAgyPinTentative(state)
+  // 旧 pin 的超时累计与全灭退避不属于新出口。
   clearAgyRepairBackoff(state)
-  state.lastPinCheckMs = 0
-  await writeLog(formatGuardSwitchLog(pinName, cause, walk.alive, walk.tested))
+  if (admission.basis === 'verified') {
+    // 采纳前刚被真实请求验证过：不是未验证出口，下一次复测按周期来，不为它再多发一个请求。
+    state.lastPinCheckMs = switchedAtMs
+  } else {
+    // 只确认过连得通（或有过放行但已隔了一阵）：标记为未验证，归零复测时间让下一拍就用真实 agy 请求给它定性。
+    markAgyPinTentative(state)
+    state.lastPinCheckMs = 0
+  }
+  await writeLog(formatGuardSwitchLog(pinName, cause, admission.name, walk.tested, admission.basis))
   // 切换前为保险同时留着旧的未验证 pin；现在组已经离开它，按新 pin 重新收敛，别让连不通的旧出口滞留在池里。
   await convergeRoundProvider(round)
   return 'switched'

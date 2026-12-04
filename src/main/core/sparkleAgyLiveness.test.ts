@@ -1,6 +1,7 @@
 // [INPUT] sparkleAgyProbe 的存活入口（经 sparkleAgyProbeRig 装配：假 agy CLI / mihomo / 配置，真实临时文件）· sparkleAgyProviderCore::AGY_NODE_PROVIDER_ID
 // [OUTPUT] agy 出口存活守卫的决策与副作用断言：何时不动、失联时换到谁、换不动时怎么办、同一结论的日志限速
-// [POS] 守卫只用内核单点拨测、不发任何 agy 请求；这里钉死它在失联时的决策。触发与订阅接线见 sparkleAgyLivenessLoop.test.ts，
+// [POS] 守卫用内核单点拨测找连得通的候选，被放行过的直接采纳、没被放行过的先用真实 agy 请求验证；这里钉死它在失联时的决策。
+// 采纳的依据与验证结论的各个分支见 sparkleAgyLivenessAdmission.test.ts，触发与订阅接线见 sparkleAgyLivenessLoop.test.ts，
 // 出口降级（连得通而真实流量失败）见 sparkleAgyLivenessDegraded.test.ts，采纳之后与真实 agy 请求的交接见 sparkleAgyLivenessHandoff.test.ts，
 // 纯规则见 dedicatedLivenessCore.test.ts / sparkleAgyLivenessCore.test.ts。
 
@@ -16,6 +17,7 @@ import {
   NODES,
   NOW,
   POOL,
+  TW1,
   TW2,
   US1,
   assertLog,
@@ -102,16 +104,16 @@ describe('agy 存活守卫：pin 还连得通', () => {
 })
 
 describe('agy 存活守卫：pin 连不通', () => {
-  it('换到按地区排序的第一个连得通的候选，断开旧连接，不发任何 agy 请求', async () => {
+  it('换到按地区排序的第一个连得通的候选：先用真实 agy 请求验证它，通过才切，断开旧连接', async () => {
     killNodes('台湾-1')
 
     assert.equal(await revive(), true, '换了出口')
 
     assert.equal(world.selection, '台湾-2')
-    assert.equal(world.spawns.length, 0, '换出口不依赖探测账号登录')
+    assert.deepEqual(world.probedVia, ['台湾-2'], '验证走隐藏通道，只测要采纳的那一个')
     assert.deepEqual(callsStarting('close:'), [`close:${AGY_GROUP}`])
     assertLog(
-      '[SparkleAgyLiveness]: pin 台湾-1 unreachable, switched to 台湾-2 (tested 4); real agy check next'
+      '[SparkleAgyLiveness]: pin 台湾-1 unreachable, switched to 台湾-2 (tested 4, verified); verified by real agy request'
     )
   })
 
@@ -134,17 +136,6 @@ describe('agy 存活守卫：pin 连不通', () => {
     await revive()
 
     assert.equal(world.selection, '韩国-1')
-  })
-
-  it('采纳的出口记为未验证，并让下一拍的 pin 复测立刻到期', async () => {
-    writeState({ lastPinCheckMs: NOW })
-    killNodes('台湾-1')
-
-    await revive()
-
-    assert.equal(persistedPin()?.name, '台湾-2')
-    assert.equal(persistedPin()?.tentative, true)
-    assert.equal(readState()?.lastPinCheckMs, 0)
   })
 
   it('旧 pin 的超时累计与全灭退避不属于新出口，一并作废', async () => {
@@ -183,6 +174,8 @@ describe('agy 存活守卫：pin 连不通', () => {
   })
 
   it('控制器没能切过去：留在原出口，不记隔离、不占换出口的名额', async () => {
+    // 台湾-1 也通过过真实请求：重载 provider 后它仍是成员，组选择不会被挤到台湾-2 身上，只能靠切换接口。
+    writeCache({ [cacheKey(TW1)]: cacheRecord(true) })
     world.changeRefused = new Set(['台湾-2'])
     killNodes('台湾-1')
 
@@ -330,7 +323,8 @@ describe('agy 存活守卫：限频与隔离', () => {
     await revive()
     assert.equal(world.selection, '台湾-AnyTLS', '台湾-1 已恢复，但还在隔离期，不能马上被换回来')
 
-    world.unreachable = new Set(['台湾-AnyTLS'])
+    // 台湾-2 刚被验证过、也已出隔离期：被放行过的候选排在没被放行过的前面，所以让它连不通，才轮到隔离期满的台湾-1。
+    world.unreachable = new Set(['台湾-AnyTLS', '台湾-2'])
     mock.timers.tick(10 * MINUTE_MS)
     await revive()
     assert.equal(world.selection, '台湾-1')

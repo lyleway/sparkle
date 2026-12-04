@@ -5,7 +5,7 @@ import {
   buildSparkleAgyProviderDocument,
   orderAgyProxies,
   orderAgyRepairProxies
-} from './sparkleAgyProviderCore'
+} from './sparkleAgyOrderCore'
 import {
   HOUR_MS,
   REGION_PRIORITY,
@@ -164,7 +164,8 @@ describe('orderAgyProxies with rejections', () => {
       proxies: [fastTaiwan, japan],
       regionPriority: REGION_PRIORITY,
       probeCache: cache,
-      rejections
+      rejections,
+      proofs: new Map()
     })
 
     assert.deepEqual(names(document.proxies), ['日本-A', '台湾-快'])

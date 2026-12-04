@@ -1,7 +1,7 @@
 // [INPUT] 待巡检节点 · 已有缓存 · 依赖注入（单点探测 / 时钟） ·
 //         proxyNodeFingerprintCore::computeProxyNodeFingerprint (POS: 节点指纹) ·
 //         sparkleAgyProviderCore::agyProxyName/AgyNodeProbeRecord/AgyProbeVerdict/AgyProxyRecord (POS: agy provider 与分组配置) ·
-//         sparkleAgyReputation::recordAgyRejection/AgyRejectionMemory (POS: agy 节点被拒记忆)
+//         sparkleAgyReputation::recordAgyVerdict/AgyVerdictMemory (POS: agy 节点声誉)
 // [OUTPUT] runAgyAudit · shouldRepairAgyPin · shouldRetryTentativePin · isPinCheckDue · isTentativeRetryDue · isUpgradeScanDue · resolveAgyAuditBackoffMs · resolveProbeTimeoutMs · AGY_PIN_CHECK_INTERVAL_MS · AGY_TENTATIVE_RETRY_MS · AGY_UPGRADE_SCAN_INTERVAL_MS · AGY_DUTY_TICK_MS · AGY_HEADLESS_DEADLINE_MS · AGY_MIN_PROBE_TIMEOUT_MS · AGY_PIN_UNKNOWN_STREAK_LIMIT · AgyAuditOutcome · AgyInconclusiveCause · AgyAuditDeps · AgyAuditInput · AgyAuditResult
 // [POS] agy 巡检状态机（纯编排，无 I/O）：决定哪些节点被测、何时中止、缓存如何演进，以及 pin 复测（含未验证出口无结论后的重试）与首选地区升级何时到期。
 // I/O（单点探测、时钟）由调用方注入，便于用假探针验证「不可用不下结论 / 致命错误中止 / 预算超时」等分支。
@@ -13,7 +13,7 @@ import {
   type AgyProbeVerdict,
   type AgyProxyRecord
 } from './sparkleAgyProviderCore'
-import { recordAgyRejection, type AgyRejectionMemory } from './sparkleAgyReputation'
+import { recordAgyVerdict, type AgyVerdictMemory } from './sparkleAgyReputation'
 
 /**
  * 没出结论（`unknown`）或探测手段不可用（`fatal`）的原因：写进日志，事后能分清同样是「没结论」的几种情形。
@@ -62,8 +62,8 @@ export interface AgyAuditInput {
   stopOnUsable?: boolean
   /** 本轮尝试过的节点（含超时这种不下结论的），供下一轮排序跳过、保证进度。 */
   attempted?: Map<string, number>
-  /** 被拒记忆：探测判定出口不可用的节点记进去（通过的探测不会抹掉它）。 */
-  rejections?: AgyRejectionMemory
+  /** 声誉记忆：探测判定出口可用的节点记进实战台账，判定不可用的记进被拒记忆并撤销台账（通过的探测不会抹掉被拒记忆）。 */
+  reputation?: AgyVerdictMemory
 }
 
 export interface AgyAuditResult {
@@ -233,13 +233,14 @@ export async function runAgyAudit(
       continue
     }
 
+    const judgedAtMs = now()
     input.cache.set(fingerprint, {
       usable: outcome.verdict === 'usable',
       rttMs: outcome.rttMs,
-      checkedAt: now()
+      checkedAt: judgedAtMs
     })
-    if (outcome.verdict === 'unusable' && input.rejections) {
-      recordAgyRejection(input.rejections, proxy, now())
+    if (input.reputation) {
+      recordAgyVerdict(input.reputation, proxy, outcome.verdict, judgedAtMs)
     }
     probed += 1
     if (outcome.verdict === 'usable') {

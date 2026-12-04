@@ -1,6 +1,6 @@
 // [INPUT] sparkleAgyProviderCore::AgyNodeProbeRecord/AgyProxyRecord/agyProxyName (POS: agy provider 与分组配置) · sparkleAgyReputation::AGY_REJECTION_MEMORY_MS (POS: agy 节点被拒记忆) · proxyNodeFingerprintCore::computeProxyNodeFingerprint (POS: 节点指纹)
-// [OUTPUT] NODES · REGION_PRIORITY · record · names · vmess · cacheOf · HOUR_MS · REJECTION_NOW · rejectionsOf · verifiedAt · rejectedAt
-// [POS] agy provider 排序类测试共用的节点夹具与小工具，含被拒记忆类测试共用的「此刻」与记录构造。仅供测试使用。
+// [OUTPUT] NODES · REGION_PRIORITY · record · names · vmess · cacheOf · HOUR_MS · REJECTION_NOW · rejectionsOf · proofsOf · verifiedAt · rejectedAt
+// [POS] agy provider 排序类测试共用的节点夹具与小工具，含被拒记忆、实战台账类测试共用的「此刻」与记录构造。仅供测试使用。
 
 import { computeProxyNodeFingerprint } from './proxyNodeFingerprintCore'
 import {
@@ -48,6 +48,9 @@ export const REJECTION_NOW = 10 * AGY_REJECTION_MEMORY_MS
 export function rejectionsOf(entries: Array<[AgyProxyRecord, number]>): Map<string, number> {
   return new Map(entries.map(([proxy, at]) => [agyProxyName(proxy), at]))
 }
+
+/** 实战台账的内存形态（与被拒记忆同构）：节点名 → 最近一次被真实请求放行的时间。 */
+export const proofsOf = rejectionsOf
 
 /** 探测缓存里「通过」的一条记录：`ageMs` 之前（相对 `REJECTION_NOW`）验证的。 */
 export function verifiedAt(ageMs: number, rttMs = 100): AgyNodeProbeRecord {

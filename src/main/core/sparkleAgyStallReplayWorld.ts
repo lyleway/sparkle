@@ -1,10 +1,11 @@
-// [INPUT] sparkleAgyEvidenceFixtures::glogStamp (POS: agy 生产证据测试的日志夹具)
-// [OUTPUT] StallReplay · TLS_STALL_16_03 · TLS_STALL_15_06 · TLS_STALL_15_21 · ISOLATED_BLIP_13_44 · HEALTHY_DAY_SECONDS · replayTimes · generationAttemptRecord · backgroundPollRecord · dialTimeoutRecord · connectionResetRecord · oauthWrappedRecord · playLogRecord · aicodeDeadlineRecord · dnsFailureRecord
+// [INPUT] sparkleAgyEvidenceFixtures::glogStamp (POS: agy 生产证据测试的日志夹具) · sparkleAgyStallCore::judgeAgyStall (POS: 出口卡死的判据)
+// [OUTPUT] StallReplay · TLS_STALL_16_03 · TLS_STALL_15_06 · TLS_STALL_15_21 · ISOLATED_BLIP_13_44 · HEALTHY_DAY_SECONDS · replayTimes · judgeReplayAt · firstStalledSecond · generationAttemptRecord · backgroundPollRecord · dialTimeoutRecord · connectionResetRecord · oauthWrappedRecord · playLogRecord · aicodeDeadlineRecord · dnsFailureRecord
 // [POS] 出口卡死回放用的真实时间线与日志记录形状（脱敏：只留时间偏移、端点与错误文案，没有任何会话内容）。
 // 时间线取自 2026-12-03 两个真实 agy 会话的日志，把每条传输失败记录的时刻按「不同的秒」去重后，写成相对第一条的秒数偏移；
-// 记录形状取自同一份日志里对应的行。仅供测试使用。
+// 记录形状取自同一份日志里对应的行；回放器把时间线逐秒喂给判据。仅供测试使用。
 
 import { glogStamp } from './sparkleAgyEvidenceFixtures'
+import { judgeAgyStall, type AgyStallJudgement } from './sparkleAgyStallCore'
 
 export interface StallReplay {
   /** 回放的来由，失败信息里用它定位是哪一段真实故障。 */
@@ -53,6 +54,34 @@ export const HEALTHY_DAY_SECONDS: readonly number[] = [
 /** 回放里每条失败记录的绝对时刻（毫秒）。 */
 export function replayTimes(replay: StallReplay, onsetMs: number): number[] {
   return replay.offsetsSec.map((offset) => onsetMs + offset * 1000)
+}
+
+/** 判据只看相对时间，回放的起点取哪一刻结果都一样。 */
+const REPLAY_ONSET_MS = new Date(2026, 11, 3, 17, 0).getTime()
+
+/** 把真实时间线逐秒回放：第 `second` 秒时，日志里只有这一刻之前的记录。 */
+export function judgeReplayAt(
+  replay: StallReplay,
+  second: number,
+  pinAgeMs = 20 * 60_000
+): AgyStallJudgement {
+  const nowMs = REPLAY_ONSET_MS + second * 1000
+  return judgeAgyStall({
+    stalls: replayTimes(replay, REPLAY_ONSET_MS).filter((time) => time <= nowMs),
+    nowMs,
+    pinSinceMs: REPLAY_ONSET_MS - pinAgeMs
+  })
+}
+
+/** 第一个判定为卡死的秒；回放结束前一直没判定就是 null。 */
+export function firstStalledSecond(replay: StallReplay): number | null {
+  const last = replay.offsetsSec[replay.offsetsSec.length - 1]
+  for (let second = 0; second <= last; second++) {
+    if (judgeReplayAt(replay, second).stalled) {
+      return second
+    }
+  }
+  return null
 }
 
 /** 生成请求的一次重试失败（真实形状：第一个失败的请求会连带写出好几层日志）。 */

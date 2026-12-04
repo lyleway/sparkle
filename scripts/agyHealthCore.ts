@@ -3,13 +3,13 @@
 //         src/main/core/sparkleAgyEvidenceCore::AGY_EVIDENCE_GRACE_MS/AGY_EVIDENCE_WINDOW_MS/parseGlogLineTime (POS: agy 出口生产证据) ·
 //         src/main/core/sparkleAgyLogLines::parseGuardWarnLog/parsePinChangeLog/AgyPinChangeLog (POS: agy 出口换节点与守卫告警的日志行) ·
 //         src/main/core/sparkleAgyProbeCore::AGY_DUTY_TICK_MS (POS: agy 巡检状态机) ·
-//         src/main/core/sparkleAgyLivenessCore::AGY_LIVENESS_CANDIDATE_LIMIT (POS: agy 出口存活守卫的纯规则) ·
+//         src/main/core/sparkleAgyLivenessCore::AGY_GUARD_VERIFY_BUDGET_MS/AGY_LIVENESS_CANDIDATE_LIMIT (POS: agy 出口存活守卫的纯规则) ·
 //         src/main/core/dedicatedLivenessCore::LIVENESS_CONCURRENCY/LIVENESS_PROBE_TIMEOUT_MS (POS: 专用组存活层共用的纯规则)
 // [OUTPUT] AGY_RETRY_BUDGET_MS · STALL_HANDLING_BUDGET_MS · MIN_OBSERVED_REQUESTS · StallEpisode · PinChange · GuardWarning · EpisodeVerdict · EpisodeAssessment · HealthVerdict · collectStalls · countExitRequests · findStallEpisodes · parseSparkleAgyLog · assessEpisodes · formatHealthReport
 // [POS] agy 出口卡死的事后验收（纯函数）：从真实会话日志里找出每一段卡死，再到 Sparkle 应用日志里核对它是否在预算内被换掉出口。
 // 卡死的判定直接复用生产的规则（`judgeAgyStall`，连同新 pin 上任后的宽限），所以这里看到的卡死就是守卫该看到的卡死。
 // 验收标准由 agy 自己的重试预算推出：agy 对一次生成请求连续重试到 234 秒才向用户报「网络问题」，
-// 守卫必须在这之前换掉出口——最坏路径是新出口上任的头 60 秒宽限、再等一拍巡检、再走一遍候选拨测、再加余量。
+// 守卫必须在这之前换掉出口——最坏路径是新出口上任的头 60 秒宽限、再等一拍巡检、再走一遍候选拨测、再用真实请求验证候选、再加余量。
 // 没换掉就是没达标：结论只有「换掉了」「自己好了」两种算通过，「慢了」「被拦住了」「没人管」都要查根因，而不是再加规则。
 // 「没有卡死」只有在这把尺子确实看过 agy 的请求时才算数：agy 没在用、或请求起始行的格式变得认不出，都是「无法判定」，不是通过。
 // 反过来它认不出失败本身：请求起始行认得、传输失败的文案变了时，看得到请求却看不出失败，会报通过（升级 agy 后的抽查办法见 ARCHITECTURE.md 第 11 条）。
@@ -31,7 +31,7 @@ const { parseGuardWarnLog, parsePinChangeLog } = requireSource(
 const { AGY_DUTY_TICK_MS } = requireSource(
   '../src/main/core/sparkleAgyProbeCore'
 ) as typeof import('../src/main/core/sparkleAgyProbeCore')
-const { AGY_LIVENESS_CANDIDATE_LIMIT } = requireSource(
+const { AGY_GUARD_VERIFY_BUDGET_MS, AGY_LIVENESS_CANDIDATE_LIMIT } = requireSource(
   '../src/main/core/sparkleAgyLivenessCore'
 ) as typeof import('../src/main/core/sparkleAgyLivenessCore')
 const { LIVENESS_CONCURRENCY, LIVENESS_PROBE_TIMEOUT_MS } = requireSource(
@@ -49,6 +49,7 @@ export const STALL_HANDLING_BUDGET_MS =
   AGY_EVIDENCE_GRACE_MS +
   AGY_DUTY_TICK_MS +
   LIVENESS_PROBE_TIMEOUT_MS * Math.ceil(AGY_LIVENESS_CANDIDATE_LIMIT / LIVENESS_CONCURRENCY) +
+  AGY_GUARD_VERIFY_BUDGET_MS +
   HANDLING_SLACK_MS
 
 /**
@@ -58,9 +59,7 @@ export const STALL_HANDLING_BUDGET_MS =
 export const MIN_OBSERVED_REQUESTS = 10
 
 /** 一次让 agy 出口换了节点的动作：守卫换出口（带原因：卡死 / 失联 / 降级）、修复、首选地区升级。 */
-export interface PinChange extends AgyPinChangeLog {
-  atMs: number
-}
+export type PinChange = AgyPinChangeLog & { atMs: number }
 
 /** 守卫看到了问题却没能换出口（没有连得通的候选、被限速拦住、订阅中途换了）。 */
 export interface GuardWarning {
@@ -239,6 +238,10 @@ export function assessEpisodes(
 
 const PASSING: ReadonlySet<EpisodeVerdict> = new Set(['handled', 'self-healed'])
 
+/** 谁换的出口；守卫换的带上原因与采纳依据（依据是 `last-resort` 就是没有任何真实请求背书的落点）。 */
+const describeChangeSource = (change: PinChange): string =>
+  change.source === 'guard' ? `guard（${change.cause}，${change.basis}）` : change.source
+
 /** 验收结论：`inconclusive` 是尺子没看到足够的请求，说明不了任何事。 */
 export type HealthVerdict = 'pass' | 'fail' | 'inconclusive'
 
@@ -259,7 +262,7 @@ export function formatHealthReport(
     const span = `${formatTime(episode.detectedMs)} 判得出，持续到 ${formatTime(episode.lastFailureMs)}`
     const pin = episode.pin ? `（出口 ${episode.pin}）` : ''
     const detail = change
-      ? `；${Math.round((delayMs ?? 0) / 1000)} 秒后 ${change.source}${change.cause ? `（${change.cause}）` : ''} ${change.from} → ${change.to}`
+      ? `；${Math.round((delayMs ?? 0) / 1000)} 秒后 ${describeChangeSource(change)} ${change.from} → ${change.to}`
       : warning
         ? `；守卫告警：${warning.reason}`
         : ''

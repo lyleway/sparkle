@@ -1,5 +1,5 @@
-// [INPUT] sparkleAgyLivenessCore（候选顺序 / provider 归属）· mihomoProxyDelayCore::ProviderLeafListing · proxyNodeFingerprintCore::computeProxyNodeFingerprint · sparkleAgyProviderCore::AGY_NODE_PROVIDER_ID · sparkleAgyReputation::AGY_REJECTION_MEMORY_MS
-// [OUTPUT] agy 存活守卫纯规则的断言：候选上限、候选顺序与排除、拨测通道归属
+// [INPUT] sparkleAgyLivenessCore（候选顺序 / provider 归属）· mihomoProxyDelayCore::ProviderLeafListing · proxyNodeFingerprintCore::computeProxyNodeFingerprint · sparkleAgyProviderCore::AGY_NODE_PROVIDER_ID · sparkleAgyReputation::AGY_PROOF_MEMORY_MS/AGY_REJECTION_MEMORY_MS
+// [OUTPUT] agy 存活守卫纯规则的断言：候选上限、被放行过的优先、候选顺序与排除、最后手段的落点、拨测通道归属
 // [POS] 守卫规则的纯函数层：不碰定时器、不碰网络。守卫的行为见 sparkleAgyLiveness.test.ts，共用规则见 dedicatedLivenessCore.test.ts。
 
 import assert from 'node:assert/strict'
@@ -9,7 +9,9 @@ import { computeProxyNodeFingerprint } from './proxyNodeFingerprintCore'
 import {
   AGY_LIVENESS_CANDIDATE_LIMIT,
   createLeafProviderResolver,
+  pickLastResort,
   pickLivenessCandidates,
+  type LivenessCandidate,
   type LivenessCandidateInput
 } from './sparkleAgyLivenessCore'
 import {
@@ -17,9 +19,10 @@ import {
   type AgyNodeProbeRecord,
   type AgyProxyRecord
 } from './sparkleAgyProviderCore'
-import { AGY_REJECTION_MEMORY_MS } from './sparkleAgyReputation'
+import { AGY_PROOF_MEMORY_MS, AGY_REJECTION_MEMORY_MS } from './sparkleAgyReputation'
 
 const NOW = 1_700_000_000_000
+const HOUR_MS = 60 * 60 * 1000
 
 const node = (name: string): AgyProxyRecord => ({
   name,
@@ -31,16 +34,25 @@ const fingerprint = (name: string): string => computeProxyNodeFingerprint(node(n
 
 const record = (usable: boolean): AgyNodeProbeRecord => ({ usable, rttMs: 100, checkedAt: NOW })
 
-function pick(names: readonly string[], overrides: Partial<LivenessCandidateInput> = {}): string[] {
+function pickCandidates(
+  names: readonly string[],
+  overrides: Partial<LivenessCandidateInput> = {}
+): LivenessCandidate[] {
   return pickLivenessCandidates({
     proxies: names.map(node),
     regionPriority: ['日本', '台湾'],
     cache: new Map(),
     rejections: new Map(),
+    proofs: new Map(),
+    attempted: new Map(),
     excluded: () => false,
     nowMs: NOW,
     ...overrides
   })
+}
+
+function pick(names: readonly string[], overrides: Partial<LivenessCandidateInput> = {}): string[] {
+  return pickCandidates(names, overrides).map(({ name }) => name)
 }
 
 describe('存活守卫的参数', () => {
@@ -72,6 +84,71 @@ describe('pickLivenessCandidates', () => {
       '日本-1',
       '台湾-1'
     ])
+  })
+
+  it('只有实战台账记着放行的节点同样排在没测过的前面，与缓存里的放行一起算一组', () => {
+    const cache = new Map([[fingerprint('美国-1'), record(true)]])
+    const proofs = new Map([['台湾-2', NOW - 60_000]])
+
+    assert.deepEqual(pickCandidates(['美国-1', '台湾-1', '日本-1', '台湾-2'], { cache, proofs }), [
+      { name: '台湾-2', proven: true },
+      { name: '美国-1', proven: true },
+      { name: '日本-1', proven: false },
+      { name: '台湾-1', proven: false }
+    ])
+  })
+
+  it('台账的放行过了有效期就不算放行', () => {
+    const proofs = new Map([
+      ['台湾-1', NOW - AGY_PROOF_MEMORY_MS],
+      ['台湾-2', NOW - AGY_PROOF_MEMORY_MS + 1]
+    ])
+
+    assert.deepEqual(pickCandidates(['台湾-1', '台湾-2'], { proofs }), [
+      { name: '台湾-2', proven: true },
+      { name: '台湾-1', proven: false }
+    ])
+  })
+
+  it('刚被判不可用的节点即使台账里有放行也不当候选：被拒证据优先', () => {
+    const proofs = new Map([['台湾-1', NOW - HOUR_MS]])
+    const rejections = new Map([['台湾-1', NOW - 60_000]])
+
+    assert.deepEqual(pick(['台湾-1', '台湾-2'], { proofs, rejections }), ['台湾-2'])
+  })
+
+  it('刚试过的节点排到没被放行的那一组的后面，守卫每次触发都往前推进', () => {
+    const attempted = new Map([[fingerprint('日本-1'), NOW - 60_000]])
+
+    assert.deepEqual(pick(['日本-1', '日本-2', '台湾-1'], { attempted }), [
+      '日本-2',
+      '台湾-1',
+      '日本-1'
+    ])
+  })
+
+  it('被放行过的候选占满上限时，没被放行过的不再入列', () => {
+    const names = Array.from({ length: 14 }, (_, index) => `台湾-${index + 1}`)
+    const proofs = new Map(names.map((name) => [name, NOW - 60_000]))
+
+    const candidates = pickCandidates([...names, '日本-1'], { proofs })
+
+    assert.equal(candidates.length, AGY_LIVENESS_CANDIDATE_LIMIT)
+    assert.ok(candidates.every(({ proven }) => proven))
+  })
+
+  it('没被放行过的只填满被放行过的剩下的名额', () => {
+    const proven = ['台湾-1', '台湾-2', '台湾-3']
+    const unproven = Array.from({ length: 20 }, (_, index) => `日本-${index + 1}`)
+    const proofs = new Map(proven.map((name) => [name, NOW - 60_000]))
+
+    const candidates = pickCandidates([...unproven, ...proven], { proofs })
+
+    assert.equal(candidates.length, AGY_LIVENESS_CANDIDATE_LIMIT)
+    assert.deepEqual(
+      candidates.filter(({ proven: flag }) => flag).map(({ name }) => name),
+      proven
+    )
   })
 
   it('排除调用方点名的节点（正在被怀疑的出口、被隔离的出口）', () => {
@@ -118,6 +195,34 @@ describe('pickLivenessCandidates', () => {
   it('没有候选时给空列表', () => {
     assert.deepEqual(pick([]), [])
     assert.deepEqual(pick(['台湾-1'], { excluded: () => true }), [])
+  })
+})
+
+describe('pickLastResort', () => {
+  const reachable = ['台湾-1', '台湾-2', '台湾-3'].map(node)
+  const pickName = (tried: readonly string[]): string | undefined =>
+    pickLastResort(reachable, (proxy) => tried.includes(String(proxy.name)))?.name as
+      | string
+      | undefined
+
+  it('谁也没被试过：按候选顺序取第一个', () => {
+    assert.equal(pickName([]), '台湾-1')
+  })
+
+  it('试过却没结论的排在没试过的后面：它们多半有毛病', () => {
+    assert.equal(pickName(['台湾-1', '台湾-2']), '台湾-3')
+    assert.equal(pickName(['台湾-1']), '台湾-2')
+  })
+
+  it('全都试过且没结论：别无选择，仍取顺序上第一个', () => {
+    assert.equal(pickName(['台湾-1', '台湾-2', '台湾-3']), '台湾-1')
+  })
+
+  it('没有连得通的节点：没有落点', () => {
+    assert.equal(
+      pickLastResort([], () => false),
+      undefined
+    )
   })
 })
 
