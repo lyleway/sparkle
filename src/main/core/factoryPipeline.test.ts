@@ -132,6 +132,25 @@ describe('factory: runtime config pipeline', () => {
       )
     })
 
+    it('routes muse.ai through the US region group once it exists, ahead of the subscription’s rules', async () => {
+      const museRule = 'DOMAIN-SUFFIX,muse.ai,Sparkle-美国'
+      assert.ok(
+        !rulesOf(await rig.generate()).includes(museRule),
+        'no US node, no US group, no rule'
+      )
+
+      state.profile = subscription({
+        proxies: [proxy('台湾 01'), proxy('美国 01')],
+        'proxy-groups': [{ name: GROUP, type: 'select', proxies: ['台湾 01', '美国 01', 'DIRECT'] }]
+      })
+      const config = await rig.generate()
+      const rules = rulesOf(config)
+
+      assert.ok(groupOf(config, 'Sparkle-美国'), 'the region group exists in the final config')
+      assert.ok(rules.includes(museRule), 'the rule survives the rule-target repair')
+      assert.ok(rules.indexOf(museRule) < rules.indexOf(`DOMAIN-SUFFIX,example.com,${GROUP}`))
+    })
+
     it('leaves AI API endpoints to the user’s override instead of a built-in direct rule', async () => {
       const rules = rulesOf(await rig.generate())
 

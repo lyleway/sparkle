@@ -7,7 +7,7 @@
 //         cursorRuleInjection::injectCursorDomainRules (POS: Cursor 路由规则注入) ·
 //         customProxyGroups::ensureCustomProxyGroups (POS: Sparkle 自有分组注入) ·
 //         dedicatedGroups::resolveDedicatedGroupSwitches (POS: 可开关专用组注册表与开关解析) ·
-//         dedicatedTrafficRuleInjection::injectDedicatedTrafficRules (POS: 香港 / grok 专用流量前置规则) ·
+//         dedicatedTrafficRuleInjection::injectDedicatedTrafficRules/injectRegionTrafficRules (POS: 香港 / grok / Gemini / 地区组专用流量前置规则) ·
 //         defaultAutoSwitchProxy::ensureSelectGroupsDefaultToAutoSwitch (POS: 自动选择与地区组默认配置) ·
 //         dnsFallbackIntegrity::ensureDnsFallbackIntegrity/ensureTunStrictRoute (POS: DNS 引导与 fallback 完整性) ·
 //         fakeIpRoutingIntegrity::ensureFakeIpRoutingIntegrity (POS: fake-ip 路由一致性) ·
@@ -29,7 +29,7 @@
 //         vlessVisionMuxGuardCore::applyVlessVisionMuxGuard/summarizeVlessVisionMuxGuard (POS: VLESS Vision 与 mux 互斥防护) ·
 //         vpsDirectBypass::ensureVpsDirectBypass (POS: VPS 直连规则)
 // [OUTPUT] generateProfile: 生成 work/config.yaml · loadRuntimeConfigFromDisk · hydrateRuntimeConfigFromDiskIfEmpty · getRuntimeConfig(Str) · getRawProfileStr · getCurrentProfileStr · getOverrideProfileStr
-// [POS] runtime 配置生成流水线的编排与落盘：覆写 → 节点 provider 与基础配置 → Vision 防护 → Sparkle 分组与专用流量规则 → 规则目标修复 → 自动选路组 → 分组排序与成员清理 → provider 文件 → VPS 直连旁路、Cursor / 公司直连规则、DNS 与 fake-ip 完整性 → agy 规则 → 国内直连基线 → 兜底 `MATCH` → QUIC 阻断 → 序列化写盘；每一步职责在各自模块；四个可开关专用组的开关在一次生成开头只读一次，基础配置、分组注入与 provider 文件写入共用这一份，避免出现悬空引用。
+// [POS] runtime 配置生成流水线的编排与落盘：覆写 → 节点 provider 与基础配置 → Vision 防护 → Sparkle 分组与专用流量规则 → 规则目标修复 → 自动选路组 → 分组排序与成员清理 → provider 文件 → VPS 直连旁路、Cursor / 公司直连规则、DNS 与 fake-ip 完整性 → agy 与地区组流量规则 → 国内直连基线 → 兜底 `MATCH` → QUIC 阻断 → 序列化写盘；每一步职责在各自模块；四个可开关专用组的开关在一次生成开头只读一次，基础配置、分组注入与 provider 文件写入共用这一份，避免出现悬空引用。
 
 import {
   getControledMihomoConfig,
@@ -64,7 +64,10 @@ import {
 import { overrideProfile } from './overrideProfile'
 import { writeSparkleProviderFiles } from './sparkleProviderFiles'
 import type { ProxyCatalogEntry } from './regionalAutoSelectGroupsCore'
-import { injectDedicatedTrafficRules } from './dedicatedTrafficRuleInjection'
+import {
+  injectDedicatedTrafficRules,
+  injectRegionTrafficRules
+} from './dedicatedTrafficRuleInjection'
 import { injectMailTrafficRules } from './mailTrafficRuleInjection'
 import { injectAntigravityTrafficRules } from './antigravityRuleInjection'
 import { injectQuicTrafficRules } from './quicTrafficRuleInjection'
@@ -302,10 +305,11 @@ async function generateProfileImpl(): Promise<void> {
   ensureDnsFallbackIntegrity(profile)
   ensureTunStrictRoute(profile)
   await logGenerateProfileStep('integrity_patches', stepStartedAtMs)
-  // Antigravity/Code-Assist 规则注入放在所有组构建完成之后：
-  // guard 检查的目标组（自动选择）由 auto_switch_groups 及后续步骤确保存在，
+  // Antigravity/Code-Assist 与地区组流量规则注入放在所有组构建完成之后：
+  // guard 检查的目标组（自动选择、Sparkle-<地区>）由 auto_switch_groups 及后续步骤确保存在，
   // 早于此处注入会被 guard 误拦（时序 bug 已实测）。
   injectAntigravityTrafficRules(profile)
+  injectRegionTrafficRules(profile)
   await logGenerateProfileStep('antigravity_geo_rules', stepStartedAtMs)
   if (ensureCnDirectBaseline(profile)) {
     await appendAppLog('[Factory]: subscription has no CN rules, appended CN direct baseline\n')

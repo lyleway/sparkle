@@ -4,8 +4,10 @@ import { GEMINI_DEDICATED_GROUP_NAME, GROK_DEDICATED_GROUP_NAME } from './cursor
 import { HONG_KONG_FILTER_GROUP_NAME } from './customProxyGroups'
 import {
   GEMINI_TRAFFIC_RULE_BASES,
-  injectDedicatedTrafficRules
+  injectDedicatedTrafficRules,
+  injectRegionTrafficRules
 } from './dedicatedTrafficRuleInjection'
+import { buildRegionalAutoSelectGroupName } from './regionalAutoSelectGroupsCore'
 
 describe('dedicatedTrafficRuleInjection', () => {
   it('prepends Grok rule to Grok group and X/Stripe rules to HK group', () => {
@@ -149,5 +151,56 @@ describe('dedicatedTrafficRuleInjection', () => {
       rules.filter((rule) => rule === `DOMAIN-SUFFIX,x.com,${HONG_KONG_FILTER_GROUP_NAME}`).length,
       1
     )
+  })
+})
+
+describe('injectRegionTrafficRules', () => {
+  const US_GROUP = buildRegionalAutoSelectGroupName('美国')
+
+  it('prepends muse.ai to the US region group ahead of the subscription’s own rule', () => {
+    const profile = {
+      'proxy-groups': [
+        { name: US_GROUP, type: 'url-test' },
+        { name: '🚀 节点选择', type: 'select' }
+      ],
+      rules: ['DOMAIN-SUFFIX,muse.ai,🚀 节点选择', 'DOMAIN-SUFFIX,example.com,DIRECT']
+    } as unknown as MihomoConfig
+
+    injectRegionTrafficRules(profile)
+
+    assert.deepEqual(profile.rules, [
+      `DOMAIN-SUFFIX,muse.ai,${US_GROUP}`,
+      'DOMAIN-SUFFIX,muse.ai,🚀 节点选择',
+      'DOMAIN-SUFFIX,example.com,DIRECT'
+    ])
+  })
+
+  it('leaves the rules alone while the US region group does not exist', () => {
+    const profile = {
+      'proxy-groups': [
+        { name: buildRegionalAutoSelectGroupName('日本'), type: 'url-test' },
+        { name: '🚀 节点选择', type: 'select' }
+      ],
+      rules: ['DOMAIN-SUFFIX,example.com,DIRECT']
+    } as unknown as MihomoConfig
+
+    injectRegionTrafficRules(profile)
+
+    assert.deepEqual(profile.rules, ['DOMAIN-SUFFIX,example.com,DIRECT'])
+  })
+
+  it('is idempotent when the rule is already present', () => {
+    const profile = {
+      'proxy-groups': [{ name: US_GROUP, type: 'url-test' }],
+      rules: ['DOMAIN-SUFFIX,example.com,DIRECT']
+    } as unknown as MihomoConfig
+
+    injectRegionTrafficRules(profile)
+    injectRegionTrafficRules(profile)
+
+    assert.deepEqual(profile.rules, [
+      `DOMAIN-SUFFIX,muse.ai,${US_GROUP}`,
+      'DOMAIN-SUFFIX,example.com,DIRECT'
+    ])
   })
 })
