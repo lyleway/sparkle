@@ -20,6 +20,7 @@ import EditInfoModal from './edit-info-modal'
 import { useSortable } from '@dnd-kit/sortable'
 import { CSS } from '@dnd-kit/utilities'
 import { openFile } from '@renderer/utils/ipc'
+import { useStaleMergeSources } from '@renderer/hooks/use-stale-merge-sources'
 import ConfirmModal from '../base/base-confirm'
 import QRCodeModal from '../base/base-qrcode-modal'
 import {
@@ -62,6 +63,7 @@ const ProfileItem: React.FC<Props> = (props) => {
   const extra = info?.extra
   const usage = (extra?.upload ?? 0) + (extra?.download ?? 0)
   const total = extra?.total ?? 0
+  const staleSources = useStaleMergeSources(info)
   const [updating, setUpdating] = useState(false)
   const [selecting, setSelecting] = useState(false)
   const [openInfoEditor, setOpenInfoEditor] = useState(false)
@@ -349,9 +351,16 @@ const ProfileItem: React.FC<Props> = (props) => {
                   本地
                 </Chip>
                 {info.merge && (
-                  <Tooltip placement="left" content={mergeProfileUpdateTooltipLabel(info.updated)}>
+                  <Tooltip
+                    placement="left"
+                    content={mergeProfileUpdateTooltipLabel(info.updated, staleSources)}
+                  >
                     <small className="cursor-default">
-                      {mergeProfileUpdateCardLabel(info.updated, dayjs(info.updated).fromNow())}
+                      {mergeProfileUpdateCardLabel(
+                        info.updated,
+                        dayjs(info.updated).fromNow(),
+                        staleSources
+                      )}
                     </small>
                   </Tooltip>
                 )}

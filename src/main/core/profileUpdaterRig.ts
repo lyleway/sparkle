@@ -1,6 +1,6 @@
 // [INPUT] 全局类型 ProfileItem
 // [OUTPUT] at · remote · merged
-// [POS] profileUpdaterCore*.test.ts 共用夹具：按本机时区构造时间点，并给出远程订阅 / 合并订阅条目。
+// [POS] 订阅更新编排的三组测试（到期判定、失败通知、服务端拒绝退避）与合并订阅来源停更判定的测试共用夹具：按本机时区构造时间点，并给出远程订阅 / 合并订阅条目。
 
 /** 2026-10-<day> <hour>:<minute>，按本机时区构造，与被测代码的本地时间口径一致。 */
 export const at = (day: number, hour: number, minute = 0): number =>

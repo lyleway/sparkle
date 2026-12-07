@@ -1,6 +1,7 @@
 import { Button, Card, CardBody, CardFooter, Chip, Tooltip } from '@heroui/react'
 import { Meter } from '@heroui-v3/react'
 import { useProfileConfig } from '@renderer/hooks/use-profile-config'
+import { useStaleMergeSources } from '@renderer/hooks/use-stale-merge-sources'
 import { useLocation, useNavigate } from 'react-router-dom'
 import { calcTraffic } from '@renderer/utils/calc'
 import { CgLoadbarDoc } from 'react-icons/cg'
@@ -56,6 +57,7 @@ const ProfileCard: React.FC<Props> = (props) => {
     type: 'local',
     name: '空白订阅'
   }
+  const staleSources = useStaleMergeSources(info)
 
   const extra = info?.extra
   const usage = (extra?.upload ?? 0) + (extra?.download ?? 0)
@@ -218,10 +220,14 @@ const ProfileCard: React.FC<Props> = (props) => {
                   <Tooltip
                     delay={1000}
                     placement="left"
-                    content={mergeProfileUpdateTooltipLabel(info.updated)}
+                    content={mergeProfileUpdateTooltipLabel(info.updated, staleSources)}
                   >
                     <small className="cursor-default">
-                      {mergeProfileUpdateCardLabel(info.updated, dayjs(info.updated).fromNow())}
+                      {mergeProfileUpdateCardLabel(
+                        info.updated,
+                        dayjs(info.updated).fromNow(),
+                        staleSources
+                      )}
                     </small>
                   </Tooltip>
                 )}
