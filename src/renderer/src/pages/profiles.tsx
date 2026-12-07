@@ -29,9 +29,14 @@ import ProfileSettingDrawer from '@renderer/components/profiles/profile-setting-
 import useSWR from 'swr'
 import { useNavigate } from 'react-router-dom'
 import { useCardDndSensors } from '@renderer/hooks/use-card-dnd-sensors'
+import { formatUnknownErrorForUi } from '@renderer/utils/format-unknown-error'
 import { notify } from '@renderer/utils/notification'
 
 const emptyItems: ProfileItem[] = []
+
+/** 读取本地文件失败走应用内提示：系统通知可能被「勿扰」静默，用户会以为拖入或选择没有生效。 */
+const notifyFileReadFailure = (e: unknown): void =>
+  notify(`文件导入失败：${formatUnknownErrorForUi(e)}`, { variant: 'danger', forceToast: true })
 
 const Profiles: React.FC = () => {
   const {
@@ -191,10 +196,10 @@ const Profiles: React.FC = () => {
             const content = await readTextFile(path)
             await addProfileItem({ name: file.name, type: 'local', file: content })
           } catch (e) {
-            notify('文件导入失败' + e, { variant: 'danger' })
+            notifyFileReadFailure(e)
           }
         } else {
-          notify('不支持的文件类型', { variant: 'danger' })
+          notify('不支持的文件类型', { variant: 'danger', forceToast: true })
         }
       }
       setFileOver(false)
@@ -362,8 +367,6 @@ const Profiles: React.FC = () => {
                           : `/download/${key.toString().replace('sub-', '')}`,
                         useProxy
                       })
-                    } catch (e) {
-                      notify(e, { variant: 'danger' })
                     } finally {
                       setSubStoreImporting(false)
                     }
@@ -383,8 +386,6 @@ const Profiles: React.FC = () => {
                           : `/download/collection/${key.toString().replace('collection-', '')}`,
                         useProxy
                       })
-                    } catch (e) {
-                      notify(e, { variant: 'danger' })
                     } finally {
                       setSubStoreImporting(false)
                     }
@@ -417,7 +418,7 @@ const Profiles: React.FC = () => {
                         await addProfileItem({ name: fileName, type: 'local', file: content })
                       }
                     } catch (e) {
-                      notify(e, { variant: 'danger' })
+                      notifyFileReadFailure(e)
                     }
                     break
                   }
