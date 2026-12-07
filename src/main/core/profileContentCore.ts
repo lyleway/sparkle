@@ -1,10 +1,11 @@
-// [INPUT] 订阅下载得到的文本 · utils/yaml::parseYaml (POS: YAML 解析与序列化)
+// [INPUT] 订阅下载得到的文本 · utils/yaml::parseYaml (POS: YAML 解析与序列化) · textPreviewCore::previewText (POS: 不可信文本的脱敏单行摘要)
 // [OUTPUT] InvalidProfileContentError · assertValidProfileContent
 // [POS] 远程订阅写盘前的唯一内容校验：错误页、限流提示、JSON 错误体、空响应、不含任何配置段的内容都不是配置，
 // 拒绝后旧文件原样保留，由更新编排按退避重试；写进去的坏内容会让依赖它的合并订阅无法重建、
 // 直接使用它的订阅没有节点，而且服务端当时返回了什么再也查不到——错误信息因此带上内容开头（凭证值已脱敏）。
 
 import { parseYaml } from '../utils/yaml'
+import { previewText } from './textPreviewCore'
 
 /** 订阅内容通不过校验：区别于网络错误，每次重试都是一次真实请求，需要退避。 */
 export class InvalidProfileContentError extends Error {
@@ -12,20 +13,6 @@ export class InvalidProfileContentError extends Error {
     super(message)
     this.name = 'InvalidProfileContentError'
   }
-}
-
-/** 写进错误信息的内容开头：够认出错误页或限流提示，又不会把整份内容抄进日志。 */
-const PREVIEW_MAX_CHARS = 80
-
-/** 开头里碰巧带着节点定义或回显的令牌时，凭证的值不能原样落进日志。 */
-const CREDENTIAL_VALUE =
-  /\b(password|passwd|psk|uuid|private-key|auth-str|token|secret)(["']?\s*[:=]\s*)("[^"]*"|'[^']*'|[^\s,}\]]+)/gi
-
-function preview(content: string): string {
-  const flattened = content.trim().replace(/\s+/g, ' ').replace(CREDENTIAL_VALUE, '$1$2***')
-  return flattened.length > PREVIEW_MAX_CHARS
-    ? `${flattened.slice(0, PREVIEW_MAX_CHARS)}…`
-    : flattened
 }
 
 function invalid(label: string, reason: string): InvalidProfileContentError {
@@ -69,11 +56,11 @@ export function assertValidProfileContent(content: string, label: string): void 
     document = parseYaml(content)
   } catch (error) {
     const syntax = (error instanceof Error ? error.message : String(error)).split('\n')[0]
-    throw invalid(label, `YAML 语法错误：${syntax}；开头：「${preview(content)}」`)
+    throw invalid(label, `YAML 语法错误：${syntax}；开头：「${previewText(content)}」`)
   }
 
   if (!isPlainObject(document)) {
-    throw invalid(label, `不是配置文件，开头：「${preview(content)}」`)
+    throw invalid(label, `不是配置文件，开头：「${previewText(content)}」`)
   }
   if (!hasConfigContent(document)) {
     throw invalid(label, `没有非空的 ${CONFIG_SECTIONS.join(' / ')}`)

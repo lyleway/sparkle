@@ -5,6 +5,7 @@ import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { after, before, beforeEach, describe, it, mock } from 'node:test'
+import { HttpStatusError } from '../core/downloadErrorCore'
 import { InvalidProfileContentError } from '../core/profileContentCore'
 
 const STORED = 'proxies:\n  - {name: 旧节点, type: ss, server: old.example.com, port: 8388}\n'
@@ -152,14 +153,33 @@ describe('remote subscription content', () => {
     assert.equal(readFileSync(storedFile(), 'utf8'), FRESH)
   })
 
-  it('reports an HTTP error status as a request failure rather than invalid content', async () => {
+  it('reports an HTTP error status with its code and the response beginning, not as invalid content', async () => {
     reply.status = 503
     reply.body = '<html>busy</html>'
 
-    await assert.rejects(
-      profile.addProfileItem(remoteItem(false)),
-      (error: unknown) => error instanceof Error && !(error instanceof InvalidProfileContentError)
-    )
+    await assert.rejects(profile.addProfileItem(remoteItem(false)), (error: unknown) => {
+      assert.ok(error instanceof HttpStatusError, String(error))
+      assert.ok(!(error instanceof InvalidProfileContentError))
+      assert.equal(error.status, 503)
+      assert.match(error.message, /响应开头：「<html>busy<\/html>」/)
+      return true
+    })
+
+    assert.equal(readFileSync(storedFile(), 'utf8'), STORED)
+  })
+
+  it('classifies a sub-store HTTP error status the same way, without its own address', async () => {
+    reply.status = 500
+    // 本地 sub-store 的路径可能带分享令牌；它被回显进错误页时不能原样进入错误信息。
+    reply.body = 'Cannot GET /download/main?target=ClashMeta'
+
+    await assert.rejects(profile.addProfileItem(remoteItem(true)), (error: unknown) => {
+      assert.ok(error instanceof HttpStatusError, String(error))
+      assert.equal(error.status, 500)
+      assert.match(error.message, /响应开头：「Cannot GET /)
+      assert.ok(!error.message.includes('/download/main'), error.message)
+      return true
+    })
 
     assert.equal(readFileSync(storedFile(), 'utf8'), STORED)
   })

@@ -226,12 +226,17 @@ export async function createProfile(item: Partial<ProfileItem>): Promise<Profile
         } else {
           urlObj.searchParams.delete('proxy')
         }
-        res = await axios.get(urlObj.toString(), {
-          headers: {
-            'User-Agent': await getUserAgent()
-          },
-          responseType: 'text'
-        })
+        const subStoreUrl = urlObj.toString()
+        try {
+          res = await axios.get(subStoreUrl, {
+            headers: {
+              'User-Agent': await getUserAgent()
+            },
+            responseType: 'text'
+          })
+        } catch (error) {
+          throw toDownloadError(error, subStoreUrl)
+        }
       } else {
         try {
           const httpsAgent = new https.Agent({ rejectUnauthorized: !item.fingerprint })

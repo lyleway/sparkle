@@ -2,8 +2,8 @@ import assert from 'node:assert/strict'
 import { createServer, type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { after, before, describe, it } from 'node:test'
-import axios, { AxiosError, type AxiosRequestConfig } from 'axios'
-import { redactUrl, toDownloadError } from './downloadErrorCore'
+import axios, { AxiosError, type AxiosRequestConfig, type AxiosResponse } from 'axios'
+import { HttpStatusError, redactUrl, toDownloadError } from './downloadErrorCore'
 
 // 令牌可能在路径、查询串或 `用户:密码@` 里，三处都放进来，错误信息里一个都不能出现。
 const PATH_SECRET = 'PATHSECRET0123456789'
@@ -19,6 +19,22 @@ function download(code: string | undefined, message: string): AxiosError {
 function messageOf(result: unknown): string {
   assert.ok(result instanceof Error, String(result))
   return result.message
+}
+
+/** 服务端回应了非 2xx：axios 的错误带着 `response`，与「没有任何回应」的失败区分开。 */
+function rejected(status: number, data: unknown): AxiosError {
+  return new AxiosError(
+    `Request failed with status code ${status}`,
+    'ERR_BAD_REQUEST',
+    undefined,
+    undefined,
+    { status, data } as AxiosResponse
+  )
+}
+
+function statusErrorOf(result: unknown): HttpStatusError {
+  assert.ok(result instanceof HttpStatusError, String(result))
+  return result
 }
 
 describe('redactUrl', () => {
@@ -98,6 +114,83 @@ describe('toDownloadError', () => {
     assert.equal(toDownloadError('boom', URL_WITH_SECRETS), 'boom')
     assert.equal(toDownloadError(undefined, URL_WITH_SECRETS), undefined)
   })
+
+  it('does not call a failure without any response an HTTP status error', () => {
+    const result = toDownloadError(
+      download('ENOTFOUND', 'getaddrinfo ENOTFOUND x'),
+      URL_WITH_SECRETS
+    )
+
+    assert.ok(!(result instanceof HttpStatusError), String(result))
+  })
+})
+
+describe('toDownloadError with an HTTP error status', () => {
+  it('carries the status code and how the response begins', () => {
+    const error = statusErrorOf(
+      toDownloadError(rejected(429, 'Too  Many\nRequests'), URL_WITH_SECRETS)
+    )
+
+    assert.equal(error.name, 'HttpStatusError')
+    assert.equal(error.status, 429)
+    assert.equal(
+      error.message,
+      '请求失败：Request failed with status code 429；响应开头：「Too Many Requests」'
+    )
+  })
+
+  it('stays the plain request failure text when the response has no text body', () => {
+    for (const data of ['', ' \n ', undefined, { status: 'error' }]) {
+      const error = statusErrorOf(toDownloadError(rejected(503, data), URL_WITH_SECRETS))
+
+      assert.equal(error.status, 503)
+      assert.equal(error.message, '请求失败：Request failed with status code 503')
+    }
+  })
+
+  it('hides credential values the response repeats', () => {
+    const text = messageOf(
+      toDownloadError(rejected(401, '{"error":"bad","token":"abc123"}'), URL_WITH_SECRETS)
+    )
+
+    assert.match(text, /"token":\*\*\*/)
+    assert.ok(!text.includes('abc123'), text)
+  })
+
+  it('hides every part of the subscription address that a server echoes back', () => {
+    const echoes = [
+      `Cannot GET /link/${PATH_SECRET}?token=${QUERY_SECRET}&flag=clash`,
+      `${URL_WITH_SECRETS} is not allowed`,
+      `no access for ${USER_SECRET}:p@ss`,
+      `parameter ${QUERY_SECRET} rejected`
+    ]
+
+    for (const echo of echoes) {
+      const text = messageOf(toDownloadError(rejected(404, echo), URL_WITH_SECRETS))
+      for (const secret of [PATH_SECRET, QUERY_SECRET, USER_SECRET]) {
+        assert.ok(!text.includes(secret), `${secret} survived in ${text}`)
+      }
+    }
+  })
+
+  it('hides the decoded form of a percent-encoded address as well', () => {
+    const text = messageOf(
+      toDownloadError(
+        rejected(404, 'No page for ab cdef-DECODEDSECRET'),
+        'https://sub.example.com/link/ab%20cdef-DECODEDSECRET'
+      )
+    )
+
+    assert.ok(!text.includes('DECODEDSECRET'), text)
+  })
+
+  it('leaves ordinary words alone that merely resemble short parts of the address', () => {
+    const text = messageOf(
+      toDownloadError(rejected(404, 'api sub not found'), 'https://sub.example.com/api/sub?x=1')
+    )
+
+    assert.match(text, /响应开头：「api sub not found」/)
+  })
 })
 
 // 「请求失败：」后面是 axios / Node 自己写的消息；升级后它们若开始回显地址，这里会第一个发现。
@@ -113,6 +206,13 @@ describe('toDownloadError with failures raised by real axios', () => {
         response.writeHead(302, { location: requested }).end()
       } else if (requested.startsWith('/big')) {
         response.end('x'.repeat(5000))
+      } else if (requested.startsWith('/notice')) {
+        response.writeHead(429).end('Too Many Requests')
+      } else if (requested.startsWith('/echo')) {
+        // Web 框架的 404 页常把请求地址原样写回页面。
+        response.writeHead(404).end(`Cannot GET ${requested}`)
+      } else if (requested.startsWith('/json')) {
+        response.writeHead(400, { 'content-type': 'application/json' }).end('{"status":"error"}')
       } else {
         response.writeHead(requested.startsWith('/missing') ? 404 : 503).end()
       }
@@ -161,6 +261,39 @@ describe('toDownloadError with failures raised by real axios', () => {
 
   it('keeps the address out of an HTTP error status', () =>
     assertAddressStaysOut(`${origin}/status${tail}`))
+
+  it('reports the status code and how the response begins', async () => {
+    const url = `${origin}/notice${tail}`
+
+    const error = statusErrorOf(
+      toDownloadError(await failureOf(url, { responseType: 'text' }), url)
+    )
+
+    assert.equal(error.status, 429)
+    assert.equal(
+      error.message,
+      '请求失败：Request failed with status code 429；响应开头：「Too Many Requests」'
+    )
+  })
+
+  it('keeps the address out of an error page that writes it back', async () => {
+    const url = `${origin}/echo${tail}`
+
+    const text = messageOf(toDownloadError(await failureOf(url, { responseType: 'text' }), url))
+
+    assert.match(text, /响应开头：「Cannot GET /)
+    for (const secret of [PATH_SECRET, QUERY_SECRET]) {
+      assert.ok(!text.includes(secret), `${secret} survived in ${text}`)
+    }
+  })
+
+  it('adds no response beginning once axios has parsed the body into an object', async () => {
+    const url = `${origin}/json${tail}`
+
+    const error = statusErrorOf(toDownloadError(await failureOf(url, {}), url))
+
+    assert.equal(error.message, '请求失败：Request failed with status code 400')
+  })
 
   it('keeps the address out of a missing page', () =>
     assertAddressStaysOut(`${origin}/missing${tail}`))

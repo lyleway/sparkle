@@ -112,44 +112,15 @@ describe('assertValidProfileContent', () => {
     })
   })
 
-  describe('the content preview in the message', () => {
-    it('collapses line breaks and runs of whitespace', () => {
-      const error = rejection('Service\n\n   temporarily\tunavailable')
+  it('shows the beginning through the shared preview: one line, credential values hidden', () => {
+    const error = rejection(
+      '{name: a,\n  password: hunter2, uuid: 11111111-2222-3333-4444-555555555555, broken'
+    )
 
-      assert.match(error.message, /开头：「Service temporarily unavailable」/)
-    })
-
-    it('stops after 80 characters instead of copying the whole response', () => {
-      const error = rejection(`${'x'.repeat(200)} tail`)
-
-      assert.match(error.message, new RegExp(`开头：「${'x'.repeat(80)}…」`))
-      assert.ok(!error.message.includes('tail'))
-    })
-
-    it('hides credential values of a node definition that happens to open the content', () => {
-      const error = rejection(
-        '{name: a, password: hunter2, uuid: 11111111-2222-3333-4444-555555555555, broken'
-      )
-
-      assert.match(error.message, /YAML 语法错误：/)
-      assert.match(error.message, /password: \*\*\*, uuid: \*\*\*, broken/)
-      assert.ok(!error.message.includes('hunter2'))
-      assert.ok(!error.message.includes('11111111'))
-    })
-
-    it('hides quoted values and tokens echoed by an error notice', () => {
-      const error = rejection(`Rate limited token="abc def ghi" ${'y'.repeat(100)}`)
-
-      assert.match(error.message, /Rate limited token=\*\*\* y+/)
-      assert.ok(!error.message.includes('abc def'))
-    })
-
-    it('leaves a credential-looking word without a value alone', () => {
-      assert.match(
-        rejection('Your password has expired').message,
-        /开头：「Your password has expired」/
-      )
-    })
+    assert.match(error.message, /YAML 语法错误：/)
+    assert.match(error.message, /开头：「\{name: a, password: \*\*\*, uuid: \*\*\*, broken」/)
+    assert.ok(!error.message.includes('hunter2'))
+    assert.ok(!error.message.includes('11111111'))
   })
 
   it('throws an error that can be told apart from network failures', () => {
