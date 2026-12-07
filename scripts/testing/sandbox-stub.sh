@@ -235,6 +235,8 @@ case "$NAME" in
       case "$field" in
         comm=) cat "$SIM/core.path" ;;
         etime=) format_etime $(( $(date +%s) - $(cat "$SIM/core.start") )) ;;
+        # 模拟的内核是服务托管的：root 服务的子进程，属主 root。
+        uid=) echo 0 ;;
       esac
       exit 0
     fi

@@ -17,11 +17,46 @@ const logs = join(appData, 'logs')
 const env = { SPARKLE_APP_DATA_DIR: appData }
 const NEW_CORE = `${scratch}/Sparkle.app/Contents/Resources/sidecar/mihomo`
 
-/** 进程表：pgrep 给出 pid，ps 按字段回答可执行路径与已运行时长。 */
-const processTable = (comm: string, etime: string): string => `
-  pgrep() { echo 4242; }
-  ps() { case "$*" in *comm=*) echo "${comm}" ;; *etime=*) echo "${etime}" ;; esac; }
+const ROOT_UID = 0
+const USER_UID = 501
+
+interface FakeProcess {
+  pid: number
+  /** 服务托管的内核是 root 服务的子进程（root 属主），临时测试内核是普通用户属主。 */
+  uid: number
+  comm: string
+  etime: string
+}
+
+/** 新包里服务托管的内核（root 属主）；个别字段可覆盖。 */
+const coreOf = (etime: string, overrides: Partial<FakeProcess> = {}): FakeProcess => ({
+  pid: 4242,
+  uid: ROOT_UID,
+  comm: NEW_CORE,
+  etime,
+  ...overrides
+})
+
+/** 进程表：pgrep 列出全部 pid，ps 按 pid 与字段回答属主、可执行路径与已运行时长。 */
+const processTable = (...processes: FakeProcess[]): string => {
+  const answers = processes.flatMap(({ pid, uid, comm, etime }) => [
+    `${pid}:uid=) echo "${uid}" ;;`,
+    `${pid}:comm=) echo "${comm}" ;;`,
+    `${pid}:etime=) echo "${etime}" ;;`
+  ])
+  return `
+  pgrep() { printf '%s\\n' ${processes.map(({ pid }) => pid).join(' ')}; }
+  ps() {
+    local pid="" field=""
+    while [ $# -gt 0 ]; do
+      case "$1" in -o) field="$2"; shift 2 ;; -p) pid="$2"; shift 2 ;; *) shift ;; esac
+    done
+    case "$pid:$field" in
+      ${answers.join('\n      ')}
+    esac
+  }
 `
+}
 
 /** 基线设在 30 秒前；`GATE_FAILURE` 一并输出，便于断言原因。 */
 const judgeCore = (table: string, baseline = '$(( $(date +%s) - 30 ))'): string =>
@@ -34,17 +69,17 @@ after(() => rmSync(scratch, { recursive: true, force: true }))
 
 describe('gate_core_fresh', () => {
   it('refuses to judge before the upgrade baseline was recorded', () => {
-    const out = judgeCore(processTable(NEW_CORE, '00:02'), '0')
+    const out = judgeCore(processTable(coreOf('00:02')), '0')
     assert.match(out, /rc=1/)
     assert.match(out, /baseline was never recorded/)
   })
 
   it('accepts a core from the new bundle that started after the baseline', () => {
-    assert.match(judgeCore(processTable(NEW_CORE, '00:02')), /rc=0/)
+    assert.match(judgeCore(processTable(coreOf('00:02'))), /rc=0/)
   })
 
   it('rejects a core that is older than the upgrade', () => {
-    const out = judgeCore(processTable(NEW_CORE, '01:00:00'))
+    const out = judgeCore(processTable(coreOf('01:00:00')))
     assert.match(out, /rc=1/)
     assert.match(out, /predates the upgrade/)
   })
@@ -57,16 +92,41 @@ describe('gate_core_fresh', () => {
 
   it('does not mistake a core from another bundle path for the new one', () => {
     const out = judgeCore(
-      processTable('/elsewhere/Sparkle.app/Contents/Resources/sidecar/mihomo', '00:02')
+      processTable(
+        coreOf('00:02', { comm: '/elsewhere/Sparkle.app/Contents/Resources/sidecar/mihomo' })
+      )
     )
     assert.match(out, /rc=1/)
     assert.match(out, /no core process from the new bundle/)
   })
 
   it('does not count a process that vanished between the two queries', () => {
-    const out = judgeCore(processTable(NEW_CORE, ''))
+    const out = judgeCore(processTable(coreOf('')))
     assert.match(out, /rc=1/)
     assert.match(out, /no core process from the new bundle/)
+  })
+
+  describe('only the core the service manages counts', () => {
+    // 用已装 app 的内核二进制临时起的测试内核（普通用户属主）不是门禁要验证的服务内核：
+    // 它一直不退出，也不能让升级被判「旧内核还活着」而回滚。
+    it('ignores a long-running test core of the same binary that belongs to a normal user', () => {
+      const out = judgeCore(
+        processTable(coreOf('00:02'), coreOf('01:00:00', { pid: 5151, uid: USER_UID }))
+      )
+      assert.match(out, /rc=0/)
+    })
+
+    it('does not take a user-owned core for the service-managed one', () => {
+      const out = judgeCore(processTable(coreOf('00:02', { uid: USER_UID })))
+      assert.match(out, /rc=1/)
+      assert.match(out, /no core process from the new bundle/)
+    })
+
+    it('still catches an old service-managed core that runs next to the new one', () => {
+      const out = judgeCore(processTable(coreOf('00:02'), coreOf('01:00:00', { pid: 5151 })))
+      assert.match(out, /rc=1/)
+      assert.match(out, /core pid=5151 predates the upgrade/)
+    })
   })
 })
 

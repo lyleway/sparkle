@@ -13,7 +13,7 @@
 #   1. 代理端口在监听；升级前代理本来就通时，还要能经它访问外网（数据面）。
 #      升级前就不通说明是网络或节点的问题，归咎给新包会让升级被外部故障卡死、白白回滚。
 #   2. service 模式下内核必须是升级后新拉起的：否则「看起来正常」只是旧内核还活着，
-#      新包里的内核二进制从未被验证过。
+#      新包里的内核二进制从未被验证过。「内核」指服务托管的 root 属主进程，普通用户起的测试内核不算。
 #   3. service 模式且 TUN 开启时，新内核日志里必须出现 TUN 网卡监听行。
 
 # GATE_* 是库与调用方共享的状态：赋值在库里，读取在 source 它的脚本里。
@@ -82,14 +82,19 @@ etime_to_sec() {
   echo $(( 10#${days:-0} * 86400 + 10#${h:-0} * 3600 + 10#${m:-0} * 60 + 10#${s:-0} ))
 }
 
-# 以新包里启用内核的路径在运行的进程 pid。只比对可执行路径，不读命令行（命令行可能带密钥）。
+# 以新包里启用内核的路径在运行、且属主是 root 的进程 pid。
+# service 模式下提供代理的只有 root 服务拉起的内核，所以只认 root 属主：旧内核没被服务停掉时也仍是
+# root 属主，照样会被揪出来；用已装 app 的内核二进制临时起的测试内核是普通用户属主，不是要验证的对象，
+# 把它算进来，一个没清理的测试内核就能让升级被拒绝并回滚。
+# 只比对可执行路径与 uid，不读命令行（命令行可能带密钥）。
 gate_core_pids() {
-  local name want pid path
+  local name want pid path uid
   name="$(enabled_core_name)"
   want="$DEST/$CORE_SIDECAR_REL/$name"
   for pid in $(pgrep -x "$name" 2>/dev/null || true); do
     path="$(ps -o comm= -p "$pid" 2>/dev/null | sed 's/^[[:space:]]*//')"
-    if [[ "$path" == "$want" ]]; then
+    uid="$(ps -o uid= -p "$pid" 2>/dev/null | tr -d '[:space:]')"
+    if [[ "$path" == "$want" && "$uid" == "0" ]]; then
       echo "$pid"
     fi
   done
