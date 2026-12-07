@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
+import { HttpStatusError } from './downloadErrorCore'
 import { InvalidProfileContentError } from './profileContentCore'
 import {
   createDueProfileUpdateRunner,
@@ -13,7 +14,7 @@ describe('createDueProfileUpdateRunner: telling the user a subscription keeps fa
   const MINUTE = 60 * SECOND
   const START = at(12, 11, 0)
 
-  type Outcome = 'network' | 'invalid' | 'long' | 'ok'
+  type Outcome = 'network' | 'invalid' | 'http' | 'long' | 'ok'
 
   function setup(ids: readonly string[] = ['main']) {
     const items = ids.map((id) => remote({ id, name: `订阅${id}`, updated: at(10, 7, 0) }))
@@ -34,6 +35,12 @@ describe('createDueProfileUpdateRunner: telling the user a subscription keeps fa
           if (outcome === 'invalid') {
             throw new InvalidProfileContentError(
               `订阅内容不是有效的配置：${item.name}（不是配置文件，开头：「<!DOCTYPE html>」）`
+            )
+          }
+          if (outcome === 'http') {
+            throw new HttpStatusError(
+              429,
+              '请求失败：Request failed with status code 429；响应开头：「Too Many Requests」'
             )
           }
           if (outcome === 'long') {
@@ -201,6 +208,20 @@ describe('createDueProfileUpdateRunner: telling the user a subscription keeps fa
       '「订阅main」已连续 2 次更新失败，仍在使用上一份内容：服务端返回的内容不是有效的配置'
     )
     assert.match(logs.join(''), /开头：「<!DOCTYPE html>」/, 'the details stay in the log')
+  })
+
+  it('names only the status code when the server answered with an HTTP error', async () => {
+    const { run, notices, logs, advance, outcome } = setup()
+    outcome('main', 'http')
+    await run()
+    advance(FAILURE_NOTICE_AFTER_MS)
+    await run()
+
+    assert.equal(
+      notices[0].body,
+      '「订阅main」已连续 2 次更新失败，仍在使用上一份内容：服务端返回错误（HTTP 429）'
+    )
+    assert.match(logs.join(''), /响应开头：「Too Many Requests」/, 'the details stay in the log')
   })
 
   it('treats failures of different kinds as one streak', async () => {
