@@ -1,8 +1,8 @@
-// [INPUT] subscription-userinfo expire field (seconds or milliseconds) · mergeSourceStalenessCore::StaleMergeSource (POS: 合并订阅的来源停更判定)
-// [OUTPUT] normalizeSubscriptionExpireTimestamp · subscriptionUpdateCardLabel · subscriptionScheduleHint · mergeProfileUpdateCardLabel · mergeProfileUpdateTooltipLabel
-// [POS] Profile card must not show expire date without label; show daily schedule + relative update; a merged profile card flags sources that stopped updating, since it keeps showing a fresh rebuild time while reusing their old nodes
+// [INPUT] subscription-userinfo expire field (seconds or milliseconds) · subscriptionStalenessCore::StaleSubscription (POS: 订阅停更判定)
+// [OUTPUT] normalizeSubscriptionExpireTimestamp · subscriptionUpdateCardLabel · subscriptionScheduleHint · mergeProfileUpdateCardLabel · mergeProfileUpdateTooltipLabel · profileFailureNotice
+// [POS] Profile card must not show expire date without label; show daily schedule + relative update; a card flags a subscription that stopped updating, and a merged profile card flags its stopped sources (it keeps showing a fresh rebuild time while reusing their old nodes); a failed update names the subscription
 
-import type { StaleMergeSource } from './mergeSourceStalenessCore'
+import type { StaleSubscription } from './subscriptionStalenessCore'
 
 const SUBSCRIPTION_EXPIRE_MS_THRESHOLD = 10_000_000_000
 const HOURS_PER_DAY = 24
@@ -70,42 +70,47 @@ export function subscriptionScheduleHint(
   return null
 }
 
+/**
+ * 订阅卡片的更新时间行。已停更时加 ⚠：卡片上的相对时间只说「多久前」，看不出它已经坏了，
+ * 原因与处理方式见 {@link subscriptionUpdateTooltipLabel}。
+ */
 export function subscriptionUpdateCardLabel(
   updatedMs: number | undefined,
   relativeLabel: string,
   updateTime: string | undefined,
   interval: number | undefined,
+  stale?: StaleSubscription,
   locale: 'zh' | 'en' = 'zh'
 ): string {
   const schedule = subscriptionScheduleHint(updateTime, interval, locale)
   const updatePart = subscriptionUpdateDisplayLabel(updatedMs, relativeLabel, locale)
-  if (schedule) {
-    return `${schedule} · ${updatePart}`
+  const label = schedule ? `${schedule} · ${updatePart}` : updatePart
+  return stale ? `⚠ ${label}` : label
+}
+
+function lastUpdateLabel(updatedMs: number | undefined, locale: 'zh' | 'en'): string {
+  if (!updatedMs || !Number.isFinite(updatedMs)) {
+    return locale === 'zh' ? '上次更新：—' : 'Last update: —'
   }
-  return updatePart
+  const time = formatSubscriptionLocalDateTime(updatedMs, locale)
+  return locale === 'zh' ? `上次更新：${time}` : `Last update: ${time}`
 }
 
 export function subscriptionUpdateTooltipLabel(
   updatedMs: number | undefined,
   updateTime: string | undefined,
   interval: number | undefined,
+  stale?: StaleSubscription,
   locale: 'zh' | 'en' = 'zh'
 ): string {
-  const lastUpdate =
-    updatedMs && Number.isFinite(updatedMs)
-      ? locale === 'zh'
-        ? `上次更新：${formatSubscriptionLocalDateTime(updatedMs, locale)}`
-        : `Last update: ${formatSubscriptionLocalDateTime(updatedMs, locale)}`
-      : locale === 'zh'
-        ? '上次更新：—'
-        : 'Last update: —'
+  const lastUpdate = lastUpdateLabel(updatedMs, locale)
   const schedule = subscriptionScheduleHint(updateTime, interval, locale)
-  if (!schedule) {
-    return lastUpdate
-  }
-  return locale === 'zh'
-    ? `${lastUpdate} · 定时 ${schedule.replace('每日 ', '')}`
-    : `${lastUpdate} · Scheduled ${schedule.replace('Daily ', '')}`
+  const scheduled = !schedule
+    ? lastUpdate
+    : locale === 'zh'
+      ? `${lastUpdate} · 定时 ${schedule.replace('每日 ', '')}`
+      : `${lastUpdate} · Scheduled ${schedule.replace('Daily ', '')}`
+  return stale ? `${scheduled} · ⚠ ${staleSubscriptionHint(stale, locale)}` : scheduled
 }
 
 function formatStaleDuration(staleHours: number, locale: 'zh' | 'en'): string {
@@ -117,8 +122,16 @@ function formatStaleDuration(staleHours: number, locale: 'zh' | 'en'): string {
   return locale === 'zh' ? `${hours} 小时` : `${hours} ${hours === 1 ? 'hour' : 'hours'}`
 }
 
+/** 停更订阅的提示只讲结果与出路：多久没更新成功，点刷新能看到失败原因。 */
+function staleSubscriptionHint({ staleHours }: StaleSubscription, locale: 'zh' | 'en'): string {
+  const duration = formatStaleDuration(staleHours, locale)
+  return locale === 'zh'
+    ? `已 ${duration}未成功更新，点击刷新可查看原因`
+    : `Not updated for ${duration}; press refresh to see why`
+}
+
 /** 停更来源的提示只讲结果：哪个来源多久没更新、合并订阅暂时用的是它之前的节点。 */
-function staleSourcesHint(stale: readonly StaleMergeSource[], locale: 'zh' | 'en'): string {
+function staleSourcesHint(stale: readonly StaleSubscription[], locale: 'zh' | 'en'): string {
   if (locale === 'zh') {
     const sources = stale
       .map(
@@ -140,7 +153,7 @@ function staleSourcesHint(stale: readonly StaleMergeSource[], locale: 'zh' | 'en
 export function mergeProfileUpdateCardLabel(
   updatedMs: number | undefined,
   relativeLabel: string,
-  stale: readonly StaleMergeSource[],
+  stale: readonly StaleSubscription[],
   locale: 'zh' | 'en' = 'zh'
 ): string {
   const updatePart = subscriptionUpdateDisplayLabel(updatedMs, relativeLabel, locale)
@@ -150,15 +163,28 @@ export function mergeProfileUpdateCardLabel(
 
 export function mergeProfileUpdateTooltipLabel(
   updatedMs: number | undefined,
-  stale: readonly StaleMergeSource[],
+  stale: readonly StaleSubscription[],
   locale: 'zh' | 'en' = 'zh'
 ): string {
-  const lastUpdate = subscriptionUpdateTooltipLabel(updatedMs, undefined, undefined, locale)
+  const lastUpdate = lastUpdateLabel(updatedMs, locale)
   const followed =
     locale === 'zh'
       ? `${lastUpdate} · 来源订阅更新后自动重建`
       : `${lastUpdate} · Rebuilt automatically after sources update`
   return stale.length > 0 ? `${followed} · ⚠ ${staleSourcesHint(stale, locale)}` : followed
+}
+
+/**
+ * 订阅更新失败的提示：标题点名订阅、正文给原因，一次刷新多个订阅时才分得清是哪一个失败。
+ * 没有可点名的订阅（刚导入、其他操作）时，原因本身就是标题。
+ */
+export function profileFailureNotice(
+  reason: string,
+  item?: Pick<Partial<ProfileItem>, 'id' | 'name'>
+): { title: string; body?: string } {
+  return item?.id && item.name
+    ? { title: `${item.name} 更新失败`, body: reason }
+    : { title: reason }
 }
 
 function formatSubscriptionLocalDateTime(updatedMs: number, _locale: 'zh' | 'en'): string {

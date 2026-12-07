@@ -22,9 +22,9 @@ React 状态订阅 hooks：把主进程配置 / 代理组 / 探测状态桥接�
 | `use-override-config.tsx`         | 覆写配置 Provider/订阅                                                                                                                                                                                                                       |
 | `use-pending-action.ts`           | 开关「进行中」状态：`run(target)` 执行异步动作期间 `pendingTarget` 为目标值（界面展示值先翻过去），ref 防重入，结束后（成败都）清空；虚拟网卡与系统代理开关用它，`use-dedicated-group-switches.ts` 有同类的自有实现                          |
 | `use-probe-warmup.ts`             | 内核启动测速预热标志（IPC 事件 + 首拉）                                                                                                                                                                                                      |
-| `use-profile-config.tsx`          | 订阅配置 Provider/订阅                                                                                                                                                                                                                       |
+| `use-profile-config.tsx`          | 订阅配置 Provider/订阅；订阅操作失败统一走应用内 toast（不受系统通知模式影响），更新失败的提示点名订阅、成功后撤掉遗留的失败提示                                                                                                             |
 | `use-rules.tsx`                   | 规则数据源：轮询 `mihomoRules`，暴露 `mutate`                                                                                                                                                                                                |
-| `use-stale-merge-sources.ts`      | 合并订阅里已停更的来源：用订阅列表判定（`staleMergeSources`），非合并订阅恒为空；订阅管理页卡片与侧栏当前订阅卡片共用，据此在更新标签上标 ⚠ 并在 tooltip 说明                                                                                |
+| `use-stale-merge-sources.ts`      | 合并订阅里已停更的来源：用订阅列表判定（`staleMergeSources`），非合并订阅恒为空；判定随时间变化，不缓存；由 `subscription-update-label.tsx`（订阅管理页卡片与侧栏当前订阅卡片共用）据此在更新标签上标 ⚠ 并在 tooltip 说明                    |
 
 ## 依赖
 

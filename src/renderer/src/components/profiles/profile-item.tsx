@@ -17,18 +17,12 @@ import dayjs from 'dayjs'
 import React, { Key, useEffect, useMemo, useState } from 'react'
 import EditFileModal from './edit-file-modal'
 import EditInfoModal from './edit-info-modal'
+import SubscriptionUpdateLabel from './subscription-update-label'
 import { useSortable } from '@dnd-kit/sortable'
 import { CSS } from '@dnd-kit/utilities'
 import { openFile } from '@renderer/utils/ipc'
-import { useStaleMergeSources } from '@renderer/hooks/use-stale-merge-sources'
 import ConfirmModal from '../base/base-confirm'
 import QRCodeModal from '../base/base-qrcode-modal'
-import {
-  mergeProfileUpdateCardLabel,
-  mergeProfileUpdateTooltipLabel,
-  subscriptionUpdateCardLabel,
-  subscriptionUpdateTooltipLabel
-} from '@sparkle-core/profileSubscriptionDisplayCore'
 
 interface Props {
   info: ProfileItem
@@ -63,7 +57,6 @@ const ProfileItem: React.FC<Props> = (props) => {
   const extra = info?.extra
   const usage = (extra?.upload ?? 0) + (extra?.download ?? 0)
   const total = extra?.total ?? 0
-  const staleSources = useStaleMergeSources(info)
   const [updating, setUpdating] = useState(false)
   const [selecting, setSelecting] = useState(false)
   const [openInfoEditor, setOpenInfoEditor] = useState(false)
@@ -297,23 +290,7 @@ const ProfileItem: React.FC<Props> = (props) => {
                 className={`mt-2 flex justify-between ${isCurrent ? 'text-primary-foreground' : 'text-foreground'}`}
               >
                 <small>{`${calcTraffic(usage)}/${calcTraffic(total)}`}</small>
-                <Tooltip
-                  placement="left"
-                  content={subscriptionUpdateTooltipLabel(
-                    info.updated,
-                    info.updateTime,
-                    info.interval
-                  )}
-                >
-                  <small className="cursor-default">
-                    {subscriptionUpdateCardLabel(
-                      info.updated,
-                      dayjs(info.updated).fromNow(),
-                      info.updateTime,
-                      info.interval
-                    )}
-                  </small>
-                </Tooltip>
+                <SubscriptionUpdateLabel item={info} />
               </div>
             )}
           </CardBody>
@@ -329,14 +306,7 @@ const ProfileItem: React.FC<Props> = (props) => {
                 >
                   远程
                 </Chip>
-                <small>
-                  {subscriptionUpdateCardLabel(
-                    info.updated,
-                    dayjs(info.updated).fromNow(),
-                    info.updateTime,
-                    info.interval
-                  )}
-                </small>
+                <SubscriptionUpdateLabel item={info} />
               </div>
             )}
             {info.type === 'local' && (
@@ -350,20 +320,7 @@ const ProfileItem: React.FC<Props> = (props) => {
                 >
                   本地
                 </Chip>
-                {info.merge && (
-                  <Tooltip
-                    placement="left"
-                    content={mergeProfileUpdateTooltipLabel(info.updated, staleSources)}
-                  >
-                    <small className="cursor-default">
-                      {mergeProfileUpdateCardLabel(
-                        info.updated,
-                        dayjs(info.updated).fromNow(),
-                        staleSources
-                      )}
-                    </small>
-                  </Tooltip>
-                )}
+                {info.merge && <SubscriptionUpdateLabel item={info} />}
               </div>
             )}
             {extra && (

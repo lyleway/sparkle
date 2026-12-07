@@ -1,7 +1,6 @@
 import { Button, Card, CardBody, CardFooter, Chip, Tooltip } from '@heroui/react'
 import { Meter } from '@heroui-v3/react'
 import { useProfileConfig } from '@renderer/hooks/use-profile-config'
-import { useStaleMergeSources } from '@renderer/hooks/use-stale-merge-sources'
 import { useLocation, useNavigate } from 'react-router-dom'
 import { calcTraffic } from '@renderer/utils/calc'
 import { CgLoadbarDoc } from 'react-icons/cg'
@@ -15,12 +14,7 @@ import React, { useState } from 'react'
 import ConfigViewer from './config-viewer'
 import { useAppConfig } from '@renderer/hooks/use-app-config'
 import { TiFolder } from 'react-icons/ti'
-import {
-  mergeProfileUpdateCardLabel,
-  mergeProfileUpdateTooltipLabel,
-  subscriptionUpdateCardLabel,
-  subscriptionUpdateTooltipLabel
-} from '@sparkle-core/profileSubscriptionDisplayCore'
+import SubscriptionUpdateLabel from '@renderer/components/profiles/subscription-update-label'
 import { notify } from '@renderer/utils/notification'
 
 dayjs.extend(relativeTime)
@@ -57,7 +51,6 @@ const ProfileCard: React.FC<Props> = (props) => {
     type: 'local',
     name: '空白订阅'
   }
-  const staleSources = useStaleMergeSources(info)
 
   const extra = info?.extra
   const usage = (extra?.upload ?? 0) + (extra?.download ?? 0)
@@ -143,7 +136,7 @@ const ProfileCard: React.FC<Props> = (props) => {
                         if (!info.url) {
                           notify(
                             '已从本地缓存重新加载。订阅 URL 缺失，无法远端更新，请在订阅设置中补填链接。',
-                            { variant: 'warning' }
+                            { variant: 'warning', forceToast: true }
                           )
                         }
                         setUpdating(false)
@@ -162,24 +155,7 @@ const ProfileCard: React.FC<Props> = (props) => {
                 className={`mt-2 flex justify-between ${match ? 'text-primary-foreground' : 'text-foreground'} `}
               >
                 <small>{`${calcTraffic(usage)}/${calcTraffic(total)}`}</small>
-                <Tooltip
-                  delay={1000}
-                  placement="left"
-                  content={subscriptionUpdateTooltipLabel(
-                    info.updated,
-                    info.updateTime,
-                    info.interval
-                  )}
-                >
-                  <small className="cursor-default">
-                    {subscriptionUpdateCardLabel(
-                      info.updated,
-                      dayjs(info.updated).fromNow(),
-                      info.updateTime,
-                      info.interval
-                    )}
-                  </small>
-                </Tooltip>
+                <SubscriptionUpdateLabel item={info} tooltipDelay={1000} />
               </div>
             )}
           </CardBody>
@@ -195,14 +171,7 @@ const ProfileCard: React.FC<Props> = (props) => {
                 >
                   远程
                 </Chip>
-                <small>
-                  {subscriptionUpdateCardLabel(
-                    info.updated,
-                    dayjs(info.updated).fromNow(),
-                    info.updateTime,
-                    info.interval
-                  )}
-                </small>
+                <SubscriptionUpdateLabel item={info} tooltipDelay={1000} />
               </div>
             )}
             {info.type === 'local' && (
@@ -216,21 +185,7 @@ const ProfileCard: React.FC<Props> = (props) => {
                 >
                   本地
                 </Chip>
-                {info.merge && (
-                  <Tooltip
-                    delay={1000}
-                    placement="left"
-                    content={mergeProfileUpdateTooltipLabel(info.updated, staleSources)}
-                  >
-                    <small className="cursor-default">
-                      {mergeProfileUpdateCardLabel(
-                        info.updated,
-                        dayjs(info.updated).fromNow(),
-                        staleSources
-                      )}
-                    </small>
-                  </Tooltip>
-                )}
+                {info.merge && <SubscriptionUpdateLabel item={info} tooltipDelay={1000} />}
               </div>
             )}
             {extra && (
