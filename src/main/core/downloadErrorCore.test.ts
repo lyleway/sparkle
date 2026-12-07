@@ -139,6 +139,16 @@ describe('toDownloadError with an HTTP error status', () => {
     )
   })
 
+  it('carries a one-line JSON error body whole, so its reason is not cut off', () => {
+    const body = `{"ErrorCode":"InvalidArgument","ErrorMessage":"Subdomain 'cn-sub-abcdefghij' is invalid"}`
+    const error = statusErrorOf(toDownloadError(rejected(400, body), URL_WITH_SECRETS))
+
+    assert.equal(
+      error.message,
+      `请求失败：Request failed with status code 400；响应开头：「${body}」`
+    )
+  })
+
   it('stays the plain request failure text when the response has no text body', () => {
     for (const data of ['', ' \n ', undefined, { status: 'error' }]) {
       const error = statusErrorOf(toDownloadError(rejected(503, data), URL_WITH_SECRETS))

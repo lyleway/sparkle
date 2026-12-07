@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
-import { previewText } from './textPreviewCore'
+import { PREVIEW_MAX_CHARS, previewText } from './textPreviewCore'
 
 describe('previewText', () => {
   describe('shapes the text into one short line', () => {
@@ -19,12 +19,21 @@ describe('previewText', () => {
       assert.equal(previewText('a\u001b[2Jb\u0000c\u007fd'), 'a [2Jb c d')
     })
 
-    it('stops after 80 characters instead of copying the whole text', () => {
-      assert.equal(previewText(`${'x'.repeat(200)} tail`), `${'x'.repeat(80)}…`)
+    it('stops at the length cap instead of copying the whole text', () => {
+      assert.equal(
+        previewText(`${'x'.repeat(PREVIEW_MAX_CHARS * 2)} tail`),
+        `${'x'.repeat(PREVIEW_MAX_CHARS)}…`
+      )
     })
 
-    it('leaves exactly 80 characters whole', () => {
-      assert.equal(previewText('y'.repeat(80)), 'y'.repeat(80))
+    it('leaves text of exactly the cap length whole', () => {
+      assert.equal(previewText('y'.repeat(PREVIEW_MAX_CHARS)), 'y'.repeat(PREVIEW_MAX_CHARS))
+    })
+
+    it('carries a one-line JSON error body in full, its reason included', () => {
+      const body = `{"ErrorCode":"InvalidArgument","ErrorMessage":"Subdomain 'cn-sub-abcdefghij' is invalid"}`
+
+      assert.equal(previewText(body), body)
     })
 
     it('gives an empty text back empty', () => {
@@ -66,9 +75,10 @@ describe('previewText', () => {
     })
 
     it('before cutting the length, even when a secret straddles the cut', () => {
-      const text = previewText(`${'x'.repeat(78)}TOPSECRETTOKEN`, ['TOPSECRETTOKEN'])
+      const lead = 'x'.repeat(PREVIEW_MAX_CHARS - 2)
+      const text = previewText(`${lead}TOPSECRETTOKEN`, ['TOPSECRETTOKEN'])
 
-      assert.equal(text, `${'x'.repeat(78)}**…`)
+      assert.equal(text, `${lead}**…`)
     })
 
     it('as literal text, never as a pattern', () => {

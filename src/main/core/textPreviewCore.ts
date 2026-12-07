@@ -1,10 +1,13 @@
 // [INPUT] 不可信的文本（服务端响应、订阅内容）· 调用方已知必须遮掉的片段
-// [OUTPUT] previewText
+// [OUTPUT] PREVIEW_MAX_CHARS · previewText
 // [POS] 把不可信文本压成能写进日志与错误信息的单行摘要：控制字符与折行抹平、已知敏感片段和凭证值遮掉、
 // 长度封顶——服务端返回了什么事后查不到，摘要是诊断的唯一线索，却不能成为凭证的泄漏通道。
 
-/** 够认出错误页或限流提示，又不会把整份内容抄进日志。 */
-const PREVIEW_MAX_CHARS = 80
+/**
+ * 够把一行 JSON 错误体（`{"ErrorCode":…,"ErrorMessage":…}` 这类约 90 字）连原因一并带出，
+ * 再短就会把原因截在半句里；又不会把整份内容抄进日志。
+ */
+export const PREVIEW_MAX_CHARS = 120
 
 const MASK = '***'
 
