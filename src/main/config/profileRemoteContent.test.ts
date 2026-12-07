@@ -7,11 +7,12 @@ import path from 'node:path'
 import { after, before, beforeEach, describe, it, mock } from 'node:test'
 import { HttpStatusError } from '../core/downloadErrorCore'
 import { InvalidProfileContentError } from '../core/profileContentCore'
+import { createDueProfileUpdateRunner } from '../core/profileUpdaterCore'
 
 const STORED = 'proxies:\n  - {name: 旧节点, type: ss, server: old.example.com, port: 8388}\n'
 const FRESH = 'proxies:\n  - {name: 新节点, type: ss, server: new.example.com, port: 8388}\n'
 
-const reply = { status: 200, body: '', hangUp: false }
+const reply = { status: 200, body: '', hangUp: false, hits: 0 }
 const rebuilt: string[] = []
 
 describe('remote subscription content', () => {
@@ -42,6 +43,7 @@ describe('remote subscription content', () => {
     mkdirSync(path.join(root, 'profiles'))
 
     server = createServer((request, response) => {
+      reply.hits += 1
       if (reply.hangUp) {
         request.socket.destroy()
         return
@@ -92,6 +94,7 @@ describe('remote subscription content', () => {
     reply.status = 200
     reply.body = ''
     reply.hangUp = false
+    reply.hits = 0
     rebuilt.length = 0
     writeFileSync(storedFile(), STORED, 'utf8')
     writeFileSync(
@@ -165,6 +168,29 @@ describe('remote subscription content', () => {
       return true
     })
 
+    assert.equal(readFileSync(storedFile(), 'utf8'), STORED)
+  })
+
+  it('lets the update runner back off from a server that keeps answering with an error status', async () => {
+    reply.status = 400
+    reply.body = '{"error":"token expired"}'
+    let clock = Date.now()
+    const run = createDueProfileUpdateRunner({
+      now: () => clock,
+      // 每日定时、从未更新成功过：一直到期，只有退避能拦住重试
+      listItems: async () => [{ ...remoteItem(false), updateTime: '07:00' }],
+      update: profile.addProfileItem,
+      log: async () => undefined
+    })
+
+    await run()
+    clock += 4 * 60 * 1000
+    await run()
+    assert.equal(reply.hits, 1, 'inside the first wait: no second request goes out')
+
+    clock += 60 * 1000
+    await run()
+    assert.equal(reply.hits, 2)
     assert.equal(readFileSync(storedFile(), 'utf8'), STORED)
   })
 
