@@ -31,9 +31,9 @@ describe('thresholds', () => {
 
 describe('judgePrimaryForAdmission', () => {
   it('admits from exactly the admission line up', () => {
-    assert.equal(judgePrimaryForAdmission(measured(149)), 'reject')
-    assert.equal(judgePrimaryForAdmission(measured(149.9)), 'reject')
-    assert.equal(judgePrimaryForAdmission(measured(150)), 'pass')
+    assert.equal(judgePrimaryForAdmission(measured(ADMISSION_KBPS - 1)), 'reject')
+    assert.equal(judgePrimaryForAdmission(measured(ADMISSION_KBPS - 0.1)), 'reject')
+    assert.equal(judgePrimaryForAdmission(measured(ADMISSION_KBPS)), 'pass')
     assert.equal(judgePrimaryForAdmission(measured(2000)), 'pass')
   })
 

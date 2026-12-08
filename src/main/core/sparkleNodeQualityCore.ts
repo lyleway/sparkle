@@ -24,10 +24,11 @@ export type ThroughputReading =
 export const DEGRADED_KBPS = 100
 
 /**
- * 准入线（KB/s）高于判劣线：100–150 的滞回带里，新节点不被钉住，已钉住的也不被判劣，避免来回换。
- * 读数 ≥150 KB/s 的节点实测打开 google.com 多在 4 s 内。
+ * 准入线（KB/s）高于判劣线：两线之间是滞回带，新节点不被钉住，已钉住的也不被判劣，避免来回换。
+ * 依据：linux.do 这类重页面首访要下约 4 MB，实测读数 ≈140–160 的节点要 16–24 s、≈250 的 6 s、≥390 的 3 s 内；
+ * 读数 ≥150 只够 google.com 这类轻页面 4 s 内打开。
  */
-export const ADMISSION_KBPS = 150
+export const ADMISSION_KBPS = 300
 
 /** 沉底的有效期：质量会随时间和线路变化，过期即恢复原排序，让节点有机会被重新采用。 */
 export const SINK_TTL_MS = 12 * 60 * 60 * 1000
@@ -48,7 +49,7 @@ const CONFIRM_MAX_GAP_MS = 5 * 60 * 1000
 /** 探测设施暂时不可用时的重试间隔。 */
 const UNKNOWN_RETRY_MS = 5 * 60 * 1000
 
-/** 一轮最多试几个候选：连续 8 个都不达标（健康池里概率低于 1%）更可能是本机网络问题，应放行。 */
+/** 一轮最多试几个候选：连续 8 个都不达标，更可能是本机网络或整池劣化而非运气，再试只会拖延钉住，应放行并交给短周期复查。 */
 export const MAX_WALK_CANDIDATES = 8
 
 /** 从没测出过任何吞吐、却已连续失败这么多个候选：目标站点或探测链路本身有问题，应放行而不是继续消耗流量。 */
@@ -69,7 +70,7 @@ export function judgePrimaryForAdmission(reading: ThroughputReading): PrimaryVer
 
 /**
  * 第二道（对照站点）只有「测得且低于判劣线」才否决：它用来排除偶然通过第一道的差节点，只需识别明显劣化。
- * 读数落在 100–150 的滞回带、或对照站点自己打不开，都不能让好节点被拒：
+ * 读数落在判劣线与准入线之间的滞回带、或对照站点自己打不开，都不能让好节点被拒：
  * 实测好节点的对照读数会低到 135–150，而差节点的对照读数几乎都在 100 以下。
  */
 export function controlVetoes(reading: ThroughputReading): boolean {
