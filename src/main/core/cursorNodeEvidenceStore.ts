@@ -3,7 +3,7 @@
 //         utils/dirs::dataDir/logDir ·
 //         cursorNodeEvidenceParse::parseCursorLogLine/parseCursorClientLogLine/CursorLogEvent (POS: 节点稳定度台账的日志解析) ·
 //         cursorNodeEvidenceCore (POS: 节点稳定度台账的纯逻辑)
-// [OUTPUT] refreshCursorNodeEvidence
+// [OUTPUT] refreshCursorNodeEvidence · getCachedCursorNodeEvidence
 // [POS] 节点稳定度台账的 IO：增量读取 mihomo 核心日志与 Cursor 客户端 `Cursor Agent Host.*.log` 中的真实传输断连事件，
 // 合并按时间排序后并入台账并落盘，给出每个节点的稳定度证据。
 // 首次运行会回填现存核心日志与近 21 天活跃 Cursor 客户端日志，之后每次只读各文件新增的完整行。
@@ -63,6 +63,8 @@ const EVENT_KIND_ORDER: Readonly<Record<CursorLogEvent['kind'], number>> = {
 
 /** 首次访问时从磁盘载入，之后以内存为准。 */
 let current: Promise<EvidenceLedger> | undefined
+/** 最近一次已载入的内存台账快照：供 UI 零磁盘读取，绝不触发扫盘。 */
+let cachedLedger: EvidenceLedger | undefined
 /** 写盘串行化：重叠的写入会交错出损坏的 JSON；排队后最后一次快照即最终内容。 */
 let persisting: Promise<void> = Promise.resolve()
 let refreshing: Promise<ReadonlyMap<string, NodeEvidence>> | undefined
@@ -274,6 +276,7 @@ async function absorbNewLogLines(ledger: EvidenceLedger, nowMs: number): Promise
 
 async function runRefresh(nowMs: number): Promise<ReadonlyMap<string, NodeEvidence>> {
   const ledger = await (current ??= readLedger())
+  cachedLedger = ledger
   try {
     const changed = await absorbNewLogLines(ledger, nowMs)
     pruneEvidenceLedger(ledger, nowMs)
@@ -284,6 +287,13 @@ async function runRefresh(nowMs: number): Promise<ReadonlyMap<string, NodeEviden
     // 日志目录读不到：沿用已有台账
   }
   return scoreNodeEvidence(ledger, nowMs)
+}
+
+/** 纯内存读取已载入的稳定度评分（0 磁盘 I/O，未载入时返回空 Map）。 */
+export function getCachedCursorNodeEvidence(
+  nowMs: number = Date.now()
+): ReadonlyMap<string, NodeEvidence> {
+  return cachedLedger ? scoreNodeEvidence(cachedLedger, nowMs) : new Map()
 }
 
 /** 并发调用共用同一次刷新：两次扫描叠在一起会把同一段日志记两遍。 */

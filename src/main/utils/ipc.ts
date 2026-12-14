@@ -19,6 +19,7 @@
 //         service/manager::serviceStatus/installService/uninstallService/startService… (POS: service 密钥管理与初始化) ·
 //         sparkleAgyProbeSnapshot::getSparkleAgyProbeSnapshot (POS: agy 展示快照) ·
 //         sparkleGrokProbeSnapshot::getSparkleGrokProbeSnapshot (POS: grok 展示快照) ·
+//         cursorStablePoolHealthRuntime::getCursorPoolStatus (POS: Cursor 稳定池连续运行时长与台账内存快照) ·
 //         src/shared/buildStamp::SPARKLE_BUILD_STAMP/SPARKLE_SEMVER (POS: 构建标识) ·
 //         subStoreApi::subStoreCollections/subStoreSubs (POS: Sub-Store 订阅接口) ·
 //         sys/autoRun::checkAutoRun/disableAutoRun/enableAutoRun (POS: 开机自启) ·
@@ -269,6 +270,12 @@ export function registerIpcMainHandlers(): void {
     ipcErrorWrapper(async () => {
       const { getSparkleGrokProbeSnapshot } = await import('../core/sparkleGrokProbeSnapshot')
       return getSparkleGrokProbeSnapshot()
+    })()
+  )
+  ipcMain.handle('getCursorPoolStatus', () =>
+    ipcErrorWrapper(async () => {
+      const { getCursorPoolStatus } = await import('../core/cursorStablePoolHealthRuntime')
+      return getCursorPoolStatus()
     })()
   )
   ipcMain.handle('mihomoProxyProviders', ipcErrorWrapper(mihomoProxyProviders))

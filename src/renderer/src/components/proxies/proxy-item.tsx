@@ -13,12 +13,13 @@ import {
   formatFlakyDelayTooltip,
   formatProxyDelaySampleAge,
   formatProxyDelayTooltip,
-  PROXY_DELAY_AGE_TICK_MS,
+  PROXY_DELAY_AGE_TICK_MS
 } from '@renderer/utils/proxy-delay-sample-age'
 import { effectiveProxyDelay, judgeProxyForUrl } from '@sparkle-core/proxyDelayVerdictCore'
 import { mihomoUnfixedProxy } from '@renderer/utils/ipc'
 import { useProbeWarmup } from '@renderer/hooks/use-probe-warmup'
 import AgyDelayControl from './agy-delay-control'
+import CursorUptimeBadge from './cursor-uptime-badge'
 import GrokDelayControl from './grok-delay-control'
 import ProxyDetailTooltip from './proxy-detail-tooltip'
 
@@ -38,6 +39,8 @@ interface Props {
   agyProbe?: AgyProbeSample | null
   /** grok 组专用：undefined = 不是 grok 组；null = grok 组但尚无实测样本。 */
   grokProbe?: GrokProbeSample | null
+  /** `🎯 Cursor 专用` 当前激活出口的连续运行时长与缓存台账实绩。 */
+  cursorStatus?: CursorPoolStatus
 }
 
 const isGroup = (
@@ -82,7 +85,7 @@ const ProxyDelayControl: React.FC<ProxyDelayControlProps> = ({
   flaky,
   onDelay,
   buttonClassName,
-  textClassName = 'text-xs',
+  textClassName = 'text-xs'
 }) => {
   const [ageNowMs, setAgeNowMs] = useState(() => Date.now())
 
@@ -165,7 +168,8 @@ const ProxyItem: React.FC<Props> = (props) => {
     onSelect,
     onProxyDelay,
     agyProbe,
-    grokProbe
+    grokProbe,
+    cursorStatus
   } = props
   const shouldShowGroupSelectedProxy =
     showGroupSelectedProxy && isGroup(proxy) && Boolean(proxy.now)
@@ -273,11 +277,19 @@ const ProxyItem: React.FC<Props> = (props) => {
     onProxyDelay(proxy.name, group)
       .then((result) => {
         if (result.delay === 0 && result.message) {
-          notify(`测速失败：${formatUnknownErrorForUi(result.message)}`, { forceToast: true, variant: 'warning', timeout: 5000 })
+          notify(`测速失败：${formatUnknownErrorForUi(result.message)}`, {
+            forceToast: true,
+            variant: 'warning',
+            timeout: 5000
+          })
         }
       })
       .catch((error: unknown) => {
-        notify(`测速失败：${formatUnknownErrorForUi(error)}`, { forceToast: true, variant: 'warning', timeout: 6000 })
+        notify(`测速失败：${formatUnknownErrorForUi(error)}`, {
+          forceToast: true,
+          variant: 'warning',
+          timeout: 6000
+        })
       })
       .finally(() => {
         mutateProxies()
@@ -330,6 +342,7 @@ const ProxyItem: React.FC<Props> = (props) => {
                     {proxy.udp !== undefined && !shouldShowGroupSelectedProxy && (
                       <span className="ml-1 opacity-60"> UDP</span>
                     )}
+                    {cursorStatus && <CursorUptimeBadge status={cursorStatus} />}
                     {shouldShowGroupSelectedProxy && (
                       <>
                         <span className="mx-1">→</span>
@@ -378,6 +391,7 @@ const ProxyItem: React.FC<Props> = (props) => {
                   {proxyDisplayLayout === 'single' && (
                     <>
                       <div className="inline ml-2 text-foreground-500">{proxy.type}</div>
+                      {cursorStatus && <CursorUptimeBadge status={cursorStatus} />}
                       {shouldShowGroupSelectedProxy && (
                         <div className="inline ml-2 text-foreground-500 flag-emoji">
                           → {proxy.now}

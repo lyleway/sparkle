@@ -279,3 +279,21 @@ interface GrokProbeSample {
 }
 
 type GrokProbeSnapshot = Record<string, GrokProbeSample>
+
+/** `🎯 Cursor 专用` 当前激活出口的纯内存运行状态（连续在位时长 + 缓存台账实绩）。 */
+interface CursorPoolStatus {
+  /** 当前激活成员名（池内带前缀名或原名）；未观测到时为空串。 */
+  activeNode: string
+  /** 当前成员对应的订阅原名；未观测到时为空串。 */
+  originalName: string
+  /** 本次连续在位起始时间戳（毫秒）；0 表示尚未建立观测。 */
+  sinceMs: number
+  /** 台账加权尝试次数（无记录时省略）。 */
+  attempts?: number
+  /** 台账加权失败次数（无记录时省略）。 */
+  failures?: number
+  /** 台账加权失败率（0..1，无记录时省略）。 */
+  failureRate?: number
+  /** 台账稳定度分档（无记录时省略）。 */
+  tier?: 'proven' | 'unknown' | 'bad'
+}

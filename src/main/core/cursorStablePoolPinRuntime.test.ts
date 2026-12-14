@@ -37,6 +37,12 @@ function resetWorld(): void {
 }
 
 function installMocks(): void {
+  mock.module('./cursorStablePoolHealthRuntime', {
+    exports: {
+      observeCursorActiveNode: (): void => undefined,
+      resetCursorHealthTracker: (): void => undefined
+    }
+  })
   mock.module('../utils/log', {
     exports: {
       appendAppLog: async (line: string): Promise<void> => {

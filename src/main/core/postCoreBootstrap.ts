@@ -201,6 +201,11 @@ async function runPostReadyServices(): Promise<void> {
     startCursorStablePoolPin()
   })
 
+  await guarded('[CursorStablePool]: health guard start failed', async () => {
+    const { startCursorStablePoolHealthGuard } = await import('./cursorStablePoolHealthRuntime')
+    startCursorStablePoolHealthGuard()
+  })
+
   setTimeout(() => {
     void guarded('[PostCoreBootstrap]: regional url-test warmup failed', warmupRegionalGroups).then(
       endProbeWarmup

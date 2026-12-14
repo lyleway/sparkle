@@ -48,6 +48,11 @@ export async function getSparkleGrokProbeSnapshot(): Promise<GrokProbeSnapshot> 
   return ipcErrorWrapper(await window.electron.ipcRenderer.invoke('getSparkleGrokProbeSnapshot'))
 }
 
+/** `🎯 Cursor 专用` 当前激活出口的连续运行时长与缓存台账实绩（纯内存读，0 磁盘 I/O）。 */
+export async function getCursorPoolStatus(): Promise<CursorPoolStatus> {
+  return ipcErrorWrapper(await window.electron.ipcRenderer.invoke('getCursorPoolStatus'))
+}
+
 export async function mihomoProxyProviders(): Promise<ControllerProxyProviders> {
   return ipcErrorWrapper(await window.electron.ipcRenderer.invoke('mihomoProxyProviders'))
 }

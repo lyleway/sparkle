@@ -30,6 +30,7 @@ import { MdDoubleArrow, MdTune } from 'react-icons/md'
 import { useGroups } from '@renderer/hooks/use-groups'
 import { useAgyProbeSnapshot } from '@renderer/hooks/use-agy-probe-snapshot'
 import { useGrokProbeSnapshot } from '@renderer/hooks/use-grok-probe-snapshot'
+import { useCursorPoolStatus } from '@renderer/hooks/use-cursor-pool-status'
 import { useDedicatedGroupSwitches } from '@renderer/hooks/use-dedicated-group-switches'
 import { useLatest } from '@renderer/hooks/use-latest'
 import { useProxyColumns } from '@renderer/hooks/use-proxy-columns'
@@ -37,7 +38,11 @@ import { useProxyGroupDelayTest } from '@renderer/hooks/use-proxy-group-delay-te
 import { useProxyGroupLocate } from '@renderer/hooks/use-proxy-group-locate'
 import { useProxyGroupState } from '@renderer/hooks/use-proxy-group-state'
 import ProbeWarmupChip from '@renderer/components/proxies/probe-warmup-chip'
-import { AGY_DEDICATED_GROUP_NAME, GROK_DEDICATED_GROUP_NAME } from '@sparkle-core/cursorProxyGroup'
+import {
+  AGY_DEDICATED_GROUP_NAME,
+  CURSOR_DEDICATED_GROUP_NAME,
+  GROK_DEDICATED_GROUP_NAME
+} from '@sparkle-core/cursorProxyGroup'
 import { dedicatedGroupIdOf, type DedicatedGroupId } from '@sparkle-core/dedicatedGroups'
 import { withDisabledGroupPlaceholders } from '@sparkle-core/dedicatedGroupPlaceholderCore'
 import { useControledMihomoConfig } from '@renderer/hooks/use-controled-mihomo-config'
@@ -55,6 +60,8 @@ const Proxies: React.FC = () => {
   )
   const agyProbeSnapshot = useAgyProbeSnapshot()
   const grokProbeSnapshot = useGrokProbeSnapshot()
+  const cursorActiveKey = liveGroups.find((g) => g.name === CURSOR_DEDICATED_GROUP_NAME)?.now ?? ''
+  const cursorPoolStatus = useCursorPoolStatus(cursorActiveKey)
   const { appConfig } = useAppConfig()
   const {
     proxyDisplayLayout = 'double',
@@ -276,6 +283,13 @@ const Proxies: React.FC = () => {
                 ? (grokProbeSnapshot[proxy.name] ?? null)
                 : undefined
             }
+            cursorStatus={
+              grps[groupIndex].name === CURSOR_DEDICATED_GROUP_NAME &&
+              proxy.name === grps[groupIndex].now &&
+              cursorPoolStatus.activeNode === proxy.name
+                ? cursorPoolStatus
+                : undefined
+            }
           />
         )
       }
@@ -299,7 +313,7 @@ const Proxies: React.FC = () => {
         <div>Never See This</div>
       )
     },
-    [agyProbeSnapshot, grokProbeSnapshot]
+    [agyProbeSnapshot, grokProbeSnapshot, cursorPoolStatus]
   )
 
   return (

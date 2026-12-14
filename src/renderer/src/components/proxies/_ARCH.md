@@ -24,6 +24,7 @@
 | `probe-delay-control.tsx` | 应用层实测 Chip 的共同外壳：短文案 + 色调 + tooltip + 样本年龄；不参与口径换算 |
 | `agy-delay-control.tsx` | `🎯 agy 专用` 组的延迟展示：只显示**真实 agy 结论**：可用显示秒级 + 距上次探测时间，失败显示「失败」+ 原因，锁区显示「锁区」，未探测显示「—」；该组组头显示「agy 实测」、隐藏 group 手动测速按钮、不渲染 mihomo 详情弹窗/柱图，避免用 gstatic 网络 RTT 冒充 agy 响应时间 |
 | `grok-delay-control.tsx` | `grok 专用` 组的延迟展示：只显示**真实 grok.com HEAD 结论**：200 显示毫秒 + 样本年龄，403 显示「403」（Cloudflare 挑战），超时显示「超时」，未探测显示「—」；该组组头显示「grok 实测」、隐藏会误判 403 的 mihomo 手动测速、不渲染 mihomo 详情弹窗 |
+| `cursor-uptime-badge.tsx` | `🎯 Cursor 专用` 当前激活出口的紧凑连续运行时长徽章（`· 连续 3h 20m`），悬停展示起始时刻与主进程缓存台账实绩（`近期 N 次 / M 失败`） |
 | `probe-warmup-chip.tsx` | 页头「测速预热中」提示；状态来自 `@renderer/hooks/use-probe-warmup`，窗口内 `proxy-item.tsx` 对无可信样本的节点显示 loading 而非「测试」/「超时」 |
 | `proxy-detail-tooltip.tsx` | Portal 浮层：展示完整节点名（不省略，支持自适应折行）、该组探测地址上的测速柱图、探测地址、其它探测地址上的表现（区分「只对该地址不通」与「整个节点不通」）与存活状态 |
 | `proxy-setting-drawer.tsx` | 代理页设置抽屉（含上述 Switch） |

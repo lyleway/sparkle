@@ -1,5 +1,6 @@
 // [INPUT] cursorStablePoolPin::createStablePoolPin (POS: Cursor 稳定池出口的粘性固定控制器) ·
 //         cursorStablePoolCore::POOL_HEALTH_CHECK (POS: Cursor 稳定池的纯逻辑) ·
+//         cursorStablePoolHealthRuntime::observeCursorActiveNode/resetCursorHealthTracker (POS: Cursor 稳定池实时数据面自愈与连续时长追踪) ·
 //         cursorProxyGroup::CURSOR_DEDICATED_GROUP_NAME/CURSOR_DELAY_TEST_URL (POS: Sparkle 分组命名的唯一出处) ·
 //         mihomoApi::mihomoGroupDetail/mihomoProxies/mihomoChangeProxy/mihomoUnfixedProxy/mihomoProxyDelay (POS: mihomo 控制器访问层) ·
 //         proxyProbeHistoryCore::resolveProbeRecord (POS: 节点探测样本唯一取数口径) ·
@@ -14,6 +15,7 @@ import { appendAppLog } from '../utils/log'
 import { CURSOR_DEDICATED_GROUP_NAME, CURSOR_DELAY_TEST_URL } from './cursorProxyGroup'
 import { createStablePoolPin } from './cursorStablePoolPin'
 import { POOL_HEALTH_CHECK } from './cursorStablePoolCore'
+import { observeCursorActiveNode, resetCursorHealthTracker } from './cursorStablePoolHealthRuntime'
 import {
   mihomoChangeProxy,
   mihomoGroupDetail,
@@ -26,7 +28,11 @@ import { resolveProbeRecord } from './proxyProbeHistoryCore'
 const POLL_INTERVAL_MS = 3000
 
 const pin = createStablePoolPin({
-  loadGroup: () => mihomoGroupDetail(CURSOR_DEDICATED_GROUP_NAME),
+  loadGroup: async () => {
+    const group = await mihomoGroupDetail(CURSOR_DEDICATED_GROUP_NAME)
+    observeCursorActiveNode(group.now)
+    return group
+  },
   isAlive: async (poolNode) => {
     const proxy = (await mihomoProxies()).proxies[poolNode]
     if (!proxy) {
@@ -66,7 +72,10 @@ function runPoll(): Promise<void> {
   polling = true
   return pin
     .pollOnce()
-    .catch(() => pin.reset())
+    .catch(() => {
+      pin.reset()
+      resetCursorHealthTracker()
+    })
     .finally(() => {
       polling = false
     })
@@ -76,6 +85,7 @@ function runPoll(): Promise<void> {
 export function notifyStablePoolUnfixed(group: string): void {
   if (group === CURSOR_DEDICATED_GROUP_NAME) {
     pin.reset()
+    resetCursorHealthTracker()
   }
 }
 
