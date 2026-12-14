@@ -1,8 +1,8 @@
 // [INPUT] cursorAppBundlePathsCore::CURSOR_DEDICATED_PROCESS_PATH_PATTERNS/CURSOR_DIRECT_FALLBACK_APP_PATH_PREFIXES/CURSOR_NODE_SELECT_APP_PATH_PREFIXES (POS: Cursor 进程路径常量) ·
 //         cursorProxyGroup::CURSOR_DEDICATED_GROUP_NAME/LEGACY_CURSOR_DEDICATED_GROUP_NAMES/resolveCursorStableSelectorGroup/resolveGeneralProxySelectGroup (POS: Sparkle 分组名常量与判定谓词) ·
 //         ruleSyntax::parseRule (POS: 规则文本解析与策略改写)
-// [OUTPUT] CURSOR_PROXY_DOMAINS · CURSOR_RULE_HOST_MARKERS · stripUnscopedCursorDedicatedRules · injectCursorDomainRules
-// [POS] Cursor 路由规则注入：Cursor 域名规则与进程路径限定 AND 规则 → `🎯 Cursor 专用`（命中进程的全部连接走专用组，与域名无关）；清理未限定路径的旧 Cursor 规则。规则文本一律经 `ruleSyntax` 读取。
+// [OUTPUT] CURSOR_LAN_DIRECT_RULES · CURSOR_RULE_HOST_MARKERS · stripUnscopedCursorDedicatedRules · injectCursorDomainRules
+// [POS] Cursor 路由规则注入：私网直连保底 + 进程路径正则规则 → `🎯 Cursor 专用`（命中进程的非局域网连接全部走专用组，不靠域名枚举、也不留被遮蔽的冗余 AND 规则）；清理未限定路径的旧 Cursor 规则。规则文本一律经 `ruleSyntax` 读取。
 
 import {
   CURSOR_DEDICATED_PROCESS_PATH_PATTERNS,
@@ -17,33 +17,17 @@ import {
 } from './cursorProxyGroup'
 import { parseRule } from './ruleSyntax'
 
-/** Cursor Agent / Chat API hosts (HTTP/2 bidi + SSE). */
-export const CURSOR_PROXY_DOMAINS = [
-  'agent.api5.cursor.sh',
-  'agentn.global.api5.cursor.sh',
-  'agentn.global.api5lat.cursor.sh',
-  'api2.cursor.sh',
-  'api2geo.cursor.sh',
-  'api2direct.cursor.sh',
-  'api3.cursor.sh',
-  'api4.cursor.sh',
-  'api5.cursor.sh',
-  'us-asia.gcpp.cursor.sh',
-  'us-eu.gcpp.cursor.sh',
-  'us-only.gcpp.cursor.sh',
-  'prod.authentication.cursor.sh',
-  'authenticator.cursor.sh',
-  'repo42.cursor.sh',
-  'downloads.cursor.com',
-  'cursor-cdn.com',
-  'metrics.cursor.sh',
-  'cursorapi.com'
+/**
+ * 进程路径兜底排在订阅 `GEOIP,LAN` 之前，必须先保底私网 / 回环直连，
+ * 避免 Cursor 扩展宿主或 MCP 访问本机与局域网服务被拉进代理；`no-resolve` 避免对域名连接触发额外 DNS。
+ */
+export const CURSOR_LAN_DIRECT_RULES = [
+  'IP-CIDR,127.0.0.0/8,DIRECT,no-resolve',
+  'IP-CIDR,10.0.0.0/8,DIRECT,no-resolve',
+  'IP-CIDR,172.16.0.0/12,DIRECT,no-resolve',
+  'IP-CIDR,192.168.0.0/16,DIRECT,no-resolve',
+  'IP-CIDR,169.254.0.0/16,DIRECT,no-resolve'
 ] as const
-
-function buildAndRule(innerRules: readonly string[], mainGroup: string): string {
-  const wrapped = innerRules.map((rule) => `(${rule})`).join(',')
-  return `AND,(${wrapped}),${mainGroup}`
-}
 
 function pushRuleIfMissing(prefix: string[], existing: Set<string>, rule: string): void {
   if (!existing.has(rule)) {
@@ -156,32 +140,12 @@ function injectPathScopedRules(
 ): void {
   for (const pattern of processPathPatterns) {
     const pathMatcher = buildProcessPathMatcher(pattern)
-
-    for (const domain of CURSOR_PROXY_DOMAINS) {
-      pushRuleIfMissing(
-        prefix,
-        existing,
-        buildAndRule([`DOMAIN,${domain}`, pathMatcher], mainGroup)
-      )
-    }
-
-    pushRuleIfMissing(
-      prefix,
-      existing,
-      buildAndRule([`DOMAIN-SUFFIX,cursor.sh`, pathMatcher], mainGroup)
-    )
-    pushRuleIfMissing(
-      prefix,
-      existing,
-      buildAndRule([`DOMAIN-SUFFIX,cursor.com`, pathMatcher], mainGroup)
-    )
-
     pushRuleIfMissing(prefix, existing, `${pathMatcher},${mainGroup}`)
   }
 }
 
 /**
- * Prepend process-path-scoped Cursor rules:
+ * Prepend process-path-scoped Cursor rules (with private LAN DIRECT guards ahead of them):
  * - dedicated processes (default: any `Cursor*.app` bundle + cursor-agent runtime) → 🎯 Cursor 专用
  * - node-select bundles (default: none) → 🚀 节点选择 / 自动选择
  * - optional DIRECT fallback prefixes when configured
@@ -221,6 +185,9 @@ export function injectCursorDomainRules(
   }
 
   stripUnscopedCursorDedicatedRules(profile)
+  for (const lanRule of CURSOR_LAN_DIRECT_RULES) {
+    pushRuleIfMissing(prefix, existing, lanRule)
+  }
   if (hasDedicatedWork && dedicatedGroup) {
     injectPathScopedRules(prefix, existing, dedicatedGroup, dedicatedPatterns)
   }

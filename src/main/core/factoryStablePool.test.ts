@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { after, before, beforeEach, describe, it } from 'node:test'
 import { CURSOR_DEDICATED_GROUP_NAME, CURSOR_STABLE_POOL_GROUP_NAME } from './cursorProxyGroup'
-import { poolNodeNameOf } from './cursorStablePoolCore'
+import { POOL_HEALTH_CHECK, poolNodeNameOf } from './cursorStablePoolCore'
 import {
   GROUP,
   groupNames,
@@ -56,8 +56,8 @@ describe('factory: Cursor stable pool', () => {
     assert.equal(pool?.type, 'fallback')
     assert.deepEqual(pool?.proxies, [poolNodeNameOf('日本 01'), poolNodeNameOf('台湾 01')])
     assert.equal(pool?.lazy, false, 'probing must continue while Cursor is idle')
-    assert.equal(pool?.interval, 10)
-    assert.equal(pool?.timeout, 5000)
+    assert.equal(pool?.interval, POOL_HEALTH_CHECK.interval)
+    assert.equal(pool?.timeout, POOL_HEALTH_CHECK.timeout)
     const names = groupNames(config)
     assert.equal(
       names.indexOf(CURSOR_STABLE_POOL_GROUP_NAME),

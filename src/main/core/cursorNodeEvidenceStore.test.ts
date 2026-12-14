@@ -184,7 +184,7 @@ describe('cursorNodeEvidenceStore', () => {
   it('rebuilds the ledger from the logs when the saved copy is corrupt', async () => {
     writeLog('core-2026-12-8.log', traffic('甲', NOW - 400_000, 2200, 0).lines, 1000)
     const expected = (await refresh()).get('甲')
-    writeFileSync(ledgerFile(), '{"version":2,"days":', 'utf8')
+    writeFileSync(ledgerFile(), '{"version":3,"days":', 'utf8')
 
     store = freshStore()
 
@@ -325,17 +325,35 @@ describe('cursorNodeEvidenceStore', () => {
       }
     })
 
-    it('notices a trim that lands right after the last read of a scan', async () => {
+    it('notices a trim that lands right after the last read of a scan and retries atomically', async () => {
       const file = writeLog('core-2026-12-8.log', traffic('甲', NOW - 900_000, 2000).lines, 1000)
       assert.equal(await attemptsOf('甲'), 2000)
 
       append(file, traffic('甲', NOW - 600_000, 500).lines)
-      // 这个文件的第 1 次读取是开头指纹，第 2 次读完新增的 500 行；服务紧接着就裁掉开头
+      // 这个文件的第 1 次读取是开头指纹，第 2 次读完新增的 500 行；服务紧接着就裁掉开头，
+      // 读后复核会发现开头变化并放弃本轮未提交结果、按新开头重读一次
       afterRead = { afterReads: 2, run: () => trimHead(file, 1500) }
       assert.equal(await attemptsOf('甲'), 2500)
 
       append(file, traffic('甲', NOW - 300_000, 2000).lines)
       assert.equal(await attemptsOf('甲'), 4500)
+    })
+
+    it('drops a torn mid-chunk read when a trim lands between chunks and recovers cleanly', async () => {
+      const file = writeLog(
+        'core-2026-12-8.log',
+        traffic('跨块节点', NOW - 3_000_000, 13_000).lines,
+        1000
+      )
+      // 第 1 次读开头指纹，第 2 次读完第一个 1MB 块后文件被原地裁掉前 5000 行
+      afterRead = { afterReads: 2, run: () => trimHead(file, 5000) }
+
+      const attempts = await attemptsOf('跨块节点')
+      assert.equal(
+        attempts,
+        8000,
+        'retries cleanly on the trimmed file without mixing old/new chunks'
+      )
     })
 
     it('starts over when a log was cut short at its end and then grew again', async () => {

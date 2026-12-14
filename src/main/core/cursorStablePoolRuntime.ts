@@ -1,44 +1,67 @@
-// [INPUT] cursorStablePoolMaintainer::maintainCursorStablePool/INITIAL_POOL_MEMORY/PoolPorts (POS: Cursor 稳定池的维护编排) ·
-//         cursorStablePoolCore::selectPoolCatalog/resolvePoolLiveness (POS: Cursor 稳定池的纯逻辑) ·
+// [INPUT] cursorStablePoolMaintainer::maintainCursorStablePool/INITIAL_POOL_MEMORY/PoolPorts/PoolLivenessProbe/RankedCandidates (POS: Cursor 稳定池的维护编排) ·
+//         cursorStablePoolCore::CURSOR_POOL_ADMISSION_KBPS/selectPoolCatalog/resolvePoolLiveness (POS: Cursor 稳定池的纯逻辑) ·
+//         cursorStablePoolPinRuntime::pollStablePoolPinNow (POS: Cursor 稳定池粘性固定接线) ·
 //         cursorStablePoolStore::loadCursorStablePoolState/saveCursorStablePoolState (POS: 稳定池状态的落盘) ·
-//         cursorNodeEvidenceStore::refreshCursorNodeEvidence · cursorNodeEvidenceCore::rankByEvidence (POS: 节点稳定度台账) ·
+//         cursorNodeEvidenceStore::refreshCursorNodeEvidence · cursorNodeEvidenceCore::rankByEvidence/NodeEvidence (POS: 节点稳定度台账) ·
 //         autoSelectQualityWalk::walkForQualifiedNode (POS: 候选遍历) ·
+//         defaultAutoSwitchProxy::AUTO_SELECT_DELAY_PROBE_URL (POS: 自动选择测速目标) ·
 //         sparkleThroughputProbe::measureNodeThroughput/GOOGLE_TARGET/CONTROL_TARGET (POS: 单节点下载吞吐实测) ·
 //         sparkleGeminiProbe::verifyNodeGeminiRegion (POS: Gemini 地区探测与缓存) ·
 //         sparkleNodeQualityCache::markNodesSunk (POS: 吞吐判劣节点的沉底记录) ·
 //         sparkleFastLatencyOrder::loadSparkleFastDelaySnapshot (POS: sparkle-fast 延迟序) ·
+//         sparkleFastLatencyOrderCore::collectNodeDelays (POS: 历史折算与迟滞) ·
 //         sparkleFastProviderExclusions::loadFastProviderExclusions (POS: sparkle-fast 剔除/沉底依据) ·
-//         sparkleFastProviderCore::orderProxiesByRegionPriority (POS: sparkle-fast provider 文件生成) ·
+//         sparkleFastProviderCore::FAST_NODE_PROVIDER_FILENAME/FAST_NODE_PROVIDER_ID/orderProxiesByRegionPriority/NodeDelayMap/FastProviderExclusions (POS: sparkle-fast provider 文件生成) ·
 //         regionPriority::resolveAiDedicatedRegionPriority (POS: 地区优先级与地区匹配) ·
 //         overrideProfile::overrideProfile (POS: 覆写层) · provider::extractProxies (POS: provider 文件热刷新) ·
-//         mihomoApi::mihomoProxies (POS: mihomo 控制器访问层) · networkStartupGraceCore::NETWORK_MONITOR_STARTUP_GRACE_MS (POS: 内核就绪后的启动宽限常量) ·
-//         runtimeConfigSync::regenerateAndSyncProfile (POS: 运行时配置对齐接线) · utils/log::appendAppLog (POS: 应用日志与内核日志)
-// [OUTPUT] runCursorStablePoolMaintenance · startCursorStablePoolLoop
-// [POS] Cursor 稳定池维护的运行时接线：把真实的订阅、探测、控制器与配置对齐能力装配成维护编排的端口，并按固定周期驱动；自身不含决策逻辑。
+//         mihomoApi::mihomoProxies/mihomoProxyProviders (POS: mihomo 控制器访问层) · networkStartupGraceCore::NETWORK_MONITOR_STARTUP_GRACE_MS (POS: 内核就绪后的启动宽限常量) ·
+//         runtimeConfigSync::regenerateAndSyncProfile (POS: 运行时配置对齐接线) · utils/dirs::profilesDir · utils/yaml::parseYaml · utils/log::appendAppLog
+// [OUTPUT] RankCandidateDeps · loadFastDelays · rankPoolCandidates · runCursorStablePoolMaintenance · startCursorStablePoolLoop
+// [POS] Cursor 稳定池维护的运行时接线：把真实的订阅、探测、控制器与配置对齐能力装配成维护编排的端口，并按固定周期驱动；
+// 延迟样本优先直读内核 `sparkle-fast` provider 实时内存记录，回退磁盘快照时按 `sparkle-fast-proxies.yaml` 原集校验指纹（避免全量商用目录与裁剪后的 fast provider 指纹错配导致候选恒为空）。
 // 开关与 Cursor 规则注入同源：`cursorBidiOptimize` 关闭时规则不会把 Cursor 流量引向专用组，池既不注入也不维护。
 
+import { readFile } from 'fs/promises'
+import path from 'path'
 import { getAppConfig, getProfile, getProfileConfig } from '../config'
+import { profilesDir } from '../utils/dirs'
 import { describeError } from '../utils/errorMessage'
 import { appendAppLog } from '../utils/log'
+import { parseYaml } from '../utils/yaml'
 import { walkForQualifiedNode } from './autoSelectQualityWalk'
-import { rankByEvidence } from './cursorNodeEvidenceCore'
+import { rankByEvidence, type NodeEvidence } from './cursorNodeEvidenceCore'
 import { refreshCursorNodeEvidence } from './cursorNodeEvidenceStore'
-import { resolvePoolLiveness, selectPoolCatalog } from './cursorStablePoolCore'
+import {
+  CURSOR_POOL_ADMISSION_KBPS,
+  resolvePoolLiveness,
+  selectPoolCatalog
+} from './cursorStablePoolCore'
 import {
   INITIAL_POOL_MEMORY,
   maintainCursorStablePool,
   type PoolCatalog,
+  type PoolLivenessProbe,
   type PoolPorts,
-  type PoolRuntimeMemory
+  type PoolRuntimeMemory,
+  type RankedCandidates
 } from './cursorStablePoolMaintainer'
+import { pollStablePoolPinNow } from './cursorStablePoolPinRuntime'
 import { loadCursorStablePoolState, saveCursorStablePoolState } from './cursorStablePoolStore'
-import { mihomoProxies } from './mihomoApi'
+import { AUTO_SELECT_DELAY_PROBE_URL } from './defaultAutoSwitchProxy'
+import { mihomoProxies, mihomoProxyProviders } from './mihomoApi'
 import { NETWORK_MONITOR_STARTUP_GRACE_MS } from './networkStartupGraceCore'
 import { overrideProfile } from './overrideProfile'
 import { extractProxies } from './provider'
 import { resolveAiDedicatedRegionPriority } from './regionPriority'
 import { loadSparkleFastDelaySnapshot } from './sparkleFastLatencyOrder'
-import { orderProxiesByRegionPriority } from './sparkleFastProviderCore'
+import { collectNodeDelays } from './sparkleFastLatencyOrderCore'
+import {
+  FAST_NODE_PROVIDER_FILENAME,
+  FAST_NODE_PROVIDER_ID,
+  orderProxiesByRegionPriority,
+  type FastProviderExclusions,
+  type NodeDelayMap
+} from './sparkleFastProviderCore'
 import { loadFastProviderExclusions } from './sparkleFastProviderExclusions'
 import { verifyNodeGeminiRegion } from './sparkleGeminiProbe'
 import { markNodesSunk } from './sparkleNodeQualityCache'
@@ -62,13 +85,49 @@ async function loadCatalog(): Promise<PoolCatalog | undefined> {
   return { profileId: current, entries: selectPoolCatalog(extractProxies(profile)) }
 }
 
-async function rankCandidates(catalog: PoolCatalog): Promise<readonly string[]> {
+/**
+ * 优先直接读内核 `sparkle-fast` provider 里的实时延迟样本；
+ * 仅在内存样本为空时回退磁盘快照，并用 `sparkle-fast-proxies.yaml` 自身的节点集合校验指纹。
+ */
+export async function loadFastDelays(): Promise<NodeDelayMap> {
+  try {
+    const provider = (await mihomoProxyProviders()).providers[FAST_NODE_PROVIDER_ID]
+    const live = collectNodeDelays(provider?.proxies ?? [], AUTO_SELECT_DELAY_PROBE_URL)
+    if (live.size > 0) {
+      return live
+    }
+  } catch {
+    // 控制器暂不可达时退回磁盘快照
+  }
+  try {
+    const filePath = path.join(profilesDir(), FAST_NODE_PROVIDER_FILENAME)
+    const document = parseYaml<{ proxies?: Record<string, unknown>[] }>(
+      await readFile(filePath, 'utf8')
+    )
+    return await loadSparkleFastDelaySnapshot(document.proxies ?? [])
+  } catch {
+    return new Map()
+  }
+}
+
+export interface RankCandidateDeps {
+  getRegionPriority: () => Promise<string[]>
+  loadDelays: () => Promise<NodeDelayMap>
+  loadExclusions: (records: readonly Record<string, unknown>[]) => Promise<FastProviderExclusions>
+  loadEvidence: () => Promise<ReadonlyMap<string, NodeEvidence>>
+  log: (message: string) => Promise<void>
+}
+
+export async function rankPoolCandidates(
+  catalog: PoolCatalog,
+  deps: RankCandidateDeps
+): Promise<RankedCandidates> {
   const records = catalog.entries.map((entry) => entry.record)
-  const [{ proxySwitchPriority = [] }, delays, exclusions, evidence] = await Promise.all([
-    getAppConfig(),
-    loadSparkleFastDelaySnapshot(records),
-    loadFastProviderExclusions(records),
-    refreshCursorNodeEvidence()
+  const [proxySwitchPriority, delays, exclusions, evidence] = await Promise.all([
+    deps.getRegionPriority(),
+    deps.loadDelays(),
+    deps.loadExclusions(records),
+    deps.loadEvidence()
   ])
   const ordered = orderProxiesByRegionPriority(
     records,
@@ -84,37 +143,44 @@ async function rankCandidates(catalog: PoolCatalog): Promise<readonly string[]> 
         !exclusions.sunkNodeNames.has(name) &&
         !exclusions.blockedNodeNames.has(name)
     )
-  const ranked = rankByEvidence(alive, evidence)
+  const names = rankByEvidence(alive, evidence)
+  const proven = new Set(names.filter((name) => evidence.get(name)?.tier === 'proven'))
   if (evidence.size > 0) {
-    const proven = ranked.filter((name) => evidence.get(name)?.tier === 'proven').length
-    await log(
-      `candidates ranked by stability evidence: ${proven} proven first, ${alive.length - ranked.length} excluded as unstable`
+    await deps.log(
+      `candidates ranked by stability evidence: ${proven.size} proven first, ${alive.length - names.length} excluded as unstable`
     )
   }
-  return ranked
+  return { names, proven }
+}
+
+const runtimeRankDeps: RankCandidateDeps = {
+  getRegionPriority: async () => (await getAppConfig()).proxySwitchPriority ?? [],
+  loadDelays: loadFastDelays,
+  loadExclusions: loadFastProviderExclusions,
+  loadEvidence: () => refreshCursorNodeEvidence(),
+  log
 }
 
 async function applyMembership(profileId: string): Promise<void> {
   const { regenerateAndSyncProfile } = await import('./runtimeConfigSync')
   await regenerateAndSyncProfile(profileId)
+  // 成员被移出并重载后可能从 cache.db 还原出孤儿固定：立即清理，不等下一个 3 秒节拍
+  await pollStablePoolPinNow()
 }
 
 function createPorts(): PoolPorts {
   return {
     now: Date.now,
-    sleep: (ms) =>
-      new Promise((resolve) => {
-        setTimeout(resolve, ms)
-      }),
     loadCatalog,
-    rankCandidates,
+    rankCandidates: (catalog) => rankPoolCandidates(catalog, runtimeRankDeps),
     loadState: loadCursorStablePoolState,
     saveState: saveCursorStablePoolState,
-    readLiveness: async () => {
+    readLiveness: async (): Promise<PoolLivenessProbe> => {
       try {
-        return resolvePoolLiveness((await mihomoProxies()).proxies)
+        const liveness = resolvePoolLiveness((await mihomoProxies()).proxies)
+        return liveness ? { kind: 'ok', liveness } : { kind: 'missing' }
       } catch {
-        return undefined
+        return { kind: 'unreachable' }
       }
     },
     walk: (candidates) =>
@@ -126,10 +192,10 @@ function createPorts(): PoolPorts {
           return !(verdict.definitive && !verdict.eligible)
         },
         isAdmittedRecently: () => false,
-        isCancelled: () => false
+        isCancelled: () => false,
+        admissionKbps: CURSOR_POOL_ADMISSION_KBPS
       }),
     markSunk: (names) => markNodesSunk(names),
-    measureActive: (node) => measureNodeThroughput(node, GOOGLE_TARGET),
     applyMembership,
     log
   }
@@ -139,7 +205,7 @@ let memory: PoolRuntimeMemory = INITIAL_POOL_MEMORY
 let running = false
 let loopTimer: NodeJS.Timeout | undefined
 
-/** 重入时直接跳过：一轮可能含探测与复测等待，长于周期时下一个周期不应叠加。永不抛出。 */
+/** 重入时直接跳过：一轮可能含探测等待，长于周期时下一个周期不应叠加。永不抛出。 */
 export async function runCursorStablePoolMaintenance(): Promise<void> {
   if (running) {
     return

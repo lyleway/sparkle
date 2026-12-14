@@ -35,8 +35,9 @@ const node = (name: string, extra: Json = {}): Json => ({
 const candidate = (
   name: string,
   domain: string,
-  transport: PoolCandidate['transport'] = 'tcp'
-): PoolCandidate => ({ name, domain, transport })
+  transport: PoolCandidate['transport'] = 'tcp',
+  region = ''
+): PoolCandidate => ({ name, domain, transport, region })
 
 const profileWith = (cursorMembers: string[], extra: Json = {}): MihomoConfig =>
   ({
@@ -70,11 +71,18 @@ describe('failureDomainOf', () => {
 })
 
 describe('toPoolCandidate', () => {
-  it('models TCP-family and UDP-family nodes', () => {
+  it('models TCP-family and UDP-family nodes and extracts region tags', () => {
+    assert.deepEqual(toPoolCandidate(node('🇹🇼 台湾 V1')), {
+      name: '🇹🇼 台湾 V1',
+      domain: 'example.com',
+      transport: 'tcp',
+      region: '台湾'
+    })
     assert.deepEqual(toPoolCandidate(node('a')), {
       name: 'a',
       domain: 'example.com',
-      transport: 'tcp'
+      transport: 'tcp',
+      region: ''
     })
     for (const type of ['hysteria', 'hysteria2', 'tuic', 'wireguard', ' Hysteria2 ']) {
       assert.equal(toPoolCandidate(node('u', { type }))?.transport, 'udp', type)
@@ -101,13 +109,14 @@ describe('toPoolCandidate', () => {
 })
 
 describe('selectPoolCatalog', () => {
-  it('keeps commercial nodes only, once per name, in subscription order', () => {
+  it('keeps TCP commercial nodes only when available, once per name, in subscription order', () => {
     const entries = selectPoolCatalog([
       node('a'),
       node('KR-VPS-Reality'),
+      node('hy2', { type: 'hysteria2' }),
       null,
       'text',
-      node('b'),
+      node('b', { type: 'anytls' }),
       node('a', { server: 'dup.example.net' }),
       node('c', { 'dialer-proxy': 'a' })
     ])
@@ -118,44 +127,56 @@ describe('selectPoolCatalog', () => {
     )
     assert.equal(entries[0].record.server, 'a.example.com', 'the first definition wins')
   })
+
+  it('falls back to UDP nodes only when the subscription has no TCP commercial nodes at all', () => {
+    const entries = selectPoolCatalog([
+      node('u1', { type: 'hysteria2' }),
+      node('u2', { type: 'tuic' })
+    ])
+
+    assert.deepEqual(
+      entries.map((entry) => entry.candidate.name),
+      ['u1', 'u2']
+    )
+  })
 })
 
 describe('planPoolAdmissions', () => {
   const ranked = [
-    candidate('a1', 'alpha.com'),
-    candidate('a2', 'alpha.com'),
-    candidate('b1', 'beta.com'),
-    candidate('g1', 'gamma.com', 'udp'),
-    candidate('d1', 'delta.com')
+    candidate('tw-1', 'alpha.com', 'tcp', '台湾'),
+    candidate('tw-2', 'alpha.com', 'tcp', '台湾'),
+    candidate('tw-3', 'beta.com', 'tcp', '台湾'),
+    candidate('kr-1', 'gamma.com', 'tcp', '韩国'),
+    candidate('jp-1', 'delta.com', 'tcp', '日本')
   ]
   const plan = (
     members: PoolCandidate[],
-    options: { excluded?: string[]; relaxDomain?: boolean } = {}
+    options: { excluded?: string[]; relaxDomain?: boolean; proven?: string[] } = {}
   ): string[] =>
     planPoolAdmissions({
       ranked,
       members,
       excluded: new Set(options.excluded ?? []),
-      relaxDomain: options.relaxDomain ?? false
+      relaxDomain: options.relaxDomain ?? false,
+      proven: options.proven ? new Set(options.proven) : undefined
     })
 
   it('follows the ranking while the pool is empty', () => {
-    assert.deepEqual(plan([]), ['a1', 'a2', 'b1', 'g1', 'd1'])
+    assert.deepEqual(plan([]), ['tw-1', 'tw-2', 'tw-3', 'kr-1', 'jp-1'])
   })
 
   it('skips members, excluded nodes and, unless relaxed, nodes of a failure domain already in the pool', () => {
-    const members = [candidate('a1', 'alpha.com', 'tcp')]
+    const members = [candidate('tw-1', 'alpha.com', 'tcp', '台湾')]
 
-    assert.deepEqual(plan(members, { excluded: ['b1'] }), ['g1', 'd1'])
-    assert.deepEqual(plan(members, { relaxDomain: true }), ['g1', 'a2', 'b1', 'd1'])
+    assert.deepEqual(plan(members, { excluded: ['kr-1'] }), ['jp-1', 'tw-3'])
+    assert.deepEqual(plan(members, { relaxDomain: true }), ['kr-1', 'jp-1', 'tw-2', 'tw-3'])
   })
 
-  it('prefers a transport the pool does not have yet, keeping ranking order inside each class', () => {
-    assert.deepEqual(plan([candidate('a1', 'alpha.com', 'tcp')]).slice(0, 2), ['g1', 'b1'])
-    assert.deepEqual(
-      plan([candidate('a1', 'alpha.com', 'tcp'), candidate('g1', 'gamma.com', 'udp')]),
-      ['b1', 'd1']
-    )
+  it('prefers new regions within each evidence tier without letting unknown nodes overtake proven ones', () => {
+    const members = [candidate('tw-1', 'alpha.com', 'tcp', '台湾')]
+
+    assert.deepEqual(plan(members, { proven: ['tw-3'] }), ['tw-3', 'kr-1', 'jp-1'])
+    assert.deepEqual(plan(members, { proven: ['tw-3', 'kr-1'] }), ['kr-1', 'tw-3', 'jp-1'])
   })
 
   it('never plans more candidates than one walk may test', () => {
@@ -233,7 +254,7 @@ describe('injectCursorStablePool', () => {
       type: 'fallback',
       proxies: names,
       url: CURSOR_DELAY_TEST_URL,
-      interval: 10,
+      interval: 15,
       timeout: 5000,
       lazy: false
     })
@@ -363,6 +384,23 @@ describe('resolvePoolLiveness', () => {
 
     assert.equal(liveness?.active, undefined)
     assert.deepEqual([...(liveness?.observed ?? [])], [['日本 01', true]])
+  })
+
+  it('reports no active member when every member is dead even if fallback still reports now', () => {
+    const liveness = resolvePoolLiveness({
+      [CURSOR_STABLE_POOL_GROUP_NAME]: { all: [jp, tw], now: jp, alive: false },
+      [jp]: { alive: false },
+      [tw]: { alive: false }
+    })
+
+    assert.equal(liveness?.active, undefined)
+    assert.deepEqual(
+      [...(liveness?.observed ?? [])],
+      [
+        ['日本 01', false],
+        ['台湾 01', false]
+      ]
+    )
   })
 
   it('reports nothing while the pool group is not in the kernel', () => {

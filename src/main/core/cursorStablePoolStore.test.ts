@@ -1,6 +1,10 @@
 import assert from 'node:assert/strict'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { readFile as realReadFile, writeFile as realWriteFile } from 'node:fs/promises'
+import {
+  readFile as realReadFile,
+  rename as realRename,
+  writeFile as realWriteFile
+} from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { after, before, beforeEach, describe, it, mock } from 'node:test'
@@ -37,6 +41,7 @@ describe('cursorStablePoolStore', () => {
     mock.module('fs/promises', {
       exports: {
         readFile: realReadFile,
+        rename: realRename,
         writeFile: ((...args: Parameters<WriteFile>) => writeHook(...args)) as WriteFile
       }
     })

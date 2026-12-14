@@ -2,9 +2,11 @@
 //         cursorStablePoolCore::POOL_HEALTH_CHECK (POS: Cursor 稳定池的纯逻辑) ·
 //         cursorProxyGroup::CURSOR_STABLE_POOL_GROUP_NAME/CURSOR_DELAY_TEST_URL (POS: Sparkle 分组命名的唯一出处) ·
 //         mihomoApi::mihomoGroupDetail/mihomoProxies/mihomoChangeProxy/mihomoUnfixedProxy/mihomoProxyDelay (POS: mihomo 控制器访问层) ·
+//         proxyProbeHistoryCore::resolveProbeRecord (POS: 节点探测样本唯一取数口径) ·
 //         utils/log::appendAppLog (POS: 应用日志)
-// [OUTPUT] startCursorStablePoolPin · notifyStablePoolUnfixed
-// [POS] Cursor 稳定池粘性固定的运行时接线：3 秒一轮把控制器接到 mihomo，并在池组被主动取消固定时通知控制器忘掉记忆。
+// [OUTPUT] startCursorStablePoolPin · notifyStablePoolUnfixed · pollStablePoolPinNow
+// [POS] Cursor 稳定池粘性固定的运行时接线：3 秒一轮把控制器接到 mihomo，并在池组被主动取消固定时通知控制器忘掉记忆，
+// 以及在池成员变更重载后提供立即轮询入口，毫秒级清理可能从缓存恢复出的孤儿固定。
 // 钉住期间成员死亡后，内核自己清固定并改走下一个存活成员；轮询间隔决定新出口被钉住前，原节点恢复就把它回切的窗口，
 // 回环调用开销可以忽略，所以取与 `自动选择` 相同的 3 秒。
 
@@ -19,12 +21,21 @@ import {
   mihomoProxyDelay,
   mihomoUnfixedProxy
 } from './mihomoApi'
+import { resolveProbeRecord } from './proxyProbeHistoryCore'
 
 const POLL_INTERVAL_MS = 3000
 
 const pin = createStablePoolPin({
   loadGroup: () => mihomoGroupDetail(CURSOR_STABLE_POOL_GROUP_NAME),
-  isAlive: async (poolNode) => (await mihomoProxies()).proxies[poolNode]?.alive === true,
+  isAlive: async (poolNode) => {
+    const proxy = (await mihomoProxies()).proxies[poolNode]
+    if (!proxy) {
+      return false
+    }
+    // 冷重载后内核在首次体检返回前默认把新节点标为 alive:true 且 history 为空；必须等有实测样本才认活
+    const record = resolveProbeRecord(proxy, CURSOR_DELAY_TEST_URL)
+    return record.alive === true && record.history.length > 0
+  },
   probe: async (poolNode) => {
     try {
       const { delay } = await mihomoProxyDelay(poolNode, CURSOR_DELAY_TEST_URL, {
@@ -48,11 +59,29 @@ const pin = createStablePoolPin({
 let timer: NodeJS.Timeout | undefined
 let polling = false
 
+function runPoll(): Promise<void> {
+  if (polling) {
+    return Promise.resolve()
+  }
+  polling = true
+  return pin
+    .pollOnce()
+    .catch(() => pin.reset())
+    .finally(() => {
+      polling = false
+    })
+}
+
 /** 池组被主动取消固定：由 mihomoUnfixedProxy 在发请求之前调用，其它分组忽略。 */
 export function notifyStablePoolUnfixed(group: string): void {
   if (group === CURSOR_STABLE_POOL_GROUP_NAME) {
     pin.reset()
   }
+}
+
+/** 成员变化重载后立即检查一次（例如清理 cache.db 恢复出的孤儿固定），不等待下一个 3 秒节拍。永不抛出。 */
+export function pollStablePoolPinNow(): Promise<void> {
+  return runPoll()
 }
 
 /**
@@ -63,16 +92,7 @@ export function startCursorStablePoolPin(): void {
     return
   }
   timer = setInterval(() => {
-    if (polling) {
-      return
-    }
-    polling = true
-    pin
-      .pollOnce()
-      .catch(() => pin.reset())
-      .finally(() => {
-        polling = false
-      })
+    void runPoll()
   }, POLL_INTERVAL_MS)
   timer.unref()
 }

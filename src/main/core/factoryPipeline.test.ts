@@ -360,14 +360,15 @@ describe('factory: runtime config pipeline', () => {
       assert.deepEqual(dns['proxy-server-nameserver'], privateDoh)
     })
 
-    it('adds the Cursor domain rules unless Cursor optimisation is off', async () => {
+    it('adds the Cursor process-path rules unless Cursor optimisation is off', async () => {
       const optimised = rulesOf(await rig.generate())
 
       state.appConfig = { cursorBidiOptimize: false }
       const plain = rulesOf(await rig.generate())
 
-      assert.ok(optimised.some((rule) => rule.includes('cursor.sh')))
-      assert.ok(!plain.some((rule) => rule.includes('cursor.sh')))
+      const bundleRule = `PROCESS-PATH-REGEX,${CURSOR_APP_BUNDLE_PATH_PATTERN},🎯 Cursor 专用`
+      assert.ok(optimised.includes(bundleRule))
+      assert.ok(!plain.includes(bundleRule))
     })
 
     it('applies the Cursor rules to the app paths that were configured', async () => {

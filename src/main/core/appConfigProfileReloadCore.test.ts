@@ -25,8 +25,12 @@ describe('shouldReloadProfileForAppConfigPatch', () => {
     assert.equal(shouldReloadProfileForAppConfigPatch({ dedicatedGroups: {} }), true)
   })
 
+  it('returns true when cursorBidiOptimize changes', () => {
+    assert.equal(shouldReloadProfileForAppConfigPatch({ cursorBidiOptimize: true }), true)
+    assert.equal(shouldReloadProfileForAppConfigPatch({ cursorBidiOptimize: false }), true)
+  })
+
   it('returns false for unrelated app config patches', () => {
-    assert.equal(shouldReloadProfileForAppConfigPatch({ cursorBidiOptimize: true }), false)
     assert.equal(shouldReloadProfileForAppConfigPatch({ saveLogs: false }), false)
   })
 })
@@ -34,8 +38,12 @@ describe('shouldReloadProfileForAppConfigPatch', () => {
 describe('profileReloadKeys', () => {
   it('lists every reload-relevant key of a patch, in a stable order', () => {
     assert.deepEqual(
-      profileReloadKeys({ dedicatedGroups: { mail: false }, cursorProxyAppPathPrefixes: [] }),
-      ['cursorProxyAppPathPrefixes', 'dedicatedGroups']
+      profileReloadKeys({
+        dedicatedGroups: { mail: false },
+        cursorProxyAppPathPrefixes: [],
+        cursorBidiOptimize: false
+      }),
+      ['cursorBidiOptimize', 'cursorProxyAppPathPrefixes', 'dedicatedGroups']
     )
   })
 

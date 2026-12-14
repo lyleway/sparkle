@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import {
   emptyEvidenceLedger,
+  flushPendingFailures,
   openEventWindow,
   parseEvidenceLedger,
   pruneEvidenceLedger,
@@ -34,11 +35,23 @@ const failure = (atMs: number, connection = 'c1', group = GROUP): CursorLogEvent
   connection
 })
 
+const otherFailure = (atMs: number, group: string, connection: string): CursorLogEvent => ({
+  kind: 'other-failure',
+  atMs,
+  group,
+  connection
+})
+
+const startup = (atMs: number): CursorLogEvent => ({ kind: 'startup', atMs })
+
 function ledgerOf(...events: CursorLogEvent[]): EvidenceLedger {
   const ledger = emptyEvidenceLedger()
+  let maxAtMs = 0
   for (const event of events) {
+    maxAtMs = Math.max(maxAtMs, event.atMs)
     recordCursorLogEvent(ledger, event, ANYTIME)
   }
+  flushPendingFailures(ledger, maxAtMs + 60_000)
   return ledger
 }
 
@@ -122,6 +135,47 @@ describe('recordCursorLogEvent', () => {
     }
 
     assert.ok(Object.keys(ledger.recentFailures).length <= 130)
+  })
+
+  it('excludes Cursor failures falling within 60 seconds of a core startup', () => {
+    const ledger = ledgerOf(
+      route(NOON, 'A'),
+      failure(NOON + 10_000, 'c1'),
+      startup(NOON + 30_000),
+      failure(NOON + 40_000, 'c2'),
+      route(NOON + 100_000, 'A'),
+      failure(NOON + 110_000, 'c3')
+    )
+
+    assert.deepEqual(ledger.days['2026-12-14'], { A: [2, 1] })
+  })
+
+  it('excludes Cursor failures when at least two other groups have >=5 deduplicated failures within +-60s', () => {
+    const ledger = ledgerOf(
+      route(NOON, 'A'),
+      failure(NOON + 5000, 'cursor-1'),
+      otherFailure(NOON + 1000, '自动选择', 'o1'),
+      otherFailure(NOON + 2000, '自动选择', 'o2'),
+      otherFailure(NOON + 3000, '自动选择', 'o3'),
+      otherFailure(NOON + 10_000, 'gemini专用', 'o4'),
+      otherFailure(NOON + 15_000, 'gemini专用', 'o5')
+    )
+
+    assert.deepEqual(ledger.days['2026-12-14'], { A: [1, 0] })
+  })
+
+  it('still blames the node when other-group failures are only retries of one connection or one group', () => {
+    const ledger = ledgerOf(
+      route(NOON, 'A'),
+      failure(NOON + 5000, 'cursor-1'),
+      otherFailure(NOON + 1000, '自动选择', 'same-conn'),
+      otherFailure(NOON + 2000, '自动选择', 'same-conn'),
+      otherFailure(NOON + 3000, '自动选择', 'same-conn'),
+      otherFailure(NOON + 4000, '自动选择', 'same-conn'),
+      otherFailure(NOON + 6000, 'gemini专用', 'o2')
+    )
+
+    assert.deepEqual(ledger.days['2026-12-14'], { A: [1, 1] })
   })
 })
 
@@ -340,7 +394,8 @@ describe('parseEvidenceLedger', () => {
       null,
       [],
       { ...valid, version: 1 },
-      { ...valid, version: 3 },
+      { ...valid, version: 2 },
+      { ...valid, version: 4 },
       { ...valid, days: [] },
       { ...valid, days: { '2026-12-14': { A: [1] } } },
       { ...valid, days: { '2026-12-14': { A: [1, -1] } } },

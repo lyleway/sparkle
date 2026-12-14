@@ -1,12 +1,12 @@
 // [INPUT] autoSelectQualityWalk::WalkOutcome (POS: 候选遍历：按序逐个验证候选节点) ·
 //         cursorStablePoolCore::CURSOR_STABLE_POOL_SIZE/PoolCatalogEntry/PoolCandidate/PoolLiveness/planPoolAdmissions (POS: Cursor 稳定池的纯逻辑) ·
-//         cursorStablePoolState (POS: Cursor 稳定池的持久状态与纯转移) ·
-//         sparkleNodeQualityCore::ReviewState/ThroughputReading/classifyIncumbent/startReview/isReviewDue/advanceReview (POS: `自动选择` 节点质量闸门的纯决策层)
-// [OUTPUT] PoolCatalog · PoolPorts · PoolRuntimeMemory · MaintenanceOutcome · INITIAL_POOL_MEMORY · maintainCursorStablePool
-// [POS] Cursor 稳定池的维护编排：对账订阅与成员 → 记存活 → 复查在位节点吞吐 → 补位，成员集合变化时落盘并让内核采用新配置。
+//         cursorStablePoolState (POS: Cursor 稳定池的持久状态与纯转移)
+// [OUTPUT] PoolCatalog · RankedCandidates · PoolLivenessProbe · PoolPorts · PoolRuntimeMemory · MaintenanceOutcome · INITIAL_POOL_MEMORY · maintainCursorStablePool
+// [POS] Cursor 稳定池的维护编排：对账订阅与成员 → 记存活 → 补位，成员集合变化时落盘并让内核采用新配置。
 // 探测、订阅读取、控制器与时钟全部由端口注入，本模块不碰 IO，行为可以脱离 mihomo 直接测试。
-// 原则：宁可不动也不乱动。没有证据（探测设施不可用、全员同时失联、订阅暂空）一律不淘汰、不改成员；
-// 淘汰与补位都会触发整配置重载，所以只在有明确证据时发生，且从不主动关闭已有连接（切断流式响应会让 Cursor 重试并重复计费）。
+// 原则：宁可不动也不乱动。没有证据（控制器不可达、探测设施不可用、全员同时失联、订阅暂空）一律不淘汰、不改成员；
+// 淘汰只有「连续两轮被内核判死」与「订阅下架」，不做下载吞吐在位复查淘汰（避免拿网页速率误杀长流并制造整配置重载）；
+// 且从不主动关闭已有连接（切断流式响应会让 Cursor 重试并重复计费）。
 
 import type { WalkOutcome } from './autoSelectQualityWalk'
 import {
@@ -27,46 +27,46 @@ import {
   removeMembers,
   type PoolState
 } from './cursorStablePoolState'
-import {
-  advanceReview,
-  classifyIncumbent,
-  isReviewDue,
-  startReview,
-  type ReviewState,
-  type ThroughputReading
-} from './sparkleNodeQualityCore'
 
-/**
- * 首次读数劣化后同一轮内的复测间隔：两次读数需相隔 45 秒以上、5 分钟以内才算确认（见 advanceReview），
- * 而维护周期是半小时，不在本轮内复测就永远凑不齐确认窗口。
- */
-const CONFIRM_GAP_MS = 50_000
-
-/** 一整轮候选都不达标后的补位冷静期：网络差时不要每个周期都重测同一批候选。 */
+/** 池已有成员时一整轮候选都不达标后的补位冷静期：网络差时不要每个周期都重测同一批候选。 */
 const FILL_RETRY_COOLDOWN_MS = 2 * 60 * 60 * 1000
+
+/** 池还是空的（尚未建成）时缩短冷静期：冷启动遇短暂波动后尽快重试，不能空池干等两小时。 */
+const FILL_EMPTY_RETRY_COOLDOWN_MS = 10 * 60 * 1000
 
 export interface PoolCatalog {
   readonly profileId: string
   readonly entries: readonly PoolCatalogEntry[]
 }
 
+export interface RankedCandidates {
+  /** 按稳定度证据、地区优先级与延迟排好的候选名，只含已知存活、未沉底、未锁区的节点。 */
+  readonly names: readonly string[]
+  /** 经稳定度台账证明稳定的节点名，用于在同档内做跨地区分散而不让未证明节点越级。 */
+  readonly proven: ReadonlySet<string>
+}
+
+export type PoolLivenessProbe =
+  | { readonly kind: 'ok'; readonly liveness: PoolLiveness }
+  /** 控制器可达，但池组尚未载入内核配置。 */
+  | { readonly kind: 'missing' }
+  /** 控制器不可达：本轮缺乏运行态证据，跳过而不当成池未载入。 */
+  | { readonly kind: 'unreachable' }
+
 export interface PoolPorts {
   now: () => number
-  sleep: (ms: number) => Promise<void>
   /** 当前订阅的可入池节点；没有订阅或读取失败时为 undefined。 */
   loadCatalog: () => Promise<PoolCatalog | undefined>
-  /** 按地区优先级与延迟排好的候选名，只含已知存活、未沉底、未锁区的节点。 */
-  rankCandidates: (catalog: PoolCatalog) => Promise<readonly string[]>
+  /** 按稳定度证据、地区优先级与延迟排好的候选与 proven 集合。 */
+  rankCandidates: (catalog: PoolCatalog) => Promise<RankedCandidates>
   loadState: () => Promise<PoolState | undefined>
   saveState: (state: PoolState) => Promise<void>
-  /** 池在内核里的运行状态；池组尚未载入配置（或控制器不可达）时为 undefined。 */
-  readLiveness: () => Promise<PoolLiveness | undefined>
+  /** 池在内核里的运行状态；区分「组不在内核」与「控制器不可达」。 */
+  readLiveness: () => Promise<PoolLivenessProbe>
   /** 依次验证候选（地区 → 下载吞吐 → 对照站点），返回第一个达标者。 */
   walk: (candidates: readonly string[]) => Promise<WalkOutcome>
   /** 记下被比较证据判劣的节点，与 `自动选择` 共享这份沉底记录。 */
   markSunk: (names: readonly string[]) => Promise<void>
-  /** 在位节点的下载吞吐读数。 */
-  measureActive: (node: string) => Promise<ThroughputReading>
   /** 成员集合变化后重新生成配置并让内核采用。 */
   applyMembership: (profileId: string) => Promise<void>
   log: (message: string) => Promise<void>
@@ -74,13 +74,11 @@ export interface PoolPorts {
 
 /** 进程内记忆：重启后重新开始，不落盘。 */
 export interface PoolRuntimeMemory {
-  /** 在位节点的复查计时。 */
-  readonly review: ReviewState | undefined
   /** 此刻之前不再尝试补位。 */
   readonly fillRetryAtMs: number
 }
 
-export const INITIAL_POOL_MEMORY: PoolRuntimeMemory = { review: undefined, fillRetryAtMs: 0 }
+export const INITIAL_POOL_MEMORY: PoolRuntimeMemory = { fillRetryAtMs: 0 }
 
 export interface MaintenanceOutcome {
   readonly memory: PoolRuntimeMemory
@@ -133,47 +131,6 @@ async function observeLiveness(
   return evictMembers(updated, evict, ports.now())
 }
 
-interface ReviewResult {
-  readonly state: PoolState
-  readonly review: ReviewState | undefined
-}
-
-/** 复查正在承载新连接的成员：质量以小时级速度退化，只测在位节点，后备节点不消耗流量。 */
-async function reviewActive(
-  context: RunContext,
-  state: PoolState,
-  memory: PoolRuntimeMemory,
-  active: string | undefined
-): Promise<ReviewResult> {
-  const { ports } = context
-  if (!active || !state.members.some((member) => member.name === active)) {
-    return { state, review: undefined }
-  }
-  const review = memory.review?.node === active ? memory.review : startReview(active, ports.now())
-  if (!isReviewDue(review, ports.now())) {
-    return { state, review }
-  }
-
-  let outcome = advanceReview(
-    review,
-    classifyIncumbent(await ports.measureActive(active)),
-    ports.now()
-  )
-  if (!outcome.degraded && outcome.state.firstDegradedAtMs > 0) {
-    await ports.sleep(CONFIRM_GAP_MS)
-    outcome = advanceReview(
-      outcome.state,
-      classifyIncumbent(await ports.measureActive(active)),
-      ports.now()
-    )
-  }
-  if (!outcome.degraded) {
-    return { state, review: outcome.state }
-  }
-  await ports.log(`evicted ${active} (download throughput degraded, confirmed by two readings)`)
-  return { state: evictMembers(state, [active], ports.now()), review: undefined }
-}
-
 type AdmitStep =
   | { kind: 'admitted'; state: PoolState }
   /** 候选都验证过了，没有一个达标。 */
@@ -194,6 +151,7 @@ async function admitNext(
   context: RunContext,
   state: PoolState,
   ranked: readonly PoolCandidate[],
+  proven: ReadonlySet<string>,
   rejected: Set<string>
 ): Promise<AdmitStep> {
   const { ports } = context
@@ -204,7 +162,8 @@ async function admitNext(
       ranked,
       members: memberCandidates(context, state),
       excluded: new Set([...Object.keys(state.retiredAtMs), ...rejected]),
-      relaxDomain
+      relaxDomain,
+      proven
     })
     if (candidates.length === 0) {
       continue
@@ -241,23 +200,26 @@ async function fillSeats(
   if (initial.members.length >= CURSOR_STABLE_POOL_SIZE || ports.now() < fillRetryAtMs) {
     return { state: initial, fillRetryAtMs }
   }
-  const ranked = (await ports.rankCandidates(context.catalog)).flatMap((name) => {
+  const ranking = await ports.rankCandidates(context.catalog)
+  const ranked = ranking.names.flatMap((name) => {
     const entry = byName.get(name)
     return entry ? [entry.candidate] : []
   })
   const rejected = new Set<string>()
   let state = initial
   while (state.members.length < CURSOR_STABLE_POOL_SIZE) {
-    const step = await admitNext(context, state, ranked, rejected)
+    const step = await admitNext(context, state, ranked, ranking.proven, rejected)
     if (step.kind === 'admitted') {
       state = step.state
       continue
     }
     if (step.kind === 'exhausted') {
+      const cooldownMs =
+        state.members.length === 0 ? FILL_EMPTY_RETRY_COOLDOWN_MS : FILL_RETRY_COOLDOWN_MS
       await ports.log(
-        `no candidate qualified, filling paused for a while (${state.members.length}/${CURSOR_STABLE_POOL_SIZE} seats)`
+        `no candidate qualified, filling paused for ${cooldownMs / 60_000}m (${state.members.length}/${CURSOR_STABLE_POOL_SIZE} seats)`
       )
-      return { state, fillRetryAtMs: ports.now() + FILL_RETRY_COOLDOWN_MS }
+      return { state, fillRetryAtMs: ports.now() + cooldownMs }
     }
     return { state, fillRetryAtMs: 0 }
   }
@@ -265,7 +227,7 @@ async function fillSeats(
 }
 
 /**
- * 一轮维护。订阅暂时读不到或为空时整轮跳过：此时「成员不在订阅里」没有证据价值。
+ * 一轮维护。订阅暂时读不到或为空、控制器不可达时整轮跳过：此时没有足够证据。
  * 成员集合变化（或内核里的池与状态不一致）才让内核重新采用配置；其余变化（计数、冷却）只落盘。
  */
 export async function maintainCursorStablePool(
@@ -276,6 +238,12 @@ export async function maintainCursorStablePool(
   if (!catalog || catalog.entries.length === 0) {
     return { memory, changed: false }
   }
+  const probe = await ports.readLiveness()
+  if (probe.kind === 'unreachable') {
+    return { memory, changed: false }
+  }
+  const liveness = probe.kind === 'ok' ? probe.liveness : undefined
+
   const stored = await ports.loadState()
   const initial =
     stored?.profileId === catalog.profileId
@@ -287,14 +255,12 @@ export async function maintainCursorStablePool(
     byName: new Map(catalog.entries.map((entry) => [entry.candidate.name, entry]))
   }
 
-  const liveness = await ports.readLiveness()
   const vanished = initial.members
     .map((member) => member.name)
     .filter((name) => !context.byName.has(name))
   let state = removeMembers(initial, vanished)
   state = await observeLiveness(context, state, liveness)
-  const reviewed = await reviewActive(context, state, memory, liveness?.active)
-  const filled = await fillSeats(context, reviewed.state, memory.fillRetryAtMs)
+  const filled = await fillSeats(context, state, memory.fillRetryAtMs)
   state = filled.state
 
   const changed = !sameMembers(initial, state)
@@ -306,7 +272,7 @@ export async function maintainCursorStablePool(
     await ports.applyMembership(catalog.profileId)
   }
   return {
-    memory: { review: reviewed.review, fillRetryAtMs: filled.fillRetryAtMs },
+    memory: { fillRetryAtMs: filled.fillRetryAtMs },
     changed
   }
 }

@@ -2,10 +2,11 @@
 //         cursorProxyGroup::CURSOR_DEDICATED_GROUP_NAME/CURSOR_STABLE_POOL_GROUP_NAME/CURSOR_DELAY_TEST_URL (POS: Sparkle 分组命名的唯一出处) ·
 //         cursorStablePoolState::PoolState/poolMemberNames (POS: Cursor 稳定池的持久状态与纯转移) ·
 //         profileGroupNormalize::ProxyGroupConfig (POS: 订阅分组规范化) ·
+//         regionPriority::DEFAULT_REGION_PRIORITY/nodeMatchesRegion (POS: 地区优先级与地区匹配) ·
 //         sparkleNodeQualityCore::MAX_WALK_CANDIDATES (POS: `自动选择` 节点质量闸门的纯决策层) ·
 //         vpsProviderSplitCore::isVpsLeafProxy (POS: VPS 节点与商用节点的拆分)
-// [OUTPUT] CURSOR_STABLE_POOL_SIZE · POOL_HEALTH_CHECK · PoolTransport · PoolCandidate · PoolCatalogEntry · PoolLiveness · failureDomainOf · toPoolCandidate · selectPoolCatalog · planPoolAdmissions · resolveStablePoolMembers · injectCursorStablePool · omitStablePoolNodes · poolNodeNameOf · originalNodeNameOf · resolvePoolLiveness
-// [POS] Cursor 稳定池的纯逻辑：候选建模与故障域、补位候选规划、把成员以内联节点 + fallback 组注入运行时配置并收窄 Cursor 专用组、从控制器快照读出成员存活。
+// [OUTPUT] CURSOR_STABLE_POOL_SIZE · CURSOR_POOL_ADMISSION_KBPS · POOL_HEALTH_CHECK · PoolTransport · PoolCandidate · PoolCatalogEntry · PoolLiveness · failureDomainOf · toPoolCandidate · selectPoolCatalog · planPoolAdmissions · resolveStablePoolMembers · injectCursorStablePool · omitStablePoolNodes · poolNodeNameOf · originalNodeNameOf · resolvePoolLiveness
+// [POS] Cursor 稳定池的纯逻辑：候选建模与故障域（默认只收纯 TCP 节点，避开 hysteria2/QUIC 静默卡死）、补位候选规划（同档内软偏好跨地区且不破坏 proven 优先）、把成员以内联节点 + fallback 组注入运行时配置并收窄 Cursor 专用组、从控制器快照读出成员存活。
 // 为什么是内联节点：provider 节点在整配置重载时被替换，其上的长连接随之被切断；
 // 顶层 `proxies` 里的节点副本不属于任何 provider，整配置重载甚至移除副本都不切断已有的流，成员只在池维护流程明确换人时才变化。
 // 为什么是 fallback：它总是取首个存活成员，节点被判死后新连接立即改走后备；
@@ -21,6 +22,7 @@ import {
 } from './cursorProxyGroup'
 import { poolMemberNames, type PoolState } from './cursorStablePoolState'
 import type { ProxyGroupConfig } from './profileGroupNormalize'
+import { DEFAULT_REGION_PRIORITY, nodeMatchesRegion } from './regionPriority'
 import { MAX_WALK_CANDIDATES } from './sparkleNodeQualityCore'
 import { isVpsLeafProxy } from './vpsProviderSplitCore'
 
@@ -36,16 +38,19 @@ interface FallbackGroupConfig extends ProxyGroupConfig {
 /** 池容量：一个在位、一个后备、一个给换班或复核期间的替补；再多只会增加探测量与整配置重载的机会。 */
 export const CURSOR_STABLE_POOL_SIZE = 3
 
+/** Cursor 长流不吃 4 MB 网页首屏带宽：准入线设在 150 KB/s，拦掉真劣质慢节点而不误杀低延迟高稳 TCP 专线。 */
+export const CURSOR_POOL_ADMISSION_KBPS = 150
+
 /** 内联副本的名字前缀：与 provider 节点、分组都不会重名，也让池节点在代理页一眼可辨。 */
 const POOL_NODE_PREFIX = '稳定池·'
 
 /**
  * lazy:false 持续探测：默认的 lazy 在没有流量时停止探测，冷启动或长时间空闲后的第一次拨号仍会落在已死的节点上。
- * 周期 10 秒 + 超时 5 秒，假死节点最迟 15 秒被判死、新连接随即避开；拒绝连接的节点内核会立刻重新探测，通常 3 秒内换走。
+ * 周期 15 秒 + 超时 5 秒，假死节点最迟约 20 秒被判死（低于 Cursor 30 秒静默超时），同时减少无鉴权探测频次与并发超时误杀。
  */
-export const POOL_HEALTH_CHECK = { interval: 10, timeout: 5000, lazy: false } as const
+export const POOL_HEALTH_CHECK = { interval: 15, timeout: 5000, lazy: false } as const
 
-/** 基于 UDP/QUIC 的出站协议：与 TCP 类协议被封锁、限速的条件不同，混用才有交叉冗余。 */
+/** 基于 UDP/QUIC 的出站协议：实测 hysteria2 存在数据面静默卡死且内核 0 告警，存在纯 TCP 商用节点时默认排除。 */
 const UDP_PROXY_TYPES: ReadonlySet<string> = new Set(['hysteria', 'hysteria2', 'tuic', 'wireguard'])
 
 const IPV4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.\d{1,3}$/
@@ -58,6 +63,8 @@ export interface PoolCandidate {
   /** 故障域：同域节点倾向于同时出问题（同机房、同服务商），池成员应尽量分属不同故障域。 */
   readonly domain: string
   readonly transport: PoolTransport
+  /** 匹配到的地区标签（台湾 / 日本 / 韩国 / 新加坡 / 美国），未命中为空串。 */
+  readonly region: string
 }
 
 export interface PoolCatalogEntry {
@@ -94,6 +101,10 @@ export function failureDomainOf(server: string): string {
   return host.split('.').filter(Boolean).slice(-2).join('.')
 }
 
+function regionOf(name: string): string {
+  return DEFAULT_REGION_PRIORITY.find((region) => nodeMatchesRegion(name, region)) ?? ''
+}
+
 /**
  * 能整条复制进顶层 `proxies` 的节点才可入池：必须有名字、类型与服务器；
  * 经 `dialer-proxy` 链到别的节点的不行（副本里引用的节点未必存在于顶层）。
@@ -116,14 +127,19 @@ export function toPoolCandidate(proxy: ProxyRecord): PoolCandidate | undefined {
   return {
     name,
     domain: failureDomainOf(server),
-    transport: UDP_PROXY_TYPES.has(type.trim().toLowerCase()) ? 'udp' : 'tcp'
+    transport: UDP_PROXY_TYPES.has(type.trim().toLowerCase()) ? 'udp' : 'tcp',
+    region: regionOf(name)
   }
 }
 
-/** 订阅叶子里可入池的商用节点（自建 VPS 另有专属通道，不占池位），同名只取第一条。 */
+/**
+ * 订阅叶子里可入池的商用节点（自建 VPS 另有专属通道，不占池位），同名只取第一条。
+ * 只要存在纯 TCP 商用节点就排除 UDP/QUIC（hysteria2 等存在连接不断但数据面静默卡死风险），
+ * 仅在整份订阅全是 UDP 节点时回落保留，防止无节点可选。
+ */
 export function selectPoolCatalog(proxies: readonly unknown[]): PoolCatalogEntry[] {
   const seen = new Set<string>()
-  const entries: PoolCatalogEntry[] = []
+  const all: PoolCatalogEntry[] = []
   for (const proxy of proxies) {
     if (typeof proxy !== 'object' || proxy === null || isVpsLeafProxy(proxy)) {
       continue
@@ -134,44 +150,71 @@ export function selectPoolCatalog(proxies: readonly unknown[]): PoolCatalogEntry
       continue
     }
     seen.add(candidate.name)
-    entries.push({ candidate, record })
+    all.push({ candidate, record })
   }
-  return entries
+  const tcpOnly = all.filter((entry) => entry.candidate.transport === 'tcp')
+  return tcpOnly.length > 0 ? tcpOnly : all
 }
 
 export interface AdmissionPlanInput {
-  /** 已按地区优先级与延迟排好、剔除了不可用节点的候选。 */
+  /** 已按稳定度证据、地区优先级与延迟排好、剔除了不可用节点的候选。 */
   readonly ranked: readonly PoolCandidate[]
   readonly members: readonly PoolCandidate[]
   /** 冷却中、已沉底或本轮已被否决的节点名。 */
   readonly excluded: ReadonlySet<string>
   /** 默认只收新故障域的节点；放宽后同域节点也可入选，宁可同域凑满也不留空位。 */
   readonly relaxDomain: boolean
+  /** 经稳定度台账证明稳定的节点名：地区分散偏好只在各自档位内生效，绝不让未证明节点越过已证明节点。 */
+  readonly proven?: ReadonlySet<string>
+}
+
+function preferNewRegions(
+  candidates: readonly PoolCandidate[],
+  usedRegions: ReadonlySet<string>
+): PoolCandidate[] {
+  if (usedRegions.size === 0) {
+    return [...candidates]
+  }
+  const isNewRegion = (candidate: PoolCandidate): boolean =>
+    candidate.region.length > 0 && !usedRegions.has(candidate.region)
+  return [
+    ...candidates.filter(isNewRegion),
+    ...candidates.filter((candidate) => !isNewRegion(candidate))
+  ]
 }
 
 /**
  * 本轮补位要依次验证的候选（至多 {@link MAX_WALK_CANDIDATES} 个）。
- * 地区优先级与延迟的先后由 `ranked` 决定；传输层只做软偏好：池里还没有的传输层排前，各自保持原序。
+ * 故障域不同是硬过滤（放宽前）；跨地区只在 `proven` 与其余两档各自内部做软偏好，既避免 3 席全压在同一条海缆，
+ * 也绝不让未证明节点压过已证明稳定的节点。
  */
 export function planPoolAdmissions(input: AdmissionPlanInput): string[] {
-  const { ranked, members, excluded, relaxDomain } = input
+  const { ranked, members, excluded, relaxDomain, proven } = input
   const memberNames = new Set(members.map((member) => member.name))
   const usedDomains = new Set(members.map((member) => member.domain))
-  const usedTransports = new Set(members.map((member) => member.transport))
+  const usedRegions = new Set(
+    members.map((member) => member.region).filter((region) => region.length > 0)
+  )
   const eligible = ranked.filter(
     (candidate) =>
       !memberNames.has(candidate.name) &&
       !excluded.has(candidate.name) &&
       (relaxDomain || !usedDomains.has(candidate.domain))
   )
-  const isNewTransport = (candidate: PoolCandidate): boolean =>
-    usedTransports.size > 0 && !usedTransports.has(candidate.transport)
-  return [
-    ...eligible.filter(isNewTransport),
-    ...eligible.filter((candidate) => !isNewTransport(candidate))
-  ]
-    .slice(0, MAX_WALK_CANDIDATES)
-    .map((candidate) => candidate.name)
+  const ordered =
+    proven && proven.size > 0
+      ? [
+          ...preferNewRegions(
+            eligible.filter((candidate) => proven.has(candidate.name)),
+            usedRegions
+          ),
+          ...preferNewRegions(
+            eligible.filter((candidate) => !proven.has(candidate.name)),
+            usedRegions
+          )
+        ]
+      : preferNewRegions(eligible, usedRegions)
+  return ordered.slice(0, MAX_WALK_CANDIDATES).map((candidate) => candidate.name)
 }
 
 /** 状态里的成员名按序对应到当前订阅的节点记录；订阅里已不存在的成员（改名、下架）自然落空，由维护流程补位。 */
@@ -183,9 +226,17 @@ export function resolveStablePoolMembers(
   if (!state || !profileId || state.profileId !== profileId) {
     return []
   }
-  const recordByName = new Map(
-    selectPoolCatalog(proxies).map((entry) => [entry.candidate.name, entry.record])
-  )
+  const recordByName = new Map<string, ProxyRecord>()
+  for (const proxy of proxies) {
+    if (typeof proxy !== 'object' || proxy === null || isVpsLeafProxy(proxy)) {
+      continue
+    }
+    const record = proxy as ProxyRecord
+    const candidate = toPoolCandidate(record)
+    if (candidate && !recordByName.has(candidate.name)) {
+      recordByName.set(candidate.name, record)
+    }
+  }
   return poolMemberNames(state).flatMap((name) => {
     const record = recordByName.get(name)
     return record ? [record] : []
@@ -266,7 +317,7 @@ interface ControllerProxyView {
 }
 
 export interface PoolLiveness {
-  /** 当前承载新连接的成员（订阅里的原始名）；池里没有存活成员时为 undefined。 */
+  /** 当前承载新连接的存活成员（订阅里的原始名）；全员判死或无存活成员时为 undefined。 */
   readonly active: string | undefined
   /** 内核已知的成员（原始名）→ 是否判活；配置尚未载入的成员不在其中。 */
   readonly observed: ReadonlyMap<string, boolean>
@@ -288,5 +339,8 @@ export function resolvePoolLiveness(
       observed.set(original, alive)
     }
   }
-  return { active: group.now ? originalNodeNameOf(group.now) : undefined, observed }
+  const rawActive = group.now ? originalNodeNameOf(group.now) : undefined
+  // 全员判死时 fallback 的 now 仍指向首个成员，不能把它当成存活的在位成员
+  const active = rawActive !== undefined && observed.get(rawActive) === true ? rawActive : undefined
+  return { active, observed }
 }

@@ -19,6 +19,7 @@ interface Group {
 const world = {
   group: { type: 'Fallback', now: A, fixed: '', all: [A, B] } as Group,
   alive: new Set<string>(),
+  probed: new Set<string>(),
   detailError: undefined as Error | undefined,
   detailCalls: 0,
   calls: [] as string[],
@@ -28,6 +29,7 @@ const world = {
 function resetWorld(): void {
   world.group = { type: 'Fallback', now: A, fixed: '', all: [A, B] }
   world.alive = new Set([A, B])
+  world.probed = new Set([A, B])
   world.detailError = undefined
   world.detailCalls = 0
   world.calls = []
@@ -52,9 +54,19 @@ function installMocks(): void {
         world.calls.push(`detail:${name}`)
         return { ...world.group, all: [...world.group.all] }
       },
-      mihomoProxies: async (): Promise<{ proxies: Record<string, { alive: boolean }> }> => ({
+      mihomoProxies: async (): Promise<{
+        proxies: Record<string, { alive: boolean; history: Array<{ time: string; delay: number }> }>
+      }> => ({
         proxies: Object.fromEntries(
-          world.group.all.map((name) => [name, { alive: world.alive.has(name) }])
+          world.group.all.map((name) => [
+            name,
+            {
+              alive: world.alive.has(name),
+              history: world.probed.has(name)
+                ? [{ time: '2026-12-14T00:00:00Z', delay: world.alive.has(name) ? 80 : 0 }]
+                : []
+            }
+          ])
         )
       }),
       mihomoChangeProxy: async (group: string, node: string): Promise<boolean> => {
@@ -183,6 +195,23 @@ describe('cursorStablePoolPinRuntime', () => {
       !world.calls.some((call) => call.startsWith('delay:')),
       'a deliberate unfix is not a loss'
     )
+  })
+
+  it('never pins a member that has no probe history yet (cold reload default alive=true)', async () => {
+    world.probed.clear()
+    runtime.startCursorStablePoolPin()
+
+    await tick(4)
+
+    assert.ok(!world.calls.some((call) => call.startsWith('change:')))
+  })
+
+  it('releases an orphan pin immediately when pollStablePoolPinNow is triggered', async () => {
+    world.group.fixed = poolNodeNameOf('已移除节点')
+
+    await runtime.pollStablePoolPinNow()
+
+    assert.ok(world.calls.includes(`unfix:${CURSOR_STABLE_POOL_GROUP_NAME}`))
   })
 
   it('releases an orphan pin through the controller API', async () => {

@@ -58,14 +58,17 @@ export const MAX_UNMEASURED_FAILURES = 3
 export type PrimaryVerdict = 'pass' | 'reject' | 'unknown'
 
 /** 第一道（Google 下载）：必须测得且不低于准入线；没数据则否决；设施不可用则无法判断。 */
-export function judgePrimaryForAdmission(reading: ThroughputReading): PrimaryVerdict {
+export function judgePrimaryForAdmission(
+  reading: ThroughputReading,
+  admissionKbps: number = ADMISSION_KBPS
+): PrimaryVerdict {
   if (reading.kind === 'unavailable') {
     return 'unknown'
   }
   if (reading.kind === 'failed') {
     return 'reject'
   }
-  return reading.kbps >= ADMISSION_KBPS ? 'pass' : 'reject'
+  return reading.kbps >= admissionKbps ? 'pass' : 'reject'
 }
 
 /**

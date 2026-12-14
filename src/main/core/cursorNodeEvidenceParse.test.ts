@@ -75,8 +75,30 @@ describe('parseCursorLogLine', () => {
       }
     })
 
-    it('ignores failures to other hosts', () => {
-      assert.equal(parseCursorLogLine(failure('github.com', 'i/o timeout')), undefined)
+    it('classifies failures to non-Cursor hosts as other-failure evidence', () => {
+      assert.deepEqual(parseCursorLogLine(failure('github.com', 'i/o timeout')), {
+        kind: 'other-failure',
+        atMs: AT_MS,
+        group: '🎯 Cursor 专用',
+        connection: '198.18.0.1:60432>github.com'
+      })
+    })
+  })
+
+  describe('startup lines', () => {
+    it('recognises mihomo provider initialization and API listening lines', () => {
+      assert.deepEqual(
+        parseCursorLogLine(
+          `time="${TIME}" level=info msg="Start initial compatible provider default"`
+        ),
+        { kind: 'startup', atMs: AT_MS }
+      )
+      assert.deepEqual(
+        parseCursorLogLine(
+          `time="${TIME}" level=info msg="RESTful API listening at: 127.0.0.1:9090"`
+        ),
+        { kind: 'startup', atMs: AT_MS }
+      )
     })
   })
 
