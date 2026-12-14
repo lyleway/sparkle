@@ -13,7 +13,6 @@ import {
   AUTO_SELECT_GROUP_NAME,
   CURSOR_AUTO_SELECT_GROUP_NAME,
   CURSOR_DEDICATED_GROUP_NAME,
-  CURSOR_STABLE_POOL_GROUP_NAME,
   GEMINI_DEDICATED_GROUP_NAME,
   GROK_DEDICATED_GROUP_NAME,
   LEGACY_CURSOR_DEDICATED_GROUP_NAMES,
@@ -27,7 +26,6 @@ describe('resolveGroupRole', () => {
     const expectations: [string, GroupRole][] = [
       [AUTO_SELECT_GROUP_NAME, 'auto-select'],
       [CURSOR_DEDICATED_GROUP_NAME, 'cursor-dedicated'],
-      [CURSOR_STABLE_POOL_GROUP_NAME, 'cursor-stable-pool'],
       ...LEGACY_CURSOR_DEDICATED_GROUP_NAMES.map((name): [string, GroupRole] => [
         name,
         'cursor-dedicated'
@@ -82,7 +80,7 @@ describe('resolveGroupPolicy', () => {
       [CURSOR_AUTO_SELECT_GROUP_NAME, 'url-test', true],
       ['Sparkle-香港', 'url-test', true],
       [CURSOR_DEDICATED_GROUP_NAME, 'select', false],
-      [CURSOR_STABLE_POOL_GROUP_NAME, 'fallback', false],
+      [CURSOR_DEDICATED_GROUP_NAME, 'fallback', false],
       [GROK_DEDICATED_GROUP_NAME, 'select', false],
       [MAIL_DEDICATED_GROUP_NAME, 'fallback', false],
       ['🚀 节点选择', 'select', false],
@@ -103,7 +101,6 @@ describe('resolveGroupPolicy', () => {
       'Sparkle-台湾',
       CURSOR_AUTO_SELECT_GROUP_NAME,
       CURSOR_DEDICATED_GROUP_NAME,
-      CURSOR_STABLE_POOL_GROUP_NAME,
       GROK_DEDICATED_GROUP_NAME,
       MAIL_DEDICATED_GROUP_NAME,
       AGY_DEDICATED_GROUP_NAME,
@@ -158,7 +155,6 @@ describe('group name coverage', () => {
     for (const expected of [
       'AUTO_SELECT_GROUP_NAME',
       'CURSOR_DEDICATED_GROUP_NAME',
-      'CURSOR_STABLE_POOL_GROUP_NAME',
       'CURSOR_AUTO_SELECT_GROUP_NAME',
       'HONG_KONG_FILTER_GROUP_NAME',
       'GROK_DEDICATED_GROUP_NAME',

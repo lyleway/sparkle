@@ -36,15 +36,19 @@ function profileWithCursorGroups(dedicatedProxies: string[] = ['KR-VPS-TUIC']): 
 }
 
 describe('resolveCursorStableSelectorGroup', () => {
-  it('accepts yaml select and controller Selector types', () => {
+  it('accepts yaml select, controller Selector, and merged fallback types', () => {
     const selectGroup = resolveCursorStableSelectorGroup([
       { name: CURSOR_DEDICATED_GROUP_NAME, type: 'select', proxies: [] }
     ] as unknown as ControllerMixedGroup[])
     const selectorGroup = resolveCursorStableSelectorGroup([
       { name: CURSOR_DEDICATED_GROUP_NAME, type: 'Selector', proxies: [] }
     ] as unknown as ControllerMixedGroup[])
+    const fallbackGroup = resolveCursorStableSelectorGroup([
+      { name: CURSOR_DEDICATED_GROUP_NAME, type: 'fallback', proxies: [] }
+    ] as unknown as ControllerMixedGroup[])
     assert.equal(selectGroup?.name, CURSOR_DEDICATED_GROUP_NAME)
     assert.equal(selectorGroup?.name, CURSOR_DEDICATED_GROUP_NAME)
+    assert.equal(fallbackGroup?.name, CURSOR_DEDICATED_GROUP_NAME)
   })
 })
 

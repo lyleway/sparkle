@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { after, before, beforeEach, describe, it } from 'node:test'
-import { CURSOR_DEDICATED_GROUP_NAME, CURSOR_STABLE_POOL_GROUP_NAME } from './cursorProxyGroup'
+import { CURSOR_DEDICATED_GROUP_NAME } from './cursorProxyGroup'
 import { POOL_HEALTH_CHECK, poolNodeNameOf } from './cursorStablePoolCore'
 import { POOL_STATE_VERSION } from './cursorStablePoolState'
 import {
@@ -39,13 +39,13 @@ describe('factory: Cursor stable pool', () => {
   it('leaves the Cursor group on its regional groups while no pool has been built', async () => {
     const config = await rig.generate()
 
-    assert.equal(groupOf(config, CURSOR_STABLE_POOL_GROUP_NAME), undefined)
     assert.equal(config.proxies, undefined, 'nodes still live in providers only')
-    const members = groupOf(config, CURSOR_DEDICATED_GROUP_NAME)?.proxies as string[]
-    assert.ok(members.includes('Sparkle-台湾'))
+    const cursor = groupOf(config, CURSOR_DEDICATED_GROUP_NAME)
+    assert.equal(cursor?.type, 'select')
+    assert.ok((cursor?.proxies as string[]).includes('Sparkle-台湾'))
   })
 
-  it('serves the Cursor group from a fallback pool of inline copies of the admitted nodes', async () => {
+  it('merges the fallback pool directly into 🎯 Cursor 专用 without creating a second Cursor group', async () => {
     state.stablePool = poolOf(['日本 01', '台湾 01'])
 
     const config = await rig.generate()
@@ -54,29 +54,27 @@ describe('factory: Cursor stable pool', () => {
       poolNodeNameOf('日本 01'),
       poolNodeNameOf('台湾 01')
     ])
-    const pool = groupOf(config, CURSOR_STABLE_POOL_GROUP_NAME)
-    assert.equal(pool?.type, 'fallback')
-    assert.deepEqual(pool?.proxies, [poolNodeNameOf('日本 01'), poolNodeNameOf('台湾 01')])
-    assert.equal(pool?.lazy, false, 'probing must continue while Cursor is idle')
-    assert.equal(pool?.interval, POOL_HEALTH_CHECK.interval)
-    assert.equal(pool?.timeout, POOL_HEALTH_CHECK.timeout)
-    const names = groupNames(config)
+    const cursor = groupOf(config, CURSOR_DEDICATED_GROUP_NAME)
+    assert.equal(cursor?.type, 'fallback')
+    assert.deepEqual(cursor?.proxies, [poolNodeNameOf('日本 01'), poolNodeNameOf('台湾 01')])
+    assert.equal(cursor?.lazy, false, 'probing must continue while Cursor is idle')
+    assert.equal(cursor?.interval, POOL_HEALTH_CHECK.interval)
+    assert.equal(cursor?.timeout, POOL_HEALTH_CHECK.timeout)
     assert.equal(
-      names.indexOf(CURSOR_STABLE_POOL_GROUP_NAME),
-      names.indexOf(CURSOR_DEDICATED_GROUP_NAME) + 1,
-      'the pool is listed right after the Cursor group'
+      groupNames(config).filter((name) => name.includes('Cursor')).length,
+      1,
+      'only one Cursor group exists'
     )
   })
 
-  it('makes the pool the Cursor group default and removes the members that switch nodes by themselves', async () => {
+  it('removes DIRECT and auto-switching groups from the merged fallback Cursor group', async () => {
     state.stablePool = poolOf(['日本 01'])
 
     const members = groupOf(await rig.generate(), CURSOR_DEDICATED_GROUP_NAME)?.proxies as string[]
 
-    assert.equal(members[0], CURSOR_STABLE_POOL_GROUP_NAME)
-    assert.ok(members.includes('DIRECT'))
-    for (const volatile of ['自动选择', 'Sparkle-台湾', 'Sparkle-日本']) {
-      assert.equal(members.includes(volatile), false, volatile)
+    assert.deepEqual(members, [poolNodeNameOf('日本 01')])
+    for (const removed of ['DIRECT', '自动选择', 'Sparkle-台湾', 'Sparkle-日本']) {
+      assert.equal(members.includes(removed), false, removed)
     }
   })
 
@@ -100,7 +98,7 @@ describe('factory: Cursor stable pool', () => {
 
     state.stablePool = poolOf(['日本 01'], 'another-profile')
     const config = await rig.generate()
-    assert.equal(groupOf(config, CURSOR_STABLE_POOL_GROUP_NAME), undefined)
+    assert.equal(groupOf(config, CURSOR_DEDICATED_GROUP_NAME)?.type, 'select')
     assert.equal(config.proxies, undefined)
   })
 
@@ -110,7 +108,7 @@ describe('factory: Cursor stable pool', () => {
 
     const config = await rig.generate()
 
-    assert.equal(groupOf(config, CURSOR_STABLE_POOL_GROUP_NAME), undefined)
+    assert.equal(groupOf(config, CURSOR_DEDICATED_GROUP_NAME)?.type, 'select')
     assert.equal(config.proxies, undefined)
   })
 

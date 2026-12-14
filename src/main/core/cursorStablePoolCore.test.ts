@@ -1,10 +1,6 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
-import {
-  CURSOR_DEDICATED_GROUP_NAME,
-  CURSOR_DELAY_TEST_URL,
-  CURSOR_STABLE_POOL_GROUP_NAME
-} from './cursorProxyGroup'
+import { CURSOR_DEDICATED_GROUP_NAME, CURSOR_DELAY_TEST_URL } from './cursorProxyGroup'
 import {
   CURSOR_POOL_MAX_CANDIDATES,
   CURSOR_POOL_MAX_UNMEASURED_FAILURES,
@@ -360,18 +356,21 @@ describe('injectCursorStablePool', () => {
       names
     )
     assert.equal((profile.proxies as unknown as Json[])[1].type, 'hysteria2')
-    const pool = groupsOf(profile).find((group) => group.name === CURSOR_STABLE_POOL_GROUP_NAME)
-    assert.deepEqual(pool, {
-      name: CURSOR_STABLE_POOL_GROUP_NAME,
+    const cursor = groupsOf(profile).find((group) => group.name === CURSOR_DEDICATED_GROUP_NAME)
+    assert.deepEqual(cursor, {
+      name: CURSOR_DEDICATED_GROUP_NAME,
       type: 'fallback',
-      proxies: names,
+      proxies: [...names, 'KR-VPS-Reality'],
       url: CURSOR_DELAY_TEST_URL,
       interval: 15,
       timeout: 5000,
       lazy: false
     })
-    const cursor = groupsOf(profile).find((group) => group.name === CURSOR_DEDICATED_GROUP_NAME)
-    assert.deepEqual(cursor?.proxies, [CURSOR_STABLE_POOL_GROUP_NAME, 'DIRECT', 'KR-VPS-Reality'])
+    assert.equal(
+      groupsOf(profile).length,
+      2,
+      'merged in-place without adding a second Cursor group'
+    )
   })
 
   it('appends to nodes the profile already carries inline', () => {
@@ -395,7 +394,7 @@ describe('injectCursorStablePool', () => {
     assert.deepEqual(source['ws-opts'], { path: '/ws' })
   })
 
-  it('does nothing without members, without a Cursor group, or when the pool group already exists', () => {
+  it('does nothing without members, without a Cursor group, or when the Cursor group already carries pool copies', () => {
     const untouched = (profile: MihomoConfig): string => JSON.stringify(profile)
 
     const noMembers = profileWith(['DIRECT'])
@@ -409,11 +408,10 @@ describe('injectCursorStablePool', () => {
     assert.deepEqual(injectCursorStablePool(noCursor, members), [])
     assert.equal(noCursor.proxies, undefined)
 
-    const hasPool = profileWith(['DIRECT'])
-    groupsOf(hasPool).push({ name: CURSOR_STABLE_POOL_GROUP_NAME, type: 'select' })
-    assert.deepEqual(injectCursorStablePool(hasPool, members), [])
-    assert.equal(hasPool.proxies, undefined)
-    assert.deepEqual(groupsOf(hasPool)[0].proxies, ['DIRECT'])
+    const alreadyMerged = profileWith([poolNodeNameOf('日本 01')])
+    assert.deepEqual(injectCursorStablePool(alreadyMerged, members), [])
+    assert.equal(alreadyMerged.proxies, undefined)
+    assert.deepEqual(groupsOf(alreadyMerged)[0].proxies, [poolNodeNameOf('日本 01')])
   })
 
   it('works on a profile without any proxy-groups', () => {
@@ -432,8 +430,8 @@ describe('omitStablePoolNodes', () => {
 
     assert.equal(shareable.proxies, undefined)
     assert.equal(JSON.stringify(shareable).includes('POOL-SECRET-1'), false)
-    const pool = groupsOf(shareable).find((group) => group.name === CURSOR_STABLE_POOL_GROUP_NAME)
-    assert.deepEqual(pool?.proxies, [poolNodeNameOf('日本 01')])
+    const cursor = groupsOf(shareable).find((group) => group.name === CURSOR_DEDICATED_GROUP_NAME)
+    assert.deepEqual(cursor?.proxies, [poolNodeNameOf('日本 01')])
   })
 
   it('keeps nodes that are not pool copies', () => {
@@ -472,7 +470,7 @@ describe('resolvePoolLiveness', () => {
 
   it('reads each member’s kernel verdict by original name', () => {
     const liveness = resolvePoolLiveness({
-      [CURSOR_STABLE_POOL_GROUP_NAME]: { all: [jp, tw], alive: true },
+      [CURSOR_DEDICATED_GROUP_NAME]: { all: [jp, tw], alive: true },
       [jp]: { alive: false },
       [tw]: { alive: true }
     })
@@ -488,18 +486,19 @@ describe('resolvePoolLiveness', () => {
 
   it('skips non-pool members and members without a boolean kernel verdict', () => {
     const liveness = resolvePoolLiveness({
-      [CURSOR_STABLE_POOL_GROUP_NAME]: { all: [jp, tw, 'DIRECT'] },
+      [CURSOR_DEDICATED_GROUP_NAME]: { all: [jp, tw, 'KR-VPS-Reality'] },
       [jp]: { alive: true },
-      DIRECT: { alive: true }
+      'KR-VPS-Reality': { alive: true }
     })
 
     assert.deepEqual([...(liveness?.observed ?? [])], [['日本 01', true]])
   })
 
-  it('reports nothing while the pool group is not in the kernel', () => {
+  it('reports nothing while the Cursor group has no pool copies in the kernel', () => {
     assert.equal(resolvePoolLiveness({}), undefined)
+    assert.equal(resolvePoolLiveness({ [CURSOR_DEDICATED_GROUP_NAME]: { alive: true } }), undefined)
     assert.equal(
-      resolvePoolLiveness({ [CURSOR_STABLE_POOL_GROUP_NAME]: { alive: true } }),
+      resolvePoolLiveness({ [CURSOR_DEDICATED_GROUP_NAME]: { all: ['DIRECT', 'Sparkle-日本'] } }),
       undefined
     )
   })

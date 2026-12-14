@@ -31,7 +31,9 @@ const runtimeConfig = (): Record<string, unknown> => ({
     },
     { name: '自带节点', type: 'trojan', server: 'own.example.com', password: OWN_NODE_SECRET }
   ],
-  'proxy-groups': [{ name: 'Cursor稳定池', type: 'fallback', proxies: [poolNodeNameOf('日本 01')] }]
+  'proxy-groups': [
+    { name: '🎯 Cursor 专用', type: 'fallback', proxies: [poolNodeNameOf('日本 01')] }
+  ]
 })
 
 describe('uploadRuntimeConfig', () => {
@@ -95,7 +97,7 @@ describe('uploadRuntimeConfig', () => {
 
     const content = uploadedContent('POST')
     assert.equal(content.includes(POOL_SECRET), false)
-    assert.ok(content.includes('Cursor稳定池'), 'the group stays in the shared config')
+    assert.ok(content.includes('🎯 Cursor 专用'), 'the group stays in the shared config')
     assert.ok(content.includes(OWN_NODE_SECRET), 'other inline nodes are uploaded as before')
   })
 

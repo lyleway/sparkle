@@ -1,6 +1,6 @@
-// [INPUT] 粘性固定组（`自动选择`、`Cursor稳定池`，均为 fallback）在 mihomo 的状态（type / now / fixed / all）· 上一轮观察记忆 · 当前时间戳
+// [INPUT] 粘性固定组（`自动选择`、`🎯 Cursor 专用`，均为 fallback）在 mihomo 的状态（type / now / fixed / all）· 上一轮观察记忆 · 当前时间戳
 // [OUTPUT] decideStickyPin · recordRestoredStickyPin · shouldRecheckFixedNodeRegion · recordFixedNodeRegionCheck · INITIAL_STICKY_PIN_MEMORY · INITIAL_FIXED_NODE_REGION_CHECK_MEMORY · STICKY_PIN_STABLE_POLLS · STICKY_PIN_RESTORE_COOLDOWN_MS · FIXED_NODE_REGION_RECHECK_MS
-// [POS] fallback 组的粘性决策（`自动选择` 与 `Cursor稳定池` 共用）+ `自动选择` 固定节点地区复核节流：fallback 选出的存活节点连续稳定后固定下来，
+// [POS] fallback 组的粘性决策（`自动选择` 与 `🎯 Cursor 专用` 共用）+ `自动选择` 固定节点地区复核节流：fallback 选出的存活节点连续稳定后固定下来，
 // 之后只有该节点真挂掉才会换；地区复核只在节点变化或 5 分钟窗口到期时触发。纯函数模块，便于单测。
 //
 // 为什么要固定：原生 fallback 无迟滞，排在前面的节点一次探测失败即被放弃、恢复后立刻回切，

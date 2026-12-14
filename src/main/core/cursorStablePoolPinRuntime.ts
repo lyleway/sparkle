@@ -1,6 +1,6 @@
 // [INPUT] cursorStablePoolPin::createStablePoolPin (POS: Cursor 稳定池出口的粘性固定控制器) ·
 //         cursorStablePoolCore::POOL_HEALTH_CHECK (POS: Cursor 稳定池的纯逻辑) ·
-//         cursorProxyGroup::CURSOR_STABLE_POOL_GROUP_NAME/CURSOR_DELAY_TEST_URL (POS: Sparkle 分组命名的唯一出处) ·
+//         cursorProxyGroup::CURSOR_DEDICATED_GROUP_NAME/CURSOR_DELAY_TEST_URL (POS: Sparkle 分组命名的唯一出处) ·
 //         mihomoApi::mihomoGroupDetail/mihomoProxies/mihomoChangeProxy/mihomoUnfixedProxy/mihomoProxyDelay (POS: mihomo 控制器访问层) ·
 //         proxyProbeHistoryCore::resolveProbeRecord (POS: 节点探测样本唯一取数口径) ·
 //         utils/log::appendAppLog (POS: 应用日志)
@@ -11,7 +11,7 @@
 // 回环调用开销可以忽略，所以取与 `自动选择` 相同的 3 秒。
 
 import { appendAppLog } from '../utils/log'
-import { CURSOR_DELAY_TEST_URL, CURSOR_STABLE_POOL_GROUP_NAME } from './cursorProxyGroup'
+import { CURSOR_DEDICATED_GROUP_NAME, CURSOR_DELAY_TEST_URL } from './cursorProxyGroup'
 import { createStablePoolPin } from './cursorStablePoolPin'
 import { POOL_HEALTH_CHECK } from './cursorStablePoolCore'
 import {
@@ -26,7 +26,7 @@ import { resolveProbeRecord } from './proxyProbeHistoryCore'
 const POLL_INTERVAL_MS = 3000
 
 const pin = createStablePoolPin({
-  loadGroup: () => mihomoGroupDetail(CURSOR_STABLE_POOL_GROUP_NAME),
+  loadGroup: () => mihomoGroupDetail(CURSOR_DEDICATED_GROUP_NAME),
   isAlive: async (poolNode) => {
     const proxy = (await mihomoProxies()).proxies[poolNode]
     if (!proxy) {
@@ -47,10 +47,10 @@ const pin = createStablePoolPin({
     }
   },
   pin: async (poolNode) => {
-    await mihomoChangeProxy(CURSOR_STABLE_POOL_GROUP_NAME, poolNode)
+    await mihomoChangeProxy(CURSOR_DEDICATED_GROUP_NAME, poolNode, { source: 'stable-pool-pin' })
   },
   unpin: async () => {
-    await mihomoUnfixedProxy(CURSOR_STABLE_POOL_GROUP_NAME)
+    await mihomoUnfixedProxy(CURSOR_DEDICATED_GROUP_NAME)
   },
   now: Date.now,
   log: (message) => appendAppLog(`[CursorStablePool]: ${message}\n`)
@@ -74,7 +74,7 @@ function runPoll(): Promise<void> {
 
 /** 池组被主动取消固定：由 mihomoUnfixedProxy 在发请求之前调用，其它分组忽略。 */
 export function notifyStablePoolUnfixed(group: string): void {
-  if (group === CURSOR_STABLE_POOL_GROUP_NAME) {
+  if (group === CURSOR_DEDICATED_GROUP_NAME) {
     pin.reset()
   }
 }

@@ -1,11 +1,11 @@
 // [INPUT] autoSwitchPolicy::resolveGroupRole (POS: Sparkle 各类分组「谁来切节点」的单一策略表) ·
-//         cursorProxyGroup::CURSOR_DEDICATED_GROUP_NAME/CURSOR_STABLE_POOL_GROUP_NAME/CURSOR_DELAY_TEST_URL (POS: Sparkle 分组命名的唯一出处) ·
+//         cursorProxyGroup::CURSOR_DEDICATED_GROUP_NAME/CURSOR_DELAY_TEST_URL (POS: Sparkle 分组命名的唯一出处) ·
 //         cursorStablePoolState::PoolState/poolMemberNames (POS: Cursor 稳定池的持久状态与纯转移) ·
 //         profileGroupNormalize::ProxyGroupConfig (POS: 订阅分组规范化) ·
 //         regionPriority::isBlockedRegionNodeName (POS: 地区优先级与地区匹配) ·
 //         vpsProviderSplitCore::isVpsLeafProxy (POS: VPS 节点与商用节点的拆分)
 // [OUTPUT] CURSOR_STABLE_POOL_SIZE · CURSOR_POOL_MAX_CANDIDATES · CURSOR_POOL_ADMISSION_PROBES · CURSOR_POOL_MIN_THROUGHPUT_KBPS · CURSOR_POOL_MAX_UNMEASURED_FAILURES · POOL_HEALTH_CHECK · PoolTransport · PoolCandidate · PoolCatalogEntry · PoolLiveness · CursorProbeOutcome · CursorThroughputOutcome · PoolWalkOutcome · failureDomainOf · isCursorBlockedNodeName · toPoolCandidate · selectPoolCatalog · planPoolAdmissions · walkCursorPoolCandidates · resolveStablePoolMembers · injectCursorStablePool · omitStablePoolNodes · poolNodeNameOf · originalNodeNameOf · resolvePoolLiveness
-// [POS] Cursor 稳定池的纯逻辑：候选建模与故障域（默认只收纯 TCP 且排除 Cursor 封禁地区节点，绝不按地区选优）、补位候选规划（严格按稳定度→延迟顺序与故障域去重）、独立双次直测 api2.cursor.sh + 独立带宽底线准入遍历（不读不写自动选择沉底与 Gemini 地区锁）、把成员以内联节点 + fallback 组注入运行时配置并收窄 Cursor 专用组、从控制器快照读出成员存活。
+// [POS] Cursor 稳定池的纯逻辑：候选建模与故障域（默认只收纯 TCP 且排除 Cursor 封禁地区节点，绝不按地区选优）、补位候选规划（严格按稳定度→延迟顺序与故障域去重）、独立双次直测 api2.cursor.sh + 独立带宽底线准入遍历（不读不写自动选择沉底与 Gemini 地区锁）、把成员以内联节点副本原地注入单一 `🎯 Cursor 专用` fallback 组（不建第二个池组、不放 DIRECT）、从控制器快照读出成员存活。
 // 为什么是内联节点：provider 节点在整配置重载时被替换，其上的长连接随之被切断；
 // 顶层 `proxies` 里的节点副本不属于任何 provider，整配置重载甚至移除副本都不切断已有的流，成员只在池维护流程明确换人时才变化。
 // 为什么是 fallback：它总是取首个存活成员，节点被判死后新连接立即改走后备；
@@ -14,11 +14,7 @@
 // 不碰 IO 与时钟，落盘在 cursorStablePoolStore，探测与编排在 cursorStablePoolMaintainer。
 
 import { resolveGroupRole } from './autoSwitchPolicy'
-import {
-  CURSOR_DEDICATED_GROUP_NAME,
-  CURSOR_DELAY_TEST_URL,
-  CURSOR_STABLE_POOL_GROUP_NAME
-} from './cursorProxyGroup'
+import { CURSOR_DEDICATED_GROUP_NAME, CURSOR_DELAY_TEST_URL } from './cursorProxyGroup'
 import { poolMemberNames, type PoolState } from './cursorStablePoolState'
 import type { ProxyGroupConfig } from './profileGroupNormalize'
 import { isBlockedRegionNodeName } from './regionPriority'
@@ -305,21 +301,21 @@ function isVolatileCursorMember(name: string): boolean {
 }
 
 /**
- * 把成员以带前缀的内联副本加进顶层 `proxies`，建 fallback 池组，并把池放到 Cursor 专用组首位、移走其中的易变成员。
- * 没有成员、没有 Cursor 专用组或同名组已存在时不动配置。返回新增的内联节点名（供未知成员清理放行）。
+ * 把成员以带前缀的内联副本加进顶层 `proxies`，并将 `🎯 Cursor 专用` 原地升级为 `fallback` 池组
+ * （保留尾部自建 VPS 节点，移走易变自动组与 `DIRECT`——绝不让 `fallback` 在代理短暂全挂时跌落直连泄露国内 IP）。
+ * 没有成员、没有 Cursor 专用组或该组已注入池副本时不动配置。返回新增的内联节点名（供未知成员清理放行）。
  */
 export function injectCursorStablePool(
   profile: MihomoConfig,
   members: readonly ProxyRecord[]
 ): string[] {
   const groups = profile['proxy-groups'] as ProxyGroupConfig[] | undefined
-  const cursorGroup = groups?.find((group) => group.name === CURSOR_DEDICATED_GROUP_NAME)
-  if (
-    !groups ||
-    !cursorGroup ||
-    members.length === 0 ||
-    groups.some((group) => group.name === CURSOR_STABLE_POOL_GROUP_NAME)
-  ) {
+  const cursorIndex = groups?.findIndex((group) => group.name === CURSOR_DEDICATED_GROUP_NAME) ?? -1
+  if (!groups || cursorIndex === -1 || members.length === 0) {
+    return []
+  }
+  const cursorGroup = groups[cursorIndex]
+  if ((cursorGroup.proxies ?? []).some((name) => originalNodeNameOf(name) !== undefined)) {
     return []
   }
 
@@ -332,18 +328,17 @@ export function injectCursorStablePool(
     ...((profile.proxies as ProxyRecord[] | undefined) ?? []),
     ...nodes
   ] as MihomoConfig['proxies']
-  const poolGroup: FallbackGroupConfig = {
-    name: CURSOR_STABLE_POOL_GROUP_NAME,
+  const retainedLeaves = (cursorGroup.proxies ?? []).filter(
+    (name) => name !== 'DIRECT' && !isVolatileCursorMember(name)
+  )
+  const mergedGroup: FallbackGroupConfig = {
+    name: CURSOR_DEDICATED_GROUP_NAME,
     type: 'fallback',
-    proxies: nodeNames,
+    proxies: [...nodeNames, ...retainedLeaves],
     url: CURSOR_DELAY_TEST_URL,
     ...POOL_HEALTH_CHECK
   }
-  groups.push(poolGroup)
-  cursorGroup.proxies = [
-    CURSOR_STABLE_POOL_GROUP_NAME,
-    ...(cursorGroup.proxies ?? []).filter((name) => !isVolatileCursorMember(name))
-  ]
+  groups[cursorIndex] = mergedGroup
   return nodeNames
 }
 
@@ -375,12 +370,12 @@ export interface PoolLiveness {
   readonly observed: ReadonlyMap<string, boolean>
 }
 
-/** 从控制器的代理快照读出池成员的存活状态；池组不在快照里（配置尚未载入）返回 undefined。 */
+/** 从控制器的代理快照读出池成员的存活状态；`🎯 Cursor 专用` 尚未载入任何池副本时返回 undefined。 */
 export function resolvePoolLiveness(
   proxies: Readonly<Record<string, ControllerProxyView | undefined>>
 ): PoolLiveness | undefined {
-  const group = proxies[CURSOR_STABLE_POOL_GROUP_NAME]
-  if (!group?.all) {
+  const group = proxies[CURSOR_DEDICATED_GROUP_NAME]
+  if (!group?.all || !group.all.some((name) => originalNodeNameOf(name) !== undefined)) {
     return undefined
   }
   const observed = new Map<string, boolean>()

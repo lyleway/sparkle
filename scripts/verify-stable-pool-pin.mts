@@ -1,7 +1,7 @@
 #!/usr/bin/env tsx
 // [INPUT] cursorStablePoolPin::createStablePoolPin (POS: Cursor 稳定池出口的粘性固定控制器) ·
 //         cursorStablePoolCore::poolNodeNameOf (POS: Cursor 稳定池的纯逻辑) ·
-//         cursorProxyGroup::CURSOR_STABLE_POOL_GROUP_NAME (POS: Sparkle 分组命名的唯一出处) ·
+//         cursorProxyGroup::CURSOR_DEDICATED_GROUP_NAME (POS: Sparkle 分组命名的唯一出处) ·
 //         proxyProbeHistoryCore::resolveProbeRecord (POS: 节点探测样本唯一取数口径) ·
 //         mihomoIsolatedHarness::reserveFreePorts/startMihomo/startSocksNode… (POS: 隔离内核端到端夹具)
 // [OUTPUT] pnpm run verify:pool-pin [内核路径]: 退出码 0 = 钉住控制器与内核的契约成立
@@ -50,7 +50,7 @@ const { poolNodeNameOf } = requireSource(
 const { resolveProbeRecord } = requireSource(
   '../src/main/core/proxyProbeHistoryCore'
 ) as typeof import('../src/main/core/proxyProbeHistoryCore')
-const { CURSOR_STABLE_POOL_GROUP_NAME: GROUP } = requireSource(
+const { CURSOR_DEDICATED_GROUP_NAME: GROUP } = requireSource(
   '../src/main/core/cursorProxyGroup'
 ) as typeof import('../src/main/core/cursorProxyGroup')
 

@@ -47,7 +47,7 @@ export {
   subscribeMihomoLogs
 } from './mihomoStreams'
 
-export type MihomoChangeProxySource = 'auto' | 'manual' | 'bootstrap'
+export type MihomoChangeProxySource = 'auto' | 'manual' | 'bootstrap' | 'stable-pool-pin'
 
 export interface MihomoChangeProxyOptions {
   /** Cursor 专用组仅接受 manual / 首次 bootstrap 默认值。Default: auto. */
