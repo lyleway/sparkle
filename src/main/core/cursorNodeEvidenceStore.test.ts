@@ -10,14 +10,20 @@ import {
   utimesSync,
   writeFileSync
 } from 'node:fs'
+import type { FileHandle } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { after, before, beforeEach, describe, it, mock } from 'node:test'
-import type { EvidenceLedger, NodeEvidence } from './cursorNodeEvidenceCore'
+import {
+  emptyEvidenceLedger,
+  type EvidenceLedger,
+  type NodeEvidence
+} from './cursorNodeEvidenceCore'
 import type * as Store from './cursorNodeEvidenceStore'
 
 const GROUP = '🎯 Cursor 专用'
 const NOW = Date.parse('2026-12-14T12:00:00Z')
+const DAY_MS = 24 * 60 * 60_000
 const STEP_MS = 100
 
 const stamp = (ms: number): string => new Date(ms).toISOString().replace('Z', '000000+00:00')
@@ -49,6 +55,31 @@ function traffic(
   return { lines, endMs: ms }
 }
 
+/** 某个文件句柄的第 `afterReads` 次读取返回之后执行一次：模拟日志服务恰在扫描途中裁剪文件。 */
+let afterRead: { afterReads: number; run: () => void } | undefined
+
+/** 只实现台账用到的 `read` 与 `close`，其余透传给真实句柄；读取次数按句柄各自计。 */
+class WatchedHandle {
+  private reads = 0
+
+  constructor(private readonly inner: FileHandle) {}
+
+  async read(buffer: Buffer, offset: number, length: number, position: number) {
+    const result = await this.inner.read(buffer, offset, length, position)
+    this.reads += 1
+    if (afterRead?.afterReads === this.reads) {
+      const { run } = afterRead
+      afterRead = undefined
+      run()
+    }
+    return result
+  }
+
+  close(): Promise<void> {
+    return this.inner.close()
+  }
+}
+
 describe('cursorNodeEvidenceStore', () => {
   let root = ''
   let dataDir = ''
@@ -75,6 +106,14 @@ describe('cursorNodeEvidenceStore', () => {
   before(() => {
     root = mkdtempSync(path.join(tmpdir(), 'sparkle-node-evidence-'))
     mock.module('../utils/dirs', { exports: { dataDir: () => dataDir, logDir: () => logDir } })
+    const realFs = require('node:fs/promises') as typeof import('node:fs/promises')
+    mock.module('fs/promises', {
+      exports: {
+        ...realFs,
+        open: async (...args: Parameters<typeof realFs.open>) =>
+          new WatchedHandle(await realFs.open(...args))
+      }
+    })
   })
 
   after(() => {
@@ -82,6 +121,7 @@ describe('cursorNodeEvidenceStore', () => {
   })
 
   beforeEach(() => {
+    afterRead = undefined
     rmSync(root, { recursive: true, force: true })
     dataDir = path.join(root, 'data')
     logDir = path.join(root, 'logs')
@@ -111,7 +151,7 @@ describe('cursorNodeEvidenceStore', () => {
   })
 
   it('reads only what was appended and never counts a line twice', async () => {
-    const file = writeLog('core-2026-12-8.log', traffic('甲', NOW - 100_000, 2200, 0).lines, 1000)
+    const file = writeLog('core-2026-12-8.log', traffic('甲', NOW - 400_000, 2200, 0).lines, 1000)
     const before = (await refresh()).get('甲')
     assert.equal(before?.tier, 'proven')
 
@@ -128,7 +168,7 @@ describe('cursorNodeEvidenceStore', () => {
   })
 
   it('carries on from the saved position after a restart', async () => {
-    const file = writeLog('core-2026-12-8.log', traffic('甲', NOW - 100_000, 2200, 0).lines, 1000)
+    const file = writeLog('core-2026-12-8.log', traffic('甲', NOW - 400_000, 2200, 0).lines, 1000)
     const first = (await refresh()).get('甲')
 
     store = freshStore()
@@ -136,27 +176,30 @@ describe('cursorNodeEvidenceStore', () => {
 
     appendFileSync(file, `${routeLine(NOW - 1000, '甲')}\n`)
     assert.equal(((await refresh()).get('甲')?.attempts ?? 0) - (first?.attempts ?? 0), 1)
-    assert.equal(persisted().scanned['core-2026-12-8.log'], readFileSync(file).length)
+    const position = persisted().scanned['core-2026-12-8.log']
+    assert.equal(position.offset, readFileSync(file).length)
+    assert.equal(position.head.length, 128, 'the first 64 bytes, as hex')
   })
 
   it('rebuilds the ledger from the logs when the saved copy is corrupt', async () => {
-    writeLog('core-2026-12-8.log', traffic('甲', NOW - 100_000, 2200, 0).lines, 1000)
+    writeLog('core-2026-12-8.log', traffic('甲', NOW - 400_000, 2200, 0).lines, 1000)
     const expected = (await refresh()).get('甲')
-    writeFileSync(ledgerFile(), '{"version":1,"days":', 'utf8')
+    writeFileSync(ledgerFile(), '{"version":2,"days":', 'utf8')
 
     store = freshStore()
 
     assert.deepEqual((await refresh()).get('甲'), expected)
   })
 
-  it('re-reads a log that shrank, since it must have been replaced', async () => {
-    writeLog('core-2026-12-8.log', traffic('甲', NOW - 200_000, 3000, 0).lines, 1000)
+  it('re-reads a log that was replaced by a new run under the same name', async () => {
+    writeLog('core-2026-12-8.log', traffic('甲', NOW - 400_000, 3000, 0).lines, 1000)
     await refresh()
 
-    writeLog('core-2026-12-8.log', traffic('乙', NOW - 100_000, 5, 0).lines, 2000)
+    writeLog('core-2026-12-8.log', traffic('乙', NOW - 90_000, 5, 0).lines, 2000)
     const evidence = await refresh()
 
     assert.equal(evidence.get('乙')?.attempts, 5)
+    assert.equal(evidence.get('甲')?.attempts, 3000, 'the earlier run is not counted again')
   })
 
   it('forgets the read position of logs that were cleaned up', async () => {
@@ -211,7 +254,7 @@ describe('cursorNodeEvidenceStore', () => {
   })
 
   it('shares one scan between concurrent refreshes', async () => {
-    writeLog('core-2026-12-8.log', traffic('甲', NOW - 100_000, 2200, 0).lines, 1000)
+    writeLog('core-2026-12-8.log', traffic('甲', NOW - 400_000, 2200, 0).lines, 1000)
 
     const [one, two] = await Promise.all([refresh(), refresh()])
 
@@ -231,5 +274,130 @@ describe('cursorNodeEvidenceStore', () => {
 
     assert.equal((await refresh()).size, 0)
     assert.deepEqual(persisted().days, {})
+  })
+
+  describe('a log the service trims from its head while the core keeps writing', () => {
+    const attemptsOf = async (node: string): Promise<number | undefined> =>
+      (await refresh()).get(node)?.attempts
+    const append = (file: string, lines: string[]): void =>
+      appendFileSync(file, lines.map((line) => `${line}\n`).join(''))
+    const lineCount = (file: string): number => readFileSync(file, 'utf8').split('\n').length - 1
+    /** 日志服务的裁剪：去掉开头的 `drop` 行，其余原样保留；文件还是那一个，内核继续往后追加。 */
+    const trimHead = (file: string, drop: number): void => {
+      writeFileSync(file, readFileSync(file, 'utf8').split('\n').slice(drop).join('\n'), 'utf8')
+    }
+
+    it('counts the lines it kept only once while the file is still shorter than before', async () => {
+      const file = writeLog('core-2026-12-8.log', traffic('甲', NOW - 600_000, 2000).lines, 1000)
+      assert.equal(await attemptsOf('甲'), 2000)
+
+      trimHead(file, 1200)
+      append(file, traffic('甲', NOW - 300_000, 300).lines)
+
+      assert.equal(await attemptsOf('甲'), 2300)
+    })
+
+    it('does not skip what was written after the trim once the file is longer than before', async () => {
+      const file = writeLog('core-2026-12-8.log', traffic('甲', NOW - 600_000, 2000).lines, 1000)
+      const sizeBefore = statSync(file).size
+      assert.equal(await attemptsOf('甲'), 2000)
+
+      trimHead(file, 1200)
+      append(file, traffic('甲', NOW - 300_000, 1500).lines)
+      assert.ok(statSync(file).size > sizeBefore, 'the fixture must regrow past the saved position')
+
+      assert.equal(await attemptsOf('甲'), 3500)
+    })
+
+    it('stays exact through repeated trimming and refreshing', async () => {
+      const file = writeLog('core-2026-12-8.log', [], 1000)
+      let nextMs = NOW - 3_000_000
+      let booked = 0
+      for (let round = 0; round < 12; round += 1) {
+        const burst = traffic('甲', nextMs, 150 + round * 90)
+        append(file, burst.lines)
+        nextMs = burst.endMs + 1000
+        booked += burst.lines.length
+        assert.equal(await attemptsOf('甲'), booked, `after appending in round ${round}`)
+
+        trimHead(file, Math.floor((lineCount(file) * (((round * 37) % 90) + 5)) / 100))
+        assert.equal(await attemptsOf('甲'), booked, `after trimming in round ${round}`)
+      }
+    })
+
+    it('notices a trim that lands right after the last read of a scan', async () => {
+      const file = writeLog('core-2026-12-8.log', traffic('甲', NOW - 900_000, 2000).lines, 1000)
+      assert.equal(await attemptsOf('甲'), 2000)
+
+      append(file, traffic('甲', NOW - 600_000, 500).lines)
+      // 这个文件的第 1 次读取是开头指纹，第 2 次读完新增的 500 行；服务紧接着就裁掉开头
+      afterRead = { afterReads: 2, run: () => trimHead(file, 1500) }
+      assert.equal(await attemptsOf('甲'), 2500)
+
+      append(file, traffic('甲', NOW - 300_000, 2000).lines)
+      assert.equal(await attemptsOf('甲'), 4500)
+    })
+
+    it('starts over when a log was cut short at its end and then grew again', async () => {
+      const file = writeLog('core-2026-12-8.log', traffic('甲', NOW - 600_000, 1000).lines, 1000)
+      assert.equal(await attemptsOf('甲'), 1000)
+
+      const kept = readFileSync(file, 'utf8').split('\n').slice(0, 400).join('\n')
+      writeFileSync(file, `${kept}\n`, 'utf8')
+      assert.equal(await attemptsOf('甲'), 1000, 'cutting a log short books nothing')
+
+      append(file, traffic('甲', NOW - 300_000, 800).lines)
+
+      assert.equal(await attemptsOf('甲'), 1800)
+    })
+
+    it('counts nothing twice when the saved read positions are lost', async () => {
+      writeLog('core-2026-12-8.log', traffic('甲', NOW - 600_000, 2000).lines, 1000)
+      const first = await refresh()
+
+      const saved = persisted()
+      saved.scanned = {}
+      writeFileSync(ledgerFile(), JSON.stringify(saved), 'utf8')
+      store = freshStore()
+
+      assert.deepEqual(await refresh(), first)
+    })
+
+    it('copes with a log that is still shorter than the fingerprint', async () => {
+      const file = path.join(logDir, 'core-2026-12-8.log')
+      const line = routeLine(NOW - 1000, '甲')
+      writeFileSync(file, line.slice(0, 20))
+      assert.equal((await refresh()).size, 0)
+
+      appendFileSync(file, `${line.slice(20)}\n`)
+
+      assert.equal(await attemptsOf('甲'), 1)
+    })
+  })
+
+  describe('a clock that disagrees with the log', () => {
+    it('ignores a line dated far in the future and goes on booking what follows', async () => {
+      const file = writeLog(
+        'core-2026-12-8.log',
+        [...traffic('甲', NOW - 600_000, 100).lines, routeLine(NOW + 30 * DAY_MS, '甲')],
+        1000
+      )
+      assert.equal((await refresh()).get('甲')?.attempts, 100)
+      assert.ok(persisted().watermarkMs <= NOW + 5 * 60_000, 'the watermark must stay believable')
+
+      appendFileSync(file, `${routeLine(NOW - 1000, '甲')}\n`)
+
+      assert.equal((await refresh()).get('甲')?.attempts, 101)
+    })
+
+    it('is not frozen by a watermark that a wrong clock left in the future', async () => {
+      const poisoned = emptyEvidenceLedger()
+      poisoned.watermarkMs = NOW + 7 * DAY_MS
+      writeFileSync(ledgerFile(), JSON.stringify(poisoned), 'utf8')
+      store = freshStore()
+      writeLog('core-2026-12-8.log', traffic('甲', NOW - 600_000, 100).lines, 1000)
+
+      assert.equal((await refresh()).get('甲')?.attempts, 100)
+    })
   })
 })

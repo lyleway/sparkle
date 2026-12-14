@@ -1,7 +1,8 @@
 // [INPUT] cursorNodeEvidenceParse::CursorLogEvent (POS: 节点稳定度台账的日志解析) ·
 //         cursorStablePoolCore::originalNodeNameOf (POS: Cursor 稳定池的纯逻辑)
-// [OUTPUT] EvidenceLedger · NodeTally · EvidenceTier · NodeEvidence · emptyEvidenceLedger · recordCursorLogEvent ·
-//          pruneEvidenceLedger · scoreNodeEvidence · rankByEvidence · parseEvidenceLedger
+// [OUTPUT] EvidenceLedger · NodeTally · ScanPosition · EventWindow · EvidenceTier · NodeEvidence · emptyEvidenceLedger ·
+//          openEventWindow · recordCursorLogEvent · pruneEvidenceLedger · scoreNodeEvidence · rankByEvidence ·
+//          parseEvidenceLedger
 // [POS] 节点稳定度台账的纯逻辑：把 Cursor 流量的「路由 / 拨号失败」事件按日累计到节点上，
 // 再按半衰期加权成每个节点的失败率与分档，供稳定池挑座位时优先已被证明稳定的节点、排除已被证明不稳的节点。
 //
@@ -10,6 +11,11 @@
 // 不取时间窗里占多数的节点：节点出问题的时刻往往正是分组切换的时刻，窗口里节点混杂、没有多数，
 // 多数法会恰好丢掉最该记账的失败。实测 120 秒窗口能归属 86% 的失败；超出窗口的失败（分组此前已空闲）不记账，
 // 宁可少算也不乱算。
+//
+// 为什么台账自己记一条时间水位线：核心日志由服务在内核运行期间从头部原地裁剪，按字节位置续读会失准——
+// 裁剪后保留下来的旧行会被整段重读，重复计入成功路由而失败被合并，失败率被稀释、坏节点可能被误判为稳定。
+// 日志是追加写的，事件时间单调（实测乱序只有 0.019%、最多相差 263 毫秒），所以「不晚于水位线的事件已记过账」
+// 让任何重读都是幂等的。水位线只在时间戳可信时才认：被错误时钟推到未来的水位线会把台账永久冻结，必须作废。
 // 不碰 IO 与时钟，日志读取与落盘在 cursorNodeEvidenceStore。
 
 import type { CursorLogEvent } from './cursorNodeEvidenceParse'
@@ -35,19 +41,37 @@ const BAD_MIN_FAILURE_RATE = 0.005
 const MIN_FAILURES_FOR_BAD = 3
 /** 失败记忆超过这个条数时顺手清掉已过期的项，免得台账无限增长。 */
 const FAILURE_MEMORY_PRUNE_SIZE = 128
+/** 日志时间戳允许比当前时钟超前这么多；再超前的事件不可信，不入账也不推水位线。 */
+const FUTURE_TOLERANCE_MS = 5 * 60_000
 
 export type NodeTally = [routed: number, failed: number]
 
+/** 一份核心日志已经读到哪里，以及读它时文件开头长什么样。 */
+export interface ScanPosition {
+  /** 已消费的字节数，只落在换行之后。 */
+  offset: number
+  /** 文件开头的指纹：日志被从头部裁剪后开头必然不同，此时 offset 指向的已是别的内容，不能再信。 */
+  head: string
+}
+
 export interface EvidenceLedger {
-  readonly version: 1
+  readonly version: 2
   /** UTC 日期 → 订阅原名 → [成功路由数, 归属到该节点的失败连接数]。 */
   days: Record<string, Record<string, NodeTally>>
   /** 分组名 → 它最近一次成功路由的节点与时间，失败归属就看它。 */
   lastRoute: Record<string, { leaf: string; atMs: number }>
   /** 连接 → 最近一次记账的失败时间，用来合并同一连接的重复失败行。 */
   recentFailures: Record<string, number>
-  /** 核心日志文件名 → 已消费的字节数。 */
-  scanned: Record<string, number>
+  /** 已入账事件的最晚时间戳（毫秒）：不晚于它的事件都记过账，重读日志时据此跳过。 */
+  watermarkMs: number
+  /** 核心日志文件名 → 读取位置。 */
+  scanned: Record<string, ScanPosition>
+}
+
+/** 一轮扫描接受的事件时间区间 `(floorMs, ceilingMs]`。 */
+export interface EventWindow {
+  readonly floorMs: number
+  readonly ceilingMs: number
 }
 
 /** `unknown` 是没有结论：没有记录、样本太少，或者失败率落在两条线之间。 */
@@ -62,7 +86,21 @@ export interface NodeEvidence {
 }
 
 export function emptyEvidenceLedger(): EvidenceLedger {
-  return { version: 1, days: {}, lastRoute: {}, recentFailures: {}, scanned: {} }
+  return { version: 2, days: {}, lastRoute: {}, recentFailures: {}, watermarkMs: 0, scanned: {} }
+}
+
+/**
+ * 开始一轮扫描时确定接受哪些事件：下沿是此刻的水位线，上沿只比时钟宽一点。下沿必须在扫描开始时定下来、
+ * 整轮不变——同一毫秒里常有好几行（实测 2.6%），若随扫描推进，同一毫秒的后几行会被误当成已记过账。
+ * 水位线已经超前于时钟，说明它是被错误的时钟推上去的：继续认它，真实事件全会被当成旧账，台账从此冻结，
+ * 所以作废；代价只是之后若恰好又要重读被裁剪的日志，最近一小段可能重复入账一次。
+ */
+export function openEventWindow(ledger: EvidenceLedger, nowMs: number): EventWindow {
+  const ceilingMs = nowMs + FUTURE_TOLERANCE_MS
+  if (ledger.watermarkMs > ceilingMs) {
+    ledger.watermarkMs = 0
+  }
+  return { floorMs: ledger.watermarkMs, ceilingMs }
 }
 
 const dayKey = (atMs: number): string => new Date(atMs).toISOString().slice(0, 10)
@@ -88,8 +126,20 @@ function rememberFailure(ledger: EvidenceLedger, connection: string, atMs: numbe
   return true
 }
 
-/** 事件必须按时间顺序喂入（日志是追加写的）；稳定池里的节点是订阅节点的内联副本，记账一律记回订阅原名。 */
-export function recordCursorLogEvent(ledger: EvidenceLedger, event: CursorLogEvent): void {
+/**
+ * 事件按日志顺序喂入（日志是追加写的）；窗口之外的事件整条忽略：不晚于下沿的已记过账，晚于上沿的时间戳不可信。
+ * 稳定池里的节点是订阅节点的内联副本，记账一律记回订阅原名。
+ */
+export function recordCursorLogEvent(
+  ledger: EvidenceLedger,
+  event: CursorLogEvent,
+  window: EventWindow
+): void {
+  if (event.atMs <= window.floorMs || event.atMs > window.ceilingMs) {
+    return
+  }
+  ledger.watermarkMs = Math.max(ledger.watermarkMs, event.atMs)
+
   if (event.kind === 'route') {
     const leaf = originalNodeNameOf(event.leaf) ?? event.leaf
     ledger.lastRoute[event.group] = { leaf, atMs: event.atMs }
@@ -201,12 +251,15 @@ const isTally = (value: unknown): value is NodeTally =>
 const isRoute = (value: unknown): boolean =>
   isRecord(value) && typeof value.leaf === 'string' && isCount(value.atMs)
 
+const isScanPosition = (value: unknown): value is ScanPosition =>
+  isRecord(value) && isCount(value.offset) && typeof value.head === 'string'
+
 /** 落盘内容可能被截断或来自别的版本：任何一处对不上就整份当作没有，由核心日志重新回填。 */
 export function parseEvidenceLedger(value: unknown): EvidenceLedger | undefined {
-  if (!isRecord(value) || value.version !== 1) {
+  if (!isRecord(value) || value.version !== 2) {
     return undefined
   }
-  const { days, lastRoute, recentFailures, scanned } = value
+  const { days, lastRoute, recentFailures, watermarkMs, scanned } = value
   const valid =
     isRecord(days) &&
     Object.values(days).every((nodes) => isRecord(nodes) && Object.values(nodes).every(isTally)) &&
@@ -214,7 +267,8 @@ export function parseEvidenceLedger(value: unknown): EvidenceLedger | undefined 
     Object.values(lastRoute).every(isRoute) &&
     isRecord(recentFailures) &&
     Object.values(recentFailures).every(isCount) &&
+    isCount(watermarkMs) &&
     isRecord(scanned) &&
-    Object.values(scanned).every(isCount)
+    Object.values(scanned).every(isScanPosition)
   return valid ? (value as unknown as EvidenceLedger) : undefined
 }

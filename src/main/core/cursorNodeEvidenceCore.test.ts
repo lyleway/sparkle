@@ -2,11 +2,13 @@ import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import {
   emptyEvidenceLedger,
+  openEventWindow,
   parseEvidenceLedger,
   pruneEvidenceLedger,
   rankByEvidence,
   recordCursorLogEvent,
   scoreNodeEvidence,
+  type EventWindow,
   type EvidenceLedger,
   type NodeEvidence
 } from './cursorNodeEvidenceCore'
@@ -16,6 +18,7 @@ import { poolNodeNameOf } from './cursorStablePoolCore'
 const GROUP = '🎯 Cursor 专用'
 const NOON = Date.parse('2026-12-14T12:00:00Z')
 const DAY = 24 * 60 * 60_000
+const ANYTIME: EventWindow = { floorMs: 0, ceilingMs: Number.POSITIVE_INFINITY }
 
 const route = (atMs: number, leaf: string, group = GROUP): CursorLogEvent => ({
   kind: 'route',
@@ -34,7 +37,7 @@ const failure = (atMs: number, connection = 'c1', group = GROUP): CursorLogEvent
 function ledgerOf(...events: CursorLogEvent[]): EvidenceLedger {
   const ledger = emptyEvidenceLedger()
   for (const event of events) {
-    recordCursorLogEvent(ledger, event)
+    recordCursorLogEvent(ledger, event, ANYTIME)
   }
   return ledger
 }
@@ -112,13 +115,109 @@ describe('recordCursorLogEvent', () => {
 
   it('forgets old failures so the memory stays bounded', () => {
     const ledger = emptyEvidenceLedger()
-    recordCursorLogEvent(ledger, route(NOON, 'A'))
+    recordCursorLogEvent(ledger, route(NOON, 'A'), ANYTIME)
     for (let i = 0; i < 400; i += 1) {
-      recordCursorLogEvent(ledger, failure(NOON + i * 60_000, `c${i}`))
-      recordCursorLogEvent(ledger, route(NOON + i * 60_000 + 1, 'A'))
+      recordCursorLogEvent(ledger, failure(NOON + i * 60_000, `c${i}`), ANYTIME)
+      recordCursorLogEvent(ledger, route(NOON + i * 60_000 + 1, 'A'), ANYTIME)
     }
 
     assert.ok(Object.keys(ledger.recentFailures).length <= 130)
+  })
+})
+
+describe('the event window', () => {
+  const events = [
+    route(NOON, 'A'),
+    route(NOON + 1000, 'B'),
+    failure(NOON + 2000),
+    route(NOON + 3000, 'B')
+  ]
+
+  it('moves the watermark to the newest event it took in, including failures nobody is blamed for', () => {
+    const ledger = ledgerOf(route(NOON, 'A'), failure(NOON + 500_000, 'c1', 'unknown group'))
+
+    assert.equal(ledger.watermarkMs, NOON + 500_000)
+  })
+
+  it('takes in events strictly newer than the floor and no later than the ceiling', () => {
+    const ledger = emptyEvidenceLedger()
+    const window: EventWindow = { floorMs: NOON, ceilingMs: NOON + 2000 }
+    for (const event of [
+      route(NOON, 'old'),
+      route(NOON + 1, 'A'),
+      route(NOON + 2000, 'edge'),
+      route(NOON + 2001, 'future')
+    ]) {
+      recordCursorLogEvent(ledger, event, window)
+    }
+
+    assert.deepEqual(ledger.days['2026-12-14'], { A: [1, 0], edge: [1, 0] })
+    assert.equal(
+      ledger.watermarkMs,
+      NOON + 2000,
+      'a distrusted timestamp must not move the watermark'
+    )
+  })
+
+  it('makes re-reading a log harmless: events at or before the old watermark are already booked', () => {
+    const ledger = ledgerOf(...events)
+    const booked = JSON.parse(JSON.stringify(ledger))
+
+    const rescan = openEventWindow(ledger, NOON + 60_000)
+    for (const event of events) {
+      recordCursorLogEvent(ledger, event, rescan)
+    }
+    assert.deepEqual(ledger, booked)
+
+    recordCursorLogEvent(ledger, route(NOON + 4000, 'B'), rescan)
+    assert.deepEqual(ledger.days['2026-12-14'], { A: [1, 0], B: [3, 1] })
+  })
+
+  it('keeps one floor for the whole pass, so lines sharing a millisecond are all booked', () => {
+    const ledger = ledgerOf(route(NOON, 'A'))
+    const pass = openEventWindow(ledger, NOON + 60_000)
+
+    recordCursorLogEvent(ledger, route(NOON + 5, 'B'), pass)
+    recordCursorLogEvent(ledger, route(NOON + 5, 'B'), pass)
+    recordCursorLogEvent(ledger, route(NOON + 5, 'B'), pass)
+
+    assert.deepEqual(ledger.days['2026-12-14'], { A: [1, 0], B: [3, 0] })
+  })
+})
+
+describe('openEventWindow', () => {
+  it('starts at the watermark and allows only a little more than the clock', () => {
+    const ledger = emptyEvidenceLedger()
+    ledger.watermarkMs = NOON - 1000
+
+    assert.deepEqual(openEventWindow(ledger, NOON), {
+      floorMs: NOON - 1000,
+      ceilingMs: NOON + 5 * 60_000
+    })
+    assert.equal(ledger.watermarkMs, NOON - 1000)
+  })
+
+  it('accepts everything the first time', () => {
+    assert.equal(openEventWindow(emptyEvidenceLedger(), NOON).floorMs, 0)
+  })
+
+  it('trusts a watermark that is only slightly ahead of the clock', () => {
+    const ledger = emptyEvidenceLedger()
+    ledger.watermarkMs = NOON + 60_000
+
+    assert.equal(openEventWindow(ledger, NOON).floorMs, NOON + 60_000)
+  })
+
+  it('throws away a watermark a wrong clock pushed into the future, or the ledger would freeze', () => {
+    const ledger = emptyEvidenceLedger()
+    ledger.watermarkMs = NOON + 30 * DAY
+
+    const window = openEventWindow(ledger, NOON)
+
+    assert.equal(window.floorMs, 0)
+    assert.equal(ledger.watermarkMs, 0)
+    recordCursorLogEvent(ledger, route(NOON - 1000, 'A'), window)
+    assert.deepEqual(ledger.days['2026-12-14'], { A: [1, 0] })
   })
 })
 
@@ -230,7 +329,7 @@ describe('rankByEvidence', () => {
 describe('parseEvidenceLedger', () => {
   it('accepts what the ledger itself produces', () => {
     const ledger = ledgerOf(route(NOON, 'A'), failure(NOON + 1000))
-    ledger.scanned['core-2026-12-8.log'] = 1234
+    ledger.scanned['core-2026-12-8.log'] = { offset: 1234, head: '74696d65' }
 
     assert.deepEqual(parseEvidenceLedger(JSON.parse(JSON.stringify(ledger))), ledger)
   })
@@ -240,13 +339,19 @@ describe('parseEvidenceLedger', () => {
     for (const broken of [
       null,
       [],
-      { ...valid, version: 2 },
+      { ...valid, version: 1 },
+      { ...valid, version: 3 },
       { ...valid, days: [] },
       { ...valid, days: { '2026-12-14': { A: [1] } } },
       { ...valid, days: { '2026-12-14': { A: [1, -1] } } },
       { ...valid, lastRoute: { g: { leaf: 1, atMs: 0 } } },
       { ...valid, recentFailures: { c: 'x' } },
-      { ...valid, scanned: { f: 'x' } }
+      { ...valid, watermarkMs: -1 },
+      { ...valid, watermarkMs: 'x' },
+      { ...valid, watermarkMs: undefined },
+      { ...valid, scanned: { f: 1234 } },
+      { ...valid, scanned: { f: { offset: 'x', head: '' } } },
+      { ...valid, scanned: { f: { offset: 1, head: 5 } } }
     ]) {
       assert.equal(parseEvidenceLedger(broken), undefined, JSON.stringify(broken))
     }
