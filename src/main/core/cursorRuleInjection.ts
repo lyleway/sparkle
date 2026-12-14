@@ -2,7 +2,7 @@
 //         cursorProxyGroup::CURSOR_DEDICATED_GROUP_NAME/LEGACY_CURSOR_DEDICATED_GROUP_NAMES/resolveCursorStableSelectorGroup/resolveGeneralProxySelectGroup (POS: Sparkle 分组名常量与判定谓词) ·
 //         ruleSyntax::parseRule (POS: 规则文本解析与策略改写)
 // [OUTPUT] CURSOR_LAN_DIRECT_RULES · CURSOR_RULE_HOST_MARKERS · stripUnscopedCursorDedicatedRules · injectCursorDomainRules
-// [POS] Cursor 路由规则注入：私网直连保底 + 进程路径正则规则 → `🎯 Cursor 专用`（命中进程的非局域网连接全部走专用组，不靠域名枚举、也不留被遮蔽的冗余 AND 规则）；清理未限定路径的旧 Cursor 规则。规则文本一律经 `ruleSyntax` 读取。
+// [POS] Cursor 路由规则注入：私网直连保底 + 进程路径正则规则 → `🎯 Cursor 专用`（命中进程的非局域网连接统一走专用组）；清理未限定路径的 Cursor 规则。规则文本一律经 `ruleSyntax` 读取。
 
 import {
   CURSOR_DEDICATED_PROCESS_PATH_PATTERNS,

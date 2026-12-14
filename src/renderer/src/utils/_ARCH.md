@@ -23,7 +23,7 @@
 | `image.ts` | Canvas / 图片取色与 group icon 处理 |
 | `includes.ts` | 忽略大小写的包含判断 |
 | `init.ts` | 启动初始化：platform / version / buildStamp |
-| `ipc.ts` | 渲染进程 IPC 唯一入口（mihomo、配置、agy/grok 快照等）；`restartCore()` 经 `coreRestartGate`，是渲染进程里唯一直接 invoke `restartCore` 的地方（`restartGateWiring.test.ts` 守护） |
+| `ipc.ts` | 渲染进程 IPC 唯一入口（mihomo、配置、Cursor 稳定池连续运行时长与台账快照 `getCursorPoolStatus`、agy/grok 快照等）；`restartCore()` 经 `coreRestartGate`，是渲染进程里唯一直接 invoke `restartCore` 的地方（`restartGateWiring.test.ts` 守护） |
 | `mihomo-log-store.ts` | 内核日志的内存存储与订阅 |
 | `notification.ts` | 应用通知 / Toast |
 | `proxy-group-view.ts` | 代理页视图纯函数：把各组展开 / 搜索 / 排序状态折算为虚拟列表的每组行数与可见节点 |

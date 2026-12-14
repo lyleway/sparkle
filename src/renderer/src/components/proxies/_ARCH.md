@@ -16,7 +16,7 @@
 
 | 文件 | 职责 |
 |------|------|
-| `proxy-item.tsx` | 节点卡片；测速按钮；条件绑定 hover/touch → 详情弹窗（agy/grok 组不绑定、分别改用 `agy-delay-control.tsx` / `grok-delay-control.tsx`）；对已锁定节点支持点击卡片/图钉一键解钉（Toggle Off）恢复自动优选 |
+| `proxy-item.tsx` | 节点卡片；测速按钮；条件绑定 hover/touch → 详情弹窗（agy/grok 组不绑定、分别改用 `agy-delay-control.tsx` / `grok-delay-control.tsx`）；对 `🎯 Cursor 专用` 当前激活节点渲染 `cursor-uptime-badge.tsx`；对已锁定节点支持点击卡片/图钉一键解钉（Toggle Off）恢复自动优选 |
 | `proxy-item.tsx` 延迟显示 | 经 `judgeProxyForUrl(proxy, probeUrl)` 判定：最新一次失败诚实显示「超时」，近期成功过在悬停与小标提供「N分前成功」客观溯源，绝不把旧延迟当成当前有效数值展示；`📧 邮件专用` 的 993/465 真实故障切换由主进程按需探测负责 |
 | `group-header.tsx` | 分组标题：名称 / 当前节点 / 数量 / 测速入口；grok / gemini / 邮件 / agy 四个专用组的标题最前面带启用开关（`dedicated-group-switch.tsx`）；agy / grok 组按口径显示「实测」标记并隐藏 mihomo 手动测速 |
 | `dedicated-group-switch.tsx` | 专用组启用开关：悬停说明取自 `DEDICATED_GROUPS[id].summary`，切换进行中禁用并在滑块里转圈 |
@@ -48,5 +48,7 @@
 - `@renderer/utils/grok-probe-display` — grok 实测毫秒 / 403 / 超时 → 文案与色调
 - `@renderer/hooks/use-agy-probe-snapshot` — agy 快照轮询
 - `@renderer/hooks/use-grok-probe-snapshot` — grok 快照轮询
+- `@renderer/hooks/use-cursor-pool-status` — Cursor 稳定池连续运行时长与缓存台账 60s 低频轮询
+- `@sparkle-core/cursorStablePoolHealthCore` — 连续运行时长格式化纯函数（`formatContinuousDuration`）
 - `@sparkle-core/dedicatedGroups` — 专用组注册表（组名与开关说明文案）
 - `@renderer/pages/proxies.tsx` — 列表容器，传入 `showProxyDetailTooltip` 等 props

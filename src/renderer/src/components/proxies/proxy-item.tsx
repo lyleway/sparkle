@@ -1,8 +1,8 @@
 // [INPUT] @renderer/utils/proxy-delay-sample-age（POS: 延迟样本年龄/提示文案） · @sparkle-core/proxyDelayVerdictCore（POS: 延迟判定） ·
 //         @renderer/utils/agy-probe-display（POS: agy 实测秒级文案/色调） · ./agy-delay-control（POS: agy 真实延迟 Chip） ·
-//         ./grok-delay-control（POS: grok 真实请求 Chip）
-// [OUTPUT] ProxyItem: 节点卡片（选择、手动测速、固定、详情弹窗、agy/grok 实测 Chip）
-// [POS] 代理页节点卡片：普通组走 mihomo 延迟样本；`🎯 agy 专用` / `grok 专用` 走主进程真实请求快照，且不渲染 mihomo 详情弹窗。
+//         ./grok-delay-control（POS: grok 真实请求 Chip） · ./cursor-uptime-badge（POS: Cursor 专用组激活节点连续运行时长徽章）
+// [OUTPUT] ProxyItem: 节点卡片（选择、手动测速、固定、详情弹窗、Cursor 连续运行时长、agy/grok 实测 Chip）
+// [POS] 代理页节点卡片：普通组走 mihomo 延迟样本；`🎯 Cursor 专用` 激活节点附带连续运行时长徽章；`🎯 agy 专用` / `grok 专用` 走主进程真实请求快照，且不渲染 mihomo 详情弹窗。
 import { Button, Card, CardBody, Tooltip } from '@heroui/react'
 import { notify } from '@renderer/utils/notification'
 import { formatUnknownErrorForUi } from '@renderer/utils/format-unknown-error'

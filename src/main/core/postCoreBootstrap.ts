@@ -9,6 +9,7 @@
 //         cursorDedicatedDefault::applyCursorDedicatedVpsSelection (POS: Cursor 专用组默认节点) ·
 //         cursorStablePoolRuntime::startCursorStablePoolLoop (POS: Cursor 稳定池维护的运行时接线) ·
 //         cursorStablePoolPinRuntime::startCursorStablePoolPin (POS: Cursor 稳定池粘性固定接线) ·
+//         cursorStablePoolHealthRuntime::startCursorStablePoolHealthGuard (POS: Cursor 稳定池实时数据面自愈与连续时长零写盘运行时) ·
 //         dedicatedGroups::runWhenEnabled (POS: 可开关专用组注册表与开关解析) · dedicatedGroupSwitch::dedicatedGroupGate (POS: 专用分组开关的运行时读取) ·
 //         mihomoControllerReadyCore::probeMihomoControllerVersion (POS: 控制器就绪探针) ·
 //         networkStartupGraceCore::NETWORK_MONITOR_STARTUP_GRACE_MS (POS: 内核就绪后的启动宽限常量) ·
@@ -23,7 +24,7 @@
 //         sparkleGrokProbe::bootstrapSparkleGrokProvider/startSparkleGrokProbeLoop (POS: grok 选路探针) ·
 //         utils/log::appendAppLog (POS: 应用日志与内核日志)
 // [OUTPUT] runPostCoreBootstrap: 内核就绪后的单一启动编排入口 · waitForMihomoControllerReady
-// [POS] 内核就绪后的单一启动编排入口。运行时配置对齐与自动组固定释放、延迟序、Gemini 地区审计与队首守护 / 存活层 / 邮件 / grok / agy 探测（后台并行）、粘性固定、故障转移、订阅更新、Cursor 默认节点、Cursor 稳定池维护、地区组按需预热。
+// [POS] 内核就绪后的单一启动编排入口。运行时配置对齐与自动组固定释放、延迟序、Gemini 地区审计与队首守护 / 存活层 / 邮件 / grok / agy 探测（后台并行）、粘性固定、故障转移、订阅更新、Cursor 默认节点、Cursor 稳定池维护 / 钉住 / 实时数据面自愈、地区组按需预热。
 //       每个服务各自隔离：任一服务启动失败只记日志，不影响其余服务（尤其是故障转移）；日志写入失败同样不改变启动流程。
 
 import { bestEffortLog } from '../utils/bestEffortLog'
