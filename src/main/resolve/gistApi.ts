@@ -1,6 +1,8 @@
 import axios from 'axios'
 import { getAppConfig, getControledMihomoConfig } from '../config'
-import { getRuntimeConfigStr } from '../core/factory'
+import { omitStablePoolNodes } from '../core/cursorStablePoolCore'
+import { getRuntimeConfig } from '../core/factory'
+import { stringifyYaml } from '../utils/yaml'
 
 interface GistInfo {
   id: string
@@ -102,7 +104,8 @@ export async function uploadRuntimeConfig(): Promise<void> {
   if (!githubToken) return
   const gists = await listGists(githubToken)
   const gist = gists.find((gist) => gist.description === 'Auto Synced Sparkle Runtime Config')
-  const config = await getRuntimeConfigStr()
+  // 稳定池节点副本带着节点凭据，运行时配置离开本机前必须去掉
+  const config = stringifyYaml(omitStablePoolNodes(await getRuntimeConfig()))
   if (gist) {
     await updateGist(githubToken, gist.id, config)
   } else {

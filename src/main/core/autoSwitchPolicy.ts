@@ -8,6 +8,7 @@ import {
   isAgyDedicatedGroupName,
   isAutoSwitchingProxyName,
   isCursorDedicatedGroupName,
+  isCursorStablePoolGroupName,
   isGeminiDedicatedGroupName,
   isGrokDedicatedGroupName,
   isHongKongFilterGroupName,
@@ -23,6 +24,8 @@ export type GroupRole =
   | 'regional-auto'
   /** Cursor 专用：只接受用户手动选点。 */
   | 'cursor-dedicated'
+  /** Cursor 稳定池：内核原生 fallback，成员与顺序由稳定池维护流程固定，其余机制一律不改写。 */
+  | 'cursor-stable-pool'
   /** 邮件 / grok / agy 专用、gemini专用及邮件探测隐藏组：节点由各自的应用层探测选定（agy 与 gemini 另按内核的拨号失败告警核实出口是否失联或降级，agy 还按真实请求的传输失败处置卡死）。 */
   | 'probe-dedicated'
   /** 订阅自带的手动选择组：把自动选路组追加为可选成员，节点由用户选。 */
@@ -41,6 +44,7 @@ const GROUP_POLICY: Readonly<Record<GroupRole, GroupPolicy>> = {
   'auto-select': { failover: false, acceptsAutoSwitchRefs: false },
   'regional-auto': { failover: true, acceptsAutoSwitchRefs: false },
   'cursor-dedicated': { failover: false, acceptsAutoSwitchRefs: false },
+  'cursor-stable-pool': { failover: false, acceptsAutoSwitchRefs: false },
   'probe-dedicated': { failover: false, acceptsAutoSwitchRefs: false },
   'subscription-select': { failover: false, acceptsAutoSwitchRefs: true },
   'subscription-managed': { failover: false, acceptsAutoSwitchRefs: false }
@@ -68,6 +72,9 @@ export function resolveGroupRole(group: { name: string; type?: string }): GroupR
   }
   if (isCursorDedicatedGroupName(name)) {
     return 'cursor-dedicated'
+  }
+  if (isCursorStablePoolGroupName(name)) {
+    return 'cursor-stable-pool'
   }
   if (isSparkleAutoSelectSubGroup(name) || isHongKongFilterGroupName(name)) {
     return 'regional-auto'

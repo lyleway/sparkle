@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import {
+  buildProxyCatalog,
   buildRegionalAutoSelectGroupName,
   buildRegionalUrlTestGroup,
   type RegionalGroupProbe
@@ -40,7 +41,11 @@ describe('regionalAutoSelectGroupsCore', () => {
   })
 
   it('builds a group for a region whose only node is anytls', () => {
-    const withProfile = buildRegionalUrlTestGroup('日本', { profileId: 'p1', catalog: CATALOG }, PROBE)
+    const withProfile = buildRegionalUrlTestGroup(
+      '日本',
+      { profileId: 'p1', catalog: CATALOG },
+      PROBE
+    )
     assert.deepEqual(withProfile?.use, ['p1'])
     const inline = buildRegionalUrlTestGroup('日本', { catalog: CATALOG }, PROBE)
     assert.deepEqual(inline?.proxies, ['🇯🇵 日本 01'])
@@ -69,5 +74,22 @@ describe('regionalAutoSelectGroupsCore', () => {
 
   it('returns null without a profile when nothing is known about the nodes', () => {
     assert.equal(buildRegionalUrlTestGroup('日本', {}, PROBE), null)
+  })
+})
+
+describe('buildProxyCatalog', () => {
+  it('trims names and types and skips nodes without a usable name', () => {
+    const catalog = buildProxyCatalog([
+      { name: ' 日本 01 ', type: ' anytls ' },
+      { name: '台湾 01' },
+      { name: '   ', type: 'trojan' },
+      { type: 'trojan' },
+      { name: 42, type: 'trojan' }
+    ])
+
+    assert.deepEqual(catalog, [
+      { name: '日本 01', type: 'anytls' },
+      { name: '台湾 01', type: undefined }
+    ])
   })
 })

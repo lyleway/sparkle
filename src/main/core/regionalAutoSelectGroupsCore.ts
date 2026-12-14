@@ -1,5 +1,5 @@
 // [INPUT] 地区 · provider id / 节点名 / 节点目录 · 探测参数
-// [OUTPUT] ProxyCatalogEntry · buildRegionalAutoSelectGroupName · buildRegionalUrlTestGroup
+// [OUTPUT] ProxyCatalogEntry · buildProxyCatalog · buildRegionalAutoSelectGroupName · buildRegionalUrlTestGroup
 // [POS] `Sparkle-<地区>` 供用户在父组手动选择的地区组（url-test，组内自动切换）；没有可用节点的地区不建组。
 // 不被 `自动选择` 引用。纯函数模块，便于单测。
 
@@ -10,6 +10,15 @@ import { buildRegionProviderFilter, nodeMatchesRegion } from './regionPriority'
 export interface ProxyCatalogEntry {
   name: string
   type?: string
+}
+
+/** 订阅叶子节点 → 地区分组用的节点目录；名字缺失或全空白的节点无法归地区，直接略过。 */
+export function buildProxyCatalog(nodes: readonly unknown[]): ProxyCatalogEntry[] {
+  return (nodes as { name?: unknown; type?: unknown }[]).flatMap(({ name, type }) =>
+    typeof name === 'string' && name.trim().length > 0
+      ? [{ name: name.trim(), type: typeof type === 'string' ? type.trim() : undefined }]
+      : []
+  )
 }
 
 export interface RegionalGroupProbe {

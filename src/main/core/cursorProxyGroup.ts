@@ -1,5 +1,5 @@
 // [INPUT] dedicatedGroups::DEDICATED_GROUPS（POS: 可开关专用组注册表与开关解析）
-// [OUTPUT] AUTO_SELECT_GROUP_NAME · *_DEDICATED_GROUP_NAME（含旧组名）· GENERAL_PROXY_GROUP_NAME(S) · *_DELAY_TEST_URL · is*GroupName 谓词 · resolveDelayTestUrl · resolveCursorStableSelectorGroup · resolveGeneralProxySelectGroup · filterCursorEligibleVpsLeaves
+// [OUTPUT] AUTO_SELECT_GROUP_NAME · *_DEDICATED_GROUP_NAME（含旧组名）· CURSOR_STABLE_POOL_GROUP_NAME · GENERAL_PROXY_GROUP_NAME(S) · *_DELAY_TEST_URL · is*GroupName 谓词 · resolveDelayTestUrl · resolveCursorStableSelectorGroup · resolveGeneralProxySelectGroup · filterCursorEligibleVpsLeaves
 // [POS] Sparkle 分组命名、类型判定与延迟测试地址的唯一出处：分组名常量与按名认组的谓词、各组探测地址，以及 Cursor 专用 selector 组与通用选择组的解析。
 
 /** Shared helpers: Cursor traffic must use fixed Selector nodes, never UrlTest auto-hop. */
@@ -26,6 +26,9 @@ export const LEGACY_CURSOR_DEDICATED_GROUP_NAMES = [
 ] as const
 
 export const CURSOR_DEDICATED_GROUP_NAME = '🎯 Cursor 专用' as const
+
+/** `🎯 Cursor 专用` 内的稳定出口池：内联节点副本 + 内核原生 fallback，成员由 Sparkle 审核后固定。 */
+export const CURSOR_STABLE_POOL_GROUP_NAME = 'Cursor稳定池' as const
 
 export const MAIL_DEDICATED_GROUP_NAME = DEDICATED_GROUPS.mail.name
 export const MAIL_PROBE_HIDDEN_GROUP_NAME = '__sparkle_mail_probe__' as const
@@ -116,6 +119,10 @@ export function isMailDedicatedGroupName(groupName: string): boolean {
 
 export function isAgyDedicatedGroupName(groupName: string): boolean {
   return groupName === AGY_DEDICATED_GROUP_NAME
+}
+
+export function isCursorStablePoolGroupName(groupName: string): boolean {
+  return groupName === CURSOR_STABLE_POOL_GROUP_NAME
 }
 
 export function isMailProbeHiddenGroupName(groupName: string): boolean {

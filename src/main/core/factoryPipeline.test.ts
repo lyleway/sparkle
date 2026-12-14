@@ -367,10 +367,7 @@ describe('factory: runtime config pipeline', () => {
       const plain = rulesOf(await rig.generate())
 
       assert.ok(optimised.some((rule) => rule.includes('cursor.sh')))
-      assert.equal(
-        plain.some((rule) => rule.includes('cursor.sh')),
-        false
-      )
+      assert.ok(!plain.some((rule) => rule.includes('cursor.sh')))
     })
 
     it('applies the Cursor rules to the app paths that were configured', async () => {

@@ -5,6 +5,8 @@
 //         corporateDirectRules::ensureCorporateDirectRules/ensureCorporateDnsPolicy (POS: 公司内网直连规则与 DNS 策略) ·
 //         cursorProxyGroup::CURSOR_DEDICATED_GROUP_NAME (POS: Sparkle 分组名常量与判定谓词) ·
 //         cursorRuleInjection::injectCursorDomainRules (POS: Cursor 路由规则注入) ·
+//         cursorStablePoolCore::injectCursorStablePool/resolveStablePoolMembers (POS: Cursor 稳定池的纯逻辑) ·
+//         cursorStablePoolStore::loadCursorStablePoolState (POS: 稳定池状态的落盘) ·
 //         customProxyGroups::ensureCustomProxyGroups (POS: Sparkle 自有分组注入) ·
 //         dedicatedGroups::resolveDedicatedGroupSwitches (POS: 可开关专用组注册表与开关解析) ·
 //         dedicatedTrafficRuleInjection::injectDedicatedTrafficRules/injectRegionTrafficRules (POS: 香港 / grok / Gemini / 地区组专用流量前置规则) ·
@@ -18,7 +20,7 @@
 //         proxyGroupOrder::orderProxyGroups (POS: 分组展示顺序与档位) ·
 //         quicTrafficRuleInjection::injectQuicTrafficRules (POS: QUIC / STUN 阻断规则) ·
 //         regionPriority::resolveEffectiveRegionPriority (POS: 地区优先级与地区匹配) ·
-//         regionalAutoSelectGroupsCore::ProxyCatalogEntry (POS: 地区 url-test 组构建) ·
+//         regionalAutoSelectGroupsCore::buildProxyCatalog (POS: 地区 url-test 组构建) ·
 //         runtimeConfigSanitize::cleanProfile/dedupeProxyGroupProviderUse (POS: 配置清洗层) ·
 //         sparkleProviderFiles::writeSparkleProviderFiles (POS: sparkle provider 文件层) ·
 //         utils/dirs::mihomoProfileWorkDir/mihomoWorkConfigPath/mihomoWorkDir (POS: 应用目录与路径常量) ·
@@ -29,7 +31,7 @@
 //         vlessVisionMuxGuardCore::applyVlessVisionMuxGuard/summarizeVlessVisionMuxGuard (POS: VLESS Vision 与 mux 互斥防护) ·
 //         vpsDirectBypass::ensureVpsDirectBypass (POS: VPS 直连规则)
 // [OUTPUT] generateProfile: 生成 work/config.yaml · loadRuntimeConfigFromDisk · hydrateRuntimeConfigFromDiskIfEmpty · getRuntimeConfig(Str) · getRawProfileStr · getCurrentProfileStr · getOverrideProfileStr
-// [POS] runtime 配置生成流水线的编排与落盘：覆写 → 节点 provider 与基础配置 → Vision 防护 → Sparkle 分组与专用流量规则 → 规则目标修复 → 自动选路组 → 分组排序与成员清理 → provider 文件 → VPS 直连旁路、Cursor / 公司直连规则、DNS 与 fake-ip 完整性 → agy 与地区组流量规则 → 国内直连基线 → 兜底 `MATCH` → QUIC 阻断 → 序列化写盘；每一步职责在各自模块；四个可开关专用组的开关在一次生成开头只读一次，基础配置、分组注入与 provider 文件写入共用这一份，避免出现悬空引用。
+// [POS] runtime 配置生成流水线的编排与落盘：覆写 → 节点 provider 与基础配置 → Vision 防护 → Sparkle 分组与专用流量规则 → 规则目标修复 → 自动选路组 → Cursor 稳定池 → 分组排序与成员清理 → provider 文件 → VPS 直连旁路、Cursor / 公司直连规则、DNS 与 fake-ip 完整性 → agy 与地区组流量规则 → 国内直连基线 → 兜底 `MATCH` → QUIC 阻断 → 序列化写盘；每一步职责在各自模块；四个可开关专用组的开关在一次生成开头只读一次，基础配置、分组注入与 provider 文件写入共用这一份，避免出现悬空引用。
 
 import {
   getControledMihomoConfig,
@@ -63,7 +65,7 @@ import {
 } from './runtimeConfigSanitize'
 import { overrideProfile } from './overrideProfile'
 import { writeSparkleProviderFiles } from './sparkleProviderFiles'
-import type { ProxyCatalogEntry } from './regionalAutoSelectGroupsCore'
+import { buildProxyCatalog } from './regionalAutoSelectGroupsCore'
 import {
   injectDedicatedTrafficRules,
   injectRegionTrafficRules
@@ -76,6 +78,8 @@ import { orderProxyGroups } from './proxyGroupOrder'
 import { resolveEffectiveRegionPriority } from './regionPriority'
 import { ensureVpsDirectBypass } from './vpsDirectBypass'
 import { injectCursorDomainRules } from './cursorRuleInjection'
+import { injectCursorStablePool, resolveStablePoolMembers } from './cursorStablePoolCore'
+import { loadCursorStablePoolState } from './cursorStablePoolStore'
 import { ensureCorporateDirectRules, ensureCorporateDnsPolicy } from './corporateDirectRules'
 import { ensureDomesticDirectRules } from './domesticDirectRules'
 import { ensureFakeIpRoutingIntegrity } from './fakeIpRoutingIntegrity'
@@ -237,20 +241,11 @@ async function generateProfileImpl(): Promise<void> {
   await logGenerateProfileStep('clean_profile', stepStartedAtMs)
   dedupeProxyGroupProviderUse(profile)
   const subscriptionGroupNames = collectSubscriptionGroupNames(currentProfile)
-  const leafProxyNames = (extractProxies(currentProfile) as { name?: string }[])
+  const subscriptionNodes = extractProxies(currentProfile)
+  const leafProxyNames = (subscriptionNodes as { name?: string }[])
     .map((proxy) => proxy.name)
     .filter((name): name is string => typeof name === 'string' && name.length > 0)
-  const leafProxyCatalog = (extractProxies(currentProfile) as { name?: string; type?: string }[])
-    .map((proxy): ProxyCatalogEntry | null => {
-      if (typeof proxy.name !== 'string' || proxy.name.trim().length === 0) {
-        return null
-      }
-      return {
-        name: proxy.name.trim(),
-        type: typeof proxy.type === 'string' ? proxy.type.trim() : undefined
-      }
-    })
-    .filter((entry): entry is ProxyCatalogEntry => entry !== null)
+  const leafProxyCatalog = buildProxyCatalog(subscriptionNodes)
   const providerProfileId = current && current !== 'default' ? current : undefined
   const legacyCursorGroupMigrated = ensureCustomProxyGroups(
     profile,
@@ -274,15 +269,33 @@ async function generateProfileImpl(): Promise<void> {
   }
   rewriteMissingRuleProxyGroupTargets(profile)
   removeNonSubscriptionProxyGroups(profile, subscriptionGroupNames)
-  const { proxySwitchPriority = [] } = await getAppConfig()
+  const {
+    proxySwitchPriority = [],
+    cursorBidiOptimize = true,
+    cursorProxyAppPathPrefixes
+  } = await getAppConfig()
   ensureSelectGroupsDefaultToAutoSwitch(profile, providerProfileId, {
     leafProxyNames,
     leafProxyCatalog,
     regionPriority: resolveEffectiveRegionPriority(proxySwitchPriority)
   })
   await logGenerateProfileStep('auto_switch_groups', stepStartedAtMs)
+  // 池只在 Cursor 规则生效时有意义；成员来自池维护流程落盘的状态，状态属于别的订阅时为空
+  const stablePoolNodeNames = cursorBidiOptimize
+    ? injectCursorStablePool(
+        profile,
+        resolveStablePoolMembers(
+          await loadCursorStablePoolState(),
+          providerProfileId,
+          subscriptionNodes
+        )
+      )
+    : []
   orderProxyGroups(profile)
-  const droppedGroupMembers = dropUnknownGroupMembers(profile, leafProxyNames)
+  const droppedGroupMembers = dropUnknownGroupMembers(profile, [
+    ...leafProxyNames,
+    ...stablePoolNodeNames
+  ])
   if (droppedGroupMembers.length > 0) {
     const summary = droppedGroupMembers
       .map(({ group, dropped }) => `${group}->[${dropped.join(',')}]`)
@@ -290,9 +303,8 @@ async function generateProfileImpl(): Promise<void> {
     await appendAppLog(`[Factory]: dropped unknown group members: ${summary}\n`)
   }
   await writeSparkleProviderFiles(currentProfile, proxySwitchPriority, dedicatedSwitches)
-  await ensureVpsDirectBypass(profile, extractProxies(currentProfile))
+  await ensureVpsDirectBypass(profile, subscriptionNodes)
   await logGenerateProfileStep('vps_direct_bypass', stepStartedAtMs)
-  const { cursorBidiOptimize = true, cursorProxyAppPathPrefixes } = await getAppConfig()
   if (cursorBidiOptimize !== false) {
     injectCursorDomainRules(profile, cursorProxyAppPathPrefixes ?? [])
   }

@@ -3,10 +3,11 @@ import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { mock } from 'node:test'
+import type { PoolState } from './cursorStablePoolState'
 import type * as Factory from './factory'
 
 /**
- * [INPUT] factory.ts 的 I/O 依赖（配置库、目录、日志、通知、DNS/网卡探测、mihomo REST）
+ * [INPUT] factory.ts 的 I/O 依赖（配置库、目录、日志、通知、DNS/网卡探测、mihomo REST、稳定池状态）
  * [OUTPUT] loadFactoryRig: 把依赖换成内存桩 + 临时目录，真实流水线（规则注入/分组生成/清洗）照常运行，
  *          返回 FactoryRig（RigState 是其可改的桩状态；waitForLog 等后台任务写出某行日志，上限 10 秒真实时间）·
  *          proxy / subscription: 虚构数据构造器 · groupNames / rulesOf / groupOf: 结果读取 ·
@@ -76,6 +77,8 @@ export interface RigState {
   providerFileWrites: unknown[][]
   buildDriftCalls: number
   vpsBypassCalls: unknown[][]
+  /** 稳定池落盘状态；未设置即没有池。 */
+  stablePool: PoolState | undefined
 }
 
 export interface FactoryRig {
@@ -114,7 +117,8 @@ const initialState = (): RigState => ({
   notifications: [],
   providerFileWrites: [],
   buildDriftCalls: 0,
-  vpsBypassCalls: []
+  vpsBypassCalls: [],
+  stablePool: undefined
 })
 
 export async function loadFactoryRig(): Promise<FactoryRig> {
@@ -188,6 +192,11 @@ export async function loadFactoryRig(): Promise<FactoryRig> {
       ensureVpsDirectBypass: async (...args: unknown[]): Promise<void> => {
         state.vpsBypassCalls.push(args)
       }
+    }
+  })
+  mock.module('./cursorStablePoolStore', {
+    exports: {
+      loadCursorStablePoolState: async (): Promise<PoolState | undefined> => state.stablePool
     }
   })
   mock.module('./corporateDefaultInterface', {
