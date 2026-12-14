@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
-import { parseCursorLogLine } from './cursorNodeEvidenceParse'
+import { parseCursorClientLogLine, parseCursorLogLine } from './cursorNodeEvidenceParse'
 
 const TIME = '2026-12-07T06:55:35.555640000+08:00'
 const AT_MS = Date.parse('2026-12-07T06:55:35.555+08:00')
@@ -106,6 +106,36 @@ describe('parseCursorLogLine', () => {
       `time="not-a-time" level=info msg="[TCP] 198.18.0.1:1(Cursor) --> api2.cursor.sh:443 match Match using G[N]"`
     ]) {
       assert.equal(parseCursorLogLine(line), undefined, line)
+    }
+  })
+})
+
+describe('parseCursorClientLogLine', () => {
+  const localTs = '2026-12-14 17:10:54.892'
+  const expectedMs = Date.parse('2026-12-14T17:10:54.892')
+
+  it('parses socket_reset and stallAborted transport disconnects from Cursor Agent Host logs', () => {
+    const resetLine = `${localTs} [warning] [AGENT_ERROR_DIAGNOSTICS] requestId=abc decision=RETRY (countAsServerError=false, countAsTransportError=true) {"transportFailureKind":"socket_reset","stallAborted":false}`
+    const stallLine = `${localTs} [warning] [AGENT_ERROR_DIAGNOSTICS] requestId=def decision=RETRY (countAsServerError=false, countAsTransportError=true) {"transportFailureKind":"stall","stallAborted":true}`
+
+    assert.deepEqual(parseCursorClientLogLine(resetLine), {
+      kind: 'client-disconnect',
+      atMs: expectedMs
+    })
+    assert.deepEqual(parseCursorClientLogLine(stallLine), {
+      kind: 'client-disconnect',
+      atMs: expectedMs
+    })
+  })
+
+  it('ignores ResourceExhausted (transportFailureKind=other) and non-transport diagnostics', () => {
+    for (const line of [
+      `${localTs} [warning] [AGENT_ERROR_DIAGNOSTICS] decision=RETRY (countAsServerError=false, countAsTransportError=true) {"transportFailureKind":"other","stallAborted":false,"connectCode":"ResourceExhausted"}`,
+      `${localTs} [warning] [AGENT_ERROR_DIAGNOSTICS] decision=THROW (countAsServerError=true, countAsTransportError=false) {"transportFailureKind":"socket_reset","stallAborted":false}`,
+      `${localTs} [info] unrelated line mentioning socket_reset`,
+      'not-a-timestamp [warning] [AGENT_ERROR_DIAGNOSTICS] countAsTransportError=true {"transportFailureKind":"socket_reset"}'
+    ]) {
+      assert.equal(parseCursorClientLogLine(line), undefined, line)
     }
   })
 })

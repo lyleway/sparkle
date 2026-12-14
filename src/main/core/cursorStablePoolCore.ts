@@ -4,8 +4,8 @@
 //         profileGroupNormalize::ProxyGroupConfig (POS: 订阅分组规范化) ·
 //         regionPriority::isBlockedRegionNodeName (POS: 地区优先级与地区匹配) ·
 //         vpsProviderSplitCore::isVpsLeafProxy (POS: VPS 节点与商用节点的拆分)
-// [OUTPUT] CURSOR_STABLE_POOL_SIZE · CURSOR_POOL_MAX_CANDIDATES · CURSOR_POOL_ADMISSION_PROBES · CURSOR_POOL_MIN_THROUGHPUT_KBPS · CURSOR_POOL_MAX_UNMEASURED_FAILURES · POOL_HEALTH_CHECK · PoolTransport · PoolCandidate · PoolCatalogEntry · PoolLiveness · CursorProbeOutcome · CursorThroughputOutcome · PoolWalkOutcome · failureDomainOf · isCursorBlockedNodeName · toPoolCandidate · selectPoolCatalog · planPoolAdmissions · walkCursorPoolCandidates · resolveStablePoolMembers · injectCursorStablePool · omitStablePoolNodes · poolNodeNameOf · originalNodeNameOf · resolvePoolLiveness
-// [POS] Cursor 稳定池的纯逻辑：候选建模与故障域（默认只收纯 TCP 且排除 Cursor 封禁地区节点，绝不按地区选优）、补位候选规划（严格按稳定度→延迟顺序与故障域去重）、独立双次直测 api2.cursor.sh + 独立带宽底线准入遍历（不读不写自动选择沉底与 Gemini 地区锁）、把成员以内联节点副本原地注入单一 `🎯 Cursor 专用` fallback 组（不建第二个池组、不放 DIRECT）、从控制器快照读出成员存活。
+// [OUTPUT] CURSOR_STABLE_POOL_SIZE · CURSOR_POOL_MAX_CANDIDATES · CURSOR_POOL_ADMISSION_PROBES · CURSOR_POOL_MIN_THROUGHPUT_KBPS · CURSOR_POOL_MAX_UNMEASURED_FAILURES · POOL_HEALTH_CHECK · PoolCandidate · PoolCatalogEntry · PoolLiveness · CursorProbeOutcome · CursorThroughputOutcome · PoolWalkOutcome · failureDomainOf · isCursorBlockedNodeName · toPoolCandidate · selectPoolCatalog · planPoolAdmissions · walkCursorPoolCandidates · resolveStablePoolMembers · injectCursorStablePool · omitStablePoolNodes · poolNodeNameOf · originalNodeNameOf · resolvePoolLiveness
+// [POS] Cursor 稳定池的纯逻辑：候选建模与故障域（排除 Cursor 封禁地区，不按地区选优、不按协议一刀切，TCP 与 hysteria2/QUIC 全部凭实战稳定度与带宽公平竞争）、补位候选规划（严格按稳定度→延迟顺序与故障域去重）、独立双次直测 api2.cursor.sh + 独立带宽底线准入遍历（不读不写自动选择沉底与 Gemini 地区锁）、把成员以内联节点副本原地注入单一 `🎯 Cursor 专用` fallback 组（不建第二个池组、不放 DIRECT）、从控制器快照读出成员存活。
 // 为什么是内联节点：provider 节点在整配置重载时被替换，其上的长连接随之被切断；
 // 顶层 `proxies` 里的节点副本不属于任何 provider，整配置重载甚至移除副本都不切断已有的流，成员只在池维护流程明确换人时才变化。
 // 为什么是 fallback：它总是取首个存活成员，节点被判死后新连接立即改走后备；
@@ -56,19 +56,13 @@ const POOL_NODE_PREFIX = '稳定池·'
  */
 export const POOL_HEALTH_CHECK = { interval: 15, timeout: 5000, lazy: false } as const
 
-/** 基于 UDP/QUIC 的出站协议：实测 hysteria2 存在数据面静默卡死且内核 0 告警，存在纯 TCP 商用节点时默认排除。 */
-const UDP_PROXY_TYPES: ReadonlySet<string> = new Set(['hysteria', 'hysteria2', 'tuic', 'wireguard'])
-
 const IPV4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.\d{1,3}$/
-
-export type PoolTransport = 'tcp' | 'udp'
 
 export interface PoolCandidate {
   /** 订阅里的原始节点名。 */
   readonly name: string
   /** 故障域：同域节点倾向于同时出问题（同机房、同服务商），池成员应尽量分属不同故障域。 */
   readonly domain: string
-  readonly transport: PoolTransport
 }
 
 export interface PoolCatalogEntry {
@@ -131,19 +125,17 @@ export function toPoolCandidate(proxy: ProxyRecord): PoolCandidate | undefined {
   }
   return {
     name,
-    domain: failureDomainOf(server),
-    transport: UDP_PROXY_TYPES.has(type.trim().toLowerCase()) ? 'udp' : 'tcp'
+    domain: failureDomainOf(server)
   }
 }
 
 /**
  * 订阅叶子里可入池的商用节点（自建 VPS 另有专属通道，不占池位），同名只取第一条。
- * 排除 Cursor/模型服务商封禁地区（香港、俄罗斯）；只要存在纯 TCP 商用节点就排除 UDP/QUIC
- * （hysteria2 等存在连接不断但数据面静默卡死风险），仅在整份订阅全是 UDP 节点时回落保留。
+ * 仅排除 Cursor/模型服务商封禁地区（香港、俄罗斯）；不做协议歧视，TCP 与 hysteria2 等全协议凭稳定度与带宽公平竞争。
  */
 export function selectPoolCatalog(proxies: readonly unknown[]): PoolCatalogEntry[] {
   const seen = new Set<string>()
-  const all: PoolCatalogEntry[] = []
+  const catalog: PoolCatalogEntry[] = []
   for (const proxy of proxies) {
     if (typeof proxy !== 'object' || proxy === null || isVpsLeafProxy(proxy)) {
       continue
@@ -154,10 +146,9 @@ export function selectPoolCatalog(proxies: readonly unknown[]): PoolCatalogEntry
       continue
     }
     seen.add(candidate.name)
-    all.push({ candidate, record })
+    catalog.push({ candidate, record })
   }
-  const tcpOnly = all.filter((entry) => entry.candidate.transport === 'tcp')
-  return tcpOnly.length > 0 ? tcpOnly : all
+  return catalog
 }
 
 export interface AdmissionPlanInput {

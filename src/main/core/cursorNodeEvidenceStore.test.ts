@@ -418,4 +418,52 @@ describe('cursorNodeEvidenceStore', () => {
       assert.equal((await refresh()).get('甲')?.attempts, 100)
     })
   })
+
+  describe('Cursor client Agent Host logs', () => {
+    const formatLocal = (ms: number): string => {
+      const d = new Date(ms)
+      const pad = (n: number, w = 2): string => String(n).padStart(w, '0')
+      return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}.${pad(d.getMilliseconds(), 3)}`
+    }
+
+    it('merges Cursor Agent Host socket_reset events chronologically with core logs to catch silent disconnects', async () => {
+      const start = NOW - 300_000
+      writeLog(
+        'core-2026-12-14.log',
+        [routeLine(start, '台湾 02'), routeLine(start + 1000, '台湾 02')],
+        1000
+      )
+
+      const hostDir = path.join(
+        root,
+        'Cursor-Latest-data',
+        'logs',
+        '20261214T120000',
+        'window1',
+        'exthost',
+        'anysphere.cursor-agent-host'
+      )
+      mkdirSync(hostDir, { recursive: true })
+      const clientLog = path.join(hostDir, 'Cursor Agent Host.workspaceId-1.log')
+      const reset1 = `${formatLocal(start + 5_000)} [warning] [AGENT_ERROR_DIAGNOSTICS] decision=RETRY (countAsServerError=false, countAsTransportError=true) {"transportFailureKind":"socket_reset","stallAborted":false}`
+      const quota = `${formatLocal(start + 45_000)} [warning] [AGENT_ERROR_DIAGNOSTICS] decision=RETRY (countAsServerError=false, countAsTransportError=true) {"transportFailureKind":"other","stallAborted":false,"connectCode":"ResourceExhausted"}`
+      writeFileSync(clientLog, `${reset1}\n${quota}\n`, 'utf8')
+      utimesSync(clientLog, NOW / 1000, NOW / 1000)
+
+      const first = await refresh()
+      // 2 条成功路由 + 1 条真实 socket_reset（ResourceExhausted 被忽略）
+      assert.equal(first.get('台湾 02')?.attempts, 3)
+      assert.ok(Math.abs((first.get('台湾 02')?.failureRate ?? 0) - 1 / 3) < 1e-6)
+
+      // 再次刷新幂等，不重复记账
+      assert.equal((await refresh()).get('台湾 02')?.attempts, 3)
+
+      // 30 秒后追加新的 stall 断连，增量记第 2 次失败
+      const stall2 = `${formatLocal(start + 60_000)} [warning] [AGENT_ERROR_DIAGNOSTICS] decision=RETRY (countAsServerError=false, countAsTransportError=true) {"transportFailureKind":"stall","stallAborted":true}`
+      appendFileSync(clientLog, `${stall2}\n`, 'utf8')
+      const second = await refresh()
+      assert.equal(second.get('台湾 02')?.attempts, 4)
+      assert.ok(Math.abs((second.get('台湾 02')?.failureRate ?? 0) - 2 / 4) < 1e-6)
+    })
+  })
 })

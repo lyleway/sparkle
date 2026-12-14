@@ -34,11 +34,7 @@ const node = (name: string, extra: Json = {}): Json => ({
   ...extra
 })
 
-const candidate = (
-  name: string,
-  domain: string,
-  transport: PoolCandidate['transport'] = 'tcp'
-): PoolCandidate => ({ name, domain, transport })
+const candidate = (name: string, domain: string): PoolCandidate => ({ name, domain })
 
 const profileWith = (cursorMembers: string[], extra: Json = {}): MihomoConfig =>
   ({
@@ -72,19 +68,21 @@ describe('failureDomainOf', () => {
 })
 
 describe('toPoolCandidate', () => {
-  it('models TCP-family and UDP-family nodes without region tags', () => {
+  it('models nodes across all protocols (TCP and UDP/QUIC) without protocol or region bias', () => {
     assert.deepEqual(toPoolCandidate(node('🇹🇼 台湾 V1')), {
       name: '🇹🇼 台湾 V1',
-      domain: 'example.com',
-      transport: 'tcp'
+      domain: 'example.com'
     })
     assert.deepEqual(toPoolCandidate(node('a')), {
       name: 'a',
-      domain: 'example.com',
-      transport: 'tcp'
+      domain: 'example.com'
     })
     for (const type of ['hysteria', 'hysteria2', 'tuic', 'wireguard', ' Hysteria2 ']) {
-      assert.equal(toPoolCandidate(node('u', { type }))?.transport, 'udp', type)
+      assert.deepEqual(
+        toPoolCandidate(node('u', { type })),
+        { name: 'u', domain: 'example.com' },
+        type
+      )
     }
   })
 
@@ -108,7 +106,7 @@ describe('toPoolCandidate', () => {
 })
 
 describe('selectPoolCatalog', () => {
-  it('keeps non-blocked TCP commercial nodes only when available, once per name, in subscription order', () => {
+  it('keeps non-blocked commercial nodes of all protocols (TCP and hysteria2/UDP), once per name, in subscription order', () => {
     const entries = selectPoolCatalog([
       node('a'),
       node('🇭🇰 香港 01'),
@@ -128,21 +126,9 @@ describe('selectPoolCatalog', () => {
     assert.equal(isCursorBlockedNodeName('🇭🇰 台湾 V3 | 深港隧道'), false)
     assert.deepEqual(
       entries.map((entry) => entry.candidate.name),
-      ['a', 'b', '🇭🇰 台湾 V3 | 深港隧道']
+      ['a', 'hy2', 'b', '🇭🇰 台湾 V3 | 深港隧道']
     )
     assert.equal(entries[0].record.server, 'a.example.com', 'the first definition wins')
-  })
-
-  it('falls back to UDP nodes only when the subscription has no TCP commercial nodes at all', () => {
-    const entries = selectPoolCatalog([
-      node('u1', { type: 'hysteria2' }),
-      node('u2', { type: 'tuic' })
-    ])
-
-    assert.deepEqual(
-      entries.map((entry) => entry.candidate.name),
-      ['u1', 'u2']
-    )
   })
 })
 

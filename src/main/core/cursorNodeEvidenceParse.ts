@@ -1,8 +1,8 @@
 // [INPUT] cursorRuleInjection::CURSOR_RULE_HOST_MARKERS (POS: Cursor 路由规则注入)
-// [OUTPUT] RouteEvent · FailureEvent · StartupEvent · CursorLogEvent · parseCursorLogLine
-// [POS] 节点稳定度台账的日志解析：把 mihomo 核心日志里三类行解析成事件——
-// Cursor 目标的成功路由(info)与拨号失败(warning)，以及内核启动行(info，用于剔除重启/装包后 60 秒宽限窗内的瞬时失败)。纯函数，不碰 IO。
-// 本机网络不可达之类的失败与节点无关，直接丢弃，免得把断网算到节点头上。
+// [OUTPUT] RouteEvent · FailureEvent · StartupEvent · ClientDisconnectEvent · CursorLogEvent · parseCursorLogLine · parseCursorClientLogLine
+// [POS] 节点稳定度台账的日志解析：把两类日志解析成事件——
+// ① mihomo 核心日志里的 Cursor 成功路由(info)、拨号失败(warning)与内核启动行(info，剔除重启后 60 秒宽限窗失败)；
+// ② Cursor 客户端 `Cursor Agent Host.*.log` 里的真实传输断连（`[AGENT_ERROR_DIAGNOSTICS]` 中 `countAsTransportError=true` 且 `socket_reset` / `stallAborted:true`，排除 `ResourceExhausted` 等配额错误，补齐 `hysteria2` 等静默断流盲区）。纯函数，不碰 IO。
 
 import { CURSOR_RULE_HOST_MARKERS } from './cursorRuleInjection'
 
@@ -26,7 +26,13 @@ export interface StartupEvent {
   readonly atMs: number
 }
 
-export type CursorLogEvent = RouteEvent | FailureEvent | StartupEvent
+/** Cursor 客户端真实传输断连（socket_reset / stallAborted）：用于捕捉拨号成功但数据面静默断流的节点。 */
+export interface ClientDisconnectEvent {
+  readonly kind: 'client-disconnect'
+  readonly atMs: number
+}
+
+export type CursorLogEvent = RouteEvent | FailureEvent | StartupEvent | ClientDisconnectEvent
 
 /** 目标可能是 CNAME 展开后的 `api2.cursor.sh.cdn.cloudflare.net`，所以标记后允许再跟 `.`。 */
 const CURSOR_HOST = new RegExp(
@@ -90,4 +96,31 @@ export function parseCursorLogLine(line: string): CursorLogEvent | undefined {
     return undefined
   }
   return { kind: 'failure', atMs, group, connection: `${source}>${host}` }
+}
+
+/** Cursor 客户端日志行头本地时间戳：`2026-12-14 17:10:54.892 [warning] …` */
+const CLIENT_TIMESTAMP = /^(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}:\d{2}(?:\.\d+)?)\s/
+
+/**
+ * 解析 `Cursor Agent Host.*.log` 中的真实传输断连事件。
+ * 实测 `countAsTransportError=true` 且 `transportFailureKind="other"` 全是 `ResourceExhausted`（配额/限流），
+ * 必须严格限定 `socket_reset` 或 `stallAborted:true` / `transportFailureKind="stall"`，避免把配额报错算到代理节点头上。
+ */
+export function parseCursorClientLogLine(line: string): ClientDisconnectEvent | undefined {
+  if (!line.includes('[AGENT_ERROR_DIAGNOSTICS]') || !line.includes('countAsTransportError=true')) {
+    return undefined
+  }
+  if (
+    !line.includes('"transportFailureKind":"socket_reset"') &&
+    !line.includes('"stallAborted":true') &&
+    !line.includes('"transportFailureKind":"stall"')
+  ) {
+    return undefined
+  }
+  const match = CLIENT_TIMESTAMP.exec(line)
+  if (!match) {
+    return undefined
+  }
+  const atMs = Date.parse(`${match[1]}T${match[2]}`)
+  return Number.isNaN(atMs) ? undefined : { kind: 'client-disconnect', atMs }
 }

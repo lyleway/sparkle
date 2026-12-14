@@ -1,11 +1,13 @@
-// [INPUT] dataDir()/cursor-node-evidence.json · logDir()/core-*.log (mihomo 核心日志) · utils/dirs::dataDir/logDir ·
-//         cursorNodeEvidenceParse::parseCursorLogLine/CursorLogEvent (POS: 节点稳定度台账的日志解析) ·
+// [INPUT] dataDir()/cursor-node-evidence.json · logDir()/core-*.log (mihomo 核心日志) ·
+//         dirname(dataDir())/Cursor*/logs/*/window*/exthost/anysphere.cursor-agent-host/Cursor Agent Host.*.log (Cursor 客户端传输断连日志) ·
+//         utils/dirs::dataDir/logDir ·
+//         cursorNodeEvidenceParse::parseCursorLogLine/parseCursorClientLogLine/CursorLogEvent (POS: 节点稳定度台账的日志解析) ·
 //         cursorNodeEvidenceCore (POS: 节点稳定度台账的纯逻辑)
 // [OUTPUT] refreshCursorNodeEvidence
-// [POS] 节点稳定度台账的 IO：把核心日志里还没读过的部分增量并入台账并落盘，给出每个节点的稳定度证据。
-// 首次运行会回填磁盘上现存的全部核心日志（上百 MB，实测不到 1 秒），之后每次只读各文件新增的完整行。
-// 台账内存为准、写穿到磁盘，重启后接着上次的读取位置继续；文件缺失、损坏或不可读都按「没有证据」处理，
-// 日志目录读不到时稳定池照旧挑座位，只是少了稳定度这一项排序依据。永不抛出。
+// [POS] 节点稳定度台账的 IO：增量读取 mihomo 核心日志与 Cursor 客户端 `Cursor Agent Host.*.log` 中的真实传输断连事件，
+// 合并按时间排序后并入台账并落盘，给出每个节点的稳定度证据。
+// 首次运行会回填现存核心日志与近 21 天活跃 Cursor 客户端日志，之后每次只读各文件新增的完整行。
+// 台账内存为准、写穿到磁盘，重启后接着上次的读取位置继续；文件缺失、损坏或不可读都按「没有证据」处理，永不抛出。
 //
 // 为什么读取位置要连同文件开头一起记，并在读完后复核开头：内核运行期间日志服务会从头部原地裁剪核心日志（文件不换、仍在增长），
 // 字节位置随之错位；若裁剪恰在分块读取中途发生，未校验就提交会混入撕裂数据。读完后复核开头一致才提交本文件事件，
@@ -22,20 +24,42 @@ import {
   pruneEvidenceLedger,
   recordCursorLogEvent,
   scoreNodeEvidence,
-  type EventWindow,
   type EvidenceLedger,
   type NodeEvidence,
   type ScanPosition
 } from './cursorNodeEvidenceCore'
-import { parseCursorLogLine, type CursorLogEvent } from './cursorNodeEvidenceParse'
+import {
+  parseCursorClientLogLine,
+  parseCursorLogLine,
+  type CursorLogEvent
+} from './cursorNodeEvidenceParse'
 
 const LEDGER_FILENAME = 'cursor-node-evidence.json'
 const CORE_LOG_NAME = /^core-.*\.log$/
+const CURSOR_CLIENT_DIR_PREFIX = 'Cursor'
+const CURSOR_AGENT_HOST_LOG_PREFIX = 'Cursor Agent Host.'
+const CURSOR_CLIENT_SCAN_PREFIX = 'cursor-client:'
+const CLIENT_LOG_MAX_AGE_MS = 21 * 24 * 60 * 60_000
 /** 单次读取的块大小：块内的行在同一个同步段里解析完，块越大事件循环被占得越久。 */
 const READ_CHUNK_BYTES = 1024 * 1024
-/** 文件开头取这么多字节做指纹：每行以纳秒精度的时间戳起头，这段足以把文件的任意两个开头区分开。 */
+/** 文件开头取这么多字节做指纹：每行以高精度时间戳起头，这段足以把文件的任意两个开头区分开。 */
 const HEAD_FINGERPRINT_BYTES = 64
 const NEWLINE = 0x0a
+
+interface LogSourceFile {
+  readonly key: string
+  readonly filePath: string
+  readonly size: number
+  readonly mtimeMs: number
+  readonly parse: (line: string) => CursorLogEvent | undefined
+}
+
+const EVENT_KIND_ORDER: Readonly<Record<CursorLogEvent['kind'], number>> = {
+  startup: 0,
+  route: 1,
+  failure: 2,
+  'client-disconnect': 3
+}
 
 /** 首次访问时从磁盘载入，之后以内存为准。 */
 let current: Promise<EvidenceLedger> | undefined
@@ -68,16 +92,66 @@ function persist(ledger: EvidenceLedger): Promise<void> {
   return persisting
 }
 
-/** 按修改时间从旧到新：核心日志按大小轮转、文件名不带零填充日期，名字排序不等于时间顺序，而事件必须按时间喂入。 */
-async function listCoreLogs(): Promise<Array<{ name: string; size: number }>> {
-  const names = (await readdir(logDir())).filter((name) => CORE_LOG_NAME.test(name))
-  const stats = await Promise.all(
-    names.map(async (name) => {
-      const { size, mtimeMs } = await stat(path.join(logDir(), name))
-      return { name, size, mtimeMs }
-    })
-  )
-  return stats.sort((a, b) => a.mtimeMs - b.mtimeMs)
+/** 按修改时间从旧到新：核心日志按大小轮转、文件名不带零填充日期，名字排序不等于时间顺序。 */
+async function listCoreLogs(): Promise<LogSourceFile[]> {
+  try {
+    const names = (await readdir(logDir())).filter((name) => CORE_LOG_NAME.test(name))
+    const stats = await Promise.all(
+      names.map(async (name): Promise<LogSourceFile> => {
+        const filePath = path.join(logDir(), name)
+        const { size, mtimeMs } = await stat(filePath)
+        return { key: name, filePath, size, mtimeMs, parse: parseCursorLogLine }
+      })
+    )
+    return stats.sort((a, b) => a.mtimeMs - b.mtimeMs)
+  } catch {
+    return []
+  }
+}
+
+// 扫描与 Sparkle 同级的应用数据目录下的 Cursor* 实例，只遍历固定的 logs/<session>/window*/exthost/anysphere.cursor-agent-host/ 路径。
+async function listCursorClientLogs(nowMs: number): Promise<LogSourceFile[]> {
+  const appDataRoot = path.dirname(dataDir())
+  const cutoffMs = nowMs - CLIENT_LOG_MAX_AGE_MS
+  const found: LogSourceFile[] = []
+  const topEntries = await readdir(appDataRoot).catch(() => [])
+  for (const appDir of topEntries) {
+    if (!appDir.startsWith(CURSOR_CLIENT_DIR_PREFIX)) {
+      continue
+    }
+    const logsRoot = path.join(appDataRoot, appDir, 'logs')
+    const sessions = await readdir(logsRoot).catch(() => [])
+    for (const session of sessions) {
+      const sessionDir = path.join(logsRoot, session)
+      const windows = await readdir(sessionDir).catch(() => [])
+      for (const win of windows) {
+        if (!win.startsWith('window')) {
+          continue
+        }
+        const hostDir = path.join(sessionDir, win, 'exthost', 'anysphere.cursor-agent-host')
+        const files = await readdir(hostDir).catch(() => [])
+        for (const name of files) {
+          if (!name.startsWith(CURSOR_AGENT_HOST_LOG_PREFIX) || !name.endsWith('.log')) {
+            continue
+          }
+          const filePath = path.join(hostDir, name)
+          const info = await stat(filePath).catch(() => undefined)
+          if (!info || info.mtimeMs < cutoffMs) {
+            continue
+          }
+          const rel = path.relative(appDataRoot, filePath)
+          found.push({
+            key: `${CURSOR_CLIENT_SCAN_PREFIX}${rel}`,
+            filePath,
+            size: info.size,
+            mtimeMs: info.mtimeMs,
+            parse: parseCursorClientLogLine
+          })
+        }
+      }
+    }
+  }
+  return found.sort((a, b) => a.mtimeMs - b.mtimeMs)
 }
 
 async function readHead(handle: FileHandle): Promise<string> {
@@ -88,12 +162,13 @@ async function readHead(handle: FileHandle): Promise<string> {
 
 /**
  * 读 `[from, size)` 里的完整行并解析成事件列表，返回已消费到的字节位置（只落到最后一个换行）。
- * 先暂存事件、待外层复核文件开头未被中途裁剪后再统一入账，防止服务原地裁头与分块读取撞车造成撕裂提交。
+ * 先暂存事件、待外层复核文件开头未被中途裁剪后再统一归并入账，防止服务原地裁头与分块读取撞车造成撕裂提交。
  */
 async function readEvents(
   handle: FileHandle,
   from: number,
-  size: number
+  size: number,
+  parse: (line: string) => CursorLogEvent | undefined
 ): Promise<{ consumed: number; events: CursorLogEvent[] }> {
   let consumed = from
   const events: CursorLogEvent[] = []
@@ -114,7 +189,7 @@ async function readEvents(
         continue
       }
       for (const line of data.toString('utf8', 0, lastNewline).split('\n')) {
-        const event = parseCursorLogLine(line)
+        const event = parse(line)
         if (event) {
           events.push(event)
         }
@@ -129,41 +204,35 @@ async function readEvents(
 }
 
 /**
- * 续读一份核心日志，返回新的读取位置；读不了（比如核心以 root 运行时日志无权读取）就原样返回旧位置，别连累其余文件。
+ * 续读一份日志文件，返回新的读取位置与本文件已校验无撕裂的新增事件；读不了就原样返回旧位置，别连累其余文件。
  * 开头与上次不同、或文件比上次读到的位置还短，说明它被裁剪、截断或同名重建过，旧位置已不可信，只能从头读。
  * 读取结束后复核开头：若中途恰好撞上原地裁剪，不提交撕裂结果，立即按新开头重读一次。
  */
 async function scanFile(
-  ledger: EvidenceLedger,
-  file: string,
-  known: ScanPosition | undefined,
-  initialSize: number,
-  window: EventWindow
-): Promise<ScanPosition | undefined> {
-  const handle = await open(file, 'r').catch(() => undefined)
+  source: LogSourceFile,
+  known: ScanPosition | undefined
+): Promise<{ position: ScanPosition | undefined; events: CursorLogEvent[] }> {
+  const handle = await open(source.filePath, 'r').catch(() => undefined)
   if (!handle) {
-    return known
+    return { position: known, events: [] }
   }
   try {
-    let size = initialSize
+    let size = source.size
     for (let attempt = 0; attempt < 2; attempt += 1) {
       const headBefore = await readHead(handle)
       const from =
         attempt === 0 && known?.head === headBefore && known.offset <= size ? known.offset : 0
-      const { consumed, events } = await readEvents(handle, from, size)
+      const { consumed, events } = await readEvents(handle, from, size, source.parse)
       const headAfter = await readHead(handle)
       if (headAfter === headBefore) {
-        for (const event of events) {
-          recordCursorLogEvent(ledger, event, window)
-        }
-        return { offset: consumed, head: headBefore }
+        return { position: { offset: consumed, head: headBefore }, events }
       }
       // 读取途中发生了原地裁剪：丢弃本轮未提交的事件，用最新文件大小重读一次
-      size = (await stat(file)).size
+      size = (await stat(source.filePath)).size
     }
-    return known
+    return { position: known, events: [] }
   } catch {
-    return known
+    return { position: known, events: [] }
   } finally {
     await handle.close().catch(() => undefined)
   }
@@ -173,17 +242,27 @@ async function absorbNewLogLines(ledger: EvidenceLedger, nowMs: number): Promise
   const watermarkBefore = ledger.watermarkMs
   const window = openEventWindow(ledger, nowMs)
   let changed = false
-  const files = await listCoreLogs()
-  for (const { name, size } of files) {
-    const known = ledger.scanned[name]
-    const next = await scanFile(ledger, path.join(logDir(), name), known, size, window)
-    if (next && !(known && next.offset === known.offset && next.head === known.head)) {
-      ledger.scanned[name] = next
+  const [coreFiles, clientFiles] = await Promise.all([listCoreLogs(), listCursorClientLogs(nowMs)])
+  const sources = [...coreFiles, ...clientFiles]
+  const batch: CursorLogEvent[] = []
+  for (const source of sources) {
+    const known = ledger.scanned[source.key]
+    const { position, events } = await scanFile(source, known)
+    for (const event of events) {
+      batch.push(event)
+    }
+    if (position && !(known && position.offset === known.offset && position.head === known.head)) {
+      ledger.scanned[source.key] = position
       changed = true
     }
   }
+  // 核心日志与 Cursor 客户端日志统一按时间排序喂入，确保 client-disconnect 能精准归属到当时活跃的出口节点
+  batch.sort((a, b) => a.atMs - b.atMs || EVENT_KIND_ORDER[a.kind] - EVENT_KIND_ORDER[b.kind])
+  for (const event of batch) {
+    recordCursorLogEvent(ledger, event, window)
+  }
   // 日志被清理后不再保留它的读取位置，台账不会随历史文件无限增长
-  const present = new Set(files.map((file) => file.name))
+  const present = new Set(sources.map((source) => source.key))
   for (const name of Object.keys(ledger.scanned)) {
     if (!present.has(name)) {
       delete ledger.scanned[name]

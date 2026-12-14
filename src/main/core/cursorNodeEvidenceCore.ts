@@ -1,4 +1,5 @@
 // [INPUT] cursorNodeEvidenceParse::CursorLogEvent (POS: 节点稳定度台账的日志解析) ·
+//         cursorProxyGroup::CURSOR_DEDICATED_GROUP_NAME (POS: Sparkle 分组命名的唯一出处) ·
 //         cursorStablePoolCore::originalNodeNameOf (POS: Cursor 稳定池的纯逻辑)
 // [OUTPUT] EvidenceLedger · NodeTally · ScanPosition · EventWindow · EvidenceTier · NodeEvidence ·
 //          MIN_ATTEMPTS_FOR_CLEAN_BOOST · emptyEvidenceLedger · openEventWindow · recordCursorLogEvent ·
@@ -14,6 +15,7 @@
 // 为什么记时间水位线：日志服务会从头部原地裁剪核心日志，水位线让重读幂等；超前于时钟的水位线作废，防冻结台账。
 
 import type { CursorLogEvent } from './cursorNodeEvidenceParse'
+import { CURSOR_DEDICATED_GROUP_NAME } from './cursorProxyGroup'
 import { originalNodeNameOf } from './cursorStablePoolCore'
 
 const DAY_MS = 24 * 60 * 60_000
@@ -30,6 +32,8 @@ const MIN_FAILURES_FOR_BAD = 3
 export const MIN_ATTEMPTS_FOR_CLEAN_BOOST = 20
 const FAILURE_MEMORY_PRUNE_SIZE = 128
 const FUTURE_TOLERANCE_MS = 5 * 60_000
+/** 客户端侧断连（多会话同刻因同一次卡死一起 socket_reset）共用一个 30 秒去重键，一次卡死只记 1 次失败。 */
+const CLIENT_DISCONNECT_KEY = '__cursor_client_disconnect__'
 
 export type NodeTally = [routed: number, failed: number]
 
@@ -42,7 +46,7 @@ export interface ScanPosition {
 }
 
 export interface EvidenceLedger {
-  readonly version: 4
+  readonly version: 5
   /** UTC 日期 → 订阅原名 → [成功路由数, 归属到该节点的失败连接数]。 */
   days: Record<string, Record<string, NodeTally>>
   /** 分组名 → 它最近一次成功路由的节点与时间，失败归属就看它。 */
@@ -78,7 +82,7 @@ export interface NodeEvidence {
 
 export function emptyEvidenceLedger(): EvidenceLedger {
   return {
-    version: 4,
+    version: 5,
     days: {},
     lastRoute: {},
     recentFailures: {},
@@ -128,8 +132,31 @@ function rememberConnectionFailure(
   return true
 }
 
+function resolveClientDisconnectLeaf(
+  lastRoute: Readonly<Record<string, { leaf: string; atMs: number }>>,
+  atMs: number
+): string | undefined {
+  const dedicated = lastRoute[CURSOR_DEDICATED_GROUP_NAME]
+  if (dedicated) {
+    const age = atMs - dedicated.atMs
+    if (age >= 0 && age <= ATTRIBUTION_WINDOW_MS) {
+      return dedicated.leaf
+    }
+  }
+  let bestLeaf: string | undefined
+  let bestAt = -1
+  for (const route of Object.values(lastRoute)) {
+    const age = atMs - route.atMs
+    if (age >= 0 && age <= ATTRIBUTION_WINDOW_MS && route.atMs > bestAt) {
+      bestAt = route.atMs
+      bestLeaf = route.leaf
+    }
+  }
+  return bestLeaf
+}
+
 /**
- * 事件按日志顺序喂入（日志是追加写的）；窗口之外的事件整条忽略：不晚于下沿的已记过账，晚于上沿的时间戳不可信。
+ * 事件按时间顺序喂入；窗口之外的事件整条忽略：不晚于下沿的已记过账，晚于上沿的时间戳不可信。
  * 稳定池里的节点是订阅节点的内联副本，记账一律记回订阅原名。
  */
 export function recordCursorLogEvent(
@@ -159,6 +186,17 @@ export function recordCursorLogEvent(
     event.atMs >= ledger.lastStartupAtMs &&
     event.atMs - ledger.lastStartupAtMs <= STARTUP_GRACE_MS
   ) {
+    return
+  }
+
+  if (event.kind === 'client-disconnect') {
+    const leaf = resolveClientDisconnectLeaf(ledger.lastRoute, event.atMs)
+    if (
+      leaf &&
+      rememberConnectionFailure(ledger.recentFailures, CLIENT_DISCONNECT_KEY, event.atMs)
+    ) {
+      tallyOf(ledger, event.atMs, leaf)[1] += 1
+    }
     return
   }
 
@@ -322,7 +360,7 @@ const isScanPosition = (value: unknown): value is ScanPosition =>
 
 /** 落盘内容可能被截断或来自别的版本：任何一处对不上就整份当作没有，由核心日志重新回填。 */
 export function parseEvidenceLedger(value: unknown): EvidenceLedger | undefined {
-  if (!isRecord(value) || value.version !== 4) {
+  if (!isRecord(value) || value.version !== 5) {
     return undefined
   }
   const { days, lastRoute, recentFailures, lastStartupAtMs, watermarkMs, scanned } = value

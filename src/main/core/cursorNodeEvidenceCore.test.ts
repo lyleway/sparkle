@@ -139,6 +139,25 @@ describe('recordCursorLogEvent', () => {
 
     assert.deepEqual(ledger.days['2026-12-14'], { A: [2, 2] })
   })
+
+  it('attributes Cursor client-disconnect events to the active Cursor exit, dedupes concurrent tabs within 30s, and respects startup grace', () => {
+    const disconnect = (atMs: number): CursorLogEvent => ({ kind: 'client-disconnect', atMs })
+    const ledger = ledgerOf(
+      route(NOON, '🇹🇼 台湾 02', '🎯 Cursor 专用'),
+      // 3 个标签页在同一秒因同一次 HY2 卡死同时 socket_reset → 只记 1 次失败
+      disconnect(NOON + 5_000),
+      disconnect(NOON + 6_000),
+      disconnect(NOON + 10_000),
+      // 30 秒后再次断连 → 记第 2 次
+      disconnect(NOON + 40_000),
+      // 启动后 60 秒宽限窗内的客户端断连豁免不记账
+      { kind: 'startup', atMs: NOON + 80_000 },
+      route(NOON + 81_000, '🇹🇼 台湾 02', '🎯 Cursor 专用'),
+      disconnect(NOON + 90_000)
+    )
+
+    assert.deepEqual(ledger.days['2026-12-14'], { '🇹🇼 台湾 02': [2, 2] })
+  })
 })
 
 describe('the event window', () => {
@@ -383,7 +402,8 @@ describe('parseEvidenceLedger', () => {
       { ...valid, version: 1 },
       { ...valid, version: 2 },
       { ...valid, version: 3 },
-      { ...valid, version: 5 },
+      { ...valid, version: 4 },
+      { ...valid, version: 6 },
       { ...valid, days: [] },
       { ...valid, days: { '2026-12-14': { A: [1] } } },
       { ...valid, days: { '2026-12-14': { A: [1, -1] } } },
