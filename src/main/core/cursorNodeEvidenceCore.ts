@@ -1,5 +1,4 @@
 // [INPUT] cursorNodeEvidenceParse::CursorLogEvent (POS: 节点稳定度台账的日志解析) ·
-//         cursorProxyGroup::CURSOR_DEDICATED_GROUP_NAME (POS: Sparkle 分组命名的唯一出处) ·
 //         cursorStablePoolCore::originalNodeNameOf (POS: Cursor 稳定池的纯逻辑)
 // [OUTPUT] EvidenceLedger · NodeTally · ScanPosition · EventWindow · EvidenceTier · NodeEvidence ·
 //          MIN_ATTEMPTS_FOR_CLEAN_BOOST · emptyEvidenceLedger · openEventWindow · recordCursorLogEvent ·
@@ -15,7 +14,6 @@
 // 为什么记时间水位线：日志服务会从头部原地裁剪核心日志，水位线让重读幂等；超前于时钟的水位线作废，防冻结台账。
 
 import type { CursorLogEvent } from './cursorNodeEvidenceParse'
-import { CURSOR_DEDICATED_GROUP_NAME } from './cursorProxyGroup'
 import { originalNodeNameOf } from './cursorStablePoolCore'
 
 const DAY_MS = 24 * 60 * 60_000
@@ -46,7 +44,7 @@ export interface ScanPosition {
 }
 
 export interface EvidenceLedger {
-  readonly version: 5
+  readonly version: 6
   /** UTC 日期 → 订阅原名 → [成功路由数, 归属到该节点的失败连接数]。 */
   days: Record<string, Record<string, NodeTally>>
   /** 分组名 → 它最近一次成功路由的节点与时间，失败归属就看它。 */
@@ -82,7 +80,7 @@ export interface NodeEvidence {
 
 export function emptyEvidenceLedger(): EvidenceLedger {
   return {
-    version: 5,
+    version: 6,
     days: {},
     lastRoute: {},
     recentFailures: {},
@@ -136,13 +134,6 @@ function resolveClientDisconnectLeaf(
   lastRoute: Readonly<Record<string, { leaf: string; atMs: number }>>,
   atMs: number
 ): string | undefined {
-  const dedicated = lastRoute[CURSOR_DEDICATED_GROUP_NAME]
-  if (dedicated) {
-    const age = atMs - dedicated.atMs
-    if (age >= 0 && age <= ATTRIBUTION_WINDOW_MS) {
-      return dedicated.leaf
-    }
-  }
   let bestLeaf: string | undefined
   let bestAt = -1
   for (const route of Object.values(lastRoute)) {
@@ -360,7 +351,7 @@ const isScanPosition = (value: unknown): value is ScanPosition =>
 
 /** 落盘内容可能被截断或来自别的版本：任何一处对不上就整份当作没有，由核心日志重新回填。 */
 export function parseEvidenceLedger(value: unknown): EvidenceLedger | undefined {
-  if (!isRecord(value) || value.version !== 5) {
+  if (!isRecord(value) || value.version !== 6) {
     return undefined
   }
   const { days, lastRoute, recentFailures, lastStartupAtMs, watermarkMs, scanned } = value

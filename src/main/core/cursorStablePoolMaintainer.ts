@@ -158,15 +158,15 @@ async function admitNext(
     }
     walked = true
     const outcome = await ports.walk(candidates, context.catalog.profileId)
+    for (const node of outcome.rejected) {
+      rejected.add(node)
+    }
     if (outcome.kind === 'passed') {
       await ports.log(`admitted ${outcome.node} (${outcome.detail})`)
       return { kind: 'admitted', state: admitMember(state, outcome.node) }
     }
     if (outcome.kind !== 'exhausted') {
       return { kind: 'blocked' }
-    }
-    for (const node of outcome.rejected) {
-      rejected.add(node)
     }
   }
   return walked ? { kind: 'exhausted' } : { kind: 'empty' }

@@ -60,9 +60,10 @@ describe('failureDomainOf', () => {
     assert.equal(failureDomainOf('[2001:db8:1:ffff::9]'), 'v6:2001:db8:1')
   })
 
-  it('groups hostnames by their last two labels, ignoring case', () => {
-    assert.equal(failureDomainOf('JP1.Edge.Example.com'), 'example.com')
-    assert.equal(failureDomainOf('jp2.example.com'), 'example.com')
+  it('keeps full normalized hostnames so different airport subdomains do not collide into one domain', () => {
+    assert.equal(failureDomainOf('JP1.Edge.Example.com'), 'jp1.edge.example.com')
+    assert.equal(failureDomainOf(' jp1.edge.example.com '), 'jp1.edge.example.com')
+    assert.notEqual(failureDomainOf('tw02.example.com'), failureDomainOf('us02.example.com'))
     assert.equal(failureDomainOf('localhost'), 'localhost')
   })
 })
@@ -71,16 +72,16 @@ describe('toPoolCandidate', () => {
   it('models nodes across all protocols (TCP and UDP/QUIC) without protocol or region bias', () => {
     assert.deepEqual(toPoolCandidate(node('🇹🇼 台湾 V1')), {
       name: '🇹🇼 台湾 V1',
-      domain: 'example.com'
+      domain: '🇹🇼 台湾 v1.example.com'
     })
     assert.deepEqual(toPoolCandidate(node('a')), {
       name: 'a',
-      domain: 'example.com'
+      domain: 'a.example.com'
     })
     for (const type of ['hysteria', 'hysteria2', 'tuic', 'wireguard', ' Hysteria2 ']) {
       assert.deepEqual(
         toPoolCandidate(node('u', { type })),
-        { name: 'u', domain: 'example.com' },
+        { name: 'u', domain: 'u.example.com' },
         type
       )
     }

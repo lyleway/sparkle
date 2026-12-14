@@ -158,6 +158,21 @@ describe('recordCursorLogEvent', () => {
 
     assert.deepEqual(ledger.days['2026-12-14'], { '🇹🇼 台湾 02': [2, 2] })
   })
+
+  it('attributes client-disconnect to the most recently active Cursor exit across groups without blinding bypassed routes', () => {
+    const disconnect = (atMs: number): CursorLogEvent => ({ kind: 'client-disconnect', atMs })
+    const ledger = ledgerOf(
+      route(NOON, '日本JP-HY2', '🎯 Cursor 专用'),
+      route(NOON + 5_000, '🇹🇼 台湾 02', '🤖 OpenAI'),
+      // 最新承载 Cursor 流量的是 🤖 OpenAI[台湾 02]，断连必须记到 台湾 02 而非偏袒专组
+      disconnect(NOON + 6_000)
+    )
+
+    assert.deepEqual(ledger.days['2026-12-14'], {
+      '日本JP-HY2': [1, 0],
+      '🇹🇼 台湾 02': [1, 1]
+    })
+  })
 })
 
 describe('the event window', () => {
@@ -403,7 +418,8 @@ describe('parseEvidenceLedger', () => {
       { ...valid, version: 2 },
       { ...valid, version: 3 },
       { ...valid, version: 4 },
-      { ...valid, version: 6 },
+      { ...valid, version: 5 },
+      { ...valid, version: 7 },
       { ...valid, days: [] },
       { ...valid, days: { '2026-12-14': { A: [1] } } },
       { ...valid, days: { '2026-12-14': { A: [1, -1] } } },

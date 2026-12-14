@@ -39,12 +39,22 @@ describe('maintainCursorStablePool: building the pool', () => {
     )
   })
 
+  it('does not re-probe a candidate rejected while admitting an earlier seat in the same round', async () => {
+    const world = worldOf({ failing: new Set(['台湾-a']) })
+
+    await run(world)
+
+    assert.deepEqual(membersOf(world), ['台湾-b', '台湾-c', '韩国-d'])
+    const probedA = world.walkCalls.filter((call) => call.includes('台湾-a')).length
+    assert.equal(probedA, 1, '台湾-a must not be re-probed when filling later seats')
+  })
+
   it('accepts a node from a failure domain already in the pool when nothing else qualifies', async () => {
     const world = worldOf({
       catalog: catalogOf(
-        entry('x1', 'x1.same.com'),
-        entry('x2', 'x2.same.com'),
-        entry('x3', 'x3.same.com')
+        entry('x1', '203.0.113.1'),
+        entry('x2', '203.0.113.2'),
+        entry('x3', '203.0.113.3')
       ),
       ranked: ['x1', 'x2', 'x3']
     })

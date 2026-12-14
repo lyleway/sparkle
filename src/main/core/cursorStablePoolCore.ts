@@ -81,8 +81,9 @@ export function originalNodeNameOf(poolNodeName: string): string | undefined {
 }
 
 /**
- * 服务器地址的故障域：IPv4 取 /24，IPv6 取前三组（/48），域名取最后两段。
- * 域名按最后两段粗分会把 `*.co.uk` 之类归为同域，只会让多样性判定偏保守，不会漏判同域。
+ * 服务器地址的故障域：IPv4 取 /24，IPv6 取前三组（/48），域名保留完整规范化主机名。
+ * 同一机场往往让跨洲节点共用同一二级域名但分属不同子域与机房入口，按完整主机名去重既能避免同一入口重复占席，
+ * 又不会把整家机场的跨洲节点全压缩成单个故障域。
  */
 export function failureDomainOf(server: string): string {
   const host = server
@@ -96,7 +97,7 @@ export function failureDomainOf(server: string): string {
   if (host.includes(':')) {
     return `v6:${host.split(':').slice(0, 3).join(':')}`
   }
-  return host.split('.').filter(Boolean).slice(-2).join('.')
+  return host
 }
 
 /** AI 模型服务商明令封禁的合规黑名单（香港、俄罗斯）：不是按地区选优，其余所有地区一律平等按稳定度与带宽竞争。 */

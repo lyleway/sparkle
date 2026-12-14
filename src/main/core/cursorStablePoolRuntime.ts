@@ -10,6 +10,7 @@
 //         sparkleFastProviderCore::FAST_NODE_PROVIDER_FILENAME/FAST_NODE_PROVIDER_ID/NodeDelayMap (POS: sparkle-fast provider 与地区排序) ·
 //         sparkleThroughputProbe::measureNodeThroughput/GOOGLE_TARGET/CONTROL_TARGET/ThroughputTarget (POS: 单节点下载吞吐实测) ·
 //         sparkleNodeQualityCore::ThroughputReading (POS: 节点质量闸门纯决策层) ·
+//         subscriptionQuotaCore::filterHealthySubscriptionEntries/formatExcludedSubscriptions/resolveSubscriptionOwners (POS: 订阅余量与到期健康判定) ·
 //         overrideProfile::overrideProfile (POS: 覆写层) · provider::extractProxies (POS: provider 文件热刷新) ·
 //         mihomoApi::mihomoProxies/mihomoProxyProviders/mihomoProviderLeafDelay (POS: mihomo 控制器访问层) ·
 //         mihomoProbeCoordinator::withMihomoDelayProbeSlot (POS: 全局 delay 并发槽) ·
@@ -77,6 +78,11 @@ import {
   measureNodeThroughput,
   type ThroughputTarget
 } from './sparkleThroughputProbe'
+import {
+  filterHealthySubscriptionEntries,
+  formatExcludedSubscriptions,
+  resolveSubscriptionOwners
+} from './subscriptionQuotaCore'
 
 /** 节点质量以小时级速度变化，半小时一轮足够及时；更密只会多做无意义的重载与探测。 */
 const MAINTENANCE_INTERVAL_MS = 30 * 60 * 1000
@@ -86,14 +92,47 @@ const FIRST_RUN_DELAY_MS = NETWORK_MONITOR_STARTUP_GRACE_MS * 2
 
 const log = (message: string): Promise<void> => appendAppLog(`[CursorStablePool]: ${message}\n`)
 
+async function readSourceProxyNames(sourceId: string): Promise<string[]> {
+  const sourceProfile = await getProfile(sourceId).catch(() => undefined)
+  if (!sourceProfile) {
+    return []
+  }
+  return extractProxies(sourceProfile).flatMap((proxy) => {
+    const name = (proxy as Record<string, unknown> | null)?.name
+    return typeof name === 'string' && name.length > 0 ? [name] : []
+  })
+}
+
 async function loadCatalog(): Promise<PoolCatalog | undefined> {
-  const { current } = await getProfileConfig()
+  const { current, items } = await getProfileConfig()
   // 探测通道按 provider 节点名工作，没有订阅 provider 时池无从验证成员
   if (!current || current === 'default') {
     return undefined
   }
   const profile = await overrideProfile(current, await getProfile(current))
-  return { profileId: current, entries: selectPoolCatalog(extractProxies(profile)) }
+  const entries = selectPoolCatalog(extractProxies(profile))
+  const currentItem = items.find((item) => item.id === current)
+  const owners = await resolveSubscriptionOwners(
+    currentItem,
+    items,
+    entries.map((entry) => entry.candidate.name),
+    readSourceProxyNames
+  )
+  const { kept, excludedSources, fallbackKeptAll } = filterHealthySubscriptionEntries(
+    entries,
+    (entry) => entry.candidate.name,
+    owners,
+    Date.now()
+  )
+  if (excludedSources.length > 0) {
+    const summary = formatExcludedSubscriptions(excludedSources)
+    await log(
+      fallbackKeptAll
+        ? `all subscriptions are low-quota or expiring (${summary}); keeping nodes to avoid empty pool`
+        : `excluded nodes from low-quota/expiring subscriptions: ${summary}`
+    )
+  }
+  return { profileId: current, entries: [...kept] }
 }
 
 /**
@@ -233,6 +272,8 @@ async function probeCursorThroughputWithLog(node: string): Promise<CursorThrough
     await log(
       `skipped ${node} (throughput ${Math.round(outcome.kbps)} KB/s < ${CURSOR_POOL_MIN_THROUGHPUT_KBPS} KB/s)`
     )
+  } else if (outcome.kind === 'failed') {
+    await log(`skipped ${node} (throughput probe returned no data)`)
   }
   return outcome
 }
@@ -266,11 +307,14 @@ async function probeCursorCandidate(profileId: string, node: string): Promise<Cu
     if (typeof result.delay === 'number' && Number.isFinite(result.delay) && result.delay > 0) {
       return { kind: 'ok', delayMs: result.delay }
     }
+    await log(`skipped ${node} (api2.cursor.sh probe returned no delay)`)
     return { kind: 'failed' }
   } catch (error) {
-    return classifyCursorProbeError(error) === 'unavailable'
-      ? { kind: 'unavailable', reason: describeError(error) }
-      : { kind: 'failed' }
+    if (classifyCursorProbeError(error) === 'unavailable') {
+      return { kind: 'unavailable', reason: describeError(error) }
+    }
+    await log(`skipped ${node} (api2.cursor.sh probe failed)`)
+    return { kind: 'failed' }
   }
 }
 
