@@ -1,8 +1,9 @@
 // [INPUT] cursorRuleInjection::CURSOR_RULE_HOST_MARKERS (POS: Cursor 路由规则注入)
-// [OUTPUT] RouteEvent · FailureEvent · StartupEvent · ClientDisconnectEvent · CursorLogEvent · parseCursorLogLine · parseCursorClientLogLine
-// [POS] 节点稳定度台账的日志解析：把两类日志解析成事件——
+// [OUTPUT] RouteEvent · FailureEvent · StartupEvent · ClientDisconnectEvent · PoolEvictionEvent · CursorLogEvent · parseCursorLogLine · parseCursorClientLogLine · parseCursorAppLogLine
+// [POS] 节点稳定度台账的日志解析：把三类日志解析成事件——
 // ① mihomo 核心日志里的 Cursor 成功路由(info)、拨号失败(warning)与内核启动行(info，剔除重启后 60 秒宽限窗失败)；
-// ② Cursor 客户端 `Cursor Agent Host.*.log` 里的真实传输断连（`[AGENT_ERROR_DIAGNOSTICS]` 中 `countAsTransportError=true` 且 `socket_reset` / `stallAborted:true`，排除 `ResourceExhausted` 等配额错误，补齐 `hysteria2` 等静默断流盲区）。纯函数，不碰 IO。
+// ② Cursor 客户端 `Cursor Agent Host.*.log` 里的真实传输断连（`[AGENT_ERROR_DIAGNOSTICS]` 中 `countAsTransportError=true` 且 `socket_reset` / `stallAborted:true`，排除 `ResourceExhausted` 等配额错误）；
+// ③ Sparkle `app-*.log` 里的 `[CursorStablePool]` 强制换出事件（探针确认死亡、冷却放弃或数据面自愈切换），补齐探针掉线但拨号未大量报错的盲区。纯函数，不碰 IO。
 
 import { CURSOR_RULE_HOST_MARKERS } from './cursorRuleInjection'
 
@@ -32,7 +33,19 @@ export interface ClientDisconnectEvent {
   readonly atMs: number
 }
 
-export type CursorLogEvent = RouteEvent | FailureEvent | StartupEvent | ClientDisconnectEvent
+/** 稳定池强制换出事件（探针确认死亡、冷却放弃或数据面自愈切走）：捕捉频繁探针掉线但拨号日志未报错的节点。 */
+export interface PoolEvictionEvent {
+  readonly kind: 'pool-eviction'
+  readonly atMs: number
+  readonly node: string
+}
+
+export type CursorLogEvent =
+  | RouteEvent
+  | FailureEvent
+  | StartupEvent
+  | ClientDisconnectEvent
+  | PoolEvictionEvent
 
 /** 目标可能是 CNAME 展开后的 `api2.cursor.sh.cdn.cloudflare.net`，所以标记后允许再跟 `.`。 */
 const CURSOR_HOST = new RegExp(
@@ -123,4 +136,32 @@ export function parseCursorClientLogLine(line: string): ClientDisconnectEvent | 
   }
   const atMs = Date.parse(`${match[1]}T${match[2]}`)
   return Number.isNaN(atMs) ? undefined : { kind: 'client-disconnect', atMs }
+}
+
+const APP_POOL_LINE =
+  /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z)\s+\[CursorStablePool\]:\s+(.*)$/
+const CONFIRMED_DEAD_EVICTION = /^pin lost on (.+?), confirmed dead;/
+const COOLDOWN_LEFT_EVICTION = /^pinned .+? \(left (.+?)\)$/
+const DEGRADED_SWITCH_EVICTION = /^degraded switch (.+?) -> /
+
+/** 解析 Sparkle `app-*.log` 中的稳定池强制换出事件，纯只读重放不额外写盘。 */
+export function parseCursorAppLogLine(line: string): PoolEvictionEvent | undefined {
+  if (!line.includes('[CursorStablePool]: ')) {
+    return undefined
+  }
+  const match = APP_POOL_LINE.exec(line)
+  if (!match) {
+    return undefined
+  }
+  const atMs = Date.parse(match[1])
+  if (Number.isNaN(atMs)) {
+    return undefined
+  }
+  const body = match[2]
+  const node =
+    CONFIRMED_DEAD_EVICTION.exec(body)?.[1] ??
+    COOLDOWN_LEFT_EVICTION.exec(body)?.[1] ??
+    DEGRADED_SWITCH_EVICTION.exec(body)?.[1]
+  const trimmed = node?.trim()
+  return trimmed ? { kind: 'pool-eviction', atMs, node: trimmed } : undefined
 }

@@ -466,4 +466,27 @@ describe('cursorNodeEvidenceStore', () => {
       assert.ok(Math.abs((second.get('台湾 02')?.failureRate ?? 0) - 2 / 4) < 1e-6)
     })
   })
+
+  describe('Sparkle app-*.log pool evictions', () => {
+    it('reads [CursorStablePool] forced evictions from recent app logs and flags flaky nodes as bad', async () => {
+      const start = NOW - 600_000
+      writeLog('core-2026-12-14.log', traffic('美国 02', start, 3500, 0).lines, NOW / 1000)
+      const ev1 = new Date(NOW - 30 * 60_000).toISOString()
+      const ev1Dup = new Date(NOW - 30 * 60_000 + 1000).toISOString()
+      const ev2 = new Date(NOW - 10 * 60_000).toISOString()
+      writeLog(
+        'app-2026-12-14.log',
+        [
+          `${ev1} [CursorStablePool]: pin lost on 美国 02, confirmed dead; following the pool's fallback`,
+          `${ev1Dup} [CursorStablePool]: pinned 日本 01 (left 美国 02)`,
+          `${ev2} [CursorStablePool]: pinned 日本 01 (left 美国 02)`
+        ],
+        NOW / 1000
+      )
+
+      const evidence = await refresh()
+      assert.equal(evidence.get('美国 02')?.tier, 'bad')
+      assert.equal(persisted().poolEvictions['美国 02']?.length, 2)
+    })
+  })
 })

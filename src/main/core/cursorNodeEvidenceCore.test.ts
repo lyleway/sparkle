@@ -2,7 +2,9 @@ import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import {
   BAD_RECENT_DAYS,
+  DIAL_BURST_CAP_PER_WINDOW,
   emptyEvidenceLedger,
+  EVICTION_BAD_WINDOW_MS,
   openEventWindow,
   parseEvidenceLedger,
   pruneEvidenceLedger,
@@ -36,6 +38,11 @@ const failure = (atMs: number, connection = 'c1', group = GROUP): CursorLogEvent
 })
 
 const startup = (atMs: number): CursorLogEvent => ({ kind: 'startup', atMs })
+const eviction = (atMs: number, node: string): CursorLogEvent => ({
+  kind: 'pool-eviction',
+  atMs,
+  node
+})
 
 function ledgerOf(...events: CursorLogEvent[]): EvidenceLedger {
   const ledger = emptyEvidenceLedger()
@@ -234,6 +241,33 @@ describe('the event window', () => {
 
     assert.deepEqual(ledger.days['2026-12-14'], { A: [1, 0], B: [3, 0] })
   })
+
+  it('caps concurrent multi-port dial failures to DIAL_BURST_CAP_PER_WINDOW per 30s window per node', () => {
+    const events: CursorLogEvent[] = [route(NOON, 'JP02')]
+    for (let i = 0; i < 20; i += 1) {
+      events.push(failure(NOON + 1000 + i * 50, `198.18.0.1:${50000 + i}>api2.cursor.sh`))
+    }
+    // 跨过下一个 30s 窗口后可再记下一轮突发上限
+    for (let i = 0; i < 10; i += 1) {
+      events.push(failure(NOON + 35_000 + i * 50, `198.18.0.1:${51000 + i}>api2.cursor.sh`))
+    }
+
+    const ledger = ledgerOf(...events)
+    assert.deepEqual(ledger.days['2026-12-14'], { JP02: [1, DIAL_BURST_CAP_PER_WINDOW * 2] })
+  })
+
+  it('dedupes pool-eviction events per node within 5 minutes and exempts startup grace', () => {
+    const ledger = ledgerOf(
+      startup(NOON),
+      eviction(NOON + 10_000, 'RestartVictim'),
+      eviction(NOON + 120_000, 'US02'),
+      eviction(NOON + 121_000, 'US02'),
+      eviction(NOON + 120_000 + 18 * 60_000, 'US02')
+    )
+
+    assert.equal(ledger.poolEvictions['RestartVictim'], undefined)
+    assert.deepEqual(ledger.poolEvictions['US02'], [NOON + 120_000, NOON + 120_000 + 18 * 60_000])
+  })
 })
 
 describe('openEventWindow', () => {
@@ -373,6 +407,39 @@ describe('scoreNodeEvidence', () => {
   it('does not list nodes that were never seen', () => {
     assert.equal(score(emptyEvidenceLedger(), 'A'), undefined)
   })
+
+  it('demotes nodes with 2+ evictions in rolling 24h (even across UTC midnight) to bad without punishing 72h-spaced veterans', () => {
+    // 1) 20 分钟内连挂 2 次的探针抽风节点（US-02 模型）：即使拨号零报错也判 bad
+    const flaky = withTally(emptyEvidenceLedger(), NOON, 'US02', 4500, 1)
+    recordCursorLogEvent(flaky, eviction(NOON - 30 * 60_000, 'US02'), ANYTIME)
+    recordCursorLogEvent(flaky, eviction(NOON - 10 * 60_000, 'US02'), ANYTIME)
+    assert.equal(scoreNodeEvidence(flaky, NOON).get('US02')?.tier, 'bad')
+
+    // 2) 跨 UTC 零点相隔 10 分钟（23:55Z 与 00:05Z）仍命中滚动 24h 窗口判 bad
+    const crossMidnightNow = Date.parse('2026-12-15T01:00:00Z')
+    const cross = withTally(emptyEvidenceLedger(), crossMidnightNow, 'Cross', 3000, 0)
+    recordCursorLogEvent(cross, eviction(Date.parse('2026-12-14T23:55:00Z'), 'Cross'), ANYTIME)
+    recordCursorLogEvent(cross, eviction(Date.parse('2026-12-15T00:05:00Z'), 'Cross'), ANYTIME)
+    assert.equal(scoreNodeEvidence(cross, crossMidnightNow).get('Cross')?.tier, 'bad')
+
+    // 3) 72 小时超稳老将：第 1 天与第 3 天各偶发 1 次强换（任意 24h 内仅 1 次）→ 暂不评 proven，但绝不误杀为 bad
+    const veteran = withTally(emptyEvidenceLedger(), NOON, 'Veteran', 20_000, 2)
+    recordCursorLogEvent(veteran, eviction(NOON - 2 * DAY, 'Veteran'), ANYTIME)
+    recordCursorLogEvent(veteran, eviction(NOON - 60_000, 'Veteran'), ANYTIME)
+    const veteranEv = scoreNodeEvidence(veteran, NOON).get('Veteran')
+    assert.equal(veteranEv?.tier, 'unknown')
+    assert.ok((veteranEv?.upperBound ?? 1) <= 0.005, 'remains eligible in solid bucket')
+
+    // 4) 超过 24 小时无新强换自动解禁 bad，超过 72 小时恢复 proven
+    assert.equal(
+      scoreNodeEvidence(flaky, NOON + EVICTION_BAD_WINDOW_MS + 1000).get('US02')?.tier,
+      'unknown'
+    )
+    assert.equal(
+      scoreNodeEvidence(flaky, NOON + BAD_RECENT_DAYS * DAY + 1000).get('US02')?.tier,
+      'proven'
+    )
+  })
 })
 
 describe('rankByEvidence', () => {
@@ -444,10 +511,13 @@ describe('parseEvidenceLedger', () => {
       { ...valid, version: 3 },
       { ...valid, version: 4 },
       { ...valid, version: 5 },
-      { ...valid, version: 7 },
+      { ...valid, version: 6 },
+      { ...valid, version: 8 },
       { ...valid, days: [] },
       { ...valid, days: { '2026-12-14': { A: [1] } } },
       { ...valid, days: { '2026-12-14': { A: [1, -1] } } },
+      { ...valid, dialBurst: { A: [1] } },
+      { ...valid, poolEvictions: { A: 'bad' } },
       { ...valid, lastRoute: { g: { leaf: 1, atMs: 0 } } },
       { ...valid, recentFailures: { c: 'x' } },
       { ...valid, lastStartupAtMs: -1 },

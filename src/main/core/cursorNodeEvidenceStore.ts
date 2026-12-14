@@ -1,10 +1,10 @@
-// [INPUT] dataDir()/cursor-node-evidence.json · logDir()/core-*.log (mihomo 核心日志) ·
+// [INPUT] dataDir()/cursor-node-evidence.json · logDir()/core-*.log (mihomo 核心日志) · logDir()/app-*.log (Sparkle 稳定池强换日志) ·
 //         dirname(dataDir())/Cursor*/logs/*/window*/exthost/anysphere.cursor-agent-host/Cursor Agent Host.*.log (Cursor 客户端传输断连日志) ·
 //         utils/dirs::dataDir/logDir ·
-//         cursorNodeEvidenceParse::parseCursorLogLine/parseCursorClientLogLine/CursorLogEvent (POS: 节点稳定度台账的日志解析) ·
+//         cursorNodeEvidenceParse::parseCursorLogLine/parseCursorClientLogLine/parseCursorAppLogLine/CursorLogEvent (POS: 节点稳定度台账的日志解析) ·
 //         cursorNodeEvidenceCore (POS: 节点稳定度台账的纯逻辑)
 // [OUTPUT] refreshCursorNodeEvidence · getCachedCursorNodeEvidence
-// [POS] 节点稳定度台账的 IO：增量读取 mihomo 核心日志与 Cursor 客户端 `Cursor Agent Host.*.log` 中的真实传输断连事件，
+// [POS] 节点稳定度台账的 IO：增量读取 mihomo 核心日志、Cursor 客户端 `Cursor Agent Host.*.log` 与 Sparkle `app-*.log` 中的稳定池强制换出记录，
 // 合并按时间排序后并入台账并落盘，给出每个节点的稳定度证据。
 // 首次运行会回填现存核心日志与近 21 天活跃 Cursor 客户端日志，之后每次只读各文件新增的完整行。
 // 台账内存为准、写穿到磁盘，重启后接着上次的读取位置继续；文件缺失、损坏或不可读都按「没有证据」处理，永不抛出。
@@ -29,6 +29,7 @@ import {
   type ScanPosition
 } from './cursorNodeEvidenceCore'
 import {
+  parseCursorAppLogLine,
   parseCursorClientLogLine,
   parseCursorLogLine,
   type CursorLogEvent
@@ -36,10 +37,13 @@ import {
 
 const LEDGER_FILENAME = 'cursor-node-evidence.json'
 const CORE_LOG_NAME = /^core-.*\.log$/
+const APP_LOG_NAME = /^app-.*\.log$/
 const CURSOR_CLIENT_DIR_PREFIX = 'Cursor'
 const CURSOR_AGENT_HOST_LOG_PREFIX = 'Cursor Agent Host.'
 const CURSOR_CLIENT_SCAN_PREFIX = 'cursor-client:'
 const CLIENT_LOG_MAX_AGE_MS = 21 * 24 * 60 * 60_000
+/** 稳定池强换事件最多保留 72 小时，只扫描近 4 天内更新过的 app-*.log 即可完整覆盖。 */
+const APP_LOG_MAX_AGE_MS = 4 * 24 * 60 * 60_000
 /** 单次读取的块大小：块内的行在同一个同步段里解析完，块越大事件循环被占得越久。 */
 const READ_CHUNK_BYTES = 1024 * 1024
 /** 文件开头取这么多字节做指纹：每行以高精度时间戳起头，这段足以把文件的任意两个开头区分开。 */
@@ -58,7 +62,8 @@ const EVENT_KIND_ORDER: Readonly<Record<CursorLogEvent['kind'], number>> = {
   startup: 0,
   route: 1,
   failure: 2,
-  'client-disconnect': 3
+  'client-disconnect': 3,
+  'pool-eviction': 4
 }
 
 /** 首次访问时从磁盘载入，之后以内存为准。 */
@@ -106,6 +111,35 @@ async function listCoreLogs(): Promise<LogSourceFile[]> {
       })
     )
     return stats.sort((a, b) => a.mtimeMs - b.mtimeMs)
+  } catch {
+    return []
+  }
+}
+
+/** 扫描近 4 天内的 `app-*.log` 读取 `[CursorStablePool]` 强制换出记录，按修改时间升序。 */
+async function listAppLogs(nowMs: number): Promise<LogSourceFile[]> {
+  try {
+    const cutoffMs = nowMs - APP_LOG_MAX_AGE_MS
+    const names = (await readdir(logDir())).filter((name) => APP_LOG_NAME.test(name))
+    const stats = await Promise.all(
+      names.map(async (name): Promise<LogSourceFile | undefined> => {
+        const filePath = path.join(logDir(), name)
+        const info = await stat(filePath).catch(() => undefined)
+        if (!info || info.mtimeMs < cutoffMs) {
+          return undefined
+        }
+        return {
+          key: name,
+          filePath,
+          size: info.size,
+          mtimeMs: info.mtimeMs,
+          parse: parseCursorAppLogLine
+        }
+      })
+    )
+    return stats
+      .filter((item): item is LogSourceFile => item !== undefined)
+      .sort((a, b) => a.mtimeMs - b.mtimeMs)
   } catch {
     return []
   }
@@ -244,8 +278,12 @@ async function absorbNewLogLines(ledger: EvidenceLedger, nowMs: number): Promise
   const watermarkBefore = ledger.watermarkMs
   const window = openEventWindow(ledger, nowMs)
   let changed = false
-  const [coreFiles, clientFiles] = await Promise.all([listCoreLogs(), listCursorClientLogs(nowMs)])
-  const sources = [...coreFiles, ...clientFiles]
+  const [coreFiles, clientFiles, appFiles] = await Promise.all([
+    listCoreLogs(),
+    listCursorClientLogs(nowMs),
+    listAppLogs(nowMs)
+  ])
+  const sources = [...coreFiles, ...clientFiles, ...appFiles]
   const batch: CursorLogEvent[] = []
   for (const source of sources) {
     const known = ledger.scanned[source.key]

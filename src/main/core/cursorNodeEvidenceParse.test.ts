@@ -1,6 +1,10 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
-import { parseCursorClientLogLine, parseCursorLogLine } from './cursorNodeEvidenceParse'
+import {
+  parseCursorAppLogLine,
+  parseCursorClientLogLine,
+  parseCursorLogLine
+} from './cursorNodeEvidenceParse'
 
 const TIME = '2026-12-07T06:55:35.555640000+08:00'
 const AT_MS = Date.parse('2026-12-07T06:55:35.555+08:00')
@@ -136,6 +140,41 @@ describe('parseCursorClientLogLine', () => {
       'not-a-timestamp [warning] [AGENT_ERROR_DIAGNOSTICS] countAsTransportError=true {"transportFailureKind":"socket_reset"}'
     ]) {
       assert.equal(parseCursorClientLogLine(line), undefined, line)
+    }
+  })
+})
+
+describe('parseCursorAppLogLine', () => {
+  const ts = '2026-12-14T11:49:52.544Z'
+  const expectedMs = Date.parse(ts)
+
+  it('parses confirmed dead, cooldown left, and degraded switch evictions from Sparkle app logs', () => {
+    assert.deepEqual(
+      parseCursorAppLogLine(
+        `${ts} [CursorStablePool]: pin lost on 🇺🇸 美国 02, confirmed dead; following the pool's fallback`
+      ),
+      { kind: 'pool-eviction', atMs: expectedMs, node: '🇺🇸 美国 02' }
+    )
+    assert.deepEqual(
+      parseCursorAppLogLine(`${ts} [CursorStablePool]: pinned 🇯🇵 日本 01 (left 🇺🇸 美国 02)`),
+      { kind: 'pool-eviction', atMs: expectedMs, node: '🇺🇸 美国 02' }
+    )
+    assert.deepEqual(
+      parseCursorAppLogLine(
+        `${ts} [CursorStablePool]: degraded switch 🇯🇵 日本 01 -> 🇺🇸 美国 02 (dial-failures, count=6)`
+      ),
+      { kind: 'pool-eviction', atMs: expectedMs, node: '🇯🇵 日本 01' }
+    )
+  })
+
+  it('ignores non-eviction pool logs and unrelated app logs', () => {
+    for (const line of [
+      `${ts} [CursorStablePool]: pinned 🇺🇸 美国 02`,
+      `${ts} [CursorStablePool]: restored pin on 🇺🇸 美国 02 after a single probe blip`,
+      `${ts} [CursorStablePool]: admitted 🇯🇵 日本 01 (api2.cursor.sh 261ms / 258ms, 179 KB/s)`,
+      `${ts} [AutoSelectSticky]: confirmed dead 🇺🇸 美国 02`
+    ]) {
+      assert.equal(parseCursorAppLogLine(line), undefined, line)
     }
   })
 })

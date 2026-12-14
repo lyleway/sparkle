@@ -1,43 +1,44 @@
 // [INPUT] cursorNodeEvidenceParse::CursorLogEvent (POS: 节点稳定度台账的日志解析) ·
+//         cursorNodeEvidenceScore::EVICTION_RETENTION_MS/scoreNodeEvidence/rankByEvidence (POS: 节点稳定度台账的评分与排序纯逻辑) ·
 //         cursorStablePoolCore::originalNodeNameOf (POS: Cursor 稳定池的纯逻辑)
-// [OUTPUT] EvidenceLedger · NodeTally · ScanPosition · EventWindow · EvidenceTier · NodeEvidence ·
-//          BAD_RECENT_DAYS · GOOD_MAX_FAILURE_RATE · emptyEvidenceLedger · openEventWindow · recordCursorLogEvent ·
-//          pruneEvidenceLedger · scoreNodeEvidence · rankByEvidence · parseEvidenceLedger
-// [POS] 节点稳定度台账的纯逻辑：把 Cursor 流量的「路由 / 拨号失败」事件按日累计到节点上，
-// 再按半衰期加权成每个节点的失败率与分档，供稳定池挑座位时优先已被证明稳定的节点、排除已被证明不稳的节点。
-//
-// 为什么按「最近一次成功路由」归属失败：失败行只有最外层分组名，没有节点；成功路由行是拨号成功之后才打的，
-// 所以某分组最近一次成功路由所在的节点，就是它此刻在用、也最可能拨号失败的节点。
-//
-// 为什么豁免内核启动后 60 秒内的失败：内核重启/装包重载会瞬间切断连接并产生集中拨号失败，与节点质量无关；
-// 不做「多分组同时失败」豁免：同一出口常同时服务多个分组，单节点掉线即可触发多分组报错，反而会洗白坏节点。
-// 为什么记时间水位线：日志服务会从头部原地裁剪核心日志，水位线让重读幂等；超前于时钟的水位线作废，防冻结台账。
+// [OUTPUT] EvidenceLedger · NodeTally · DialBurstState · ScanPosition · EventWindow · EvidenceTier · NodeEvidence ·
+//          BAD_RECENT_DAYS · DIAL_BURST_CAP_PER_WINDOW · EVICTION_BAD_THRESHOLD · EVICTION_BAD_WINDOW_MS · GOOD_MAX_FAILURE_RATE ·
+//          emptyEvidenceLedger · openEventWindow · recordCursorLogEvent · pruneEvidenceLedger · scoreNodeEvidence · rankByEvidence · parseEvidenceLedger
+// [POS] 节点稳定度台账的状态与事件入账纯逻辑：把路由、拨号失败（30 秒单窗限额防并发端口放大误杀）、客户端断连与稳定池强换事件写入按日/滚动窗台账，并提供裁剪、水位线与反序列化校验；评分与排序由 cursorNodeEvidenceScore 承担并由此统一对外导出。
 
 import type { CursorLogEvent } from './cursorNodeEvidenceParse'
+import { EVICTION_RETENTION_MS } from './cursorNodeEvidenceScore'
 import { originalNodeNameOf } from './cursorStablePoolCore'
+
+export {
+  BAD_RECENT_DAYS,
+  EVICTION_BAD_THRESHOLD,
+  EVICTION_BAD_WINDOW_MS,
+  GOOD_MAX_FAILURE_RATE,
+  rankByEvidence,
+  scoreNodeEvidence,
+  type EvidenceTier,
+  type NodeEvidence
+} from './cursorNodeEvidenceScore'
 
 const DAY_MS = 24 * 60 * 60_000
 const ATTRIBUTION_WINDOW_MS = 120_000
 const FAILURE_DEDUPE_MS = 30_000
 const STARTUP_GRACE_MS = 60_000
-const HALF_LIFE_DAYS = 7
 const RETENTION_DAYS = 21
-/** `bad` 硬禁赛仅对近这么几天内出现过失败的节点生效：好口碑仍保留 21 天，但连续 3 天无新失败的节点自动解禁重获候选资格。 */
-export const BAD_RECENT_DAYS = 3
-const WILSON_Z = 1.96
-const PROVEN_MAX_FAILURE_RATE = 0.002
-const BAD_MIN_FAILURE_RATE = 0.005
-/** 准稳健档 Wilson 95% 上界红线：与 `bad` 判定下界对齐，统计学上已证伪为不稳定即可优先于未测节点。 */
-export const GOOD_MAX_FAILURE_RATE = BAD_MIN_FAILURE_RATE
-const MIN_FAILURES_FOR_BAD = 3
 const FAILURE_MEMORY_PRUNE_SIZE = 128
 const FUTURE_TOLERANCE_MS = 5 * 60_000
+/** 单节点每个 30 秒突发窗最多记账的拨号失败数：防并发多端口把单次短时波动放大误杀，同时等于 bad 最低失败数不漏杀低流量坏节点。 */
+export const DIAL_BURST_CAP_PER_WINDOW = 3
+/** 同节点稳定池强换事件 5 分钟去重（合并 `confirmed dead` 与紧随其后的 `pinned Y (left X)`）。 */
+const EVICTION_DEDUPE_MS = 5 * 60_000
 /** 客户端侧断连（多会话同刻因同一次卡死一起 socket_reset）共用一个 30 秒去重键，一次卡死只记 1 次失败。 */
 const CLIENT_DISCONNECT_KEY = '__cursor_client_disconnect__'
 
 export type NodeTally = [routed: number, failed: number]
+export type DialBurstState = [bucket: number, count: number]
 
-/** 一份核心日志已经读到哪里，以及读它时文件开头长什么样。 */
+/** 一份日志已经读到哪里，以及读它时文件开头长什么样。 */
 export interface ScanPosition {
   /** 已消费的字节数，只落在换行之后。 */
   offset: number
@@ -46,18 +47,22 @@ export interface ScanPosition {
 }
 
 export interface EvidenceLedger {
-  readonly version: 6
+  readonly version: 7
   /** UTC 日期 → 订阅原名 → [成功路由数, 归属到该节点的失败连接数]。 */
   days: Record<string, Record<string, NodeTally>>
   /** 分组名 → 它最近一次成功路由的节点与时间，失败归属就看它。 */
   lastRoute: Record<string, { leaf: string; atMs: number }>
   /** 连接 → 最近一次记账的失败时间，用来合并同一连接的重复失败行。 */
   recentFailures: Record<string, number>
+  /** 订阅原名 → 当前 30 秒突发窗 `[窗号, 已记账拨号失败数]`，避免并发多端口把单次闪断放大几十倍。 */
+  dialBurst: Record<string, DialBurstState>
+  /** 订阅原名 → 近 72 小时稳定池强制换出毫秒时间戳（5 分钟去重，供滚动 24h/72h 精确判定）。 */
+  poolEvictions: Record<string, number[]>
   /** 最近一次内核启动时间戳（毫秒）：之后 {@link STARTUP_GRACE_MS} 内的失败属于重启冲击，不记到节点头上。 */
   lastStartupAtMs: number
   /** 已入账事件的最晚时间戳（毫秒）：不晚于它的事件都记过账，重读日志时据此跳过。 */
   watermarkMs: number
-  /** 核心日志文件名 → 读取位置。 */
+  /** 日志文件名 → 读取位置。 */
   scanned: Record<string, ScanPosition>
 }
 
@@ -67,25 +72,14 @@ export interface EventWindow {
   readonly ceilingMs: number
 }
 
-/** `unknown` 是没有结论：没有记录、样本太少，或者失败率落在两条线之间。 */
-export type EvidenceTier = 'proven' | 'unknown' | 'bad'
-
-export interface NodeEvidence {
-  readonly tier: EvidenceTier
-  /** 半衰期加权后的失败率。 */
-  readonly failureRate: number
-  /** 失败率 95% Wilson 置信区间上界：越低说明已验证样本越充分且越稳。 */
-  readonly upperBound: number
-  /** 半衰期加权后的尝试次数。 */
-  readonly attempts: number
-}
-
 export function emptyEvidenceLedger(): EvidenceLedger {
   return {
-    version: 6,
+    version: 7,
     days: {},
     lastRoute: {},
     recentFailures: {},
+    dialBurst: {},
+    poolEvictions: {},
     lastStartupAtMs: 0,
     watermarkMs: 0,
     scanned: {}
@@ -93,8 +87,7 @@ export function emptyEvidenceLedger(): EvidenceLedger {
 }
 
 /**
- * 开始一轮扫描时确定接受哪些事件：下沿是此刻的水位线，上沿只比时钟宽一点。下沿必须在扫描开始时定下来、
- * 整轮不变——同一毫秒里常有好几行，若随扫描推进，同一毫秒的后几行会被误当成已记过账。
+ * 开始一轮扫描时确定接受哪些事件：下沿是此刻的水位线，上沿只比时钟宽一点。
  * 水位线已经超前于时钟时作废，避免错误时钟永久冻结台账。
  */
 export function openEventWindow(ledger: EvidenceLedger, nowMs: number): EventWindow {
@@ -130,6 +123,33 @@ function rememberConnectionFailure(
     }
   }
   return true
+}
+
+function allowDialBurst(
+  memory: Record<string, DialBurstState>,
+  leaf: string,
+  atMs: number
+): boolean {
+  const bucket = Math.floor(atMs / FAILURE_DEDUPE_MS)
+  const current = memory[leaf]
+  if (!current || current[0] !== bucket) {
+    memory[leaf] = [bucket, 1]
+    return true
+  }
+  if (current[1] >= DIAL_BURST_CAP_PER_WINDOW) {
+    return false
+  }
+  current[1] += 1
+  return true
+}
+
+function recordPoolEviction(evictions: Record<string, number[]>, node: string, atMs: number): void {
+  const list = (evictions[node] ??= [])
+  const last = list[list.length - 1]
+  if (last !== undefined && Math.abs(atMs - last) < EVICTION_DEDUPE_MS) {
+    return
+  }
+  list.push(atMs)
 }
 
 function resolveClientDisconnectLeaf(
@@ -182,6 +202,12 @@ export function recordCursorLogEvent(
     return
   }
 
+  if (event.kind === 'pool-eviction') {
+    const leaf = originalNodeNameOf(event.node) ?? event.node
+    recordPoolEviction(ledger.poolEvictions, leaf, event.atMs)
+    return
+  }
+
   if (event.kind === 'client-disconnect') {
     const leaf = resolveClientDisconnectLeaf(ledger.lastRoute, event.atMs)
     if (
@@ -201,7 +227,10 @@ export function recordCursorLogEvent(
   if (age < 0 || age > ATTRIBUTION_WINDOW_MS) {
     return
   }
-  if (rememberConnectionFailure(ledger.recentFailures, event.connection, event.atMs)) {
+  if (
+    rememberConnectionFailure(ledger.recentFailures, event.connection, event.atMs) &&
+    allowDialBurst(ledger.dialBurst, last.leaf, event.atMs)
+  ) {
     tallyOf(ledger, event.atMs, last.leaf)[1] += 1
   }
 }
@@ -213,136 +242,22 @@ export function pruneEvidenceLedger(ledger: EvidenceLedger, nowMs: number): void
       delete ledger.days[day]
     }
   }
-}
-
-function wilsonInterval(failures: number, attempts: number): [lower: number, upper: number] {
-  if (attempts <= 0) {
-    return [0, 1]
-  }
-  const rate = failures / attempts
-  const squared = WILSON_Z ** 2
-  const denominator = 1 + squared / attempts
-  const center = rate + squared / (2 * attempts)
-  const margin =
-    WILSON_Z * Math.sqrt((rate * (1 - rate)) / attempts + squared / (4 * attempts ** 2))
-  return [
-    Math.max(0, (center - margin) / denominator),
-    Math.min(1, (center + margin) / denominator)
-  ]
-}
-
-function classify(
-  failed: number,
-  lower: number,
-  upper: number,
-  hasRecentFailure: boolean
-): EvidenceTier {
-  if (hasRecentFailure && failed >= MIN_FAILURES_FOR_BAD && lower >= BAD_MIN_FAILURE_RATE) {
-    return 'bad'
-  }
-  return upper <= PROVEN_MAX_FAILURE_RATE ? 'proven' : 'unknown'
-}
-
-/** 订阅原名 → 稳定度证据；从未出现在台账里的节点不在结果中（视同 unknown）。 */
-export function scoreNodeEvidence(
-  ledger: EvidenceLedger,
-  nowMs: number
-): ReadonlyMap<string, NodeEvidence> {
-  const routed = new Map<string, number>()
-  const failed = new Map<string, number>()
-  const recentFailures = new Set<string>()
-  for (const [day, nodes] of Object.entries(ledger.days)) {
-    const ageDays = Math.max(0, (nowMs - Date.parse(`${day}T12:00:00Z`)) / DAY_MS)
-    const weight = 0.5 ** (ageDays / HALF_LIFE_DAYS)
-    for (const [node, [ok, bad]] of Object.entries(nodes)) {
-      routed.set(node, (routed.get(node) ?? 0) + ok * weight)
-      failed.set(node, (failed.get(node) ?? 0) + bad * weight)
-      if (bad > 0 && ageDays <= BAD_RECENT_DAYS) {
-        recentFailures.add(node)
-      }
+  const evictionFloor = nowMs - EVICTION_RETENTION_MS
+  const evictionCeiling = nowMs + FUTURE_TOLERANCE_MS
+  for (const [node, times] of Object.entries(ledger.poolEvictions)) {
+    const kept = times.filter((atMs) => atMs >= evictionFloor && atMs <= evictionCeiling)
+    if (kept.length > 0) {
+      ledger.poolEvictions[node] = kept
+    } else {
+      delete ledger.poolEvictions[node]
     }
   }
-
-  const scores = new Map<string, NodeEvidence>()
-  for (const [node, ok] of routed) {
-    const bad = failed.get(node) ?? 0
-    const attempts = ok + bad
-    const failureRate = attempts > 0 ? bad / attempts : 0
-    const [lower, upperBound] = wilsonInterval(bad, attempts)
-    scores.set(node, {
-      tier: classify(bad, lower, upperBound, recentFailures.has(node)),
-      failureRate,
-      upperBound,
-      attempts
-    })
-  }
-  return scores
-}
-
-interface RankedEntry {
-  readonly name: string
-  readonly index: number
-  /** 0 = proven（上界 ≤ 0.2%），1 = 准稳健（上界 ≤ 0.5%），2 = 未测或样本不足且零失败，3 = 已有失败且上界 > 0.5%。 */
-  readonly bucket: number
-  readonly failureRate: number
-  readonly upperBound: number
-}
-
-function stabilityBucket(ev: NodeEvidence | undefined): number {
-  if (!ev) {
-    return 2
-  }
-  if (ev.tier === 'proven') {
-    return 0
-  }
-  if (ev.upperBound <= GOOD_MAX_FAILURE_RATE) {
-    return 1
-  }
-  return ev.failureRate === 0 ? 2 : 3
-}
-
-/**
- * 按稳定度证据重排座位候选（严格最稳优先、剔除 bad，统一以 Wilson 95% 上界衡量）：
- * 1. `proven`（上界 ≤ 0.2%，按上界由低到高）；
- * 2. 准稳健（上界 ≤ {@link GOOD_MAX_FAILURE_RATE}，统计学上已证伪为 bad，按上界由低到高）；
- * 3. 未测或样本尚不足的零失败节点（保持传入的延迟相对顺序，不让短样本插队压过低延迟节点）；
- * 4. 已有失败且上界 > 0.5% 的节点（按失败率与上界由低到高，排在未测节点之后）。
- */
-export function rankByEvidence(
-  names: readonly string[],
-  evidence: ReadonlyMap<string, NodeEvidence>
-): string[] {
-  const entries: RankedEntry[] = []
-  for (let index = 0; index < names.length; index += 1) {
-    const name = names[index]
-    const ev = evidence.get(name)
-    if (ev?.tier === 'bad') {
-      continue
+  const minBucket = Math.floor((nowMs - FAILURE_DEDUPE_MS * 2) / FAILURE_DEDUPE_MS)
+  for (const [node, state] of Object.entries(ledger.dialBurst)) {
+    if (state[0] < minBucket) {
+      delete ledger.dialBurst[node]
     }
-    entries.push({
-      name,
-      index,
-      bucket: stabilityBucket(ev),
-      failureRate: ev?.failureRate ?? 0,
-      upperBound: ev?.upperBound ?? 1
-    })
   }
-  entries.sort((a, b) => {
-    if (a.bucket !== b.bucket) {
-      return a.bucket - b.bucket
-    }
-    if (a.bucket === 2) {
-      return a.index - b.index
-    }
-    if (a.bucket === 3 && a.failureRate !== b.failureRate) {
-      return a.failureRate - b.failureRate
-    }
-    if (a.upperBound !== b.upperBound) {
-      return a.upperBound - b.upperBound
-    }
-    return a.index - b.index
-  })
-  return entries.map((entry) => entry.name)
 }
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -354,18 +269,30 @@ const isCount = (value: unknown): value is number =>
 const isTally = (value: unknown): value is NodeTally =>
   Array.isArray(value) && value.length === 2 && value.every(isCount)
 
+const isTimestampList = (value: unknown): value is number[] =>
+  Array.isArray(value) && value.every(isCount)
+
 const isRoute = (value: unknown): boolean =>
   isRecord(value) && typeof value.leaf === 'string' && isCount(value.atMs)
 
 const isScanPosition = (value: unknown): value is ScanPosition =>
   isRecord(value) && isCount(value.offset) && typeof value.head === 'string'
 
-/** 落盘内容可能被截断或来自别的版本：任何一处对不上就整份当作没有，由核心日志重新回填。 */
+/** 落盘内容可能被截断或来自别的版本：任何一处对不上就整份当作没有，由日志重新回填。 */
 export function parseEvidenceLedger(value: unknown): EvidenceLedger | undefined {
-  if (!isRecord(value) || value.version !== 6) {
+  if (!isRecord(value) || value.version !== 7) {
     return undefined
   }
-  const { days, lastRoute, recentFailures, lastStartupAtMs, watermarkMs, scanned } = value
+  const {
+    days,
+    lastRoute,
+    recentFailures,
+    dialBurst,
+    poolEvictions,
+    lastStartupAtMs,
+    watermarkMs,
+    scanned
+  } = value
   const valid =
     isRecord(days) &&
     Object.values(days).every((nodes) => isRecord(nodes) && Object.values(nodes).every(isTally)) &&
@@ -373,6 +300,10 @@ export function parseEvidenceLedger(value: unknown): EvidenceLedger | undefined 
     Object.values(lastRoute).every(isRoute) &&
     isRecord(recentFailures) &&
     Object.values(recentFailures).every(isCount) &&
+    isRecord(dialBurst) &&
+    Object.values(dialBurst).every(isTally) &&
+    isRecord(poolEvictions) &&
+    Object.values(poolEvictions).every(isTimestampList) &&
     isCount(lastStartupAtMs) &&
     isCount(watermarkMs) &&
     isRecord(scanned) &&
