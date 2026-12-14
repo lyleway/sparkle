@@ -1,7 +1,7 @@
 // [INPUT] cursorNodeEvidenceParse::CursorLogEvent (POS: 节点稳定度台账的日志解析) ·
 //         cursorStablePoolCore::originalNodeNameOf (POS: Cursor 稳定池的纯逻辑)
 // [OUTPUT] EvidenceLedger · NodeTally · ScanPosition · EventWindow · EvidenceTier · NodeEvidence ·
-//          BAD_RECENT_DAYS · MIN_ATTEMPTS_FOR_CLEAN_BOOST · emptyEvidenceLedger · openEventWindow · recordCursorLogEvent ·
+//          BAD_RECENT_DAYS · GOOD_MAX_FAILURE_RATE · emptyEvidenceLedger · openEventWindow · recordCursorLogEvent ·
 //          pruneEvidenceLedger · scoreNodeEvidence · rankByEvidence · parseEvidenceLedger
 // [POS] 节点稳定度台账的纯逻辑：把 Cursor 流量的「路由 / 拨号失败」事件按日累计到节点上，
 // 再按半衰期加权成每个节点的失败率与分档，供稳定池挑座位时优先已被证明稳定的节点、排除已被证明不稳的节点。
@@ -27,9 +27,9 @@ export const BAD_RECENT_DAYS = 3
 const WILSON_Z = 1.96
 const PROVEN_MAX_FAILURE_RATE = 0.002
 const BAD_MIN_FAILURE_RATE = 0.005
+/** 准稳健档 Wilson 95% 上界红线：与 `bad` 判定下界对齐，统计学上已证伪为不稳定即可优先于未测节点。 */
+export const GOOD_MAX_FAILURE_RATE = BAD_MIN_FAILURE_RATE
 const MIN_FAILURES_FOR_BAD = 3
-/** 未达 proven 样本量但零失败的节点，至少累积这么多条成功路由才提前到未测节点之前，避免 1–2 条偶发路由插队。 */
-export const MIN_ATTEMPTS_FOR_CLEAN_BOOST = 20
 const FAILURE_MEMORY_PRUNE_SIZE = 128
 const FUTURE_TOLERANCE_MS = 5 * 60_000
 /** 客户端侧断连（多会话同刻因同一次卡死一起 socket_reset）共用一个 30 秒去重键，一次卡死只记 1 次失败。 */
@@ -282,7 +282,7 @@ export function scoreNodeEvidence(
 interface RankedEntry {
   readonly name: string
   readonly index: number
-  /** 0 = proven，1 = 零失败且达样本门槛，2 = 未测或样本不足，3 = 已有失败记录但未达 bad。 */
+  /** 0 = proven（上界 ≤ 0.2%），1 = 准稳健（上界 ≤ 0.5%），2 = 未测或样本不足且零失败，3 = 已有失败且上界 > 0.5%。 */
   readonly bucket: number
   readonly failureRate: number
   readonly upperBound: number
@@ -295,18 +295,18 @@ function stabilityBucket(ev: NodeEvidence | undefined): number {
   if (ev.tier === 'proven') {
     return 0
   }
-  if (ev.failureRate === 0) {
-    return ev.attempts >= MIN_ATTEMPTS_FOR_CLEAN_BOOST ? 1 : 2
+  if (ev.upperBound <= GOOD_MAX_FAILURE_RATE) {
+    return 1
   }
-  return 3
+  return ev.failureRate === 0 ? 2 : 3
 }
 
 /**
- * 按稳定度证据重排座位候选（严格最稳优先、剔除 bad）：
- * 1. `proven`（按 Wilson 上界由低到高，样本越足、失败越低越靠前）；
- * 2. 零失败且样本 ≥ {@link MIN_ATTEMPTS_FOR_CLEAN_BOOST}（按 Wilson 上界由低到高）；
- * 3. 未测或样本不足的节点（保持传入的延迟相对顺序，不惩罚新节点）；
- * 4. 已有失败记录但尚未达 `bad` 的节点（按失败率与 Wilson 上界由低到高，排在干净与未测节点之后）。
+ * 按稳定度证据重排座位候选（严格最稳优先、剔除 bad，统一以 Wilson 95% 上界衡量）：
+ * 1. `proven`（上界 ≤ 0.2%，按上界由低到高）；
+ * 2. 准稳健（上界 ≤ {@link GOOD_MAX_FAILURE_RATE}，统计学上已证伪为 bad，按上界由低到高）；
+ * 3. 未测或样本尚不足的零失败节点（保持传入的延迟相对顺序，不让短样本插队压过低延迟节点）；
+ * 4. 已有失败且上界 > 0.5% 的节点（按失败率与上界由低到高，排在未测节点之后）。
  */
 export function rankByEvidence(
   names: readonly string[],

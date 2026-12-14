@@ -1,6 +1,6 @@
 // [INPUT] cursorStablePoolPin::createStablePoolPin (POS: Cursor 稳定池出口的粘性固定控制器) ·
 //         cursorStablePoolCore::POOL_HEALTH_CHECK (POS: Cursor 稳定池的纯逻辑) ·
-//         cursorStablePoolHealthRuntime::observeCursorActiveNode/resetCursorHealthTracker (POS: Cursor 稳定池实时数据面自愈与连续时长追踪) ·
+//         cursorStablePoolHealthRuntime::observeCursorActiveNode/quarantineCursorNode/resetCursorHealthTracker (POS: Cursor 稳定池实时数据面自愈与连续时长追踪) ·
 //         cursorProxyGroup::CURSOR_DEDICATED_GROUP_NAME/CURSOR_DELAY_TEST_URL (POS: Sparkle 分组命名的唯一出处) ·
 //         mihomoApi::mihomoGroupDetail/mihomoProxies/mihomoChangeProxy/mihomoUnfixedProxy/mihomoProxyDelay (POS: mihomo 控制器访问层) ·
 //         proxyProbeHistoryCore::resolveProbeRecord (POS: 节点探测样本唯一取数口径) ·
@@ -15,7 +15,11 @@ import { appendAppLog } from '../utils/log'
 import { CURSOR_DEDICATED_GROUP_NAME, CURSOR_DELAY_TEST_URL } from './cursorProxyGroup'
 import { createStablePoolPin } from './cursorStablePoolPin'
 import { POOL_HEALTH_CHECK } from './cursorStablePoolCore'
-import { observeCursorActiveNode, resetCursorHealthTracker } from './cursorStablePoolHealthRuntime'
+import {
+  observeCursorActiveNode,
+  quarantineCursorNode,
+  resetCursorHealthTracker
+} from './cursorStablePoolHealthRuntime'
 import {
   mihomoChangeProxy,
   mihomoGroupDetail,
@@ -57,6 +61,9 @@ const pin = createStablePoolPin({
   },
   unpin: async () => {
     await mihomoUnfixedProxy(CURSOR_DEDICATED_GROUP_NAME)
+  },
+  quarantine: (poolNode) => {
+    quarantineCursorNode(poolNode)
   },
   now: Date.now,
   log: (message) => appendAppLog(`[CursorStablePool]: ${message}\n`)

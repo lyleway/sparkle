@@ -21,6 +21,7 @@ class World {
   clock = 1_700_000_000_000
   readonly calls: string[] = []
   readonly logs: string[] = []
+  readonly quarantined: string[] = []
   /** 依次在每次 loadGroup 返回前执行：模拟等待期间有人改了内核。 */
   loadHooks: Array<() => void> = []
   /** 卡住探测：模拟独立探测还在途中。 */
@@ -62,6 +63,7 @@ class World {
   clearHistory(): void {
     this.calls.length = 0
     this.logs.length = 0
+    this.quarantined.length = 0
   }
 }
 
@@ -86,6 +88,9 @@ function createRig(world: World): StablePoolPin {
       world.calls.push('unpin')
       world.fixed = ''
       world.settle()
+    },
+    quarantine: (node) => {
+      world.quarantined.push(node)
     },
     now: () => world.clock,
     log: async (message) => {
@@ -148,6 +153,7 @@ describe('cursorStablePoolPin', () => {
     world.kill(A)
     await poll(pin, world)
     assert.deepEqual(world.calls, [`probe:${A}`], 'a single-point retest comes first')
+    assert.deepEqual(world.quarantined, [A], 'confirmed dead node is immediately quarantined')
     assert.deepEqual(world.logs, [
       "pin lost on 日本 02, confirmed dead; following the pool's fallback"
     ])
@@ -182,6 +188,11 @@ describe('cursorStablePoolPin', () => {
 
     assert.deepEqual(world.pinCalls(), [`pin:${B}`])
     assert.ok(!world.calls.includes(`probe:${A}`), 'no second restore attempt inside the cooldown')
+    assert.deepEqual(
+      world.quarantined,
+      [A],
+      'abandoned cooldown member is also quarantined to prevent ping-pong'
+    )
   })
 
   it('releases an orphan pin that points outside the pool so fallback can fail over again', async () => {
@@ -204,6 +215,7 @@ describe('cursorStablePoolPin', () => {
     await poll(pin, world, 5)
 
     assert.deepEqual(world.calls, [])
+    assert.deepEqual(world.quarantined, [])
     assert.equal(world.now, C)
   })
 

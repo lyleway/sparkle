@@ -1,4 +1,4 @@
-// [INPUT] cursorStablePoolCore::CURSOR_STABLE_POOL_SIZE/PoolCatalogEntry/PoolCandidate/PoolLiveness/PoolWalkOutcome/planPoolAdmissions (POS: Cursor 稳定池的纯逻辑) ·
+// [INPUT] cursorStablePoolCore::CURSOR_STABLE_POOL_SIZE/CURSOR_POOL_MAX_ADMISSION_DELAY_MS/PoolCatalogEntry/PoolCandidate/PoolLiveness/PoolWalkOutcome/planPoolAdmissions (POS: Cursor 稳定池的纯逻辑) ·
 //         cursorStablePoolState (POS: Cursor 稳定池的持久状态与纯转移)
 // [OUTPUT] PoolCatalog · PoolLivenessProbe · PoolPorts · PoolRuntimeMemory · MaintenanceOutcome · INITIAL_POOL_MEMORY · maintainCursorStablePool
 // [POS] Cursor 稳定池的维护编排：对账订阅与成员 → 记存活 → 补位，成员集合变化时落盘并让内核采用新配置。
@@ -8,6 +8,7 @@
 // 且从不主动关闭已有连接（切断流式响应会让 Cursor 重试并重复计费）。
 
 import {
+  CURSOR_POOL_MAX_ADMISSION_DELAY_MS,
   CURSOR_STABLE_POOL_SIZE,
   planPoolAdmissions,
   type PoolCandidate,
@@ -55,8 +56,12 @@ export interface PoolPorts {
   saveState: (state: PoolState) => Promise<void>
   /** 池在内核里的运行状态；区分「组不在内核」与「控制器不可达」。 */
   readLiveness: () => Promise<PoolLivenessProbe>
-  /** 依次直测候选对 `api2.cursor.sh` 的可达性与有效带宽底线，返回第一个通过者。 */
-  walk: (candidates: readonly string[], profileId: string) => Promise<PoolWalkOutcome>
+  /** 依次直测候选对 `api2.cursor.sh` 的可达性、稳态延迟红线与有效带宽底线，返回第一个通过者。 */
+  walk: (
+    candidates: readonly string[],
+    profileId: string,
+    options?: { readonly maxDelayMs?: number }
+  ) => Promise<PoolWalkOutcome>
   /** 成员集合变化后重新生成配置并让内核采用。 */
   applyMembership: (profileId: string) => Promise<void>
   log: (message: string) => Promise<void>
@@ -137,11 +142,30 @@ function memberCandidates(context: RunContext, state: PoolState): PoolCandidate[
   })
 }
 
-async function admitNext(
+function absorbWalkRejections(
+  outcome: PoolWalkOutcome,
+  rejected: Set<string>,
+  deferred: Map<string, number>
+): void {
+  for (const node of outcome.rejected) {
+    rejected.add(node)
+    deferred.delete(node)
+  }
+  for (const item of outcome.deferred ?? []) {
+    if (!rejected.has(item.node) && !deferred.has(item.node)) {
+      deferred.set(item.node, item.minDelayMs)
+    }
+  }
+}
+
+async function admitFromCandidates(
   context: RunContext,
   state: PoolState,
   ranked: readonly PoolCandidate[],
-  rejected: Set<string>
+  excluded: ReadonlySet<string>,
+  rejected: Set<string>,
+  deferred: Map<string, number>,
+  maxDelayMs: number | undefined
 ): Promise<AdmitStep> {
   const { ports } = context
   let walked = false
@@ -150,18 +174,21 @@ async function admitNext(
     const candidates = planPoolAdmissions({
       ranked,
       members: memberCandidates(context, state),
-      excluded: new Set([...Object.keys(state.retiredAtMs), ...rejected]),
+      excluded: new Set([...excluded, ...rejected]),
       relaxDomain
     })
     if (candidates.length === 0) {
       continue
     }
     walked = true
-    const outcome = await ports.walk(candidates, context.catalog.profileId)
-    for (const node of outcome.rejected) {
-      rejected.add(node)
-    }
+    const outcome = await ports.walk(
+      candidates,
+      context.catalog.profileId,
+      maxDelayMs === undefined ? undefined : { maxDelayMs }
+    )
+    absorbWalkRejections(outcome, rejected, deferred)
     if (outcome.kind === 'passed') {
+      deferred.delete(outcome.node)
       await ports.log(`admitted ${outcome.node} (${outcome.detail})`)
       return { kind: 'admitted', state: admitMember(state, outcome.node) }
     }
@@ -170,6 +197,49 @@ async function admitNext(
     }
   }
   return walked ? { kind: 'exhausted' } : { kind: 'empty' }
+}
+
+function deferredCandidatesByDelay(
+  context: RunContext,
+  deferred: ReadonlyMap<string, number>
+): PoolCandidate[] {
+  return [...deferred.entries()]
+    .sort((a, b) => a[1] - b[1])
+    .flatMap(([name]) => {
+      const entry = context.byName.get(name)
+      return entry ? [entry.candidate] : []
+    })
+}
+
+async function admitNext(
+  context: RunContext,
+  state: PoolState,
+  ranked: readonly PoolCandidate[],
+  rejected: Set<string>,
+  deferred: Map<string, number>
+): Promise<AdmitStep> {
+  // 常规轮排除已延后慢节点，避免跨席重复直测；仅在快速候选耗尽后才按延迟升序放宽兜底。
+  const fastStep = await admitFromCandidates(
+    context,
+    state,
+    ranked,
+    new Set([...Object.keys(state.retiredAtMs), ...deferred.keys()]),
+    rejected,
+    deferred,
+    CURSOR_POOL_MAX_ADMISSION_DELAY_MS
+  )
+  if (fastStep.kind === 'admitted' || fastStep.kind === 'blocked' || deferred.size === 0) {
+    return fastStep
+  }
+  return admitFromCandidates(
+    context,
+    state,
+    deferredCandidatesByDelay(context, deferred),
+    new Set(Object.keys(state.retiredAtMs)),
+    rejected,
+    deferred,
+    undefined
+  )
 }
 
 interface FillResult {
@@ -192,9 +262,10 @@ async function fillSeats(
     return entry ? [entry.candidate] : []
   })
   const rejected = new Set<string>()
+  const deferred = new Map<string, number>()
   let state = initial
   while (state.members.length < CURSOR_STABLE_POOL_SIZE) {
-    const step = await admitNext(context, state, ranked, rejected)
+    const step = await admitNext(context, state, ranked, rejected, deferred)
     if (step.kind === 'admitted') {
       state = step.state
       continue

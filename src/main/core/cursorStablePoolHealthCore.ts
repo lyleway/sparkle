@@ -54,8 +54,10 @@ export interface CursorPoolHealthTracker {
   recordDialFailure: (nowMs: number) => CursorHealthVerdict | undefined
   /** 记录一次 Cursor 客户端真实传输断连（30 秒去重）；达阈值时返回劣化结论。 */
   recordClientDisconnect: (nowMs: number) => CursorHealthVerdict | undefined
-  /** 挑选池内未在冷却期的替代候选（按池内顺序，排除当前故障节点）。 */
+  /** 挑选池内替代候选：未隔离成员按池内顺序排前，仍在 15 分钟冷却期的成员按最早到期排后兜底（避免全员冷却时死锁）。 */
   pickReplacements: (allMembers: readonly string[], failedNode: string, nowMs: number) => string[]
+  /** 仅标记某节点进入 15 分钟冷却隔离（供粘性固定控制器在节点探针死亡或冷却放弃时同步，避免数据面自愈立刻切回）。 */
+  quarantine: (node: string, nowMs: number) => void
   /** 完成无重载降级切换后：隔离旧节点并立即把连续计时切到新节点。 */
   markSwitched: (fromNode: string, toNode: string, nowMs: number) => void
   /** 内核重启或控制器断联时清空当前连续计时与实时计数。 */
@@ -158,19 +160,31 @@ export function createCursorPoolHealthTracker(): CursorPoolHealthTracker {
         quarantinedUntil.delete(node)
       }
     }
-    return allMembers.filter((member) => {
+    const fresh: string[] = []
+    const cooling: { node: string; until: number }[] = []
+    for (const member of allMembers) {
       if (member === failedNode || originalNodeNameOf(member) === undefined) {
-        return false
+        continue
       }
       const until = quarantinedUntil.get(member)
-      return until === undefined || until <= nowMs
-    })
+      if (until === undefined || until <= nowMs) {
+        fresh.push(member)
+      } else {
+        cooling.push({ node: member, until })
+      }
+    }
+    cooling.sort((a, b) => a.until - b.until)
+    return [...fresh, ...cooling.map((item) => item.node)]
+  }
+
+  function quarantine(node: string, nowMs: number): void {
+    if (node) {
+      quarantinedUntil.set(node, nowMs + CURSOR_HEALTH_QUARANTINE_MS)
+    }
   }
 
   function markSwitched(fromNode: string, toNode: string, nowMs: number): void {
-    if (fromNode) {
-      quarantinedUntil.set(fromNode, nowMs + CURSOR_HEALTH_QUARANTINE_MS)
-    }
+    quarantine(fromNode, nowMs)
     activeNode = toNode
     sinceMs = nowMs
     clearEvents()
@@ -188,6 +202,7 @@ export function createCursorPoolHealthTracker(): CursorPoolHealthTracker {
     recordDialFailure,
     recordClientDisconnect,
     pickReplacements,
+    quarantine,
     markSwitched,
     reset
   }

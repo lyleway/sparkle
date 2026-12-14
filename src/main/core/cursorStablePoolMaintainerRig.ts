@@ -54,6 +54,8 @@ export interface World {
   livenessProbe: PoolLivenessProbe
   /** 不达标的节点；其余节点一律达标。 */
   failing: Set<string>
+  /** 仅稳态延迟超标的慢节点（节点名 → minDelayMs），常规轮延后、兜底轮放宽通过。 */
+  slowDelays: Map<string, number>
   walkMode: 'normal' | 'unverified'
   walkCalls: string[][]
   walkProfiles: string[]
@@ -69,6 +71,7 @@ export const worldOf = (overrides: Partial<World> = {}): World => ({
   stored: undefined,
   livenessProbe: { kind: 'missing' },
   failing: new Set(),
+  slowDelays: new Map(),
   walkMode: 'normal',
   walkCalls: [],
   walkProfiles: [],
@@ -88,21 +91,42 @@ const portsOf = (world: World): PoolPorts => ({
     world.stored = state
   },
   readLiveness: async () => world.livenessProbe,
-  walk: async (candidates, profileId): Promise<PoolWalkOutcome> => {
+  walk: async (candidates, profileId, options): Promise<PoolWalkOutcome> => {
     world.walkCalls.push([...candidates])
     world.walkProfiles.push(profileId)
     if (world.walkMode === 'unverified') {
-      return { kind: 'unverified', reason: 'probe controller unavailable', rejected: [] }
+      return {
+        kind: 'unverified',
+        reason: 'probe controller unavailable',
+        rejected: [],
+        deferred: []
+      }
     }
     const rejected: string[] = []
+    const deferred: Array<{ node: string; minDelayMs: number }> = []
     for (const node of candidates) {
       if (world.failing.has(node)) {
         rejected.push(node)
         continue
       }
-      return { kind: 'passed', node, detail: 'api2.cursor.sh 65ms / 68ms', rejected }
+      const slowMs = world.slowDelays.get(node)
+      if (
+        slowMs !== undefined &&
+        options?.maxDelayMs !== undefined &&
+        slowMs > options.maxDelayMs
+      ) {
+        deferred.push({ node, minDelayMs: slowMs })
+        continue
+      }
+      return {
+        kind: 'passed',
+        node,
+        detail: `api2.cursor.sh ${slowMs ?? 65}ms / ${slowMs ?? 68}ms`,
+        rejected,
+        deferred
+      }
     }
-    return { kind: 'exhausted', rejected }
+    return { kind: 'exhausted', rejected, deferred }
   },
   applyMembership: async (profileId) => {
     world.applied.push(profileId)

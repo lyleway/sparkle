@@ -97,7 +97,7 @@ describe('createCursorPoolHealthTracker', () => {
     })
   })
 
-  it('quarantines switched-away nodes for 15 minutes to prevent ping-pong and only picks pool copies', () => {
+  it('prioritizes non-quarantined pool copies while keeping cooling nodes as earliest-expiry fallback', () => {
     const tracker = createCursorPoolHealthTracker()
     const all = [A, B, C, '非池节点']
     tracker.observeActive(A, START)
@@ -106,15 +106,27 @@ describe('createCursorPoolHealthTracker', () => {
     assert.equal(tracker.snapshot().activeNode, B)
     assert.equal(tracker.snapshot().sinceMs, START + 100_000)
 
-    // A 在隔离期内，且非稳定池副本节点不参与池内降级轮换
-    assert.deepEqual(tracker.pickReplacements(all, B, START + 200_000), [C])
-    // 15 分钟隔离到期后 A 重新可被选作替代
+    // 未隔离的 C 排第一；仍在隔离期的 A 排在后面兜底，且非稳定池副本绝不参与轮换
+    assert.deepEqual(tracker.pickReplacements(all, B, START + 200_000), [C, A])
+    // 15 分钟隔离到期后 A 恢复到正常池序首位
     assert.deepEqual(
       tracker.pickReplacements(all, B, START + 100_000 + CURSOR_HEALTH_QUARANTINE_MS),
       [A, C]
     )
     // 系统时钟大幅回拨时，未来的隔离时间戳自动失效，不永久锁死节点
     assert.deepEqual(tracker.pickReplacements(all, B, START - 10_000), [A, C])
+  })
+
+  it('supports direct quarantine (from pin controller) and orders all-cooling fallbacks by earliest expiry', () => {
+    const tracker = createCursorPoolHealthTracker()
+    const all = [A, B, C]
+    // 19:49 探针确认 A 死亡隔离，20:04 B 劣化切换时直接跳过 A 选中满血的 C
+    tracker.quarantine(A, START + 10_000)
+    assert.deepEqual(tracker.pickReplacements(all, B, START + 60_000), [C, A])
+
+    // 若随后 B 也劣化被隔离、C 紧接着劣化，A 比 B 更早出事（更早到期），优先尝试 A 兜底永不死锁
+    tracker.markSwitched(B, C, START + 120_000)
+    assert.deepEqual(tracker.pickReplacements(all, C, START + 180_000), [A, B])
   })
 })
 

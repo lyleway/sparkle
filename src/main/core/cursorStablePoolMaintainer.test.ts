@@ -49,6 +49,35 @@ describe('maintainCursorStablePool: building the pool', () => {
     assert.equal(probedA, 1, '台湾-a must not be re-probed when filling later seats')
   })
 
+  it('defers high-latency candidates without re-probing them when faster nodes can fill all seats', async () => {
+    const world = worldOf({ slowDelays: new Map([['台湾-a', 950]]) })
+
+    await run(world)
+
+    assert.deepEqual(membersOf(world), ['台湾-b', '台湾-c', '韩国-d'])
+    const probedA = world.walkCalls.filter((call) => call.includes('台湾-a')).length
+    assert.equal(probedA, 1, 'deferred slow candidate must not be re-probed in later seats')
+  })
+
+  it('falls back to deferred slow candidates ordered by latency when fast candidates cannot fill the pool', async () => {
+    const world = worldOf({
+      catalog: catalogOf(
+        entry('慢-1100', 's1.alpha.com'),
+        entry('慢-900', 's2.beta.com'),
+        entry('快-100', 'f1.gamma.com')
+      ),
+      ranked: ['慢-1100', '慢-900', '快-100'],
+      slowDelays: new Map([
+        ['慢-1100', 1100],
+        ['慢-900', 900]
+      ])
+    })
+
+    await run(world)
+
+    assert.deepEqual(membersOf(world), ['快-100', '慢-900', '慢-1100'])
+  })
+
   it('accepts a node from a failure domain already in the pool when nothing else qualifies', async () => {
     const world = worldOf({
       catalog: catalogOf(

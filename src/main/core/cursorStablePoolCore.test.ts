@@ -220,7 +220,8 @@ describe('walkCursorPoolCandidates', () => {
       kind: 'passed',
       node: 'solid',
       detail: 'api2.cursor.sh 62ms / 59ms, 420 KB/s',
-      rejected: ['dead', 'flaky', 'slow']
+      rejected: ['dead', 'flaky', 'slow'],
+      deferred: []
     })
     assert.deepEqual(reachCalls, ['dead', 'flaky', 'flaky', 'slow', 'slow', 'solid', 'solid'])
     assert.deepEqual(bwCalls, ['slow', 'solid'])
@@ -243,7 +244,8 @@ describe('walkCursorPoolCandidates', () => {
     assert.deepEqual(outcome, {
       kind: 'unverified',
       reason: 'ECONNREFUSED',
-      rejected: ['a']
+      rejected: ['a'],
+      deferred: []
     })
     assert.deepEqual(calls, ['a', 'b'])
 
@@ -255,7 +257,8 @@ describe('walkCursorPoolCandidates', () => {
     assert.deepEqual(bwDown, {
       kind: 'unverified',
       reason: 'listener down',
-      rejected: []
+      rejected: [],
+      deferred: []
     })
   })
 
@@ -273,7 +276,8 @@ describe('walkCursorPoolCandidates', () => {
     assert.deepEqual(outcome, {
       kind: 'unverified',
       reason: 'throughput probe failed consecutively',
-      rejected: candidates.slice(0, CURSOR_POOL_MAX_UNMEASURED_FAILURES - 1)
+      rejected: candidates.slice(0, CURSOR_POOL_MAX_UNMEASURED_FAILURES - 1),
+      deferred: []
     })
   })
 
@@ -284,7 +288,46 @@ describe('walkCursorPoolCandidates', () => {
       fastThroughput
     )
 
-    assert.deepEqual(outcome, { kind: 'exhausted', rejected: ['a', 'b'] })
+    assert.deepEqual(outcome, { kind: 'exhausted', rejected: ['a', 'b'], deferred: [] })
+  })
+
+  it('defers persistently slow nodes without running throughput probes while allowing cold-handshake spikes', async () => {
+    const bwCalls: string[] = []
+    const slowLogs: string[] = []
+    const script: Record<string, CursorProbeOutcome[]> = {
+      'us-slow': [
+        { kind: 'ok', delayMs: 907 },
+        { kind: 'ok', delayMs: 1029 }
+      ],
+      'jp-cold-spike': [
+        { kind: 'ok', delayMs: 948 },
+        { kind: 'ok', delayMs: 366 }
+      ]
+    }
+    const outcome = await walkCursorPoolCandidates(
+      ['us-slow', 'jp-cold-spike'],
+      async (name) => script[name].shift() ?? { kind: 'failed' },
+      async (name) => {
+        bwCalls.push(name)
+        return { kind: 'measured', kbps: 400 }
+      },
+      {
+        maxDelayMs: 800,
+        onSlowDeferred: (name, delays) => {
+          slowLogs.push(`${name}:${delays.join('/')}`)
+        }
+      }
+    )
+
+    assert.deepEqual(outcome, {
+      kind: 'passed',
+      node: 'jp-cold-spike',
+      detail: 'api2.cursor.sh 948ms / 366ms, 400 KB/s',
+      rejected: [],
+      deferred: [{ node: 'us-slow', minDelayMs: 907 }]
+    })
+    assert.deepEqual(bwCalls, ['jp-cold-spike'], 'deferred slow node must skip throughput probe')
+    assert.deepEqual(slowLogs, ['us-slow:907/1029'])
   })
 })
 

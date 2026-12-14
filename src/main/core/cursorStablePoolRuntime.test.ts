@@ -115,6 +115,7 @@ describe('cursorStablePoolRuntime', () => {
       node('🇯🇵 日本 slow-rtt', 'jp2.example.com'),
       node('🇺🇸 美国 fast-rtt', 'us1.example.com'),
       node('🇺🇸 美国 clean-900', 'us2.example.com'),
+      node('🇹🇼 台湾 solid-large', 'tw2.example.com'),
       node('🇹🇼 台湾 proven', 'tw1.example.com'),
       node('🇰🇷 韩国 proven unsampled', 'kr1.example.com', 'anytls'),
       node('🇯🇵 日本 noisy', 'jp3.example.com'),
@@ -131,6 +132,7 @@ describe('cursorStablePoolRuntime', () => {
           ['🇺🇸 美国 fast-rtt', 50],
           ['🇯🇵 日本 slow-rtt', 120],
           ['🇺🇸 美国 clean-900', 180],
+          ['🇹🇼 台湾 solid-large', 160],
           ['🇹🇼 台湾 proven', 90]
         ])
       },
@@ -149,6 +151,10 @@ describe('cursorStablePoolRuntime', () => {
             '🇺🇸 美国 clean-900',
             { tier: 'unknown', failureRate: 0, upperBound: 0.0042, attempts: 900 }
           ],
+          [
+            '🇹🇼 台湾 solid-large',
+            { tier: 'unknown', failureRate: 0.0019, upperBound: 0.0025, attempts: 26_000 }
+          ],
           ['🇯🇵 日本 noisy', { tier: 'unknown', failureRate: 0.01, upperBound: 0.05, attempts: 100 }]
         ]),
       log: async (message) => {
@@ -160,13 +166,14 @@ describe('cursorStablePoolRuntime', () => {
     assert.deepEqual(ranked, [
       '🇰🇷 韩国 proven unsampled',
       '🇹🇼 台湾 proven',
+      '🇹🇼 台湾 solid-large',
       '🇺🇸 美国 clean-900',
       '🇺🇸 美国 fast-rtt',
       '🇯🇵 日本 slow-rtt',
       '🇯🇵 日本 noisy'
     ])
     assert.equal(logs.length, 1)
-    assert.match(logs[0], /2 proven, 1 clean, 1 excluded as unstable/)
+    assert.match(logs[0], /2 proven, 2 solid, 1 excluded as unstable/)
   })
 
   it('probeCursorThroughput returns primary speed directly and only falls back to control on zero-data failure', async () => {

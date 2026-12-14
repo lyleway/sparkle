@@ -3,7 +3,7 @@
 //         cursorProxyGroup::CURSOR_DELAY_TEST_URL (POS: Sparkle 分组名与目标地址常量) ·
 //         cursorStablePoolPinRuntime::pollStablePoolPinNow (POS: Cursor 稳定池粘性固定接线) ·
 //         cursorStablePoolStore::loadCursorStablePoolState/saveCursorStablePoolState (POS: 稳定池状态的落盘) ·
-//         cursorNodeEvidenceStore::refreshCursorNodeEvidence · cursorNodeEvidenceCore::MIN_ATTEMPTS_FOR_CLEAN_BOOST/rankByEvidence/NodeEvidence (POS: 节点稳定度台账) ·
+//         cursorNodeEvidenceStore::refreshCursorNodeEvidence · cursorNodeEvidenceCore::GOOD_MAX_FAILURE_RATE/rankByEvidence/NodeEvidence (POS: 节点稳定度台账) ·
 //         defaultAutoSwitchProxy::AUTO_SELECT_DELAY_PROBE_URL (POS: 自动选择测速目标) ·
 //         sparkleFastLatencyOrder::loadSparkleFastDelaySnapshot (POS: sparkle-fast 延迟序) ·
 //         sparkleFastLatencyOrderCore::collectNodeDelays (POS: 历史折算与迟滞) ·
@@ -31,11 +31,7 @@ import { profilesDir } from '../utils/dirs'
 import { describeError } from '../utils/errorMessage'
 import { appendAppLog } from '../utils/log'
 import { parseYaml } from '../utils/yaml'
-import {
-  MIN_ATTEMPTS_FOR_CLEAN_BOOST,
-  rankByEvidence,
-  type NodeEvidence
-} from './cursorNodeEvidenceCore'
+import { GOOD_MAX_FAILURE_RATE, rankByEvidence, type NodeEvidence } from './cursorNodeEvidenceCore'
 import { refreshCursorNodeEvidence } from './cursorNodeEvidenceStore'
 import { CURSOR_DELAY_TEST_URL } from './cursorProxyGroup'
 import {
@@ -188,14 +184,12 @@ function hasPositiveStabilityEvidence(ev: NodeEvidence | undefined): boolean {
   if (!ev) {
     return false
   }
-  return (
-    ev.tier === 'proven' || (ev.failureRate === 0 && ev.attempts >= MIN_ATTEMPTS_FOR_CLEAN_BOOST)
-  )
+  return ev.tier === 'proven' || ev.upperBound <= GOOD_MAX_FAILURE_RATE
 }
 
 /**
- * 候选排序：严禁按地区选优，先按实测延迟升序（无样本的稳健节点附在末尾），再交由台账按四档稳定度重排：
- * proven → 零失败且样本达标 → 未测（按延迟升序）→ 已有失败记录（未达 bad）；bad 直接剔除。
+ * 候选排序：严禁按地区选优，先按实测延迟升序（无样本的稳健节点附在末尾），再交由台账按 Wilson 上界四档重排：
+ * proven（上界 ≤ 0.2%）→ 准稳健（上界 ≤ 0.5%）→ 未测或样本不足的零失败节点（按延迟升序）→ 已有失败且上界 > 0.5%；bad 直接剔除。
  */
 export async function rankPoolCandidates(
   catalog: PoolCatalog,
@@ -219,16 +213,12 @@ export async function rankPoolCandidates(
   const names = rankByEvidence(eligible, evidence)
   if (evidence.size > 0) {
     const provenCount = names.filter((name) => evidence.get(name)?.tier === 'proven').length
-    const cleanCount = names.filter((name) => {
+    const solidCount = names.filter((name) => {
       const ev = evidence.get(name)
-      return (
-        ev?.tier === 'unknown' &&
-        ev.failureRate === 0 &&
-        ev.attempts >= MIN_ATTEMPTS_FOR_CLEAN_BOOST
-      )
+      return ev?.tier === 'unknown' && ev.upperBound <= GOOD_MAX_FAILURE_RATE
     }).length
     await deps.log(
-      `candidates ranked by stability: ${provenCount} proven, ${cleanCount} clean, ${eligible.length - names.length} excluded as unstable`
+      `candidates ranked by stability: ${provenCount} proven, ${solidCount} solid, ${eligible.length - names.length} excluded as unstable`
     )
   }
   return names
@@ -340,11 +330,18 @@ function createPorts(): PoolPorts {
         return { kind: 'unreachable' }
       }
     },
-    walk: (candidates, profileId) =>
+    walk: (candidates, profileId, options) =>
       walkCursorPoolCandidates(
         candidates,
         (node) => probeCursorCandidate(profileId, node),
-        probeCursorThroughputWithLog
+        probeCursorThroughputWithLog,
+        {
+          maxDelayMs: options?.maxDelayMs,
+          onSlowDeferred: (node, delays) => {
+            const rttText = delays.map((ms) => `${Math.round(ms)}ms`).join(' / ')
+            return log(`deferred ${node} (api2.cursor.sh ${rttText} > ${options?.maxDelayMs}ms)`)
+          }
+        }
       ),
     applyMembership,
     log

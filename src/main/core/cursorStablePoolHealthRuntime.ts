@@ -6,7 +6,7 @@
 //         tcpDialFailureCore::parseTcpDialFailureGroup (POS: 内核拨号失败告警纯解析) ·
 //         mihomoApi::mihomoChangeProxy/mihomoGroupDetail/mihomoProxyDelay/subscribeMihomoLogs (POS: mihomo 控制器访问层) ·
 //         config::getAppConfig · utils/dirs::dataDir · utils/log::appendAppLog
-// [OUTPUT] observeCursorActiveNode · resetCursorHealthTracker · getCursorPoolStatus · startCursorStablePoolHealthGuard
+// [OUTPUT] observeCursorActiveNode · quarantineCursorNode · resetCursorHealthTracker · getCursorPoolStatus · startCursorStablePoolHealthGuard
 // [POS] Cursor 稳定池实时数据面自愈守卫的零写盘低开销运行时：
 //       1) 零磁盘 I/O 监听 mihomo 内存日志流中的 `[TCP] dial 🎯 Cursor 专用` 拨号失败；
 //       2) 低开销追尾近 2 小时内活跃的 `Cursor Agent Host.*.log`（每 5 分钟发现活跃文件、每 15 秒仅 `stat`，文件未增长不打开不读取，首次发现直接跳到文件尾）；
@@ -60,6 +60,11 @@ const displayName = (poolNode: string): string => originalNodeNameOf(poolNode) ?
 
 export function observeCursorActiveNode(node: string, nowMs: number = Date.now()): void {
   tracker.observeActive(node, nowMs)
+}
+
+/** 仅在内存中把刚因探针死亡或冷却放弃而换下的池成员隔离 15 分钟（零写盘），防止数据面自愈立刻乒乓切回。 */
+export function quarantineCursorNode(node: string, nowMs: number = Date.now()): void {
+  tracker.quarantine(node, nowMs)
 }
 
 export function resetCursorHealthTracker(): void {

@@ -3,7 +3,7 @@
 //         cursorStablePoolState::PoolState/poolMemberNames (POS: Cursor 稳定池的持久状态与纯转移) ·
 //         profileGroupNormalize::ProxyGroupConfig (POS: 订阅分组规范化) ·
 //         regionPriority::isBlockedRegionNodeName (POS: 地区优先级与地区匹配)
-// [OUTPUT] CURSOR_STABLE_POOL_SIZE · CURSOR_POOL_MAX_CANDIDATES · CURSOR_POOL_ADMISSION_PROBES · CURSOR_POOL_MIN_THROUGHPUT_KBPS · CURSOR_POOL_MAX_UNMEASURED_FAILURES · POOL_HEALTH_CHECK · PoolCandidate · PoolCatalogEntry · PoolLiveness · CursorProbeOutcome · CursorThroughputOutcome · PoolWalkOutcome · failureDomainOf · isCursorBlockedNodeName · toPoolCandidate · selectPoolCatalog · planPoolAdmissions · walkCursorPoolCandidates · resolveStablePoolMembers · injectCursorStablePool · omitStablePoolNodes · poolNodeNameOf · originalNodeNameOf · resolvePoolLiveness
+// [OUTPUT] CURSOR_STABLE_POOL_SIZE · CURSOR_POOL_MAX_CANDIDATES · CURSOR_POOL_ADMISSION_PROBES · CURSOR_POOL_MAX_ADMISSION_DELAY_MS · CURSOR_POOL_MIN_THROUGHPUT_KBPS · CURSOR_POOL_MAX_UNMEASURED_FAILURES · POOL_HEALTH_CHECK · PoolCandidate · PoolCatalogEntry · PoolLiveness · CursorProbeOutcome · CursorThroughputOutcome · DeferredSlowCandidate · PoolWalkOptions · PoolWalkOutcome · failureDomainOf · isCursorBlockedNodeName · toPoolCandidate · selectPoolCatalog · planPoolAdmissions · walkCursorPoolCandidates · resolveStablePoolMembers · injectCursorStablePool · omitStablePoolNodes · poolNodeNameOf · originalNodeNameOf · resolvePoolLiveness
 // [POS] Cursor 稳定池的纯逻辑：候选建模与故障域（排除 Cursor 封禁地区，不按地区选优、不按协议一刀切，TCP 与 hysteria2/QUIC 全部凭实战稳定度与带宽公平竞争）、补位候选规划（严格按稳定度→延迟顺序与故障域去重）、独立双次直测 api2.cursor.sh + 独立带宽底线准入遍历（不读不写自动选择沉底与 Gemini 地区锁）、把成员以内联节点副本原地注入单一 `🎯 Cursor 专用` fallback 组（不建第二个池组、不放 DIRECT）、从控制器快照读出成员存活。
 // 为什么是内联节点：provider 节点在整配置重载时被替换，其上的长连接随之被切断；
 // 顶层 `proxies` 里的节点副本不属于任何 provider，整配置重载甚至移除副本都不切断已有的流，成员只在池维护流程明确换人时才变化。
@@ -35,6 +35,9 @@ export const CURSOR_POOL_MAX_CANDIDATES = 8
 
 /** 入池前对 api2.cursor.sh 连续直测成功的次数：过滤单次偶发连通或握手抖动的节点。 */
 export const CURSOR_POOL_ADMISSION_PROBES = 2
+
+/** 常规补位对 api2.cursor.sh 直测的稳态延迟红线（ms）：按较快一次判定，放过首次冷握手抖动，拦住持续高延迟节点；兜底轮放宽。 */
+export const CURSOR_POOL_MAX_ADMISSION_DELAY_MS = 800
 
 /**
  * 入池最低有效下载吞吐（KB/s）：拦住 18–91 KB/s 的晚高峰限速蜗牛节点，
@@ -191,30 +194,54 @@ export type CursorThroughputOutcome =
   /** 本地探测监听器或通道不可用：不能归咎于候选节点。 */
   | { readonly kind: 'unavailable'; readonly reason: string }
 
+export interface DeferredSlowCandidate {
+  readonly node: string
+  readonly minDelayMs: number
+}
+
+export interface PoolWalkOptions {
+  readonly attempts?: number
+  readonly minKbps?: number
+  /** 未传则不限延迟（供兜底轮放宽用）；传入时按双次直测最小值校验，超标延后不测吞吐。 */
+  readonly maxDelayMs?: number
+  readonly onSlowDeferred?: (node: string, delays: readonly number[]) => Promise<void> | void
+}
+
 export type PoolWalkOutcome =
   | {
       readonly kind: 'passed'
       readonly node: string
       readonly detail: string
       readonly rejected: readonly string[]
+      readonly deferred: readonly DeferredSlowCandidate[]
     }
-  | { readonly kind: 'exhausted'; readonly rejected: readonly string[] }
-  | { readonly kind: 'unverified'; readonly reason: string; readonly rejected: readonly string[] }
+  | {
+      readonly kind: 'exhausted'
+      readonly rejected: readonly string[]
+      readonly deferred: readonly DeferredSlowCandidate[]
+    }
+  | {
+      readonly kind: 'unverified'
+      readonly reason: string
+      readonly rejected: readonly string[]
+      readonly deferred: readonly DeferredSlowCandidate[]
+    }
 
 /**
- * 按序验证候选对 `api2.cursor.sh` 的直连可达性与有效带宽底线：
- * 先连续 {@link attempts} 次直测 `api2.cursor.sh`，全部通过后再实测下载吞吐（必须 ≥ {@link minKbps} KB/s）；
- * 任一步返回 `unavailable` 或吞吐连续 {@link CURSOR_POOL_MAX_UNMEASURED_FAILURES} 次无数据则中止遍历（不消耗冷静期）。
+ * 按序验证候选对 `api2.cursor.sh` 的直连可达性、稳态延迟红线与有效带宽底线：
+ * 连续直测成功且（常规轮）较快一次 ≤ `maxDelayMs` 后再测吞吐；超延迟红线归入 `deferred` 免吞吐探测，供兜底轮放宽补位。
  */
 export async function walkCursorPoolCandidates(
   candidates: readonly string[],
   probeReachability: (node: string) => Promise<CursorProbeOutcome>,
   probeThroughput: (node: string) => Promise<CursorThroughputOutcome>,
-  attempts: number = CURSOR_POOL_ADMISSION_PROBES,
-  minKbps: number = CURSOR_POOL_MIN_THROUGHPUT_KBPS
+  options: PoolWalkOptions = {}
 ): Promise<PoolWalkOutcome> {
-  const required = Math.max(1, Math.floor(attempts))
+  const required = Math.max(1, Math.floor(options.attempts ?? CURSOR_POOL_ADMISSION_PROBES))
+  const minKbps = options.minKbps ?? CURSOR_POOL_MIN_THROUGHPUT_KBPS
+  const maxDelayMs = options.maxDelayMs
   const rejected: string[] = []
+  const deferred: DeferredSlowCandidate[] = []
   let unmeasuredFailures = 0
   for (const node of candidates) {
     const delays: number[] = []
@@ -222,7 +249,7 @@ export async function walkCursorPoolCandidates(
     for (let attempt = 0; attempt < required; attempt += 1) {
       const result = await probeReachability(node)
       if (result.kind === 'unavailable') {
-        return { kind: 'unverified', reason: result.reason, rejected }
+        return { kind: 'unverified', reason: result.reason, rejected, deferred }
       }
       if (result.kind === 'failed') {
         failed = true
@@ -234,14 +261,25 @@ export async function walkCursorPoolCandidates(
       rejected.push(node)
       continue
     }
+    const minDelayMs = Math.min(...delays)
+    if (maxDelayMs !== undefined && minDelayMs > maxDelayMs) {
+      deferred.push({ node, minDelayMs })
+      await options.onSlowDeferred?.(node, delays)
+      continue
+    }
     const throughput = await probeThroughput(node)
     if (throughput.kind === 'unavailable') {
-      return { kind: 'unverified', reason: throughput.reason, rejected }
+      return { kind: 'unverified', reason: throughput.reason, rejected, deferred }
     }
     if (throughput.kind === 'failed') {
       unmeasuredFailures += 1
       if (unmeasuredFailures >= CURSOR_POOL_MAX_UNMEASURED_FAILURES) {
-        return { kind: 'unverified', reason: 'throughput probe failed consecutively', rejected }
+        return {
+          kind: 'unverified',
+          reason: 'throughput probe failed consecutively',
+          rejected,
+          deferred
+        }
       }
       rejected.push(node)
       continue
@@ -253,9 +291,9 @@ export async function walkCursorPoolCandidates(
     }
     const rttText = delays.map((ms) => `${Math.round(ms)}ms`).join(' / ')
     const detail = `api2.cursor.sh ${rttText}, ${Math.round(throughput.kbps)} KB/s`
-    return { kind: 'passed', node, detail, rejected }
+    return { kind: 'passed', node, detail, rejected, deferred }
   }
-  return { kind: 'exhausted', rejected }
+  return { kind: 'exhausted', rejected, deferred }
 }
 
 /** 状态里的成员名按序对应到当前订阅的节点记录；订阅里已不存在的成员（改名、下架）自然落空，由维护流程补位。 */

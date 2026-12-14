@@ -24,6 +24,8 @@ export interface StablePoolPinDeps {
   probe: (poolNode: string) => Promise<boolean>
   pin: (poolNode: string) => Promise<void>
   unpin: () => Promise<void>
+  /** 可选：通知数据面自愈守卫把刚被放弃的旧出口在内存中短暂隔离，防止立刻乒乓切回。 */
+  quarantine?: (poolNode: string) => void
   now: () => number
   log: (message: string) => Promise<void>
 }
@@ -48,6 +50,9 @@ export function createStablePoolPin(deps: StablePoolPinDeps): StablePoolPin {
 
   async function restoreLostPin(node: string, startGeneration: number): Promise<void> {
     if (!(await deps.probe(node))) {
+      if (startGeneration === generation) {
+        deps.quarantine?.(node)
+      }
       await deps.log(
         `pin lost on ${displayName(node)}, confirmed dead; following the pool's fallback`
       )
@@ -79,7 +84,11 @@ export function createStablePoolPin(deps: StablePoolPinDeps): StablePoolPin {
     }
     await deps.pin(node)
     memory = { ...memory, pinned: node }
-    const left = lastPinned && lastPinned !== node ? ` (left ${displayName(lastPinned)})` : ''
+    const leftNode = lastPinned && lastPinned !== node ? lastPinned : ''
+    if (leftNode) {
+      deps.quarantine?.(leftNode)
+    }
+    const left = leftNode ? ` (left ${displayName(leftNode)})` : ''
     lastPinned = node
     await deps.log(`pinned ${displayName(node)}${left}`)
   }

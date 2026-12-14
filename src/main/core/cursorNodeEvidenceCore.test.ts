@@ -379,27 +379,29 @@ describe('rankByEvidence', () => {
   const evidence = new Map<string, NodeEvidence>([
     ['proven-best', { tier: 'proven', failureRate: 0.0001, upperBound: 0.0004, attempts: 30_000 }],
     ['proven-good', { tier: 'proven', failureRate: 0.0005, upperBound: 0.0016, attempts: 9000 }],
-    ['clean-900', { tier: 'unknown', failureRate: 0, upperBound: 0.0042, attempts: 900 }],
-    ['clean-80', { tier: 'unknown', failureRate: 0, upperBound: 0.045, attempts: 80 }],
+    ['solid-large', { tier: 'unknown', failureRate: 0.0019, upperBound: 0.0025, attempts: 26_000 }],
+    ['solid-clean', { tier: 'unknown', failureRate: 0, upperBound: 0.0042, attempts: 900 }],
+    ['thin-clean', { tier: 'unknown', failureRate: 0, upperBound: 0.045, attempts: 80 }],
     ['tiny-clean', { tier: 'unknown', failureRate: 0, upperBound: 0.65, attempts: 2 }],
-    ['noisy-low', { tier: 'unknown', failureRate: 0.003, upperBound: 0.005, attempts: 9000 }],
+    ['noisy-low', { tier: 'unknown', failureRate: 0.006, upperBound: 0.011, attempts: 2500 }],
     ['noisy-high', { tier: 'unknown', failureRate: 0.08, upperBound: 0.25, attempts: 25 }],
     ['awful', { tier: 'bad', failureRate: 0.02, upperBound: 0.03, attempts: 9000 }]
   ])
 
-  it('orders proven (by upperBound) → clean≥20 (by upperBound) → untested/thin (input order) → noisy (by failureRate) and drops bad', () => {
+  it('orders proven (≤0.2%) → solid (≤0.5%, by upperBound even with non-zero failures) → untested/thin-clean (input order) → noisy (>0.5%) and drops bad', () => {
     assert.deepEqual(
       rankByEvidence(
         [
           'new1',
           'awful',
           'noisy-high',
-          'clean-80',
+          'thin-clean',
           'proven-good',
           'tiny-clean',
           'noisy-low',
+          'solid-large',
           'new2',
-          'clean-900',
+          'solid-clean',
           'proven-best'
         ],
         evidence
@@ -407,9 +409,10 @@ describe('rankByEvidence', () => {
       [
         'proven-best',
         'proven-good',
-        'clean-900',
-        'clean-80',
+        'solid-large',
+        'solid-clean',
         'new1',
+        'thin-clean',
         'tiny-clean',
         'new2',
         'noisy-low',
