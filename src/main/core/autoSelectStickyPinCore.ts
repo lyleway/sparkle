@@ -1,7 +1,7 @@
-// [INPUT] `自动选择` 组在 mihomo 的状态（type / now / fixed / all）· 上一轮观察记忆 · 当前时间戳
+// [INPUT] 粘性固定组（`自动选择`、`Cursor稳定池`，均为 fallback）在 mihomo 的状态（type / now / fixed / all）· 上一轮观察记忆 · 当前时间戳
 // [OUTPUT] decideStickyPin · recordRestoredStickyPin · shouldRecheckFixedNodeRegion · recordFixedNodeRegionCheck · INITIAL_STICKY_PIN_MEMORY · INITIAL_FIXED_NODE_REGION_CHECK_MEMORY · STICKY_PIN_STABLE_POLLS · STICKY_PIN_RESTORE_COOLDOWN_MS · FIXED_NODE_REGION_RECHECK_MS
-// [POS] `自动选择` 粘性决策 + 固定节点地区复核节流：fallback 选出的存活节点连续稳定后固定下来，之后只有该节点真挂掉才会换；
-// 地区复核只在节点变化或 5 分钟窗口到期时触发。纯函数模块，便于单测。
+// [POS] fallback 组的粘性决策（`自动选择` 与 `Cursor稳定池` 共用）+ `自动选择` 固定节点地区复核节流：fallback 选出的存活节点连续稳定后固定下来，
+// 之后只有该节点真挂掉才会换；地区复核只在节点变化或 5 分钟窗口到期时触发。纯函数模块，便于单测。
 //
 // 为什么要固定：原生 fallback 无迟滞，排在前面的节点一次探测失败即被放弃、恢复后立刻回切，
 // 同一个存活节点会被反复换掉。固定后 mihomo 在该节点存活时一直使用它。
@@ -25,7 +25,7 @@ export const FIXED_NODE_REGION_RECHECK_MS = 5 * 60 * 1000
 
 const FALLBACK_GROUP_TYPE = 'Fallback'
 
-export interface AutoSelectGroupSnapshot {
+export interface StickyPinGroupSnapshot {
   type: string
   now: string
   fixed?: string
@@ -92,7 +92,7 @@ export function recordRestoredStickyPin(node: string, nowMs: number): StickyPinM
 }
 
 export function decideStickyPin(
-  group: AutoSelectGroupSnapshot,
+  group: StickyPinGroupSnapshot,
   memory: StickyPinMemory,
   nowMs: number = Date.now()
 ): StickyPinDecision {

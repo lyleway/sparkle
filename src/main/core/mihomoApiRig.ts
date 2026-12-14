@@ -204,5 +204,8 @@ export function installMihomoApiMocks(): void {
       }
     }
   })
+  mock.module('./cursorStablePoolPinRuntime', {
+    exports: { notifyStablePoolUnfixed: (): void => undefined }
+  })
   mock.module('./mihomoStreams', { exports: streamStubs })
 }

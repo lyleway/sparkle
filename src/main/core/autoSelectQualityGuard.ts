@@ -5,7 +5,7 @@
 //         sparkleGeminiProbe::verifyNodeGeminiRegion/rebuildAndReloadSparkleFastProvider (POS: Gemini 地区校验与 provider 重建) ·
 //         sparkleFastLatencyOrderCore::collectNodeDelays (POS: 探测历史折算) ·
 //         mihomoApi::mihomoChangeProxy/mihomoCloseConnections/mihomoGroupDetail/mihomoProxyProviders (POS: mihomo 控制器访问层) ·
-//         autoSelectStickyPinCore::AutoSelectGroupSnapshot (POS: 粘性固定决策) ·
+//         autoSelectStickyPinCore::StickyPinGroupSnapshot (POS: 粘性固定决策) ·
 //         cursorProxyGroup::AUTO_SELECT_GROUP_NAME (POS: Sparkle 分组名常量与判定谓词) ·
 //         defaultAutoSwitchProxy::AUTO_SELECT_DELAY_PROBE_URL (POS: 自动选择与地区组默认配置) ·
 //         sparkleFastProviderCore::FAST_NODE_PROVIDER_ID (POS: sparkle-fast provider 文件生成) ·
@@ -18,7 +18,7 @@
 
 import { appendAppLog } from '../utils/log'
 import { describeReading, walkForQualifiedNode, type WalkContext } from './autoSelectQualityWalk'
-import type { AutoSelectGroupSnapshot } from './autoSelectStickyPinCore'
+import type { StickyPinGroupSnapshot } from './autoSelectStickyPinCore'
 import { AUTO_SELECT_GROUP_NAME } from './cursorProxyGroup'
 import { AUTO_SELECT_DELAY_PROBE_URL } from './defaultAutoSwitchProxy'
 import {
@@ -129,7 +129,7 @@ async function closeConnectionsQuietly(node: string): Promise<void> {
  */
 export async function admitPinCandidate(
   candidate: string,
-  group: AutoSelectGroupSnapshot
+  group: StickyPinGroupSnapshot
 ): Promise<PinAdmission> {
   const unverified: PinAdmission = {
     node: candidate,
@@ -244,7 +244,7 @@ export function resetQualityGuard(): void {
  */
 async function replaceDegradedPin(
   incumbent: string,
-  group: AutoSelectGroupSnapshot,
+  group: StickyPinGroupSnapshot,
   startGeneration: number
 ): Promise<void> {
   try {
@@ -293,7 +293,7 @@ async function replaceDegradedPin(
  * 到期时给我们钉的节点测一次主目标吞吐。首次读数劣化先等约一分钟再测一次，
  * 两次都劣化才替换：单次读数可漂移数倍，一次低读数不足以让用户的节点被换掉。
  */
-export async function reviewPinnedNode(group: AutoSelectGroupSnapshot): Promise<void> {
+export async function reviewPinnedNode(group: StickyPinGroupSnapshot): Promise<void> {
   const state = review
   if (!state || state.node !== group.fixed || !isReviewDue(state, Date.now())) {
     return

@@ -29,7 +29,7 @@ import {
   recordFixedNodeRegionCheck,
   recordRestoredStickyPin,
   shouldRecheckFixedNodeRegion,
-  type AutoSelectGroupSnapshot,
+  type StickyPinGroupSnapshot,
   type FixedNodeRegionCheckMemory,
   type StickyPinMemory
 } from './autoSelectStickyPinCore'
@@ -127,7 +127,7 @@ async function pinNode(candidate: string, target: string, startGen: number): Pro
 /** 候选已确认存活：先过地区校验，再过质量准入，最后钉住；准入的收尾无论钉没钉成都要做。 */
 async function pinAdmittedNode(
   candidate: string,
-  group: AutoSelectGroupSnapshot,
+  group: StickyPinGroupSnapshot,
   startGen: number
 ): Promise<void> {
   const regionCheck = await verifyNodeGeminiRegion(candidate)

@@ -1,0 +1,235 @@
+import assert from 'node:assert/strict'
+import {
+  appendFileSync,
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  utimesSync,
+  writeFileSync
+} from 'node:fs'
+import { tmpdir } from 'node:os'
+import path from 'node:path'
+import { after, before, beforeEach, describe, it, mock } from 'node:test'
+import type { EvidenceLedger, NodeEvidence } from './cursorNodeEvidenceCore'
+import type * as Store from './cursorNodeEvidenceStore'
+
+const GROUP = '🎯 Cursor 专用'
+const NOW = Date.parse('2026-12-14T12:00:00Z')
+const STEP_MS = 100
+
+const stamp = (ms: number): string => new Date(ms).toISOString().replace('Z', '000000+00:00')
+
+const routeLine = (ms: number, leaf: string): string =>
+  `time="${stamp(ms)}" level=info msg="[TCP] 198.18.0.1:1000(Cursor Helper) --> api2.cursor.sh:443 match ProcessPathRegex(^/Applications/Cursor\\\\.app/) using ${GROUP}[${leaf}]"`
+
+const failureLine = (ms: number, port: number): string =>
+  `time="${stamp(ms)}" level=warning msg="[TCP] dial ${GROUP} (match Match) 198.18.0.1:${port}(Cursor Helper) --> api2.cursor.sh:443 error: dial tcp: i/o timeout"`
+
+/** `count` 条间隔 100ms 的成功路由，从 startMs 起；每 `failEvery` 条后跟一条失败（0 表示没有失败）。 */
+function traffic(
+  leaf: string,
+  startMs: number,
+  count: number,
+  failEvery = 0
+): { lines: string[]; endMs: number } {
+  const lines: string[] = []
+  let ms = startMs
+  for (let i = 1; i <= count; i += 1) {
+    lines.push(routeLine(ms, leaf))
+    ms += STEP_MS
+    if (failEvery > 0 && i % failEvery === 0) {
+      // 每条失败用不同的来源端口，且彼此相隔很久，互不合并
+      lines.push(failureLine(ms, 2000 + i))
+      ms += 40_000
+    }
+  }
+  return { lines, endMs: ms }
+}
+
+describe('cursorNodeEvidenceStore', () => {
+  let root = ''
+  let dataDir = ''
+  let logDir = ''
+  let store: typeof Store
+
+  const freshStore = (): typeof Store => {
+    delete require.cache[require.resolve('./cursorNodeEvidenceStore')]
+    return require('./cursorNodeEvidenceStore') as typeof Store
+  }
+  const ledgerFile = (): string => path.join(dataDir, 'cursor-node-evidence.json')
+  const persisted = (): EvidenceLedger => JSON.parse(readFileSync(ledgerFile(), 'utf8'))
+  const refresh = (): Promise<ReadonlyMap<string, NodeEvidence>> =>
+    store.refreshCursorNodeEvidence(NOW)
+
+  /** 写一份核心日志并指定修改时间：文件按修改时间排序，名字排序不可靠。 */
+  const writeLog = (name: string, lines: string[], mtimeSeconds: number): string => {
+    const file = path.join(logDir, name)
+    writeFileSync(file, lines.map((line) => `${line}\n`).join(''), 'utf8')
+    utimesSync(file, mtimeSeconds, mtimeSeconds)
+    return file
+  }
+
+  before(() => {
+    root = mkdtempSync(path.join(tmpdir(), 'sparkle-node-evidence-'))
+    mock.module('../utils/dirs', { exports: { dataDir: () => dataDir, logDir: () => logDir } })
+  })
+
+  after(() => {
+    rmSync(root, { recursive: true, force: true })
+  })
+
+  beforeEach(() => {
+    rmSync(root, { recursive: true, force: true })
+    dataDir = path.join(root, 'data')
+    logDir = path.join(root, 'logs')
+    mkdirSync(dataDir, { recursive: true })
+    mkdirSync(logDir, { recursive: true })
+    store = freshStore()
+  })
+
+  it('backfills every core log oldest first and reports per-node evidence', async () => {
+    const first = traffic('稳', NOW - 3_000_000, 6000, 0)
+    const second = traffic('坏', first.endMs + 5_000, 2500, 60)
+    // 文件名按字符串排序是反的，只有按修改时间排才对：稳的日志更旧
+    writeLog('core-2026-12-3.log', first.lines, 1000)
+    // 新日志开头的失败，只有先读完旧日志才能知道它属于谁
+    writeLog('core-2026-12-10.log', [failureLine(first.endMs + 1_000, 9), ...second.lines], 2000)
+    writeLog('app-2026-12-10.log', traffic('无关', NOW, 5000, 0).lines, 3000)
+
+    const evidence = await refresh()
+
+    assert.equal(evidence.get('稳')?.tier, 'proven')
+    assert.ok(
+      (evidence.get('稳')?.failureRate ?? 0) > 0,
+      'the failure opening the newer log belongs to the node that closed the older one'
+    )
+    assert.equal(evidence.get('坏')?.tier, 'bad')
+    assert.equal(evidence.has('无关'), false, 'only core logs are read')
+  })
+
+  it('reads only what was appended and never counts a line twice', async () => {
+    const file = writeLog('core-2026-12-8.log', traffic('甲', NOW - 100_000, 2200, 0).lines, 1000)
+    const before = (await refresh()).get('甲')
+    assert.equal(before?.tier, 'proven')
+
+    assert.deepEqual(await refresh(), await refresh(), 'refreshing again changes nothing')
+    assert.equal((await refresh()).get('甲')?.attempts, before?.attempts)
+
+    // 一条写到一半的行：补全之前不能计入，补全之后只计一次
+    const half = routeLine(NOW - 50_000, '甲')
+    appendFileSync(file, `${routeLine(NOW - 60_000, '甲')}\n${half.slice(0, 40)}`)
+    assert.equal(((await refresh()).get('甲')?.attempts ?? 0) - (before?.attempts ?? 0), 1)
+
+    appendFileSync(file, `${half.slice(40)}\n`)
+    assert.equal(((await refresh()).get('甲')?.attempts ?? 0) - (before?.attempts ?? 0), 2)
+  })
+
+  it('carries on from the saved position after a restart', async () => {
+    const file = writeLog('core-2026-12-8.log', traffic('甲', NOW - 100_000, 2200, 0).lines, 1000)
+    const first = (await refresh()).get('甲')
+
+    store = freshStore()
+    assert.equal((await refresh()).get('甲')?.attempts, first?.attempts, 'nothing is re-read')
+
+    appendFileSync(file, `${routeLine(NOW - 1000, '甲')}\n`)
+    assert.equal(((await refresh()).get('甲')?.attempts ?? 0) - (first?.attempts ?? 0), 1)
+    assert.equal(persisted().scanned['core-2026-12-8.log'], readFileSync(file).length)
+  })
+
+  it('rebuilds the ledger from the logs when the saved copy is corrupt', async () => {
+    writeLog('core-2026-12-8.log', traffic('甲', NOW - 100_000, 2200, 0).lines, 1000)
+    const expected = (await refresh()).get('甲')
+    writeFileSync(ledgerFile(), '{"version":1,"days":', 'utf8')
+
+    store = freshStore()
+
+    assert.deepEqual((await refresh()).get('甲'), expected)
+  })
+
+  it('re-reads a log that shrank, since it must have been replaced', async () => {
+    writeLog('core-2026-12-8.log', traffic('甲', NOW - 200_000, 3000, 0).lines, 1000)
+    await refresh()
+
+    writeLog('core-2026-12-8.log', traffic('乙', NOW - 100_000, 5, 0).lines, 2000)
+    const evidence = await refresh()
+
+    assert.equal(evidence.get('乙')?.attempts, 5)
+  })
+
+  it('forgets the read position of logs that were cleaned up', async () => {
+    const file = writeLog('core-2026-12-8.log', traffic('甲', NOW - 100_000, 10, 0).lines, 1000)
+    await refresh()
+    assert.deepEqual(Object.keys(persisted().scanned), ['core-2026-12-8.log'])
+
+    rmSync(file)
+    await refresh()
+
+    assert.deepEqual(persisted().scanned, {})
+  })
+
+  it('gives no evidence, and does not throw, when the log directory is gone', async () => {
+    rmSync(logDir, { recursive: true, force: true })
+
+    assert.equal((await refresh()).size, 0)
+  })
+
+  it(
+    'skips a log it is not allowed to read and still reads the rest',
+    { skip: process.getuid?.() === 0 },
+    async () => {
+      const locked = writeLog('core-2026-12-1.log', traffic('锁', NOW - 300_000, 50, 0).lines, 1000)
+      writeLog('core-2026-12-2.log', traffic('开', NOW - 200_000, 50, 0).lines, 2000)
+      chmodSync(locked, 0o000)
+
+      try {
+        const evidence = await refresh()
+
+        assert.equal(evidence.get('开')?.attempts, 50)
+        assert.equal(evidence.has('锁'), false)
+      } finally {
+        chmodSync(locked, 0o644)
+      }
+    }
+  )
+
+  it('reads a log larger than one read chunk without losing or splitting a line', async () => {
+    // 多字节的节点名让块边界落在字符中间的概率很高：按字节切分才不会把它劈开
+    const file = writeLog(
+      'core-2026-12-8.log',
+      traffic('跨块节点', NOW - 3_000_000, 13_000).lines,
+      1000
+    )
+    assert.ok(statSync(file).size > 2 * 1024 * 1024, 'the fixture must span several read chunks')
+
+    const evidence = await refresh()
+
+    assert.equal(evidence.get('跨块节点')?.attempts, 13_000)
+    assert.equal(evidence.size, 1)
+  })
+
+  it('shares one scan between concurrent refreshes', async () => {
+    writeLog('core-2026-12-8.log', traffic('甲', NOW - 100_000, 2200, 0).lines, 1000)
+
+    const [one, two] = await Promise.all([refresh(), refresh()])
+
+    assert.deepEqual(one, two)
+    assert.equal(one.get('甲')?.attempts, 2200)
+  })
+
+  it('ignores traffic that is not Cursor and failures it cannot place', async () => {
+    writeLog(
+      'core-2026-12-8.log',
+      [
+        failureLine(NOW - 100_000, 1),
+        `time="${stamp(NOW - 90_000)}" level=info msg="[TCP] 198.18.0.1:1(Chrome) --> www.google.com:443 match Match using ${GROUP}[谷歌节点]"`
+      ],
+      1000
+    )
+
+    assert.equal((await refresh()).size, 0)
+    assert.deepEqual(persisted().days, {})
+  })
+})

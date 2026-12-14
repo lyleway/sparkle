@@ -4,12 +4,13 @@
 //         profileGroupNormalize::ProxyGroupConfig (POS: 订阅分组规范化) ·
 //         sparkleNodeQualityCore::MAX_WALK_CANDIDATES (POS: `自动选择` 节点质量闸门的纯决策层) ·
 //         vpsProviderSplitCore::isVpsLeafProxy (POS: VPS 节点与商用节点的拆分)
-// [OUTPUT] CURSOR_STABLE_POOL_SIZE · PoolTransport · PoolCandidate · PoolCatalogEntry · PoolLiveness · failureDomainOf · toPoolCandidate · selectPoolCatalog · planPoolAdmissions · resolveStablePoolMembers · injectCursorStablePool · omitStablePoolNodes · poolNodeNameOf · originalNodeNameOf · resolvePoolLiveness
+// [OUTPUT] CURSOR_STABLE_POOL_SIZE · POOL_HEALTH_CHECK · PoolTransport · PoolCandidate · PoolCatalogEntry · PoolLiveness · failureDomainOf · toPoolCandidate · selectPoolCatalog · planPoolAdmissions · resolveStablePoolMembers · injectCursorStablePool · omitStablePoolNodes · poolNodeNameOf · originalNodeNameOf · resolvePoolLiveness
 // [POS] Cursor 稳定池的纯逻辑：候选建模与故障域、补位候选规划、把成员以内联节点 + fallback 组注入运行时配置并收窄 Cursor 专用组、从控制器快照读出成员存活。
 // 为什么是内联节点：provider 节点在整配置重载时被替换，其上的长连接随之被切断；
 // 顶层 `proxies` 里的节点副本不属于任何 provider，整配置重载甚至移除副本都不切断已有的流，成员只在池维护流程明确换人时才变化。
 // 为什么是 fallback：它总是取首个存活成员，节点被判死后新连接立即改走后备；
 // 不用 url-test：它按延迟波动换节点，每次换节点都是一次新连接的出口变化。
+// fallback 本身无迟滞（原节点恢复后立即回切），所以出口另由 cursorStablePoolPin 钉住，只在钉住的节点真挂掉时才换。
 // 不碰 IO 与时钟，落盘在 cursorStablePoolStore，探测与编排在 cursorStablePoolMaintainer。
 
 import { resolveGroupRole } from './autoSwitchPolicy'
@@ -42,7 +43,7 @@ const POOL_NODE_PREFIX = '稳定池·'
  * lazy:false 持续探测：默认的 lazy 在没有流量时停止探测，冷启动或长时间空闲后的第一次拨号仍会落在已死的节点上。
  * 周期 10 秒 + 超时 5 秒，假死节点最迟 15 秒被判死、新连接随即避开；拒绝连接的节点内核会立刻重新探测，通常 3 秒内换走。
  */
-const POOL_HEALTH_CHECK = { interval: 10, timeout: 5000, lazy: false } as const
+export const POOL_HEALTH_CHECK = { interval: 10, timeout: 5000, lazy: false } as const
 
 /** 基于 UDP/QUIC 的出站协议：与 TCP 类协议被封锁、限速的条件不同，混用才有交叉冗余。 */
 const UDP_PROXY_TYPES: ReadonlySet<string> = new Set(['hysteria', 'hysteria2', 'tuic', 'wireguard'])

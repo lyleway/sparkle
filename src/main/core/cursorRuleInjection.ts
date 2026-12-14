@@ -1,7 +1,7 @@
 // [INPUT] cursorAppBundlePathsCore::CURSOR_DEDICATED_PROCESS_PATH_PATTERNS/CURSOR_DIRECT_FALLBACK_APP_PATH_PREFIXES/CURSOR_NODE_SELECT_APP_PATH_PREFIXES (POS: Cursor 进程路径常量) ·
 //         cursorProxyGroup::CURSOR_DEDICATED_GROUP_NAME/LEGACY_CURSOR_DEDICATED_GROUP_NAMES/resolveCursorStableSelectorGroup/resolveGeneralProxySelectGroup (POS: Sparkle 分组名常量与判定谓词) ·
 //         ruleSyntax::parseRule (POS: 规则文本解析与策略改写)
-// [OUTPUT] CURSOR_PROXY_DOMAINS · stripUnscopedCursorDedicatedRules · injectCursorDomainRules
+// [OUTPUT] CURSOR_PROXY_DOMAINS · CURSOR_RULE_HOST_MARKERS · stripUnscopedCursorDedicatedRules · injectCursorDomainRules
 // [POS] Cursor 路由规则注入：Cursor 域名规则与进程路径限定 AND 规则 → `🎯 Cursor 专用`（命中进程的全部连接走专用组，与域名无关）；清理未限定路径的旧 Cursor 规则。规则文本一律经 `ruleSyntax` 读取。
 
 import {
@@ -83,7 +83,8 @@ const CURSOR_DEDICATED_GROUP_NAMES = new Set<string>([
   ...LEGACY_CURSOR_DEDICATED_GROUP_NAMES
 ])
 
-const CURSOR_RULE_HOST_MARKERS = [
+/** 判定「这是 Cursor 的域名」的标记：规则注入识别 Cursor 规则、稳定度台账识别 Cursor 流量共用。 */
+export const CURSOR_RULE_HOST_MARKERS = [
   'cursor.sh',
   'cursor.com',
   'cursorapi.com',

@@ -9,11 +9,11 @@ import {
   recordRestoredStickyPin,
   shouldRecheckFixedNodeRegion,
   STICKY_PIN_RESTORE_COOLDOWN_MS,
-  type AutoSelectGroupSnapshot,
+  type StickyPinGroupSnapshot,
   type StickyPinMemory
 } from './autoSelectStickyPinCore'
 
-function group(overrides: Partial<AutoSelectGroupSnapshot> = {}): AutoSelectGroupSnapshot {
+function group(overrides: Partial<StickyPinGroupSnapshot> = {}): StickyPinGroupSnapshot {
   return { type: 'Fallback', now: 'A', fixed: '', all: ['A', 'B', 'C'], ...overrides }
 }
 

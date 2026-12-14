@@ -1,6 +1,7 @@
 // [INPUT] cursorStablePoolMaintainer::maintainCursorStablePool/INITIAL_POOL_MEMORY/PoolPorts (POS: Cursor 稳定池的维护编排) ·
 //         cursorStablePoolCore::selectPoolCatalog/resolvePoolLiveness (POS: Cursor 稳定池的纯逻辑) ·
 //         cursorStablePoolStore::loadCursorStablePoolState/saveCursorStablePoolState (POS: 稳定池状态的落盘) ·
+//         cursorNodeEvidenceStore::refreshCursorNodeEvidence · cursorNodeEvidenceCore::rankByEvidence (POS: 节点稳定度台账) ·
 //         autoSelectQualityWalk::walkForQualifiedNode (POS: 候选遍历) ·
 //         sparkleThroughputProbe::measureNodeThroughput/GOOGLE_TARGET/CONTROL_TARGET (POS: 单节点下载吞吐实测) ·
 //         sparkleGeminiProbe::verifyNodeGeminiRegion (POS: Gemini 地区探测与缓存) ·
@@ -20,6 +21,8 @@ import { getAppConfig, getProfile, getProfileConfig } from '../config'
 import { describeError } from '../utils/errorMessage'
 import { appendAppLog } from '../utils/log'
 import { walkForQualifiedNode } from './autoSelectQualityWalk'
+import { rankByEvidence } from './cursorNodeEvidenceCore'
+import { refreshCursorNodeEvidence } from './cursorNodeEvidenceStore'
 import { resolvePoolLiveness, selectPoolCatalog } from './cursorStablePoolCore'
 import {
   INITIAL_POOL_MEMORY,
@@ -61,10 +64,11 @@ async function loadCatalog(): Promise<PoolCatalog | undefined> {
 
 async function rankCandidates(catalog: PoolCatalog): Promise<readonly string[]> {
   const records = catalog.entries.map((entry) => entry.record)
-  const [{ proxySwitchPriority = [] }, delays, exclusions] = await Promise.all([
+  const [{ proxySwitchPriority = [] }, delays, exclusions, evidence] = await Promise.all([
     getAppConfig(),
     loadSparkleFastDelaySnapshot(records),
-    loadFastProviderExclusions(records)
+    loadFastProviderExclusions(records),
+    refreshCursorNodeEvidence()
   ])
   const ordered = orderProxiesByRegionPriority(
     records,
@@ -72,7 +76,7 @@ async function rankCandidates(catalog: PoolCatalog): Promise<readonly string[]> 
     { delayMs: delays, ...exclusions }
   )
   // 没有延迟样本的节点存活未知：为凑候选逐个实测的代价远大于收益
-  return ordered
+  const alive = ordered
     .map((record) => String(record.name))
     .filter(
       (name) =>
@@ -80,6 +84,14 @@ async function rankCandidates(catalog: PoolCatalog): Promise<readonly string[]> 
         !exclusions.sunkNodeNames.has(name) &&
         !exclusions.blockedNodeNames.has(name)
     )
+  const ranked = rankByEvidence(alive, evidence)
+  if (evidence.size > 0) {
+    const proven = ranked.filter((name) => evidence.get(name)?.tier === 'proven').length
+    await log(
+      `candidates ranked by stability evidence: ${proven} proven first, ${alive.length - ranked.length} excluded as unstable`
+    )
+  }
+  return ranked
 }
 
 async function applyMembership(profileId: string): Promise<void> {

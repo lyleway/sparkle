@@ -1,0 +1,94 @@
+import assert from 'node:assert/strict'
+import { describe, it } from 'node:test'
+import { parseCursorLogLine } from './cursorNodeEvidenceParse'
+
+const TIME = '2026-12-07T06:55:35.555640000+08:00'
+const AT_MS = Date.parse('2026-12-07T06:55:35.555+08:00')
+
+const route = (host: string, using: string, process = 'Cursor Helper (Plugin)'): string =>
+  `time="${TIME}" level=info msg="[TCP] 198.18.0.1:49898(${process}) --> ${host}:443 match ProcessPathRegex(^/Applications/Cursor-Latest\\\\.app/) using ${using}"`
+
+const failure = (host: string, error: string, source = '198.18.0.1:60432'): string =>
+  `time="${TIME}" level=warning msg="[TCP] dial 🎯 Cursor 专用 (match AND/((Domain,api2.cursor.sh) && (ProcessPathRegex,^/Applications/Cursor-Latest\\\\.app/))) ${source}(Cursor Helper (Plugin)) --> ${host}:443 error: ${error}"`
+
+describe('parseCursorLogLine', () => {
+  describe('route lines', () => {
+    it('reads the outermost group and the leaf node', () => {
+      assert.deepEqual(parseCursorLogLine(route('api2.cursor.sh', '🎯 Cursor 专用[🇹🇼 台湾 02]')), {
+        kind: 'route',
+        atMs: AT_MS,
+        group: '🎯 Cursor 专用',
+        leaf: '🇹🇼 台湾 02'
+      })
+    })
+
+    it('keeps node names that carry separators and punctuation', () => {
+      const event = parseCursorLogLine(
+        route('api3.cursor.sh', '🎯 Cursor 专用[🇭🇰 台湾 V3 | 深港隧道、ChatGPT | 3x]')
+      )
+      assert.equal(event?.kind === 'route' && event.leaf, '🇭🇰 台湾 V3 | 深港隧道、ChatGPT | 3x')
+    })
+
+    it('recognises Cursor hosts that were expanded through a CDN CNAME', () => {
+      const event = parseCursorLogLine(
+        route('api2.cursor.sh.cdn.cloudflare.net', '🎯 Cursor 专用[🇯🇵 日本 02]')
+      )
+      assert.equal(event?.kind, 'route')
+    })
+
+    it('copes with process names that contain spaces and parentheses', () => {
+      const event = parseCursorLogLine(
+        route('api2.cursor.sh', '🤖 OpenAI[日本JP-HY2]', 'Cursor Helper (Renderer)')
+      )
+      assert.equal(event?.kind === 'route' && event.group, '🤖 OpenAI')
+    })
+
+    it('ignores traffic to other hosts', () => {
+      assert.equal(
+        parseCursorLogLine(route('www.google.com', '🎯 Cursor 专用[🇹🇼 台湾 02]')),
+        undefined
+      )
+      assert.equal(
+        parseCursorLogLine(route('notcursor.sh.evil.example', '🎯 Cursor 专用[🇹🇼 台湾 02]')),
+        undefined
+      )
+    })
+  })
+
+  describe('failure lines', () => {
+    it('reads the group and identifies the connection by source and target', () => {
+      assert.deepEqual(parseCursorLogLine(failure('api2.cursor.sh', 'dial tcp: i/o timeout')), {
+        kind: 'failure',
+        atMs: AT_MS,
+        group: '🎯 Cursor 专用',
+        connection: '198.18.0.1:60432>api2.cursor.sh'
+      })
+    })
+
+    it('drops failures caused by the local network', () => {
+      for (const error of [
+        'connect: network is unreachable',
+        'dial tcp: connect: no route to host',
+        'Network is down'
+      ]) {
+        assert.equal(parseCursorLogLine(failure('api2.cursor.sh', error)), undefined, error)
+      }
+    })
+
+    it('ignores failures to other hosts', () => {
+      assert.equal(parseCursorLogLine(failure('github.com', 'i/o timeout')), undefined)
+    })
+  })
+
+  it('ignores everything else', () => {
+    for (const line of [
+      '',
+      'not a log line about cursor',
+      `time="${TIME}" level=info msg="[UDP] 198.18.0.1:5353(Cursor) --> api2.cursor.sh:443 match Match using DIRECT"`,
+      `time="${TIME}" level=debug msg="[TCP] x --> api2.cursor.sh:443 match Match using G[N]"`,
+      `time="not-a-time" level=info msg="[TCP] 198.18.0.1:1(Cursor) --> api2.cursor.sh:443 match Match using G[N]"`
+    ]) {
+      assert.equal(parseCursorLogLine(line), undefined, line)
+    }
+  })
+})

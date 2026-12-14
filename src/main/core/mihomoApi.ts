@@ -1,6 +1,7 @@
 // [INPUT] factory::getRuntimeConfig/loadRuntimeConfigFromDisk (POS: runtime 配置生成/落盘) ·
 //         service/api (POS: service 模式签名请求) · mihomo unix socket / controller ·
 //         autoSelectStickyPin::notifyAutoSelectUnfixed (POS: `自动选择` 粘性固定) ·
+//         cursorStablePoolPinRuntime::notifyStablePoolUnfixed (POS: Cursor 稳定池粘性固定接线) ·
 //         config::getAppConfig/getControledMihomoConfig (POS: 应用 / 内核 / 订阅 / 覆写配置读写) ·
 //         cursorDedicatedManualOnlyCore::isCursorDedicatedManualOnlySwitchAllowed/formatCursorDedicatedManualOnlyBlockedLogLine (POS: Cursor 专用组仅手动切换判定) ·
 //         cursorDedicatedSelectionCore::writeCursorDedicatedManualSelection (POS: Cursor 专用组手选持久化) ·
@@ -324,6 +325,8 @@ export const mihomoUnfixedProxy = async (
 ): Promise<ControllerProxiesDetail> => {
   const { notifyAutoSelectUnfixed } = await import('./autoSelectStickyPin')
   notifyAutoSelectUnfixed(group)
+  const { notifyStablePoolUnfixed } = await import('./cursorStablePoolPinRuntime')
+  notifyStablePoolUnfixed(group)
   const instance = await getAxios()
   const result: ControllerProxiesDetail = await instance.delete(
     `/proxies/${encodeURIComponent(group)}`

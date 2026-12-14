@@ -24,7 +24,7 @@ export type GroupRole =
   | 'regional-auto'
   /** Cursor 专用：只接受用户手动选点。 */
   | 'cursor-dedicated'
-  /** Cursor 稳定池：内核原生 fallback，成员与顺序由稳定池维护流程固定，其余机制一律不改写。 */
+  /** Cursor 稳定池：内核原生 fallback，成员与顺序由稳定池维护流程固定，出口由 cursorStablePoolPin 钉住，其余机制一律不改写。 */
   | 'cursor-stable-pool'
   /** 邮件 / grok / agy 专用、gemini专用及邮件探测隐藏组：节点由各自的应用层探测选定（agy 与 gemini 另按内核的拨号失败告警核实出口是否失联或降级，agy 还按真实请求的传输失败处置卡死）。 */
   | 'probe-dedicated'

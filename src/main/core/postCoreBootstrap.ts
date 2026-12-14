@@ -8,6 +8,7 @@
 //         autoSelectStickyPin::startAutoSelectStickyPin (POS: `自动选择` 粘性固定) ·
 //         cursorDedicatedDefault::applyCursorDedicatedVpsSelection (POS: Cursor 专用组默认节点) ·
 //         cursorStablePoolRuntime::startCursorStablePoolLoop (POS: Cursor 稳定池维护的运行时接线) ·
+//         cursorStablePoolPinRuntime::startCursorStablePoolPin (POS: Cursor 稳定池粘性固定接线) ·
 //         dedicatedGroups::runWhenEnabled (POS: 可开关专用组注册表与开关解析) · dedicatedGroupSwitch::dedicatedGroupGate (POS: 专用分组开关的运行时读取) ·
 //         mihomoControllerReadyCore::probeMihomoControllerVersion (POS: 控制器就绪探针) ·
 //         networkStartupGraceCore::NETWORK_MONITOR_STARTUP_GRACE_MS (POS: 内核就绪后的启动宽限常量) ·
@@ -193,6 +194,11 @@ async function runPostReadyServices(): Promise<void> {
   await guarded('[CursorStablePool]: start failed', async () => {
     const { startCursorStablePoolLoop } = await import('./cursorStablePoolRuntime')
     startCursorStablePoolLoop()
+  })
+
+  await guarded('[CursorStablePool]: pin start failed', async () => {
+    const { startCursorStablePoolPin } = await import('./cursorStablePoolPinRuntime')
+    startCursorStablePoolPin()
   })
 
   setTimeout(() => {

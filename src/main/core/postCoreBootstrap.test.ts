@@ -79,7 +79,8 @@ describe('postCoreBootstrap', () => {
       'failover',
       'profile-updater',
       'cursor-default',
-      'stable-pool'
+      'stable-pool',
+      'stable-pool-pin'
     ]
 
     const run = (coreInit?: Promise<void>): Promise<void> => runBootstrap(bootstrap(), coreInit)
@@ -192,7 +193,8 @@ describe('postCoreBootstrap', () => {
         'sticky-pin',
         'profile-updater',
         'cursor-default',
-        'stable-pool'
+        'stable-pool',
+        'stable-pool-pin'
       ])
 
       await run()
@@ -200,6 +202,7 @@ describe('postCoreBootstrap', () => {
       assert.ok(calls.includes('failover'))
       assert.ok(calls.includes('cursor-default'))
       assert.ok(calls.includes('stable-pool'))
+      assert.ok(calls.includes('stable-pool-pin'))
       for (const prefix of [
         '[PostCoreBootstrap]: runtime config sync failed: sync boom',
         '[SparkleFastOrder]: failed: fast:bootstrap boom',
@@ -214,7 +217,8 @@ describe('postCoreBootstrap', () => {
         '[AutoSelectSticky]: start failed: sticky-pin boom',
         '[ProfileUpdater]: init failed: profile-updater boom',
         '[PostCoreBootstrap]: Cursor dedicated VPS default failed: cursor-default boom',
-        '[CursorStablePool]: start failed: stable-pool boom'
+        '[CursorStablePool]: start failed: stable-pool boom',
+        '[CursorStablePool]: pin start failed: stable-pool-pin boom'
       ]) {
         assert.ok(
           logs.some((line) => line.startsWith(prefix)),

@@ -192,6 +192,9 @@ export function usePostCoreBootstrapRig(): () => typeof PostCoreBootstrap {
     mock.module('./cursorStablePoolRuntime', {
       exports: { startCursorStablePoolLoop: syncStep('stable-pool') }
     })
+    mock.module('./cursorStablePoolPinRuntime', {
+      exports: { startCursorStablePoolPin: syncStep('stable-pool-pin') }
+    })
     mock.module('./mihomoApi', {
       exports: {
         mihomoGroups: step('groups', []),

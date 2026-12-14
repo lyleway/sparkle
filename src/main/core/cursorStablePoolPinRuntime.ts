@@ -1,0 +1,78 @@
+// [INPUT] cursorStablePoolPin::createStablePoolPin (POS: Cursor 稳定池出口的粘性固定控制器) ·
+//         cursorStablePoolCore::POOL_HEALTH_CHECK (POS: Cursor 稳定池的纯逻辑) ·
+//         cursorProxyGroup::CURSOR_STABLE_POOL_GROUP_NAME/CURSOR_DELAY_TEST_URL (POS: Sparkle 分组命名的唯一出处) ·
+//         mihomoApi::mihomoGroupDetail/mihomoProxies/mihomoChangeProxy/mihomoUnfixedProxy/mihomoProxyDelay (POS: mihomo 控制器访问层) ·
+//         utils/log::appendAppLog (POS: 应用日志)
+// [OUTPUT] startCursorStablePoolPin · notifyStablePoolUnfixed
+// [POS] Cursor 稳定池粘性固定的运行时接线：3 秒一轮把控制器接到 mihomo，并在池组被主动取消固定时通知控制器忘掉记忆。
+// 钉住期间成员死亡后，内核自己清固定并改走下一个存活成员；轮询间隔决定新出口被钉住前，原节点恢复就把它回切的窗口，
+// 回环调用开销可以忽略，所以取与 `自动选择` 相同的 3 秒。
+
+import { appendAppLog } from '../utils/log'
+import { CURSOR_DELAY_TEST_URL, CURSOR_STABLE_POOL_GROUP_NAME } from './cursorProxyGroup'
+import { createStablePoolPin } from './cursorStablePoolPin'
+import { POOL_HEALTH_CHECK } from './cursorStablePoolCore'
+import {
+  mihomoChangeProxy,
+  mihomoGroupDetail,
+  mihomoProxies,
+  mihomoProxyDelay,
+  mihomoUnfixedProxy
+} from './mihomoApi'
+
+const POLL_INTERVAL_MS = 3000
+
+const pin = createStablePoolPin({
+  loadGroup: () => mihomoGroupDetail(CURSOR_STABLE_POOL_GROUP_NAME),
+  isAlive: async (poolNode) => (await mihomoProxies()).proxies[poolNode]?.alive === true,
+  probe: async (poolNode) => {
+    try {
+      const { delay } = await mihomoProxyDelay(poolNode, CURSOR_DELAY_TEST_URL, {
+        timeoutMs: POOL_HEALTH_CHECK.timeout
+      })
+      return typeof delay === 'number' && delay > 0
+    } catch {
+      return false
+    }
+  },
+  pin: async (poolNode) => {
+    await mihomoChangeProxy(CURSOR_STABLE_POOL_GROUP_NAME, poolNode)
+  },
+  unpin: async () => {
+    await mihomoUnfixedProxy(CURSOR_STABLE_POOL_GROUP_NAME)
+  },
+  now: Date.now,
+  log: (message) => appendAppLog(`[CursorStablePool]: ${message}\n`)
+})
+
+let timer: NodeJS.Timeout | undefined
+let polling = false
+
+/** 池组被主动取消固定：由 mihomoUnfixedProxy 在发请求之前调用，其它分组忽略。 */
+export function notifyStablePoolUnfixed(group: string): void {
+  if (group === CURSOR_STABLE_POOL_GROUP_NAME) {
+    pin.reset()
+  }
+}
+
+/**
+ * 幂等。内核不可达或池组还不存在（稳定池尚未建成）时本轮抛错，丢记忆后下一轮重新观察，不记日志。
+ */
+export function startCursorStablePoolPin(): void {
+  if (timer) {
+    return
+  }
+  timer = setInterval(() => {
+    if (polling) {
+      return
+    }
+    polling = true
+    pin
+      .pollOnce()
+      .catch(() => pin.reset())
+      .finally(() => {
+        polling = false
+      })
+  }, POLL_INTERVAL_MS)
+  timer.unref()
+}
