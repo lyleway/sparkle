@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import {
+  BAD_RECENT_DAYS,
   emptyEvidenceLedger,
   openEventWindow,
   parseEvidenceLedger,
@@ -346,6 +347,27 @@ describe('scoreNodeEvidence', () => {
     withTally(ledger, NOON, 'A', 4000, 60)
 
     assert.equal(score(ledger, 'A')?.tier, 'bad')
+  })
+
+  it('releases a bad ban after BAD_RECENT_DAYS without new failures while keeping proven memory intact', () => {
+    const ledger = emptyEvidenceLedger()
+    withTally(ledger, NOON, 'BadNode', 7077, 54)
+    withTally(ledger, NOON, 'GoodNode', 5000, 1)
+
+    // 3 天内维持 bad 禁赛
+    assert.equal(
+      scoreNodeEvidence(ledger, NOON + BAD_RECENT_DAYS * DAY).get('BadNode')?.tier,
+      'bad'
+    )
+    // 超过 3 天无新失败 → 自动解除 bad 禁赛，退回 unknown（但仍排在未测节点之后）
+    const day4 = scoreNodeEvidence(ledger, NOON + (BAD_RECENT_DAYS + 1) * DAY)
+    assert.equal(day4.get('BadNode')?.tier, 'unknown')
+    assert.equal(day4.get('GoodNode')?.tier, 'proven')
+    assert.deepEqual(rankByEvidence(['BadNode', 'Untested', 'GoodNode'], day4), [
+      'GoodNode',
+      'Untested',
+      'BadNode'
+    ])
   })
 
   it('does not list nodes that were never seen', () => {

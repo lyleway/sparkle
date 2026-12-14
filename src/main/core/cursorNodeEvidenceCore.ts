@@ -1,7 +1,7 @@
 // [INPUT] cursorNodeEvidenceParse::CursorLogEvent (POS: 节点稳定度台账的日志解析) ·
 //         cursorStablePoolCore::originalNodeNameOf (POS: Cursor 稳定池的纯逻辑)
 // [OUTPUT] EvidenceLedger · NodeTally · ScanPosition · EventWindow · EvidenceTier · NodeEvidence ·
-//          MIN_ATTEMPTS_FOR_CLEAN_BOOST · emptyEvidenceLedger · openEventWindow · recordCursorLogEvent ·
+//          BAD_RECENT_DAYS · MIN_ATTEMPTS_FOR_CLEAN_BOOST · emptyEvidenceLedger · openEventWindow · recordCursorLogEvent ·
 //          pruneEvidenceLedger · scoreNodeEvidence · rankByEvidence · parseEvidenceLedger
 // [POS] 节点稳定度台账的纯逻辑：把 Cursor 流量的「路由 / 拨号失败」事件按日累计到节点上，
 // 再按半衰期加权成每个节点的失败率与分档，供稳定池挑座位时优先已被证明稳定的节点、排除已被证明不稳的节点。
@@ -22,6 +22,8 @@ const FAILURE_DEDUPE_MS = 30_000
 const STARTUP_GRACE_MS = 60_000
 const HALF_LIFE_DAYS = 7
 const RETENTION_DAYS = 21
+/** `bad` 硬禁赛仅对近这么几天内出现过失败的节点生效：好口碑仍保留 21 天，但连续 3 天无新失败的节点自动解禁重获候选资格。 */
+export const BAD_RECENT_DAYS = 3
 const WILSON_Z = 1.96
 const PROVEN_MAX_FAILURE_RATE = 0.002
 const BAD_MIN_FAILURE_RATE = 0.005
@@ -229,8 +231,13 @@ function wilsonInterval(failures: number, attempts: number): [lower: number, upp
   ]
 }
 
-function classify(failed: number, lower: number, upper: number): EvidenceTier {
-  if (failed >= MIN_FAILURES_FOR_BAD && lower >= BAD_MIN_FAILURE_RATE) {
+function classify(
+  failed: number,
+  lower: number,
+  upper: number,
+  hasRecentFailure: boolean
+): EvidenceTier {
+  if (hasRecentFailure && failed >= MIN_FAILURES_FOR_BAD && lower >= BAD_MIN_FAILURE_RATE) {
     return 'bad'
   }
   return upper <= PROVEN_MAX_FAILURE_RATE ? 'proven' : 'unknown'
@@ -243,12 +250,16 @@ export function scoreNodeEvidence(
 ): ReadonlyMap<string, NodeEvidence> {
   const routed = new Map<string, number>()
   const failed = new Map<string, number>()
+  const recentFailures = new Set<string>()
   for (const [day, nodes] of Object.entries(ledger.days)) {
     const ageDays = Math.max(0, (nowMs - Date.parse(`${day}T12:00:00Z`)) / DAY_MS)
     const weight = 0.5 ** (ageDays / HALF_LIFE_DAYS)
     for (const [node, [ok, bad]] of Object.entries(nodes)) {
       routed.set(node, (routed.get(node) ?? 0) + ok * weight)
       failed.set(node, (failed.get(node) ?? 0) + bad * weight)
+      if (bad > 0 && ageDays <= BAD_RECENT_DAYS) {
+        recentFailures.add(node)
+      }
     }
   }
 
@@ -259,7 +270,7 @@ export function scoreNodeEvidence(
     const failureRate = attempts > 0 ? bad / attempts : 0
     const [lower, upperBound] = wilsonInterval(bad, attempts)
     scores.set(node, {
-      tier: classify(bad, lower, upperBound),
+      tier: classify(bad, lower, upperBound, recentFailures.has(node)),
       failureRate,
       upperBound,
       attempts
