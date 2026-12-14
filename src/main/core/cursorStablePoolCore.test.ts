@@ -7,8 +7,11 @@ import {
 } from './cursorProxyGroup'
 import {
   CURSOR_POOL_MAX_CANDIDATES,
+  CURSOR_POOL_MAX_UNMEASURED_FAILURES,
+  CURSOR_POOL_MIN_THROUGHPUT_KBPS,
   failureDomainOf,
   injectCursorStablePool,
+  isCursorBlockedNodeName,
   omitStablePoolNodes,
   originalNodeNameOf,
   planPoolAdmissions,
@@ -19,9 +22,10 @@ import {
   toPoolCandidate,
   walkCursorPoolCandidates,
   type CursorProbeOutcome,
+  type CursorThroughputOutcome,
   type PoolCandidate
 } from './cursorStablePoolCore'
-import type { PoolState } from './cursorStablePoolState'
+import { POOL_STATE_VERSION, type PoolState } from './cursorStablePoolState'
 
 type Json = Record<string, unknown>
 
@@ -37,9 +41,8 @@ const node = (name: string, extra: Json = {}): Json => ({
 const candidate = (
   name: string,
   domain: string,
-  transport: PoolCandidate['transport'] = 'tcp',
-  region = ''
-): PoolCandidate => ({ name, domain, transport, region })
+  transport: PoolCandidate['transport'] = 'tcp'
+): PoolCandidate => ({ name, domain, transport })
 
 const profileWith = (cursorMembers: string[], extra: Json = {}): MihomoConfig =>
   ({
@@ -73,18 +76,16 @@ describe('failureDomainOf', () => {
 })
 
 describe('toPoolCandidate', () => {
-  it('models TCP-family and UDP-family nodes and extracts region tags', () => {
+  it('models TCP-family and UDP-family nodes without region tags', () => {
     assert.deepEqual(toPoolCandidate(node('🇹🇼 台湾 V1')), {
       name: '🇹🇼 台湾 V1',
       domain: 'example.com',
-      transport: 'tcp',
-      region: '台湾'
+      transport: 'tcp'
     })
     assert.deepEqual(toPoolCandidate(node('a')), {
       name: 'a',
       domain: 'example.com',
-      transport: 'tcp',
-      region: ''
+      transport: 'tcp'
     })
     for (const type of ['hysteria', 'hysteria2', 'tuic', 'wireguard', ' Hysteria2 ']) {
       assert.equal(toPoolCandidate(node('u', { type }))?.transport, 'udp', type)
@@ -111,21 +112,27 @@ describe('toPoolCandidate', () => {
 })
 
 describe('selectPoolCatalog', () => {
-  it('keeps TCP commercial nodes only when available, once per name, in subscription order', () => {
+  it('keeps non-blocked TCP commercial nodes only when available, once per name, in subscription order', () => {
     const entries = selectPoolCatalog([
       node('a'),
+      node('🇭🇰 香港 01'),
+      node('🇯🇵 俄罗斯 B75 | 日本隧道 | 2x'),
       node('KR-VPS-Reality'),
       node('hy2', { type: 'hysteria2' }),
       null,
       'text',
       node('b', { type: 'anytls' }),
+      node('🇭🇰 台湾 V3 | 深港隧道'),
       node('a', { server: 'dup.example.net' }),
       node('c', { 'dialer-proxy': 'a' })
     ])
 
+    assert.equal(isCursorBlockedNodeName('🇭🇰 香港 01'), true)
+    assert.equal(isCursorBlockedNodeName('Russia-01'), true)
+    assert.equal(isCursorBlockedNodeName('🇭🇰 台湾 V3 | 深港隧道'), false)
     assert.deepEqual(
       entries.map((entry) => entry.candidate.name),
-      ['a', 'b']
+      ['a', 'b', '🇭🇰 台湾 V3 | 深港隧道']
     )
     assert.equal(entries[0].record.server, 'a.example.com', 'the first definition wins')
   })
@@ -145,40 +152,32 @@ describe('selectPoolCatalog', () => {
 
 describe('planPoolAdmissions', () => {
   const ranked = [
-    candidate('tw-1', 'alpha.com', 'tcp', '台湾'),
-    candidate('tw-2', 'alpha.com', 'tcp', '台湾'),
-    candidate('tw-3', 'beta.com', 'tcp', '台湾'),
-    candidate('kr-1', 'gamma.com', 'tcp', '韩国'),
-    candidate('jp-1', 'delta.com', 'tcp', '日本')
+    candidate('tw-1', 'alpha.com'),
+    candidate('tw-2', 'alpha.com'),
+    candidate('tw-3', 'beta.com'),
+    candidate('kr-1', 'gamma.com'),
+    candidate('jp-1', 'delta.com')
   ]
   const plan = (
     members: PoolCandidate[],
-    options: { excluded?: string[]; relaxDomain?: boolean; proven?: string[] } = {}
+    options: { excluded?: string[]; relaxDomain?: boolean } = {}
   ): string[] =>
     planPoolAdmissions({
       ranked,
       members,
       excluded: new Set(options.excluded ?? []),
-      relaxDomain: options.relaxDomain ?? false,
-      proven: options.proven ? new Set(options.proven) : undefined
+      relaxDomain: options.relaxDomain ?? false
     })
 
-  it('follows the ranking while the pool is empty', () => {
+  it('follows the exact stability ranking without region reordering', () => {
     assert.deepEqual(plan([]), ['tw-1', 'tw-2', 'tw-3', 'kr-1', 'jp-1'])
   })
 
-  it('skips members, excluded nodes and, unless relaxed, nodes of a failure domain already in the pool', () => {
-    const members = [candidate('tw-1', 'alpha.com', 'tcp', '台湾')]
+  it('skips members, excluded nodes and, unless relaxed, nodes of a failure domain already in the pool while preserving order', () => {
+    const members = [candidate('tw-1', 'alpha.com')]
 
-    assert.deepEqual(plan(members, { excluded: ['kr-1'] }), ['jp-1', 'tw-3'])
-    assert.deepEqual(plan(members, { relaxDomain: true }), ['kr-1', 'jp-1', 'tw-2', 'tw-3'])
-  })
-
-  it('prefers new regions within each evidence tier without letting unknown nodes overtake proven ones', () => {
-    const members = [candidate('tw-1', 'alpha.com', 'tcp', '台湾')]
-
-    assert.deepEqual(plan(members, { proven: ['tw-3'] }), ['tw-3', 'kr-1', 'jp-1'])
-    assert.deepEqual(plan(members, { proven: ['tw-3', 'kr-1'] }), ['kr-1', 'tw-3', 'jp-1'])
+    assert.deepEqual(plan(members, { excluded: ['kr-1'] }), ['tw-3', 'jp-1'])
+    assert.deepEqual(plan(members, { relaxDomain: true }), ['tw-2', 'tw-3', 'kr-1', 'jp-1'])
   })
 
   it('never plans more candidates than one walk may test', () => {
@@ -198,40 +197,66 @@ describe('planPoolAdmissions', () => {
 })
 
 describe('walkCursorPoolCandidates', () => {
-  it('admits the first candidate that passes two consecutive probes and skips failed ones immediately', async () => {
-    const calls: string[] = []
-    const script: Record<string, CursorProbeOutcome[]> = {
+  const fastThroughput = async (): Promise<CursorThroughputOutcome> => ({
+    kind: 'measured',
+    kbps: 420.4
+  })
+
+  it('admits the first candidate passing two reachability probes and the throughput floor, rejecting slow nodes', async () => {
+    const reachCalls: string[] = []
+    const bwCalls: string[] = []
+    const reachScript: Record<string, CursorProbeOutcome[]> = {
       dead: [{ kind: 'failed' }],
       flaky: [{ kind: 'ok', delayMs: 90 }, { kind: 'failed' }],
+      slow: [
+        { kind: 'ok', delayMs: 310 },
+        { kind: 'ok', delayMs: 320 }
+      ],
       solid: [
         { kind: 'ok', delayMs: 62.4 },
         { kind: 'ok', delayMs: 58.6 }
       ]
     }
+    const bwScript: Record<string, CursorThroughputOutcome> = {
+      slow: { kind: 'measured', kbps: CURSOR_POOL_MIN_THROUGHPUT_KBPS - 10 },
+      solid: { kind: 'measured', kbps: 420.4 }
+    }
 
-    const outcome = await walkCursorPoolCandidates(['dead', 'flaky', 'solid'], async (name) => {
-      calls.push(name)
-      return script[name].shift() ?? { kind: 'failed' }
-    })
+    const outcome = await walkCursorPoolCandidates(
+      ['dead', 'flaky', 'slow', 'solid'],
+      async (name) => {
+        reachCalls.push(name)
+        return reachScript[name].shift() ?? { kind: 'failed' }
+      },
+      async (name) => {
+        bwCalls.push(name)
+        return bwScript[name] ?? { kind: 'failed' }
+      }
+    )
 
     assert.deepEqual(outcome, {
       kind: 'passed',
       node: 'solid',
-      detail: 'api2.cursor.sh 62ms / 59ms',
-      rejected: ['dead', 'flaky']
+      detail: 'api2.cursor.sh 62ms / 59ms, 420 KB/s',
+      rejected: ['dead', 'flaky', 'slow']
     })
-    assert.deepEqual(calls, ['dead', 'flaky', 'flaky', 'solid', 'solid'])
+    assert.deepEqual(reachCalls, ['dead', 'flaky', 'flaky', 'slow', 'slow', 'solid', 'solid'])
+    assert.deepEqual(bwCalls, ['slow', 'solid'])
   })
 
-  it('aborts as unverified on controller unavailability without blaming remaining candidates', async () => {
+  it('aborts as unverified on controller or throughput channel unavailability without blaming remaining candidates', async () => {
     const calls: string[] = []
-    const outcome = await walkCursorPoolCandidates(['a', 'b', 'c'], async (name) => {
-      calls.push(name)
-      if (name === 'a') {
-        return { kind: 'failed' }
-      }
-      return { kind: 'unavailable', reason: 'ECONNREFUSED' }
-    })
+    const outcome = await walkCursorPoolCandidates(
+      ['a', 'b', 'c'],
+      async (name) => {
+        calls.push(name)
+        if (name === 'a') {
+          return { kind: 'failed' }
+        }
+        return { kind: 'unavailable', reason: 'ECONNREFUSED' }
+      },
+      fastThroughput
+    )
 
     assert.deepEqual(outcome, {
       kind: 'unverified',
@@ -239,10 +264,43 @@ describe('walkCursorPoolCandidates', () => {
       rejected: ['a']
     })
     assert.deepEqual(calls, ['a', 'b'])
+
+    const bwDown = await walkCursorPoolCandidates(
+      ['a', 'b'],
+      async () => ({ kind: 'ok', delayMs: 50 }),
+      async () => ({ kind: 'unavailable', reason: 'listener down' })
+    )
+    assert.deepEqual(bwDown, {
+      kind: 'unverified',
+      reason: 'listener down',
+      rejected: []
+    })
+  })
+
+  it('aborts as unverified after consecutive unmeasured throughput failures to avoid blaming healthy nodes', async () => {
+    const candidates = Array.from(
+      { length: CURSOR_POOL_MAX_UNMEASURED_FAILURES + 2 },
+      (_, i) => `n${i}`
+    )
+    const outcome = await walkCursorPoolCandidates(
+      candidates,
+      async () => ({ kind: 'ok', delayMs: 50 }),
+      async () => ({ kind: 'failed' })
+    )
+
+    assert.deepEqual(outcome, {
+      kind: 'unverified',
+      reason: 'throughput probe failed consecutively',
+      rejected: candidates.slice(0, CURSOR_POOL_MAX_UNMEASURED_FAILURES - 1)
+    })
   })
 
   it('returns exhausted with every rejected candidate when none passes', async () => {
-    const outcome = await walkCursorPoolCandidates(['a', 'b'], async () => ({ kind: 'failed' }))
+    const outcome = await walkCursorPoolCandidates(
+      ['a', 'b'],
+      async () => ({ kind: 'failed' }),
+      fastThroughput
+    )
 
     assert.deepEqual(outcome, { kind: 'exhausted', rejected: ['a', 'b'] })
   })
@@ -250,6 +308,7 @@ describe('walkCursorPoolCandidates', () => {
 
 describe('resolveStablePoolMembers', () => {
   const state: PoolState = {
+    version: POOL_STATE_VERSION,
     profileId: 'p1',
     members: [
       { name: 'b', deadStrikes: 0 },

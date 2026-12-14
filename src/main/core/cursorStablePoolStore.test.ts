@@ -9,11 +9,12 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { after, before, beforeEach, describe, it, mock } from 'node:test'
 import type * as Store from './cursorStablePoolStore'
-import type { PoolState } from './cursorStablePoolState'
+import { POOL_STATE_VERSION, type PoolState } from './cursorStablePoolState'
 
 type WriteFile = typeof realWriteFile
 
 const STATE: PoolState = {
+  version: POOL_STATE_VERSION,
   profileId: 'p1',
   members: [
     { name: '日本 01', deadStrikes: 0 },

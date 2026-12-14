@@ -1,6 +1,6 @@
 // [INPUT] cursorStablePoolCore::CURSOR_STABLE_POOL_SIZE/PoolCatalogEntry/PoolCandidate/PoolLiveness/PoolWalkOutcome/planPoolAdmissions (POS: Cursor 稳定池的纯逻辑) ·
 //         cursorStablePoolState (POS: Cursor 稳定池的持久状态与纯转移)
-// [OUTPUT] PoolCatalog · RankedCandidates · PoolLivenessProbe · PoolPorts · PoolRuntimeMemory · MaintenanceOutcome · INITIAL_POOL_MEMORY · maintainCursorStablePool
+// [OUTPUT] PoolCatalog · PoolLivenessProbe · PoolPorts · PoolRuntimeMemory · MaintenanceOutcome · INITIAL_POOL_MEMORY · maintainCursorStablePool
 // [POS] Cursor 稳定池的维护编排：对账订阅与成员 → 记存活 → 补位，成员集合变化时落盘并让内核采用新配置。
 // 探测、订阅读取、控制器与时钟全部由端口注入，本模块不碰 IO，行为可以脱离 mihomo 直接测试。
 // 原则：宁可不动也不乱动。没有证据（控制器不可达、探测设施不可用、全员同时失联、订阅暂空）一律不淘汰、不改成员；
@@ -38,13 +38,6 @@ export interface PoolCatalog {
   readonly entries: readonly PoolCatalogEntry[]
 }
 
-export interface RankedCandidates {
-  /** 按稳定度证据、地区优先级与延迟排好的候选名，不受 `自动选择` 沉底与 Gemini 地区锁约束。 */
-  readonly names: readonly string[]
-  /** 经稳定度台账证明稳定的节点名，用于在同档内做跨地区分散而不让未证明节点越级。 */
-  readonly proven: ReadonlySet<string>
-}
-
 export type PoolLivenessProbe =
   | { readonly kind: 'ok'; readonly liveness: PoolLiveness }
   /** 控制器可达，但池组尚未载入内核配置。 */
@@ -56,13 +49,13 @@ export interface PoolPorts {
   now: () => number
   /** 当前订阅的可入池节点；没有订阅或读取失败时为 undefined。 */
   loadCatalog: () => Promise<PoolCatalog | undefined>
-  /** 按稳定度证据、地区优先级与延迟排好的候选与 proven 集合。 */
-  rankCandidates: (catalog: PoolCatalog) => Promise<RankedCandidates>
+  /** 按稳定度证据与延迟排好的候选名（不含任何地区偏置）。 */
+  rankCandidates: (catalog: PoolCatalog) => Promise<readonly string[]>
   loadState: () => Promise<PoolState | undefined>
   saveState: (state: PoolState) => Promise<void>
   /** 池在内核里的运行状态；区分「组不在内核」与「控制器不可达」。 */
   readLiveness: () => Promise<PoolLivenessProbe>
-  /** 依次直测候选对 `api2.cursor.sh` 的可达性，返回第一个连续通过者。 */
+  /** 依次直测候选对 `api2.cursor.sh` 的可达性与有效带宽底线，返回第一个通过者。 */
   walk: (candidates: readonly string[], profileId: string) => Promise<PoolWalkOutcome>
   /** 成员集合变化后重新生成配置并让内核采用。 */
   applyMembership: (profileId: string) => Promise<void>
@@ -148,7 +141,6 @@ async function admitNext(
   context: RunContext,
   state: PoolState,
   ranked: readonly PoolCandidate[],
-  proven: ReadonlySet<string>,
   rejected: Set<string>
 ): Promise<AdmitStep> {
   const { ports } = context
@@ -159,8 +151,7 @@ async function admitNext(
       ranked,
       members: memberCandidates(context, state),
       excluded: new Set([...Object.keys(state.retiredAtMs), ...rejected]),
-      relaxDomain,
-      proven
+      relaxDomain
     })
     if (candidates.length === 0) {
       continue
@@ -195,15 +186,15 @@ async function fillSeats(
   if (initial.members.length >= CURSOR_STABLE_POOL_SIZE || ports.now() < fillRetryAtMs) {
     return { state: initial, fillRetryAtMs }
   }
-  const ranking = await ports.rankCandidates(context.catalog)
-  const ranked = ranking.names.flatMap((name) => {
+  const rankedNames = await ports.rankCandidates(context.catalog)
+  const ranked = rankedNames.flatMap((name) => {
     const entry = byName.get(name)
     return entry ? [entry.candidate] : []
   })
   const rejected = new Set<string>()
   let state = initial
   while (state.members.length < CURSOR_STABLE_POOL_SIZE) {
-    const step = await admitNext(context, state, ranked, ranking.proven, rejected)
+    const step = await admitNext(context, state, ranked, rejected)
     if (step.kind === 'admitted') {
       state = step.state
       continue

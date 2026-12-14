@@ -321,20 +321,45 @@ describe('scoreNodeEvidence', () => {
 
 describe('rankByEvidence', () => {
   const evidence = new Map<string, NodeEvidence>([
-    ['good', { tier: 'proven', failureRate: 0.0002, attempts: 30_000 }],
-    ['good2', { tier: 'proven', failureRate: 0.001, attempts: 9000 }],
-    ['meh', { tier: 'unknown', failureRate: 0.003, attempts: 9000 }],
-    ['awful', { tier: 'bad', failureRate: 0.02, attempts: 9000 }]
+    ['proven-best', { tier: 'proven', failureRate: 0.0001, upperBound: 0.0004, attempts: 30_000 }],
+    ['proven-good', { tier: 'proven', failureRate: 0.0005, upperBound: 0.0016, attempts: 9000 }],
+    ['clean-900', { tier: 'unknown', failureRate: 0, upperBound: 0.0042, attempts: 900 }],
+    ['clean-80', { tier: 'unknown', failureRate: 0, upperBound: 0.045, attempts: 80 }],
+    ['tiny-clean', { tier: 'unknown', failureRate: 0, upperBound: 0.65, attempts: 2 }],
+    ['noisy-low', { tier: 'unknown', failureRate: 0.003, upperBound: 0.005, attempts: 9000 }],
+    ['noisy-high', { tier: 'unknown', failureRate: 0.08, upperBound: 0.25, attempts: 25 }],
+    ['awful', { tier: 'bad', failureRate: 0.02, upperBound: 0.03, attempts: 9000 }]
   ])
 
-  it('moves proven nodes to the front, drops bad ones and keeps the rest in order', () => {
-    assert.deepEqual(rankByEvidence(['new1', 'awful', 'meh', 'good2', 'new2', 'good'], evidence), [
-      'good2',
-      'good',
-      'new1',
-      'meh',
-      'new2'
-    ])
+  it('orders proven (by upperBound) → clean≥20 (by upperBound) → untested/thin (input order) → noisy (by failureRate) and drops bad', () => {
+    assert.deepEqual(
+      rankByEvidence(
+        [
+          'new1',
+          'awful',
+          'noisy-high',
+          'clean-80',
+          'proven-good',
+          'tiny-clean',
+          'noisy-low',
+          'new2',
+          'clean-900',
+          'proven-best'
+        ],
+        evidence
+      ),
+      [
+        'proven-best',
+        'proven-good',
+        'clean-900',
+        'clean-80',
+        'new1',
+        'tiny-clean',
+        'new2',
+        'noisy-low',
+        'noisy-high'
+      ]
+    )
   })
 
   it('leaves the order alone when there is no evidence at all', () => {

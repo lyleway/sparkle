@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { after, before, beforeEach, describe, it } from 'node:test'
 import { CURSOR_DEDICATED_GROUP_NAME, CURSOR_STABLE_POOL_GROUP_NAME } from './cursorProxyGroup'
 import { POOL_HEALTH_CHECK, poolNodeNameOf } from './cursorStablePoolCore'
+import { POOL_STATE_VERSION } from './cursorStablePoolState'
 import {
   GROUP,
   groupNames,
@@ -15,6 +16,7 @@ import {
 } from './factoryRig'
 
 const poolOf = (names: string[], profileId = 'p1'): RigState['stablePool'] => ({
+  version: POOL_STATE_VERSION,
   profileId,
   members: names.map((name) => ({ name, deadStrikes: 0 })),
   retiredAtMs: {}

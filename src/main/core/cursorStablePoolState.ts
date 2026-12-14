@@ -1,5 +1,5 @@
 // [INPUT] 无本地依赖
-// [OUTPUT] PoolMemberState · PoolState · LivenessUpdate · DEAD_STRIKES_TO_EVICT · RETIRE_TTL_MS · emptyPoolState · parsePoolState · poolMemberNames · pruneRetired · recordLiveness · evictMembers · removeMembers · admitMember
+// [OUTPUT] POOL_STATE_VERSION · PoolMemberState · PoolState · LivenessUpdate · DEAD_STRIKES_TO_EVICT · RETIRE_TTL_MS · emptyPoolState · parsePoolState · poolMemberNames · pruneRetired · recordLiveness · evictMembers · removeMembers · admitMember
 // [POS] Cursor 稳定池的持久状态与纯转移：成员（按入池先后，即 fallback 优先级）、连续死亡计数、被淘汰节点的冷却记录。
 // 不碰 IO 与时钟（时间由调用方传入），落盘在 cursorStablePoolStore，编排在 cursorStablePoolMaintainer。
 
@@ -10,7 +10,11 @@ export interface PoolMemberState {
   readonly deadStrikes: number
 }
 
+/** 状态结构版本：不匹配的旧落盘整份丢弃，确保准入策略升级后重新建池。 */
+export const POOL_STATE_VERSION = 2 as const
+
 export interface PoolState {
+  readonly version: typeof POOL_STATE_VERSION
   /** 成员只对产生它的订阅有意义：订阅切换后整份状态作废。 */
   readonly profileId: string
   /** 顺序即 fallback 优先级：先入池的在前，稳定优先于最优。 */
@@ -29,7 +33,7 @@ export const DEAD_STRIKES_TO_EVICT = 2
 export const RETIRE_TTL_MS = 12 * 60 * 60 * 1000
 
 export function emptyPoolState(profileId: string): PoolState {
-  return { profileId, members: [], retiredAtMs: {} }
+  return { version: POOL_STATE_VERSION, profileId, members: [], retiredAtMs: {} }
 }
 
 export function poolMemberNames(state: PoolState): string[] {
@@ -56,8 +60,13 @@ export function parsePoolState(raw: unknown): PoolState | undefined {
   if (typeof raw !== 'object' || raw === null) {
     return undefined
   }
-  const { profileId, members, retiredAtMs } = raw as Record<string, unknown>
-  if (typeof profileId !== 'string' || profileId.length === 0 || !Array.isArray(members)) {
+  const { version, profileId, members, retiredAtMs } = raw as Record<string, unknown>
+  if (
+    version !== POOL_STATE_VERSION ||
+    typeof profileId !== 'string' ||
+    profileId.length === 0 ||
+    !Array.isArray(members)
+  ) {
     return undefined
   }
   if (typeof retiredAtMs !== 'object' || retiredAtMs === null || Array.isArray(retiredAtMs)) {
@@ -78,7 +87,12 @@ export function parsePoolState(raw: unknown): PoolState | undefined {
     }
     retired[name] = atMs
   }
-  return { profileId, members: [...unique.values()], retiredAtMs: retired }
+  return {
+    version: POOL_STATE_VERSION,
+    profileId,
+    members: [...unique.values()],
+    retiredAtMs: retired
+  }
 }
 
 /**

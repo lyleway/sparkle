@@ -1,14 +1,15 @@
-// [INPUT] cursorStablePoolMaintainer::maintainCursorStablePool/INITIAL_POOL_MEMORY/PoolPorts/PoolLivenessProbe/RankedCandidates (POS: Cursor 稳定池的维护编排) ·
-//         cursorStablePoolCore::POOL_HEALTH_CHECK/CursorProbeOutcome/selectPoolCatalog/resolvePoolLiveness/walkCursorPoolCandidates (POS: Cursor 稳定池的纯逻辑) ·
+// [INPUT] cursorStablePoolMaintainer::maintainCursorStablePool/INITIAL_POOL_MEMORY/PoolPorts/PoolLivenessProbe (POS: Cursor 稳定池的维护编排) ·
+//         cursorStablePoolCore::CURSOR_POOL_MIN_THROUGHPUT_KBPS/POOL_HEALTH_CHECK/CursorProbeOutcome/CursorThroughputOutcome/selectPoolCatalog/resolvePoolLiveness/walkCursorPoolCandidates (POS: Cursor 稳定池的纯逻辑) ·
 //         cursorProxyGroup::CURSOR_DELAY_TEST_URL (POS: Sparkle 分组名与目标地址常量) ·
 //         cursorStablePoolPinRuntime::pollStablePoolPinNow (POS: Cursor 稳定池粘性固定接线) ·
 //         cursorStablePoolStore::loadCursorStablePoolState/saveCursorStablePoolState (POS: 稳定池状态的落盘) ·
-//         cursorNodeEvidenceStore::refreshCursorNodeEvidence · cursorNodeEvidenceCore::rankByEvidence/NodeEvidence (POS: 节点稳定度台账) ·
+//         cursorNodeEvidenceStore::refreshCursorNodeEvidence · cursorNodeEvidenceCore::MIN_ATTEMPTS_FOR_CLEAN_BOOST/rankByEvidence/NodeEvidence (POS: 节点稳定度台账) ·
 //         defaultAutoSwitchProxy::AUTO_SELECT_DELAY_PROBE_URL (POS: 自动选择测速目标) ·
 //         sparkleFastLatencyOrder::loadSparkleFastDelaySnapshot (POS: sparkle-fast 延迟序) ·
 //         sparkleFastLatencyOrderCore::collectNodeDelays (POS: 历史折算与迟滞) ·
-//         sparkleFastProviderCore::FAST_NODE_PROVIDER_FILENAME/FAST_NODE_PROVIDER_ID/orderProxiesByRegionPriority/NodeDelayMap (POS: sparkle-fast provider 与地区排序) ·
-//         regionPriority::resolveAiDedicatedRegionPriority (POS: 地区优先级与地区匹配) ·
+//         sparkleFastProviderCore::FAST_NODE_PROVIDER_FILENAME/FAST_NODE_PROVIDER_ID/NodeDelayMap (POS: sparkle-fast provider 与地区排序) ·
+//         sparkleThroughputProbe::measureNodeThroughput/GOOGLE_TARGET/CONTROL_TARGET/ThroughputTarget (POS: 单节点下载吞吐实测) ·
+//         sparkleNodeQualityCore::ThroughputReading (POS: 节点质量闸门纯决策层) ·
 //         overrideProfile::overrideProfile (POS: 覆写层) · provider::extractProxies (POS: provider 文件热刷新) ·
 //         mihomoApi::mihomoProxies/mihomoProxyProviders/mihomoProviderLeafDelay (POS: mihomo 控制器访问层) ·
 //         mihomoProbeCoordinator::withMihomoDelayProbeSlot (POS: 全局 delay 并发槽) ·
@@ -16,9 +17,9 @@
 //         service/serviceErrors::ServiceAPIError/isServiceConnectionError (POS: service API 连接/拒绝错误分类) ·
 //         networkStartupGraceCore::NETWORK_MONITOR_STARTUP_GRACE_MS (POS: 内核就绪后的启动宽限常量) ·
 //         runtimeConfigSync::regenerateAndSyncProfile (POS: 运行时配置对齐接线) · utils/dirs::profilesDir · utils/yaml::parseYaml · utils/log::appendAppLog
-// [OUTPUT] RankCandidateDeps · classifyCursorProbeError · loadFastDelays · rankPoolCandidates · runCursorStablePoolMaintenance · startCursorStablePoolLoop
-// [POS] Cursor 稳定池维护的运行时接线：把订阅、主 provider 独立双次直测 api2.cursor.sh、控制器与配置对齐装配成维护编排的端口，完全独立于自动选择吞吐沉底与 Gemini 地区锁；
-// 延迟样本优先合并主订阅 provider（覆盖全部商用节点）与 sparkle-fast 的实时内存记录，回退磁盘快照时按 sparkle-fast-proxies.yaml 原集校验指纹。
+// [OUTPUT] RankCandidateDeps · classifyCursorProbeError · probeCursorThroughput · loadFastDelays · rankPoolCandidates · runCursorStablePoolMaintenance · startCursorStablePoolLoop
+// [POS] Cursor 稳定池维护的运行时接线：把订阅、主 provider 双次直测 api2.cursor.sh + 独立下载吞吐底线（≥150 KB/s，仅入池把关、不读写自动选择沉底与 Gemini 地区锁）、控制器与配置对齐装配成维护编排的端口；
+// 排序严格以稳定度台账优先、延迟次之，严禁按地区选优；延迟样本优先合并主订阅 provider 与 sparkle-fast 的实时内存记录，回退磁盘快照时按 sparkle-fast-proxies.yaml 原集校验指纹。
 // 开关与 Cursor 规则注入同源：`cursorBidiOptimize` 关闭时规则不会把 Cursor 流量引向专用组，池既不注入也不维护。
 
 import { readFile } from 'fs/promises'
@@ -29,15 +30,21 @@ import { profilesDir } from '../utils/dirs'
 import { describeError } from '../utils/errorMessage'
 import { appendAppLog } from '../utils/log'
 import { parseYaml } from '../utils/yaml'
-import { rankByEvidence, type NodeEvidence } from './cursorNodeEvidenceCore'
+import {
+  MIN_ATTEMPTS_FOR_CLEAN_BOOST,
+  rankByEvidence,
+  type NodeEvidence
+} from './cursorNodeEvidenceCore'
 import { refreshCursorNodeEvidence } from './cursorNodeEvidenceStore'
 import { CURSOR_DELAY_TEST_URL } from './cursorProxyGroup'
 import {
+  CURSOR_POOL_MIN_THROUGHPUT_KBPS,
   POOL_HEALTH_CHECK,
   resolvePoolLiveness,
   selectPoolCatalog,
   walkCursorPoolCandidates,
-  type CursorProbeOutcome
+  type CursorProbeOutcome,
+  type CursorThroughputOutcome
 } from './cursorStablePoolCore'
 import {
   INITIAL_POOL_MEMORY,
@@ -45,8 +52,7 @@ import {
   type PoolCatalog,
   type PoolLivenessProbe,
   type PoolPorts,
-  type PoolRuntimeMemory,
-  type RankedCandidates
+  type PoolRuntimeMemory
 } from './cursorStablePoolMaintainer'
 import { pollStablePoolPinNow } from './cursorStablePoolPinRuntime'
 import { loadCursorStablePoolState, saveCursorStablePoolState } from './cursorStablePoolStore'
@@ -57,15 +63,20 @@ import { isMihomoApiResourceNotFoundError } from './mihomoProxyDelayCore'
 import { NETWORK_MONITOR_STARTUP_GRACE_MS } from './networkStartupGraceCore'
 import { overrideProfile } from './overrideProfile'
 import { extractProxies } from './provider'
-import { resolveAiDedicatedRegionPriority } from './regionPriority'
 import { loadSparkleFastDelaySnapshot } from './sparkleFastLatencyOrder'
 import { collectNodeDelays } from './sparkleFastLatencyOrderCore'
 import {
   FAST_NODE_PROVIDER_FILENAME,
   FAST_NODE_PROVIDER_ID,
-  orderProxiesByRegionPriority,
   type NodeDelayMap
 } from './sparkleFastProviderCore'
+import type { ThroughputReading } from './sparkleNodeQualityCore'
+import {
+  CONTROL_TARGET,
+  GOOGLE_TARGET,
+  measureNodeThroughput,
+  type ThroughputTarget
+} from './sparkleThroughputProbe'
 
 /** 节点质量以小时级速度变化，半小时一轮足够及时；更密只会多做无意义的重载与探测。 */
 const MAINTENANCE_INTERVAL_MS = 30 * 60 * 1000
@@ -129,46 +140,101 @@ export async function loadFastDelays(profileId?: string): Promise<NodeDelayMap> 
 }
 
 export interface RankCandidateDeps {
-  getRegionPriority: () => Promise<string[]>
   loadDelays: (profileId: string) => Promise<NodeDelayMap>
   loadEvidence: () => Promise<ReadonlyMap<string, NodeEvidence>>
   log: (message: string) => Promise<void>
 }
 
+function hasPositiveStabilityEvidence(ev: NodeEvidence | undefined): boolean {
+  if (!ev) {
+    return false
+  }
+  return (
+    ev.tier === 'proven' || (ev.failureRate === 0 && ev.attempts >= MIN_ATTEMPTS_FOR_CLEAN_BOOST)
+  )
+}
+
+/**
+ * 候选排序：严禁按地区选优，先按实测延迟升序（无样本的稳健节点附在末尾），再交由台账按四档稳定度重排：
+ * proven → 零失败且样本达标 → 未测（按延迟升序）→ 已有失败记录（未达 bad）；bad 直接剔除。
+ */
 export async function rankPoolCandidates(
   catalog: PoolCatalog,
   deps: RankCandidateDeps
-): Promise<RankedCandidates> {
-  const records = catalog.entries.map((entry) => entry.record)
-  const [proxySwitchPriority, delays, evidence] = await Promise.all([
-    deps.getRegionPriority(),
+): Promise<string[]> {
+  const [delays, evidence] = await Promise.all([
     deps.loadDelays(catalog.profileId),
     deps.loadEvidence()
   ])
-  const ordered = orderProxiesByRegionPriority(
-    records,
-    resolveAiDedicatedRegionPriority(proxySwitchPriority),
-    { delayMs: delays }
-  )
-  // 没有延迟样本的未证明节点暂不盲测；已被台账证明稳定的节点始终保留，交由双次直测把关
-  const alive = ordered
-    .map((record) => String(record.name))
-    .filter((name) => delays.has(name) || evidence.get(name)?.tier === 'proven')
-  const names = rankByEvidence(alive, evidence)
-  const proven = new Set(names.filter((name) => evidence.get(name)?.tier === 'proven'))
+  const eligible = catalog.entries
+    .map((entry, index) => ({
+      name: entry.candidate.name,
+      index,
+      delay: delays.get(entry.candidate.name) ?? Number.POSITIVE_INFINITY
+    }))
+    .filter(
+      (item) => Number.isFinite(item.delay) || hasPositiveStabilityEvidence(evidence.get(item.name))
+    )
+    .sort((a, b) => (a.delay !== b.delay ? a.delay - b.delay : a.index - b.index))
+    .map((item) => item.name)
+  const names = rankByEvidence(eligible, evidence)
   if (evidence.size > 0) {
+    const provenCount = names.filter((name) => evidence.get(name)?.tier === 'proven').length
+    const cleanCount = names.filter((name) => {
+      const ev = evidence.get(name)
+      return (
+        ev?.tier === 'unknown' &&
+        ev.failureRate === 0 &&
+        ev.attempts >= MIN_ATTEMPTS_FOR_CLEAN_BOOST
+      )
+    }).length
     await deps.log(
-      `candidates ranked by stability evidence: ${proven.size} proven first, ${alive.length - names.length} excluded as unstable`
+      `candidates ranked by stability: ${provenCount} proven, ${cleanCount} clean, ${eligible.length - names.length} excluded as unstable`
     )
   }
-  return { names, proven }
+  return names
 }
 
 const runtimeRankDeps: RankCandidateDeps = {
-  getRegionPriority: async () => (await getAppConfig()).proxySwitchPriority ?? [],
   loadDelays: loadFastDelays,
   loadEvidence: () => refreshCursorNodeEvidence(),
   log
+}
+
+/**
+ * 单节点准入带宽实测（完全不读不写 `自动选择` 沉底缓存）：
+ * 先测 `GOOGLE_TARGET`（128 KiB）：测出速率即直接回报（低速立即拦截，不给本地 CDN 边缘绕过漏洞）；
+ * 仅在主目标零数据失败时再测 `CONTROL_TARGET`，避免仅屏蔽 Google 的高速节点被误杀。
+ */
+export async function probeCursorThroughput(
+  node: string,
+  measure: (
+    name: string,
+    target: ThroughputTarget
+  ) => Promise<ThroughputReading> = measureNodeThroughput
+): Promise<CursorThroughputOutcome> {
+  const primary = await measure(node, GOOGLE_TARGET)
+  if (primary.kind === 'unavailable') {
+    return { kind: 'unavailable', reason: 'throughput probe channel unavailable' }
+  }
+  if (primary.kind === 'measured') {
+    return { kind: 'measured', kbps: primary.kbps }
+  }
+  const control = await measure(node, CONTROL_TARGET)
+  if (control.kind === 'unavailable') {
+    return { kind: 'unavailable', reason: 'throughput probe channel unavailable' }
+  }
+  return control.kind === 'measured' ? { kind: 'measured', kbps: control.kbps } : { kind: 'failed' }
+}
+
+async function probeCursorThroughputWithLog(node: string): Promise<CursorThroughputOutcome> {
+  const outcome = await probeCursorThroughput(node)
+  if (outcome.kind === 'measured' && outcome.kbps < CURSOR_POOL_MIN_THROUGHPUT_KBPS) {
+    await log(
+      `skipped ${node} (throughput ${Math.round(outcome.kbps)} KB/s < ${CURSOR_POOL_MIN_THROUGHPUT_KBPS} KB/s)`
+    )
+  }
+  return outcome
 }
 
 /**
@@ -231,7 +297,11 @@ function createPorts(): PoolPorts {
       }
     },
     walk: (candidates, profileId) =>
-      walkCursorPoolCandidates(candidates, (node) => probeCursorCandidate(profileId, node)),
+      walkCursorPoolCandidates(
+        candidates,
+        (node) => probeCursorCandidate(profileId, node),
+        probeCursorThroughputWithLog
+      ),
     applyMembership,
     log
   }

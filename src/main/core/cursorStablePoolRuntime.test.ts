@@ -107,32 +107,49 @@ describe('cursorStablePoolRuntime', () => {
     mkdirSync(profilesDir, { recursive: true })
   })
 
-  it('keeps proven nodes even without delay samples, excludes HK and bad nodes, and ignores AutoSelect/Gemini caches', async () => {
+  it('ranks purely by stability and latency with zero region bias, excluding HK/RU and bad nodes', async () => {
     const catalog = catalogOf(
       node('🇭🇰 香港 01', 'hk1.example.com'),
+      node('🇯🇵 俄罗斯 B75', 'ru1.example.com'),
       node('🇯🇵 日本 bad', 'jp1.example.com'),
-      node('🇯🇵 日本 unknown', 'jp2.example.com'),
+      node('🇯🇵 日本 slow-rtt', 'jp2.example.com'),
+      node('🇺🇸 美国 fast-rtt', 'us1.example.com'),
+      node('🇺🇸 美国 clean-900', 'us2.example.com'),
       node('🇹🇼 台湾 proven', 'tw1.example.com'),
       node('🇰🇷 韩国 proven unsampled', 'kr1.example.com', 'anytls'),
-      node('🇯🇵 日本 unsampled unknown', 'jp3.example.com')
+      node('🇯🇵 日本 noisy', 'jp3.example.com'),
+      node('🇯🇵 日本 unsampled unknown', 'jp4.example.com')
     )
     const logs: string[] = []
     const requestedProfileIds: string[] = []
     const ranked = await runtime.rankPoolCandidates(catalog, {
-      getRegionPriority: async () => ['台湾', '日本', '韩国'],
       loadDelays: async (profileId) => {
         requestedProfileIds.push(profileId)
         return new Map([
-          ['🇯🇵 日本 bad', 40],
-          ['🇯🇵 日本 unknown', 60],
+          ['🇯🇵 日本 bad', 30],
+          ['🇯🇵 日本 noisy', 35],
+          ['🇺🇸 美国 fast-rtt', 50],
+          ['🇯🇵 日本 slow-rtt', 120],
+          ['🇺🇸 美国 clean-900', 180],
           ['🇹🇼 台湾 proven', 90]
         ])
       },
       loadEvidence: async () =>
         new Map<string, NodeEvidence>([
-          ['🇯🇵 日本 bad', { tier: 'bad', failureRate: 0.04, attempts: 3000 }],
-          ['🇹🇼 台湾 proven', { tier: 'proven', failureRate: 0.0003, attempts: 15_000 }],
-          ['🇰🇷 韩国 proven unsampled', { tier: 'proven', failureRate: 0.0002, attempts: 20_000 }]
+          ['🇯🇵 日本 bad', { tier: 'bad', failureRate: 0.04, upperBound: 0.05, attempts: 3000 }],
+          [
+            '🇹🇼 台湾 proven',
+            { tier: 'proven', failureRate: 0.0003, upperBound: 0.0008, attempts: 15_000 }
+          ],
+          [
+            '🇰🇷 韩国 proven unsampled',
+            { tier: 'proven', failureRate: 0.0001, upperBound: 0.0003, attempts: 20_000 }
+          ],
+          [
+            '🇺🇸 美国 clean-900',
+            { tier: 'unknown', failureRate: 0, upperBound: 0.0042, attempts: 900 }
+          ],
+          ['🇯🇵 日本 noisy', { tier: 'unknown', failureRate: 0.01, upperBound: 0.05, attempts: 100 }]
         ]),
       log: async (message) => {
         logs.push(message)
@@ -140,14 +157,42 @@ describe('cursorStablePoolRuntime', () => {
     })
 
     assert.deepEqual(requestedProfileIds, ['p1'])
-    assert.deepEqual(ranked.names, [
-      '🇹🇼 台湾 proven',
+    assert.deepEqual(ranked, [
       '🇰🇷 韩国 proven unsampled',
-      '🇯🇵 日本 unknown'
+      '🇹🇼 台湾 proven',
+      '🇺🇸 美国 clean-900',
+      '🇺🇸 美国 fast-rtt',
+      '🇯🇵 日本 slow-rtt',
+      '🇯🇵 日本 noisy'
     ])
-    assert.deepEqual([...ranked.proven].sort(), ['🇰🇷 韩国 proven unsampled', '🇹🇼 台湾 proven'])
     assert.equal(logs.length, 1)
-    assert.match(logs[0], /2 proven first, 1 excluded as unstable/)
+    assert.match(logs[0], /2 proven, 1 clean, 1 excluded as unstable/)
+  })
+
+  it('probeCursorThroughput returns primary speed directly and only falls back to control on zero-data failure', async () => {
+    const calls: string[] = []
+    // 低速主目标直接返回低速，不得借对照 CDN 绕过
+    const slow = await runtime.probeCursorThroughput('tw-i0', async (_node, target) => {
+      calls.push(target.host)
+      return { kind: 'measured', kbps: 35 }
+    })
+    assert.deepEqual(slow, { kind: 'measured', kbps: 35 })
+    assert.deepEqual(calls, ['dl.google.com'])
+
+    // 仅在主目标零数据失败时测对照目标
+    calls.length = 0
+    const rescued = await runtime.probeCursorThroughput('us-fast', async (_node, target) => {
+      calls.push(target.host)
+      return target.host === 'dl.google.com' ? { kind: 'failed' } : { kind: 'measured', kbps: 480 }
+    })
+    assert.deepEqual(rescued, { kind: 'measured', kbps: 480 })
+    assert.deepEqual(calls, ['dl.google.com', 'cdn.jsdelivr.net'])
+
+    // 设施不可用直接透传 unavailable
+    const unavailable = await runtime.probeCursorThroughput('n1', async () => ({
+      kind: 'unavailable'
+    }))
+    assert.equal(unavailable.kind, 'unavailable')
   })
 
   it('merges live main provider and sparkle-fast delays first, and falls back to disk snapshot when live is empty', async () => {

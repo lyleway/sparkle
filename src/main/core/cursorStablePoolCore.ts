@@ -2,10 +2,10 @@
 //         cursorProxyGroup::CURSOR_DEDICATED_GROUP_NAME/CURSOR_STABLE_POOL_GROUP_NAME/CURSOR_DELAY_TEST_URL (POS: Sparkle 分组命名的唯一出处) ·
 //         cursorStablePoolState::PoolState/poolMemberNames (POS: Cursor 稳定池的持久状态与纯转移) ·
 //         profileGroupNormalize::ProxyGroupConfig (POS: 订阅分组规范化) ·
-//         regionPriority::DEFAULT_REGION_PRIORITY/nodeMatchesRegion (POS: 地区优先级与地区匹配) ·
+//         regionPriority::isBlockedRegionNodeName (POS: 地区优先级与地区匹配) ·
 //         vpsProviderSplitCore::isVpsLeafProxy (POS: VPS 节点与商用节点的拆分)
-// [OUTPUT] CURSOR_STABLE_POOL_SIZE · CURSOR_POOL_MAX_CANDIDATES · CURSOR_POOL_ADMISSION_PROBES · POOL_HEALTH_CHECK · PoolTransport · PoolCandidate · PoolCatalogEntry · PoolLiveness · CursorProbeOutcome · PoolWalkOutcome · failureDomainOf · toPoolCandidate · selectPoolCatalog · planPoolAdmissions · walkCursorPoolCandidates · resolveStablePoolMembers · injectCursorStablePool · omitStablePoolNodes · poolNodeNameOf · originalNodeNameOf · resolvePoolLiveness
-// [POS] Cursor 稳定池的纯逻辑：候选建模与故障域（默认只收纯 TCP 节点，避开 hysteria2/QUIC 静默卡死）、补位候选规划（同档内软偏好跨地区且不破坏 proven 优先）、独立双次直测 api2.cursor.sh 准入遍历（完全独立于自动选择吞吐闸门与 Gemini 地区锁）、把成员以内联节点 + fallback 组注入运行时配置并收窄 Cursor 专用组、从控制器快照读出成员存活。
+// [OUTPUT] CURSOR_STABLE_POOL_SIZE · CURSOR_POOL_MAX_CANDIDATES · CURSOR_POOL_ADMISSION_PROBES · CURSOR_POOL_MIN_THROUGHPUT_KBPS · CURSOR_POOL_MAX_UNMEASURED_FAILURES · POOL_HEALTH_CHECK · PoolTransport · PoolCandidate · PoolCatalogEntry · PoolLiveness · CursorProbeOutcome · CursorThroughputOutcome · PoolWalkOutcome · failureDomainOf · isCursorBlockedNodeName · toPoolCandidate · selectPoolCatalog · planPoolAdmissions · walkCursorPoolCandidates · resolveStablePoolMembers · injectCursorStablePool · omitStablePoolNodes · poolNodeNameOf · originalNodeNameOf · resolvePoolLiveness
+// [POS] Cursor 稳定池的纯逻辑：候选建模与故障域（默认只收纯 TCP 且排除 Cursor 封禁地区节点，绝不按地区选优）、补位候选规划（严格按稳定度→延迟顺序与故障域去重）、独立双次直测 api2.cursor.sh + 独立带宽底线准入遍历（不读不写自动选择沉底与 Gemini 地区锁）、把成员以内联节点 + fallback 组注入运行时配置并收窄 Cursor 专用组、从控制器快照读出成员存活。
 // 为什么是内联节点：provider 节点在整配置重载时被替换，其上的长连接随之被切断；
 // 顶层 `proxies` 里的节点副本不属于任何 provider，整配置重载甚至移除副本都不切断已有的流，成员只在池维护流程明确换人时才变化。
 // 为什么是 fallback：它总是取首个存活成员，节点被判死后新连接立即改走后备；
@@ -21,7 +21,7 @@ import {
 } from './cursorProxyGroup'
 import { poolMemberNames, type PoolState } from './cursorStablePoolState'
 import type { ProxyGroupConfig } from './profileGroupNormalize'
-import { DEFAULT_REGION_PRIORITY, nodeMatchesRegion } from './regionPriority'
+import { isBlockedRegionNodeName } from './regionPriority'
 import { isVpsLeafProxy } from './vpsProviderSplitCore'
 
 type ProxyRecord = Record<string, unknown>
@@ -41,6 +41,15 @@ export const CURSOR_POOL_MAX_CANDIDATES = 8
 
 /** 入池前对 api2.cursor.sh 连续直测成功的次数：过滤单次偶发连通或握手抖动的节点。 */
 export const CURSOR_POOL_ADMISSION_PROBES = 2
+
+/**
+ * 入池最低有效下载吞吐（KB/s）：拦住 18–91 KB/s 的晚高峰限速蜗牛节点，
+ * 同时低于 `自动选择` 的 300 KB/s 重网页准入线，避免误杀带宽相对可用且极稳的纯 TCP 专线。
+ */
+export const CURSOR_POOL_MIN_THROUGHPUT_KBPS = 150
+
+/** 连续这么多可达候选吞吐读数全无数据时，视为吞吐探测目标或链路异常而非节点问题，中止本轮避免误拒。 */
+export const CURSOR_POOL_MAX_UNMEASURED_FAILURES = 3
 
 /** 内联副本的名字前缀：与 provider 节点、分组都不会重名，也让池节点在代理页一眼可辨。 */
 const POOL_NODE_PREFIX = '稳定池·'
@@ -64,8 +73,6 @@ export interface PoolCandidate {
   /** 故障域：同域节点倾向于同时出问题（同机房、同服务商），池成员应尽量分属不同故障域。 */
   readonly domain: string
   readonly transport: PoolTransport
-  /** 匹配到的地区标签（台湾 / 日本 / 韩国 / 新加坡 / 美国），未命中为空串。 */
-  readonly region: string
 }
 
 export interface PoolCatalogEntry {
@@ -102,8 +109,9 @@ export function failureDomainOf(server: string): string {
   return host.split('.').filter(Boolean).slice(-2).join('.')
 }
 
-function regionOf(name: string): string {
-  return DEFAULT_REGION_PRIORITY.find((region) => nodeMatchesRegion(name, region)) ?? ''
+/** AI 模型服务商明令封禁的合规黑名单（香港、俄罗斯）：不是按地区选优，其余所有地区一律平等按稳定度与带宽竞争。 */
+export function isCursorBlockedNodeName(name: string): boolean {
+  return isBlockedRegionNodeName(name) || /俄罗斯|\brussia\b/i.test(name)
 }
 
 /**
@@ -128,15 +136,14 @@ export function toPoolCandidate(proxy: ProxyRecord): PoolCandidate | undefined {
   return {
     name,
     domain: failureDomainOf(server),
-    transport: UDP_PROXY_TYPES.has(type.trim().toLowerCase()) ? 'udp' : 'tcp',
-    region: regionOf(name)
+    transport: UDP_PROXY_TYPES.has(type.trim().toLowerCase()) ? 'udp' : 'tcp'
   }
 }
 
 /**
  * 订阅叶子里可入池的商用节点（自建 VPS 另有专属通道，不占池位），同名只取第一条。
- * 只要存在纯 TCP 商用节点就排除 UDP/QUIC（hysteria2 等存在连接不断但数据面静默卡死风险），
- * 仅在整份订阅全是 UDP 节点时回落保留，防止无节点可选。
+ * 排除 Cursor/模型服务商封禁地区（香港、俄罗斯）；只要存在纯 TCP 商用节点就排除 UDP/QUIC
+ * （hysteria2 等存在连接不断但数据面静默卡死风险），仅在整份订阅全是 UDP 节点时回落保留。
  */
 export function selectPoolCatalog(proxies: readonly unknown[]): PoolCatalogEntry[] {
   const seen = new Set<string>()
@@ -147,7 +154,7 @@ export function selectPoolCatalog(proxies: readonly unknown[]): PoolCatalogEntry
     }
     const record = proxy as ProxyRecord
     const candidate = toPoolCandidate(record)
-    if (!candidate || seen.has(candidate.name)) {
+    if (!candidate || seen.has(candidate.name) || isCursorBlockedNodeName(candidate.name)) {
       continue
     }
     seen.add(candidate.name)
@@ -158,70 +165,44 @@ export function selectPoolCatalog(proxies: readonly unknown[]): PoolCatalogEntry
 }
 
 export interface AdmissionPlanInput {
-  /** 已按稳定度证据、地区优先级与延迟排好、剔除了不可用节点的候选。 */
+  /** 已严格按稳定度证据与延迟排好、剔除了不可用节点的候选（不含任何地区偏置）。 */
   readonly ranked: readonly PoolCandidate[]
   readonly members: readonly PoolCandidate[]
-  /** 冷却中、已沉底或本轮已被否决的节点名。 */
+  /** 冷却中或本轮已被否决的节点名。 */
   readonly excluded: ReadonlySet<string>
   /** 默认只收新故障域的节点；放宽后同域节点也可入选，宁可同域凑满也不留空位。 */
   readonly relaxDomain: boolean
-  /** 经稳定度台账证明稳定的节点名：地区分散偏好只在各自档位内生效，绝不让未证明节点越过已证明节点。 */
-  readonly proven?: ReadonlySet<string>
-}
-
-function preferNewRegions(
-  candidates: readonly PoolCandidate[],
-  usedRegions: ReadonlySet<string>
-): PoolCandidate[] {
-  if (usedRegions.size === 0) {
-    return [...candidates]
-  }
-  const isNewRegion = (candidate: PoolCandidate): boolean =>
-    candidate.region.length > 0 && !usedRegions.has(candidate.region)
-  return [
-    ...candidates.filter(isNewRegion),
-    ...candidates.filter((candidate) => !isNewRegion(candidate))
-  ]
 }
 
 /**
  * 本轮补位要依次验证的候选（至多 {@link CURSOR_POOL_MAX_CANDIDATES} 个）。
- * 故障域不同是硬过滤（放宽前）；跨地区只在 `proven` 与其余两档各自内部做软偏好，既避免 3 席全压在同一条海缆，
- * 也绝不让未证明节点压过已证明稳定的节点。
+ * 严格保持传入的稳定度→延迟顺序，仅按故障域去重（放宽前），不做任何地区优先或跨地区重排。
  */
 export function planPoolAdmissions(input: AdmissionPlanInput): string[] {
-  const { ranked, members, excluded, relaxDomain, proven } = input
+  const { ranked, members, excluded, relaxDomain } = input
   const memberNames = new Set(members.map((member) => member.name))
   const usedDomains = new Set(members.map((member) => member.domain))
-  const usedRegions = new Set(
-    members.map((member) => member.region).filter((region) => region.length > 0)
-  )
-  const eligible = ranked.filter(
-    (candidate) =>
-      !memberNames.has(candidate.name) &&
-      !excluded.has(candidate.name) &&
-      (relaxDomain || !usedDomains.has(candidate.domain))
-  )
-  const ordered =
-    proven && proven.size > 0
-      ? [
-          ...preferNewRegions(
-            eligible.filter((candidate) => proven.has(candidate.name)),
-            usedRegions
-          ),
-          ...preferNewRegions(
-            eligible.filter((candidate) => !proven.has(candidate.name)),
-            usedRegions
-          )
-        ]
-      : preferNewRegions(eligible, usedRegions)
-  return ordered.slice(0, CURSOR_POOL_MAX_CANDIDATES).map((candidate) => candidate.name)
+  return ranked
+    .filter(
+      (candidate) =>
+        !memberNames.has(candidate.name) &&
+        !excluded.has(candidate.name) &&
+        (relaxDomain || !usedDomains.has(candidate.domain))
+    )
+    .slice(0, CURSOR_POOL_MAX_CANDIDATES)
+    .map((candidate) => candidate.name)
 }
 
 export type CursorProbeOutcome =
   | { readonly kind: 'ok'; readonly delayMs: number }
   | { readonly kind: 'failed' }
   /** 控制器不可达、provider 未加载或本地探测槽超时：不能归咎于候选节点。 */
+  | { readonly kind: 'unavailable'; readonly reason: string }
+
+export type CursorThroughputOutcome =
+  | { readonly kind: 'measured'; readonly kbps: number }
+  | { readonly kind: 'failed' }
+  /** 本地探测监听器或通道不可用：不能归咎于候选节点。 */
   | { readonly kind: 'unavailable'; readonly reason: string }
 
 export type PoolWalkOutcome =
@@ -235,21 +216,25 @@ export type PoolWalkOutcome =
   | { readonly kind: 'unverified'; readonly reason: string; readonly rejected: readonly string[] }
 
 /**
- * 按序验证候选对 `api2.cursor.sh` 的直连可达性：每个候选连续成功 {@link attempts} 次即入池；
- * 任一次返回 `unavailable` 立即中止遍历（不消耗冷静期、不归咎候选）。
+ * 按序验证候选对 `api2.cursor.sh` 的直连可达性与有效带宽底线：
+ * 先连续 {@link attempts} 次直测 `api2.cursor.sh`，全部通过后再实测下载吞吐（必须 ≥ {@link minKbps} KB/s）；
+ * 任一步返回 `unavailable` 或吞吐连续 {@link CURSOR_POOL_MAX_UNMEASURED_FAILURES} 次无数据则中止遍历（不消耗冷静期）。
  */
 export async function walkCursorPoolCandidates(
   candidates: readonly string[],
-  probe: (node: string) => Promise<CursorProbeOutcome>,
-  attempts: number = CURSOR_POOL_ADMISSION_PROBES
+  probeReachability: (node: string) => Promise<CursorProbeOutcome>,
+  probeThroughput: (node: string) => Promise<CursorThroughputOutcome>,
+  attempts: number = CURSOR_POOL_ADMISSION_PROBES,
+  minKbps: number = CURSOR_POOL_MIN_THROUGHPUT_KBPS
 ): Promise<PoolWalkOutcome> {
   const required = Math.max(1, Math.floor(attempts))
   const rejected: string[] = []
+  let unmeasuredFailures = 0
   for (const node of candidates) {
     const delays: number[] = []
     let failed = false
     for (let attempt = 0; attempt < required; attempt += 1) {
-      const result = await probe(node)
+      const result = await probeReachability(node)
       if (result.kind === 'unavailable') {
         return { kind: 'unverified', reason: result.reason, rejected }
       }
@@ -259,11 +244,30 @@ export async function walkCursorPoolCandidates(
       }
       delays.push(result.delayMs)
     }
-    if (!failed) {
-      const detail = `api2.cursor.sh ${delays.map((ms) => `${Math.round(ms)}ms`).join(' / ')}`
-      return { kind: 'passed', node, detail, rejected }
+    if (failed) {
+      rejected.push(node)
+      continue
     }
-    rejected.push(node)
+    const throughput = await probeThroughput(node)
+    if (throughput.kind === 'unavailable') {
+      return { kind: 'unverified', reason: throughput.reason, rejected }
+    }
+    if (throughput.kind === 'failed') {
+      unmeasuredFailures += 1
+      if (unmeasuredFailures >= CURSOR_POOL_MAX_UNMEASURED_FAILURES) {
+        return { kind: 'unverified', reason: 'throughput probe failed consecutively', rejected }
+      }
+      rejected.push(node)
+      continue
+    }
+    unmeasuredFailures = 0
+    if (throughput.kbps < minKbps) {
+      rejected.push(node)
+      continue
+    }
+    const rttText = delays.map((ms) => `${Math.round(ms)}ms`).join(' / ')
+    const detail = `api2.cursor.sh ${rttText}, ${Math.round(throughput.kbps)} KB/s`
+    return { kind: 'passed', node, detail, rejected }
   }
   return { kind: 'exhausted', rejected }
 }

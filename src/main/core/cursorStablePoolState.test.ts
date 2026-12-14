@@ -6,6 +6,7 @@ import {
   emptyPoolState,
   evictMembers,
   parsePoolState,
+  POOL_STATE_VERSION,
   poolMemberNames,
   pruneRetired,
   recordLiveness,
@@ -17,6 +18,7 @@ import {
 const NOW = 1_700_000_000_000
 
 const poolOf = (names: string[], extra: Partial<PoolState> = {}): PoolState => ({
+  version: POOL_STATE_VERSION,
   profileId: 'p1',
   members: names.map((name) => ({ name, deadStrikes: 0 })),
   retiredAtMs: {},
@@ -40,16 +42,48 @@ describe('parsePoolState', () => {
       'text',
       [],
       { members: [], retiredAtMs: {} },
-      { profileId: '', members: [], retiredAtMs: {} },
-      { profileId: 'p1', members: {}, retiredAtMs: {} },
-      { profileId: 'p1', members: [], retiredAtMs: [] },
-      { profileId: 'p1', members: [], retiredAtMs: { a: 'yesterday' } },
-      { profileId: 'p1', members: [], retiredAtMs: { a: Number.NaN } },
-      { profileId: 'p1', members: [{ name: '', deadStrikes: 0 }], retiredAtMs: {} },
-      { profileId: 'p1', members: [{ name: 'a', deadStrikes: -1 }], retiredAtMs: {} },
-      { profileId: 'p1', members: [{ name: 'a', deadStrikes: 1.5 }], retiredAtMs: {} },
-      { profileId: 'p1', members: [{ name: 'a' }], retiredAtMs: {} },
-      { profileId: 'p1', members: [null], retiredAtMs: {} }
+      { profileId: 'p1', members: [], retiredAtMs: {} },
+      { version: 1, profileId: 'p1', members: [], retiredAtMs: {} },
+      { version: POOL_STATE_VERSION, profileId: '', members: [], retiredAtMs: {} },
+      { version: POOL_STATE_VERSION, profileId: 'p1', members: {}, retiredAtMs: {} },
+      { version: POOL_STATE_VERSION, profileId: 'p1', members: [], retiredAtMs: [] },
+      {
+        version: POOL_STATE_VERSION,
+        profileId: 'p1',
+        members: [],
+        retiredAtMs: { a: 'yesterday' }
+      },
+      {
+        version: POOL_STATE_VERSION,
+        profileId: 'p1',
+        members: [],
+        retiredAtMs: { a: Number.NaN }
+      },
+      {
+        version: POOL_STATE_VERSION,
+        profileId: 'p1',
+        members: [{ name: '', deadStrikes: 0 }],
+        retiredAtMs: {}
+      },
+      {
+        version: POOL_STATE_VERSION,
+        profileId: 'p1',
+        members: [{ name: 'a', deadStrikes: -1 }],
+        retiredAtMs: {}
+      },
+      {
+        version: POOL_STATE_VERSION,
+        profileId: 'p1',
+        members: [{ name: 'a', deadStrikes: 1.5 }],
+        retiredAtMs: {}
+      },
+      {
+        version: POOL_STATE_VERSION,
+        profileId: 'p1',
+        members: [{ name: 'a' }],
+        retiredAtMs: {}
+      },
+      { version: POOL_STATE_VERSION, profileId: 'p1', members: [null], retiredAtMs: {} }
     ]
     for (const raw of broken) {
       assert.equal(parsePoolState(raw), undefined, JSON.stringify(raw))
@@ -58,6 +92,7 @@ describe('parsePoolState', () => {
 
   it('keeps one entry per member name', () => {
     const parsed = parsePoolState({
+      version: POOL_STATE_VERSION,
       profileId: 'p1',
       members: [
         { name: 'a', deadStrikes: 0 },

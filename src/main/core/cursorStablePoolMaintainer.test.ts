@@ -16,26 +16,18 @@ import {
 import { DEAD_STRIKES_TO_EVICT, RETIRE_TTL_MS, type PoolState } from './cursorStablePoolState'
 
 describe('maintainCursorStablePool: building the pool', () => {
-  it('fills every seat with the best qualified nodes, preferring new failure domains and regions', async () => {
+  it('fills every seat strictly by stability rank and failure-domain diversity without region bias', async () => {
     const world = worldOf()
 
     const outcome = await run(world)
 
-    assert.deepEqual(membersOf(world), ['台湾-a', '韩国-d', '新加坡-e'])
+    assert.deepEqual(membersOf(world), ['台湾-a', '台湾-c', '韩国-d'])
     assert.equal(membersOf(world).length, CURSOR_STABLE_POOL_SIZE)
     assert.equal(outcome.changed, true)
     assert.deepEqual(world.applied, [PROFILE], 'one reload for the whole pool, not one per seat')
   })
 
-  it('keeps proven nodes ahead of unknown cross-region nodes when filling seats', async () => {
-    const world = worldOf({ proven: new Set(['台湾-a', '台湾-c']) })
-
-    await run(world)
-
-    assert.deepEqual(membersOf(world), ['台湾-a', '台湾-c', '韩国-d'])
-  })
-
-  it('skips candidates that fail the api2.cursor.sh probe and admits the next qualified node', async () => {
+  it('skips candidates that fail admission probes and admits the next qualified node', async () => {
     const world = worldOf({ failing: new Set(['台湾-a']) })
 
     await run(world)
@@ -106,7 +98,7 @@ describe('maintainCursorStablePool: building the pool', () => {
     await run(world)
 
     assert.equal(world.stored?.profileId, PROFILE)
-    assert.deepEqual(membersOf(world), ['台湾-a', '韩国-d', '新加坡-e'])
+    assert.deepEqual(membersOf(world), ['台湾-a', '台湾-c', '韩国-d'])
   })
 })
 
@@ -188,8 +180,7 @@ describe('maintainCursorStablePool: members that stop working', () => {
     const world = worldOf({
       stored: cooling(),
       livenessProbe: livenessOf({ '台湾-a': true, '韩国-d': true }),
-      ranked: ['台湾-c', '台湾-a', '韩国-d', '新加坡-e'],
-      proven: new Set(['台湾-c'])
+      ranked: ['台湾-c', '台湾-a', '韩国-d', '新加坡-e']
     })
 
     await run(world)
@@ -228,7 +219,7 @@ describe('maintainCursorStablePool: members that stop working', () => {
 
     await run(world)
 
-    assert.deepEqual(membersOf(world), ['台湾-a', '韩国-d', '新加坡-e'])
+    assert.deepEqual(membersOf(world), ['台湾-a', '韩国-d', '台湾-c'])
     assert.deepEqual(world.stored?.retiredAtMs, {})
   })
 

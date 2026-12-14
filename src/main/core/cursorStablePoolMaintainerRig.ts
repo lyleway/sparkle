@@ -1,6 +1,6 @@
 // [INPUT] cursorStablePoolCore::toPoolCandidate/PoolCatalogEntry/PoolLiveness/PoolWalkOutcome (POS: Cursor 稳定池的纯逻辑) ·
 //         cursorStablePoolMaintainer::INITIAL_POOL_MEMORY/maintainCursorStablePool/PoolCatalog/PoolLivenessProbe/PoolPorts/PoolRuntimeMemory (POS: Cursor 稳定池的维护编排，被测对象) ·
-//         cursorStablePoolState::poolMemberNames/PoolState (POS: Cursor 稳定池的持久状态与纯转移)
+//         cursorStablePoolState::POOL_STATE_VERSION/poolMemberNames/PoolState (POS: Cursor 稳定池的持久状态与纯转移)
 // [OUTPUT] START · PROFILE · CATALOG · World · entry · catalogOf · worldOf · poolOf · livenessOf · run · membersOf
 // [POS] cursorStablePoolMaintainer.test.ts 共用夹具：维护编排的全部端口换成读写同一份「世界状态」的替身，
 //       端口调用按类别记账，测试只摆世界、跑一轮、断言记账与落盘结果。仅供测试使用。
@@ -20,7 +20,7 @@ import {
   type PoolPorts,
   type PoolRuntimeMemory
 } from './cursorStablePoolMaintainer'
-import { poolMemberNames, type PoolState } from './cursorStablePoolState'
+import { POOL_STATE_VERSION, poolMemberNames, type PoolState } from './cursorStablePoolState'
 
 export const START = 1_700_000_000_000
 export const PROFILE = 'p1'
@@ -37,7 +37,7 @@ export const catalogOf = (...entries: PoolCatalogEntry[]): PoolCatalog => ({
   entries
 })
 
-/** 台湾 a/b 同域、台湾 c 独立域、韩国 d 与新加坡 e 跨地区且独立域：用来观察故障域与跨地区规则。 */
+/** a/b 同域，c/d/e 各自独立域：用来观察故障域去重与严格顺序（不做地区重排）。 */
 export const CATALOG = catalogOf(
   entry('台湾-a', 'a1.alpha.com'),
   entry('台湾-b', 'b1.alpha.com'),
@@ -50,7 +50,6 @@ export interface World {
   nowMs: number
   catalog: PoolCatalog | undefined
   ranked: string[]
-  proven: Set<string>
   stored: PoolState | undefined
   livenessProbe: PoolLivenessProbe
   /** 不达标的节点；其余节点一律达标。 */
@@ -67,7 +66,6 @@ export const worldOf = (overrides: Partial<World> = {}): World => ({
   nowMs: START,
   catalog: CATALOG,
   ranked: CATALOG.entries.map((item) => item.candidate.name),
-  proven: new Set(),
   stored: undefined,
   livenessProbe: { kind: 'missing' },
   failing: new Set(),
@@ -83,7 +81,7 @@ export const worldOf = (overrides: Partial<World> = {}): World => ({
 const portsOf = (world: World): PoolPorts => ({
   now: () => world.nowMs,
   loadCatalog: async () => world.catalog,
-  rankCandidates: async () => ({ names: world.ranked, proven: world.proven }),
+  rankCandidates: async () => world.ranked,
   loadState: async () => world.stored,
   saveState: async (state) => {
     world.saved.push(state)
@@ -115,6 +113,7 @@ const portsOf = (world: World): PoolPorts => ({
 })
 
 export const poolOf = (names: string[], overrides: Partial<PoolState> = {}): PoolState => ({
+  version: POOL_STATE_VERSION,
   profileId: PROFILE,
   members: names.map((name) => ({ name, deadStrikes: 0 })),
   retiredAtMs: {},

@@ -1,8 +1,8 @@
 // [INPUT] cursorNodeEvidenceParse::CursorLogEvent (POS: 节点稳定度台账的日志解析) ·
 //         cursorStablePoolCore::originalNodeNameOf (POS: Cursor 稳定池的纯逻辑)
-// [OUTPUT] EvidenceLedger · NodeTally · ScanPosition · EventWindow · EvidenceTier · NodeEvidence · emptyEvidenceLedger ·
-//          openEventWindow · recordCursorLogEvent · pruneEvidenceLedger · scoreNodeEvidence · rankByEvidence ·
-//          parseEvidenceLedger
+// [OUTPUT] EvidenceLedger · NodeTally · ScanPosition · EventWindow · EvidenceTier · NodeEvidence ·
+//          MIN_ATTEMPTS_FOR_CLEAN_BOOST · emptyEvidenceLedger · openEventWindow · recordCursorLogEvent ·
+//          pruneEvidenceLedger · scoreNodeEvidence · rankByEvidence · parseEvidenceLedger
 // [POS] 节点稳定度台账的纯逻辑：把 Cursor 流量的「路由 / 拨号失败」事件按日累计到节点上，
 // 再按半衰期加权成每个节点的失败率与分档，供稳定池挑座位时优先已被证明稳定的节点、排除已被证明不稳的节点。
 //
@@ -26,6 +26,8 @@ const WILSON_Z = 1.96
 const PROVEN_MAX_FAILURE_RATE = 0.002
 const BAD_MIN_FAILURE_RATE = 0.005
 const MIN_FAILURES_FOR_BAD = 3
+/** 未达 proven 样本量但零失败的节点，至少累积这么多条成功路由才提前到未测节点之前，避免 1–2 条偶发路由插队。 */
+export const MIN_ATTEMPTS_FOR_CLEAN_BOOST = 20
 const FAILURE_MEMORY_PRUNE_SIZE = 128
 const FUTURE_TOLERANCE_MS = 5 * 60_000
 
@@ -68,6 +70,8 @@ export interface NodeEvidence {
   readonly tier: EvidenceTier
   /** 半衰期加权后的失败率。 */
   readonly failureRate: number
+  /** 失败率 95% Wilson 置信区间上界：越低说明已验证样本越充分且越稳。 */
+  readonly upperBound: number
   /** 半衰期加权后的尝试次数。 */
   readonly attempts: number
 }
@@ -196,8 +200,7 @@ function wilsonInterval(failures: number, attempts: number): [lower: number, upp
   ]
 }
 
-function classify(attempts: number, failed: number): EvidenceTier {
-  const [lower, upper] = wilsonInterval(failed, attempts)
+function classify(failed: number, lower: number, upper: number): EvidenceTier {
   if (failed >= MIN_FAILURES_FOR_BAD && lower >= BAD_MIN_FAILURE_RATE) {
     return 'bad'
   }
@@ -225,29 +228,81 @@ export function scoreNodeEvidence(
     const bad = failed.get(node) ?? 0
     const attempts = ok + bad
     const failureRate = attempts > 0 ? bad / attempts : 0
-    scores.set(node, { tier: classify(attempts, bad), failureRate, attempts })
+    const [lower, upperBound] = wilsonInterval(bad, attempts)
+    scores.set(node, {
+      tier: classify(bad, lower, upperBound),
+      failureRate,
+      upperBound,
+      attempts
+    })
   }
   return scores
 }
 
+interface RankedEntry {
+  readonly name: string
+  readonly index: number
+  /** 0 = proven，1 = 零失败且达样本门槛，2 = 未测或样本不足，3 = 已有失败记录但未达 bad。 */
+  readonly bucket: number
+  readonly failureRate: number
+  readonly upperBound: number
+}
+
+function stabilityBucket(ev: NodeEvidence | undefined): number {
+  if (!ev) {
+    return 2
+  }
+  if (ev.tier === 'proven') {
+    return 0
+  }
+  if (ev.failureRate === 0) {
+    return ev.attempts >= MIN_ATTEMPTS_FOR_CLEAN_BOOST ? 1 : 2
+  }
+  return 3
+}
+
 /**
- * 按稳定度证据重排座位候选：已被证明稳定的排最前，已被证明不稳的不进池，其余（含没有证据的）保持传入的相对顺序。
- * 没有证据的节点不惩罚：新节点没有机会攒记录，一律排除只会让池永远用老面孔。
+ * 按稳定度证据重排座位候选（严格最稳优先、剔除 bad）：
+ * 1. `proven`（按 Wilson 上界由低到高，样本越足、失败越低越靠前）；
+ * 2. 零失败且样本 ≥ {@link MIN_ATTEMPTS_FOR_CLEAN_BOOST}（按 Wilson 上界由低到高）；
+ * 3. 未测或样本不足的节点（保持传入的延迟相对顺序，不惩罚新节点）；
+ * 4. 已有失败记录但尚未达 `bad` 的节点（按失败率与 Wilson 上界由低到高，排在干净与未测节点之后）。
  */
 export function rankByEvidence(
   names: readonly string[],
   evidence: ReadonlyMap<string, NodeEvidence>
 ): string[] {
-  const proven: string[] = []
-  const rest: string[] = []
-  for (const name of names) {
-    const tier = evidence.get(name)?.tier
-    if (tier === 'bad') {
+  const entries: RankedEntry[] = []
+  for (let index = 0; index < names.length; index += 1) {
+    const name = names[index]
+    const ev = evidence.get(name)
+    if (ev?.tier === 'bad') {
       continue
     }
-    ;(tier === 'proven' ? proven : rest).push(name)
+    entries.push({
+      name,
+      index,
+      bucket: stabilityBucket(ev),
+      failureRate: ev?.failureRate ?? 0,
+      upperBound: ev?.upperBound ?? 1
+    })
   }
-  return [...proven, ...rest]
+  entries.sort((a, b) => {
+    if (a.bucket !== b.bucket) {
+      return a.bucket - b.bucket
+    }
+    if (a.bucket === 2) {
+      return a.index - b.index
+    }
+    if (a.bucket === 3 && a.failureRate !== b.failureRate) {
+      return a.failureRate - b.failureRate
+    }
+    if (a.upperBound !== b.upperBound) {
+      return a.upperBound - b.upperBound
+    }
+    return a.index - b.index
+  })
+  return entries.map((entry) => entry.name)
 }
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
