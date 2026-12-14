@@ -3,6 +3,7 @@ import { existsSync, readFileSync } from 'node:fs'
 import path from 'node:path'
 import { after, before, beforeEach, describe, it } from 'node:test'
 import yaml from 'yaml'
+import { CURSOR_APP_BUNDLE_PATH_PATTERN } from './cursorAppBundlePathsCore'
 import {
   GROUP,
   groupNames,
@@ -120,7 +121,7 @@ describe('factory: runtime config pipeline', () => {
         'DOMAIN-SUFFIX,gemini.google.com,gemini专用',
         'DOMAIN-SUFFIX,aistudio.google.com,gemini专用',
         'DOMAIN,imap.gmail.com,📧 邮件专用',
-        'PROCESS-PATH-REGEX,^/Applications/Cursor\\.app/,🎯 Cursor 专用',
+        `PROCESS-PATH-REGEX,${CURSOR_APP_BUNDLE_PATH_PATTERN},🎯 Cursor 专用`,
         `DOMAIN-SUFFIX,example.com,${GROUP}`
       ]) {
         assert.ok(rules.includes(expected), expected)

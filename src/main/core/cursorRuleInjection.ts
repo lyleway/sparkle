@@ -1,12 +1,11 @@
-// [INPUT] cursorAppBundlePathsCore::CURSOR_2_APP_PATH_PREFIX/CURSOR_DEDICATED_PROXY_APP_PATH_PREFIXES/CURSOR_DIRECT_FALLBACK_APP_PATH_PREFIXES/CURSOR_NODE_SELECT_APP_PATH_PREFIXES (POS: Cursor 应用路径前缀常量) ·
+// [INPUT] cursorAppBundlePathsCore::CURSOR_DEDICATED_PROCESS_PATH_PATTERNS/CURSOR_DIRECT_FALLBACK_APP_PATH_PREFIXES/CURSOR_NODE_SELECT_APP_PATH_PREFIXES (POS: Cursor 进程路径常量) ·
 //         cursorProxyGroup::CURSOR_DEDICATED_GROUP_NAME/LEGACY_CURSOR_DEDICATED_GROUP_NAMES/resolveCursorStableSelectorGroup/resolveGeneralProxySelectGroup (POS: Sparkle 分组名常量与判定谓词) ·
 //         ruleSyntax::parseRule (POS: 规则文本解析与策略改写)
-// [OUTPUT] DEFAULT_CURSOR_*_APP_PATH_PREFIXES · CURSOR_PROXY_DOMAINS · stripUnscopedCursorDedicatedRules · injectCursorDomainRules
-// [POS] Cursor 路由规则注入：Cursor 域名规则与可选的应用路径限定 AND 规则 → `🎯 Cursor 专用`；清理未限定路径的旧 Cursor 规则。规则文本一律经 `ruleSyntax` 读取。
+// [OUTPUT] CURSOR_PROXY_DOMAINS · stripUnscopedCursorDedicatedRules · injectCursorDomainRules
+// [POS] Cursor 路由规则注入：Cursor 域名规则与进程路径限定 AND 规则 → `🎯 Cursor 专用`（命中进程的全部连接走专用组，与域名无关）；清理未限定路径的旧 Cursor 规则。规则文本一律经 `ruleSyntax` 读取。
 
 import {
-  CURSOR_2_APP_PATH_PREFIX,
-  CURSOR_DEDICATED_PROXY_APP_PATH_PREFIXES,
+  CURSOR_DEDICATED_PROCESS_PATH_PATTERNS,
   CURSOR_DIRECT_FALLBACK_APP_PATH_PREFIXES,
   CURSOR_NODE_SELECT_APP_PATH_PREFIXES
 } from './cursorAppBundlePathsCore'
@@ -17,23 +16,6 @@ import {
   resolveGeneralProxySelectGroup
 } from './cursorProxyGroup'
 import { parseRule } from './ruleSyntax'
-
-/** Default dedicated bundles — Cursor 主 / Latest / Cursor-2 / Cursor-3 → 🎯 Cursor 专用. */
-export const DEFAULT_CURSOR_PROXY_APP_PATH_PREFIXES = CURSOR_DEDICATED_PROXY_APP_PATH_PREFIXES
-
-/** Optional extra bundles → 🚀 节点选择 / 自动选择（默认可为空）. */
-export const DEFAULT_CURSOR_NODE_SELECT_APP_PATH_PREFIXES = CURSOR_NODE_SELECT_APP_PATH_PREFIXES
-
-/** Optional path-scoped DIRECT fallback — empty because every Cursor bundle uses Cursor 专用. */
-export const DEFAULT_CURSOR_DIRECT_FALLBACK_APP_PATH_PREFIXES =
-  CURSOR_DIRECT_FALLBACK_APP_PATH_PREFIXES
-
-export {
-  CURSOR_DEDICATED_PROXY_APP_PATH_PREFIXES,
-  CURSOR_DIRECT_FALLBACK_APP_PATH_PREFIXES,
-  CURSOR_NODE_SELECT_APP_PATH_PREFIXES,
-  CURSOR_2_APP_PATH_PREFIX
-}
 
 /** Cursor Agent / Chat API hosts (HTTP/2 bidi + SSE). */
 export const CURSOR_PROXY_DOMAINS = [
@@ -75,8 +57,25 @@ function escapeRegexLiteral(value: string): string {
 }
 
 /** mihomo PROCESS-PATH is exact-match only; bundle installs need REGEX prefix matching. */
-function buildAppBundlePathMatcher(appPrefix: string): string {
-  return `PROCESS-PATH-REGEX,^${escapeRegexLiteral(appPrefix)}/`
+function buildProcessPathMatcher(pattern: string): string {
+  return `PROCESS-PATH-REGEX,${pattern}`
+}
+
+/** 显式给出的安装包前缀 → 锚定在路径开头的正则。 */
+function prefixToPattern(appPrefix: string): string {
+  return `^${escapeRegexLiteral(appPrefix)}/`
+}
+
+/** 去空白、去空串；显式前缀转成正则，并排除已被更高优先级的名单占用的条目。 */
+function resolveExplicitPatterns(
+  prefixes: readonly string[],
+  reserved: ReadonlySet<string>
+): string[] {
+  return prefixes
+    .map((item) => item.trim())
+    .filter((item) => item.length > 0)
+    .map(prefixToPattern)
+    .filter((pattern) => !reserved.has(pattern))
 }
 
 const CURSOR_DEDICATED_GROUP_NAMES = new Set<string>([
@@ -148,94 +147,51 @@ export function stripUnscopedCursorDedicatedRules(profile: MihomoConfig): void {
   }) as MihomoConfig['rules']
 }
 
-function injectPathScopedDirectFallbackRules(
-  prefix: string[],
-  existing: Set<string>,
-  appPathPrefixes: readonly string[]
-): void {
-  injectPathScopedRules(prefix, existing, 'DIRECT', appPathPrefixes)
-}
-
-function resolveDirectFallbackPathPrefixes(
-  dedicatedPathPrefixes: readonly string[],
-  nodeSelectPathPrefixes: readonly string[],
-  explicitFallbackPathPrefixes: readonly string[] | undefined
-): string[] {
-  const reserved = new Set(
-    [...dedicatedPathPrefixes, ...nodeSelectPathPrefixes]
-      .map((item) => item.trim())
-      .filter((item) => item.length > 0)
-  )
-  const source =
-    explicitFallbackPathPrefixes !== undefined
-      ? explicitFallbackPathPrefixes
-      : DEFAULT_CURSOR_DIRECT_FALLBACK_APP_PATH_PREFIXES
-  return source.map((item) => item.trim()).filter((item) => item.length > 0 && !reserved.has(item))
-}
-
-function resolveNodeSelectPathPrefixes(
-  dedicatedPathPrefixes: readonly string[],
-  explicitNodeSelectPathPrefixes: readonly string[] | undefined
-): string[] {
-  const dedicated = new Set(
-    dedicatedPathPrefixes.map((item) => item.trim()).filter((item) => item.length > 0)
-  )
-  const source =
-    explicitNodeSelectPathPrefixes !== undefined
-      ? explicitNodeSelectPathPrefixes
-      : DEFAULT_CURSOR_NODE_SELECT_APP_PATH_PREFIXES
-  return source.map((item) => item.trim()).filter((item) => item.length > 0 && !dedicated.has(item))
-}
-
 function injectPathScopedRules(
   prefix: string[],
   existing: Set<string>,
   mainGroup: string,
-  appPathPrefixes: readonly string[]
+  processPathPatterns: readonly string[]
 ): void {
-  for (const appPrefix of appPathPrefixes) {
-    const trimmedPrefix = appPrefix.trim()
-    if (!trimmedPrefix) {
-      continue
-    }
+  for (const pattern of processPathPatterns) {
+    const pathMatcher = buildProcessPathMatcher(pattern)
 
     for (const domain of CURSOR_PROXY_DOMAINS) {
       pushRuleIfMissing(
         prefix,
         existing,
-        buildAndRule([`DOMAIN,${domain}`, buildAppBundlePathMatcher(trimmedPrefix)], mainGroup)
+        buildAndRule([`DOMAIN,${domain}`, pathMatcher], mainGroup)
       )
     }
 
     pushRuleIfMissing(
       prefix,
       existing,
-      buildAndRule([`DOMAIN-SUFFIX,cursor.sh`, buildAppBundlePathMatcher(trimmedPrefix)], mainGroup)
+      buildAndRule([`DOMAIN-SUFFIX,cursor.sh`, pathMatcher], mainGroup)
     )
     pushRuleIfMissing(
       prefix,
       existing,
-      buildAndRule(
-        [`DOMAIN-SUFFIX,cursor.com`, buildAppBundlePathMatcher(trimmedPrefix)],
-        mainGroup
-      )
+      buildAndRule([`DOMAIN-SUFFIX,cursor.com`, pathMatcher], mainGroup)
     )
 
-    pushRuleIfMissing(prefix, existing, `${buildAppBundlePathMatcher(trimmedPrefix)},${mainGroup}`)
+    pushRuleIfMissing(prefix, existing, `${pathMatcher},${mainGroup}`)
   }
 }
 
 /**
- * Prepend path-scoped Cursor domain rules:
- * - dedicated bundles (default: Cursor 主 / Latest / Cursor-2 / Cursor-3) → 🎯 Cursor 专用
+ * Prepend process-path-scoped Cursor rules:
+ * - dedicated processes (default: any `Cursor*.app` bundle + cursor-agent runtime) → 🎯 Cursor 专用
  * - node-select bundles (default: none) → 🚀 节点选择 / 自动选择
  * - optional DIRECT fallback prefixes when configured
+ *
+ * 显式传入的 `appPathPrefixes` 非空时取代默认的进程路径模式。
  */
 export function injectCursorDomainRules(
   profile: MihomoConfig,
-  appPathPrefixes: readonly string[] = DEFAULT_CURSOR_PROXY_APP_PATH_PREFIXES,
-  directFallbackPathPrefixes: readonly string[] = DEFAULT_CURSOR_DIRECT_FALLBACK_APP_PATH_PREFIXES,
-  nodeSelectPathPrefixes: readonly string[] = DEFAULT_CURSOR_NODE_SELECT_APP_PATH_PREFIXES
+  appPathPrefixes: readonly string[] = [],
+  directFallbackPathPrefixes: readonly string[] = CURSOR_DIRECT_FALLBACK_APP_PATH_PREFIXES,
+  nodeSelectPathPrefixes: readonly string[] = CURSOR_NODE_SELECT_APP_PATH_PREFIXES
 ): void {
   const groups = profile['proxy-groups'] as ControllerMixedGroup[] | undefined
   const dedicatedGroup = resolveCursorStableSelectorGroup(groups ?? [])?.name
@@ -245,36 +201,33 @@ export function injectCursorDomainRules(
   const existing = new Set(rules.map((rule) => rule.trim()))
   const prefix: string[] = []
 
-  const normalizedDedicated = appPathPrefixes
-    .map((item) => item.trim())
-    .filter((item) => item.length > 0)
-  const effectiveDedicated =
-    normalizedDedicated.length > 0
-      ? normalizedDedicated
-      : [...DEFAULT_CURSOR_PROXY_APP_PATH_PREFIXES]
-
-  const nodeSelectPaths = resolveNodeSelectPathPrefixes(effectiveDedicated, nodeSelectPathPrefixes)
-  const fallbackPaths = resolveDirectFallbackPathPrefixes(
-    effectiveDedicated,
-    nodeSelectPaths,
-    directFallbackPathPrefixes
+  const explicitDedicated = resolveExplicitPatterns(appPathPrefixes, new Set())
+  const dedicatedPatterns =
+    explicitDedicated.length > 0 ? explicitDedicated : [...CURSOR_DEDICATED_PROCESS_PATH_PATTERNS]
+  const nodeSelectPatterns = resolveExplicitPatterns(
+    nodeSelectPathPrefixes,
+    new Set(dedicatedPatterns)
   )
-  const hasDedicatedWork = Boolean(dedicatedGroup && effectiveDedicated.length > 0)
-  const hasNodeSelectWork = Boolean(nodeSelectGroup && nodeSelectPaths.length > 0)
-  const hasDirectFallbackWork = fallbackPaths.length > 0
+  const fallbackPatterns = resolveExplicitPatterns(
+    directFallbackPathPrefixes,
+    new Set([...dedicatedPatterns, ...nodeSelectPatterns])
+  )
+  const hasDedicatedWork = Boolean(dedicatedGroup && dedicatedPatterns.length > 0)
+  const hasNodeSelectWork = Boolean(nodeSelectGroup && nodeSelectPatterns.length > 0)
+  const hasDirectFallbackWork = fallbackPatterns.length > 0
   if (!hasDedicatedWork && !hasNodeSelectWork && !hasDirectFallbackWork) {
     return
   }
 
   stripUnscopedCursorDedicatedRules(profile)
   if (hasDedicatedWork && dedicatedGroup) {
-    injectPathScopedRules(prefix, existing, dedicatedGroup, effectiveDedicated)
+    injectPathScopedRules(prefix, existing, dedicatedGroup, dedicatedPatterns)
   }
   if (hasNodeSelectWork && nodeSelectGroup) {
-    injectPathScopedRules(prefix, existing, nodeSelectGroup, nodeSelectPaths)
+    injectPathScopedRules(prefix, existing, nodeSelectGroup, nodeSelectPatterns)
   }
   if (hasDirectFallbackWork) {
-    injectPathScopedDirectFallbackRules(prefix, existing, fallbackPaths)
+    injectPathScopedRules(prefix, existing, 'DIRECT', fallbackPatterns)
   }
 
   if (prefix.length > 0) {

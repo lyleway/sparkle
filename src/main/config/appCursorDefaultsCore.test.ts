@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
-import { CURSOR_2_APP_PATH_PREFIX } from '../core/cursorAppBundlePathsCore'
 import { migrateLegacyCursorDefaults } from './appCursorDefaultsCore'
 
 function baseConfig(): AppConfig {
@@ -52,7 +51,7 @@ describe('migrateLegacyCursorDefaults', () => {
   it('migrates Cursor-2-only dedicated prefix to empty', () => {
     const input = {
       ...baseConfig(),
-      cursorProxyAppPathPrefixes: [CURSOR_2_APP_PATH_PREFIX]
+      cursorProxyAppPathPrefixes: ['/Applications/Cursor-2.app']
     } as AppConfig
 
     const { config, migrated } = migrateLegacyCursorDefaults(input)

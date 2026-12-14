@@ -6,8 +6,16 @@ import {
   resolveCursorStableSelectorGroup,
   resolveGeneralProxySelectGroup
 } from './cursorProxyGroup'
-import { CURSOR_2_APP_PATH_PREFIX } from './cursorAppBundlePathsCore'
+import {
+  CURSOR_AGENT_RUNTIME_PATH_PATTERN,
+  CURSOR_APP_BUNDLE_PATH_PATTERN
+} from './cursorAppBundlePathsCore'
 import { injectCursorDomainRules, stripUnscopedCursorDedicatedRules } from './cursorRuleInjection'
+
+const BUNDLE_MATCHER = `PROCESS-PATH-REGEX,${CURSOR_APP_BUNDLE_PATH_PATTERN}`
+const AGENT_MATCHER = `PROCESS-PATH-REGEX,${CURSOR_AGENT_RUNTIME_PATH_PATTERN}`
+const EXPLICIT_CURSOR_2_PREFIX = '/Applications/Cursor-2.app'
+const EXPLICIT_CURSOR_2_MATCHER = 'PROCESS-PATH-REGEX,^/Applications/Cursor-2\\.app/'
 
 function ruleLines(profile: MihomoConfig): string[] {
   return ((profile.rules as string[] | undefined) ?? []).map((rule) => rule.trim())
@@ -53,79 +61,45 @@ describe('resolveGeneralProxySelectGroup', () => {
 })
 
 describe('injectCursorDomainRules', () => {
-  it('defaults Cursor 主 / Latest / Cursor-2 / Cursor-3 to 🎯 Cursor 专用', () => {
+  it('defaults any Cursor bundle and the cursor-agent runtime to 🎯 Cursor 专用', () => {
     const profile = profileWithCursorGroups()
     injectCursorDomainRules(profile)
 
     const rules = ruleLines(profile)
-    const cursor2Regex = 'PROCESS-PATH-REGEX,^/Applications/Cursor-2\\.app/'
-    const cursorMainRegex = 'PROCESS-PATH-REGEX,^/Applications/Cursor\\.app/'
-    const cursorLatestRegex = 'PROCESS-PATH-REGEX,^/Applications/Cursor-Latest\\.app/'
-    const cursor3Regex = 'PROCESS-PATH-REGEX,^/Applications/Cursor-3\\.app/'
 
     assert.ok(
-      rules.some(
-        (rule) =>
-          rule === `AND,((DOMAIN,cursor-cdn.com),(${cursor2Regex})),${CURSOR_DEDICATED_GROUP_NAME}`
-      )
-    )
-    assert.ok(rules.some((rule) => rule === `${cursorMainRegex},${CURSOR_DEDICATED_GROUP_NAME}`))
-    assert.ok(!rules.some((rule) => rule === `${cursorMainRegex},${GENERAL_PROXY_GROUP_NAME}`))
-    assert.ok(
-      rules.some(
-        (rule) =>
-          rule ===
-          `AND,((DOMAIN,cursor-cdn.com),(${cursorLatestRegex})),${CURSOR_DEDICATED_GROUP_NAME}`
+      rules.includes(
+        `AND,((DOMAIN,cursor-cdn.com),(${BUNDLE_MATCHER})),${CURSOR_DEDICATED_GROUP_NAME}`
       )
     )
     assert.ok(
-      rules.some(
-        (rule) =>
-          rule ===
-          `AND,((DOMAIN-SUFFIX,cursor.sh),(${cursor3Regex})),${CURSOR_DEDICATED_GROUP_NAME}`
+      rules.includes(
+        `AND,((DOMAIN-SUFFIX,cursor.sh),(${AGENT_MATCHER})),${CURSOR_DEDICATED_GROUP_NAME}`
       )
     )
+    assert.ok(rules.includes(`${BUNDLE_MATCHER},${CURSOR_DEDICATED_GROUP_NAME}`))
+    assert.ok(rules.includes(`${AGENT_MATCHER},${CURSOR_DEDICATED_GROUP_NAME}`))
+    assert.ok(!rules.includes(`${BUNDLE_MATCHER},${GENERAL_PROXY_GROUP_NAME}`))
     assert.ok(!rules.some((rule) => rule.startsWith('PROCESS-NAME,')))
-    assert.ok(!rules.some((rule) => rule === `DOMAIN,cursor-cdn.com,${GENERAL_PROXY_GROUP_NAME}`))
+    assert.ok(!rules.includes(`DOMAIN,cursor-cdn.com,${GENERAL_PROXY_GROUP_NAME}`))
 
     const geoipIndex = rules.indexOf('GEOIP,us,🚀 节点选择')
-    const dedicatedPathIndex = rules.findIndex(
-      (rule) => rule === `${cursorMainRegex},${CURSOR_DEDICATED_GROUP_NAME}`
-    )
+    const dedicatedPathIndex = rules.indexOf(`${BUNDLE_MATCHER},${CURSOR_DEDICATED_GROUP_NAME}`)
     assert.ok(dedicatedPathIndex >= 0)
     assert.ok(geoipIndex > dedicatedPathIndex)
   })
 
-  it('falls back to default dedicated prefixes when explicit dedicated prefixes are empty', () => {
+  it('falls back to default process patterns when explicit dedicated prefixes are empty', () => {
     const profile = profileWithCursorGroups()
     injectCursorDomainRules(profile, [])
 
     const rules = ruleLines(profile)
-    assert.ok(
-      rules.some(
-        (rule) =>
-          rule.includes('PROCESS-PATH-REGEX,^/Applications/Cursor-2\\.app/') &&
-          rule.endsWith(`,${CURSOR_DEDICATED_GROUP_NAME}`)
-      )
-    )
-    assert.ok(
-      rules.some(
-        (rule) =>
-          rule.includes('PROCESS-PATH-REGEX,^/Applications/Cursor-3\\.app/') &&
-          rule.endsWith(`,${CURSOR_DEDICATED_GROUP_NAME}`)
-      )
-    )
-    assert.ok(
-      rules.some(
-        (rule) =>
-          rule.includes('PROCESS-PATH-REGEX,^/Applications/Cursor\\.app/') &&
-          rule.endsWith(`,${CURSOR_DEDICATED_GROUP_NAME}`)
-      )
-    )
+    assert.ok(rules.includes(`${BUNDLE_MATCHER},${CURSOR_DEDICATED_GROUP_NAME}`))
+    assert.ok(rules.includes(`${AGENT_MATCHER},${CURSOR_DEDICATED_GROUP_NAME}`))
     assert.ok(!rules.some((rule) => rule.startsWith('PROCESS-NAME,')))
   })
 
-  it('injects dedicated rules for all default bundles when only 🎯 Cursor 专用 exists', () => {
+  it('injects the default process rules when only 🎯 Cursor 专用 exists', () => {
     const profile = {
       'proxy-groups': [{ name: CURSOR_DEDICATED_GROUP_NAME, type: 'select', proxies: ['SG-01'] }],
       rules: ['GEOIP,us,DIRECT']
@@ -134,20 +108,8 @@ describe('injectCursorDomainRules', () => {
     injectCursorDomainRules(profile)
 
     const rules = ruleLines(profile)
-    assert.ok(
-      rules.some(
-        (rule) =>
-          rule.includes('PROCESS-PATH-REGEX,^/Applications/Cursor-2\\.app/') &&
-          rule.endsWith(`,${CURSOR_DEDICATED_GROUP_NAME}`)
-      )
-    )
-    assert.ok(
-      rules.some(
-        (rule) =>
-          rule.includes('PROCESS-PATH-REGEX,^/Applications/Cursor\\.app/') &&
-          rule.endsWith(`,${CURSOR_DEDICATED_GROUP_NAME}`)
-      )
-    )
+    assert.ok(rules.includes(`${BUNDLE_MATCHER},${CURSOR_DEDICATED_GROUP_NAME}`))
+    assert.ok(rules.includes(`${AGENT_MATCHER},${CURSOR_DEDICATED_GROUP_NAME}`))
     assert.ok(rules.includes('GEOIP,us,DIRECT'))
   })
 
@@ -159,16 +121,7 @@ describe('injectCursorDomainRules', () => {
 
     injectCursorDomainRules(profile)
 
-    const rules = ruleLines(profile)
-    assert.ok(
-      !rules.some(
-        (rule) =>
-          rule.includes('PROCESS-PATH-REGEX,^/Applications/Cursor-3\\.app/') ||
-          rule.includes('PROCESS-PATH-REGEX,^/Applications/Cursor\\.app/') ||
-          rule.includes('PROCESS-PATH-REGEX,^/Applications/Cursor-2\\.app/')
-      )
-    )
-    assert.ok(rules.includes('GEOIP,us,DIRECT'))
+    assert.deepEqual(ruleLines(profile), ['GEOIP,us,DIRECT'])
   })
 
   it('does not duplicate rules on repeated injection', () => {
@@ -196,15 +149,11 @@ describe('injectCursorDomainRules', () => {
       ]
     } as unknown as MihomoConfig
 
-    injectCursorDomainRules(profile, [CURSOR_2_APP_PATH_PREFIX])
+    injectCursorDomainRules(profile, [EXPLICIT_CURSOR_2_PREFIX])
 
     const rules = ruleLines(profile)
-    const cursor2Regex = 'PROCESS-PATH-REGEX,^/Applications/Cursor-2\\.app/'
-    assert.ok(
-      rules.some(
-        (rule) => rule.includes(cursor2Regex) && rule.endsWith(`,${CURSOR_DEDICATED_GROUP_NAME}`)
-      )
-    )
+    assert.ok(rules.includes(`${EXPLICIT_CURSOR_2_MATCHER},${CURSOR_DEDICATED_GROUP_NAME}`))
+    assert.ok(!rules.includes(`${BUNDLE_MATCHER},${CURSOR_DEDICATED_GROUP_NAME}`))
     assert.ok(!rules.some((rule) => rule.startsWith('PROCESS-NAME,Cursor')))
     assert.ok(
       !rules.some((rule) => rule === `DOMAIN,api2.cursor.sh,${CURSOR_DEDICATED_GROUP_NAME}`)
@@ -212,41 +161,28 @@ describe('injectCursorDomainRules', () => {
     assert.ok(rules.includes('GEOIP,us,🚀 节点选择'))
   })
 
-  it('routes Cursor 主 / Cursor-2/3 path-scoped rules ahead of broad media rules', () => {
+  it('routes process-path-scoped rules ahead of broad media rules', () => {
     const profile = profileWithCursorGroups(['KR-VPS-HY2'])
     profile.rules = ['DOMAIN-SUFFIX,cursor.sh,🌍 国外媒体', 'GEOIP,us,DIRECT']
 
     injectCursorDomainRules(profile, [])
 
     const rules = ruleLines(profile)
-    const cursorAppPath = 'PROCESS-PATH-REGEX,^/Applications/Cursor\\.app/'
-    const cursor3Path = 'PROCESS-PATH-REGEX,^/Applications/Cursor-3\\.app/'
     assert.ok(
-      rules.some(
-        (rule) =>
-          rule ===
-          `AND,((DOMAIN-SUFFIX,cursor.sh),(${cursorAppPath})),${CURSOR_DEDICATED_GROUP_NAME}`
+      rules.includes(
+        `AND,((DOMAIN-SUFFIX,cursor.sh),(${BUNDLE_MATCHER})),${CURSOR_DEDICATED_GROUP_NAME}`
       )
     )
     assert.ok(
-      rules.some(
-        (rule) =>
-          rule === `AND,((DOMAIN-SUFFIX,cursor.sh),(${cursor3Path})),${CURSOR_DEDICATED_GROUP_NAME}`
-      )
-    )
-    assert.ok(
-      rules.some(
-        (rule) =>
-          rule.includes('PROCESS-PATH-REGEX,^/Applications/Cursor-2\\.app/') &&
-          rule.endsWith(`,${CURSOR_DEDICATED_GROUP_NAME}`)
+      rules.includes(
+        `AND,((DOMAIN-SUFFIX,cursor.sh),(${AGENT_MATCHER})),${CURSOR_DEDICATED_GROUP_NAME}`
       )
     )
 
     const mediaRuleIndex = rules.indexOf('DOMAIN-SUFFIX,cursor.sh,🌍 国外媒体')
-    const dedicatedCursorAppIndex = rules.findIndex(
-      (rule) => rule.includes(cursorAppPath) && rule.endsWith(`,${CURSOR_DEDICATED_GROUP_NAME}`)
-    )
-    assert.ok(mediaRuleIndex > dedicatedCursorAppIndex)
+    const dedicatedBundleIndex = rules.indexOf(`${BUNDLE_MATCHER},${CURSOR_DEDICATED_GROUP_NAME}`)
+    assert.ok(dedicatedBundleIndex >= 0)
+    assert.ok(mediaRuleIndex > dedicatedBundleIndex)
   })
 
   it('stripUnscopedCursorDedicatedRules keeps unrelated PROCESS-NAME rules', () => {
