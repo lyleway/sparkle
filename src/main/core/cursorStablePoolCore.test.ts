@@ -6,6 +6,7 @@ import {
   CURSOR_STABLE_POOL_GROUP_NAME
 } from './cursorProxyGroup'
 import {
+  CURSOR_POOL_MAX_CANDIDATES,
   failureDomainOf,
   injectCursorStablePool,
   omitStablePoolNodes,
@@ -16,10 +17,11 @@ import {
   resolveStablePoolMembers,
   selectPoolCatalog,
   toPoolCandidate,
+  walkCursorPoolCandidates,
+  type CursorProbeOutcome,
   type PoolCandidate
 } from './cursorStablePoolCore'
 import type { PoolState } from './cursorStablePoolState'
-import { MAX_WALK_CANDIDATES } from './sparkleNodeQualityCore'
 
 type Json = Record<string, unknown>
 
@@ -180,7 +182,7 @@ describe('planPoolAdmissions', () => {
   })
 
   it('never plans more candidates than one walk may test', () => {
-    const many = Array.from({ length: MAX_WALK_CANDIDATES + 5 }, (_, index) =>
+    const many = Array.from({ length: CURSOR_POOL_MAX_CANDIDATES + 5 }, (_, index) =>
       candidate(`n${index}`, `d${index}.com`)
     )
 
@@ -191,7 +193,58 @@ describe('planPoolAdmissions', () => {
       relaxDomain: false
     })
 
-    assert.equal(planned.length, MAX_WALK_CANDIDATES)
+    assert.equal(planned.length, CURSOR_POOL_MAX_CANDIDATES)
+  })
+})
+
+describe('walkCursorPoolCandidates', () => {
+  it('admits the first candidate that passes two consecutive probes and skips failed ones immediately', async () => {
+    const calls: string[] = []
+    const script: Record<string, CursorProbeOutcome[]> = {
+      dead: [{ kind: 'failed' }],
+      flaky: [{ kind: 'ok', delayMs: 90 }, { kind: 'failed' }],
+      solid: [
+        { kind: 'ok', delayMs: 62.4 },
+        { kind: 'ok', delayMs: 58.6 }
+      ]
+    }
+
+    const outcome = await walkCursorPoolCandidates(['dead', 'flaky', 'solid'], async (name) => {
+      calls.push(name)
+      return script[name].shift() ?? { kind: 'failed' }
+    })
+
+    assert.deepEqual(outcome, {
+      kind: 'passed',
+      node: 'solid',
+      detail: 'api2.cursor.sh 62ms / 59ms',
+      rejected: ['dead', 'flaky']
+    })
+    assert.deepEqual(calls, ['dead', 'flaky', 'flaky', 'solid', 'solid'])
+  })
+
+  it('aborts as unverified on controller unavailability without blaming remaining candidates', async () => {
+    const calls: string[] = []
+    const outcome = await walkCursorPoolCandidates(['a', 'b', 'c'], async (name) => {
+      calls.push(name)
+      if (name === 'a') {
+        return { kind: 'failed' }
+      }
+      return { kind: 'unavailable', reason: 'ECONNREFUSED' }
+    })
+
+    assert.deepEqual(outcome, {
+      kind: 'unverified',
+      reason: 'ECONNREFUSED',
+      rejected: ['a']
+    })
+    assert.deepEqual(calls, ['a', 'b'])
+  })
+
+  it('returns exhausted with every rejected candidate when none passes', async () => {
+    const outcome = await walkCursorPoolCandidates(['a', 'b'], async () => ({ kind: 'failed' }))
+
+    assert.deepEqual(outcome, { kind: 'exhausted', rejected: ['a', 'b'] })
   })
 })
 

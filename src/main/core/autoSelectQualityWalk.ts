@@ -21,8 +21,6 @@ export interface WalkContext {
   isRegionEligible: (node: string) => Promise<boolean>
   isAdmittedRecently: (node: string) => boolean
   isCancelled: () => boolean
-  /** 可选的主目标准入线（KB/s）；未传时沿用 `ADMISSION_KBPS`。 */
-  admissionKbps?: number
 }
 
 /** 被判为不达标的候选；`degraded` 表示读数明确低于判劣线（或根本没有数据），而不只是没到准入线。 */
@@ -67,7 +65,7 @@ export async function walkForQualifiedNode(
     }
 
     const primary = await context.measure(node, 'primary')
-    const verdict = judgePrimaryForAdmission(primary, context.admissionKbps)
+    const verdict = judgePrimaryForAdmission(primary)
     if (verdict === 'unknown') {
       return { kind: 'unverified', reason: 'probe channel unavailable', rejected }
     }

@@ -35,13 +35,16 @@ describe('maintainCursorStablePool: building the pool', () => {
     assert.deepEqual(membersOf(world), ['台湾-a', '台湾-c', '韩国-d'])
   })
 
-  it('skips candidates that fail the gate and sinks them once a qualified node is found', async () => {
+  it('skips candidates that fail the api2.cursor.sh probe and admits the next qualified node', async () => {
     const world = worldOf({ failing: new Set(['台湾-a']) })
 
     await run(world)
 
     assert.equal(membersOf(world)[0], '台湾-b')
-    assert.deepEqual(world.sunk[0], ['台湾-a'])
+    assert.deepEqual(
+      world.walkProfiles,
+      world.walkCalls.map(() => PROFILE)
+    )
   })
 
   it('accepts a node from a failure domain already in the pool when nothing else qualifies', async () => {
@@ -124,7 +127,6 @@ describe('maintainCursorStablePool: when filling cannot proceed', () => {
 
     const first = await run(world)
     assert.equal(first.memory.fillRetryAtMs, START + 10 * 60 * 1000)
-    assert.deepEqual(world.sunk, [], 'with no qualified node there is no comparison, so no sinking')
 
     const callsAfterFirst = world.walkCalls.length
     world.nowMs += 5 * 60 * 1000

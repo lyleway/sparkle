@@ -1,5 +1,4 @@
-// [INPUT] autoSelectQualityWalk::WalkOutcome/WalkRejection (POS: 候选遍历：按序逐个验证候选节点) ·
-//         cursorStablePoolCore::toPoolCandidate/PoolCatalogEntry/PoolLiveness (POS: Cursor 稳定池的纯逻辑) ·
+// [INPUT] cursorStablePoolCore::toPoolCandidate/PoolCatalogEntry/PoolLiveness/PoolWalkOutcome (POS: Cursor 稳定池的纯逻辑) ·
 //         cursorStablePoolMaintainer::INITIAL_POOL_MEMORY/maintainCursorStablePool/PoolCatalog/PoolLivenessProbe/PoolPorts/PoolRuntimeMemory (POS: Cursor 稳定池的维护编排，被测对象) ·
 //         cursorStablePoolState::poolMemberNames/PoolState (POS: Cursor 稳定池的持久状态与纯转移)
 // [OUTPUT] START · PROFILE · CATALOG · World · entry · catalogOf · worldOf · poolOf · livenessOf · run · membersOf
@@ -7,8 +6,12 @@
 //       端口调用按类别记账，测试只摆世界、跑一轮、断言记账与落盘结果。仅供测试使用。
 
 import assert from 'node:assert/strict'
-import type { WalkOutcome, WalkRejection } from './autoSelectQualityWalk'
-import { toPoolCandidate, type PoolCatalogEntry, type PoolLiveness } from './cursorStablePoolCore'
+import {
+  toPoolCandidate,
+  type PoolCatalogEntry,
+  type PoolLiveness,
+  type PoolWalkOutcome
+} from './cursorStablePoolCore'
 import {
   INITIAL_POOL_MEMORY,
   maintainCursorStablePool,
@@ -54,8 +57,8 @@ export interface World {
   failing: Set<string>
   walkMode: 'normal' | 'unverified'
   walkCalls: string[][]
+  walkProfiles: string[]
   saved: PoolState[]
-  sunk: string[][]
   applied: string[]
   logs: string[]
 }
@@ -70,8 +73,8 @@ export const worldOf = (overrides: Partial<World> = {}): World => ({
   failing: new Set(),
   walkMode: 'normal',
   walkCalls: [],
+  walkProfiles: [],
   saved: [],
-  sunk: [],
   applied: [],
   logs: [],
   ...overrides
@@ -87,23 +90,21 @@ const portsOf = (world: World): PoolPorts => ({
     world.stored = state
   },
   readLiveness: async () => world.livenessProbe,
-  walk: async (candidates): Promise<WalkOutcome> => {
+  walk: async (candidates, profileId): Promise<PoolWalkOutcome> => {
     world.walkCalls.push([...candidates])
+    world.walkProfiles.push(profileId)
     if (world.walkMode === 'unverified') {
-      return { kind: 'unverified', reason: 'probe channel unavailable', rejected: [] }
+      return { kind: 'unverified', reason: 'probe controller unavailable', rejected: [] }
     }
-    const rejected: WalkRejection[] = []
+    const rejected: string[] = []
     for (const node of candidates) {
       if (world.failing.has(node)) {
-        rejected.push({ node, detail: 'google 40 KB/s', degraded: true })
+        rejected.push(node)
         continue
       }
-      return { kind: 'passed', node, detail: 'google 900 KB/s', rejected }
+      return { kind: 'passed', node, detail: 'api2.cursor.sh 65ms / 68ms', rejected }
     }
     return { kind: 'exhausted', rejected }
-  },
-  markSunk: async (names) => {
-    world.sunk.push([...names])
   },
   applyMembership: async (profileId) => {
     world.applied.push(profileId)

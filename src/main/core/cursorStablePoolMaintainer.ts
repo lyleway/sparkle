@@ -1,20 +1,19 @@
-// [INPUT] autoSelectQualityWalk::WalkOutcome (POS: 候选遍历：按序逐个验证候选节点) ·
-//         cursorStablePoolCore::CURSOR_STABLE_POOL_SIZE/PoolCatalogEntry/PoolCandidate/PoolLiveness/planPoolAdmissions (POS: Cursor 稳定池的纯逻辑) ·
+// [INPUT] cursorStablePoolCore::CURSOR_STABLE_POOL_SIZE/PoolCatalogEntry/PoolCandidate/PoolLiveness/PoolWalkOutcome/planPoolAdmissions (POS: Cursor 稳定池的纯逻辑) ·
 //         cursorStablePoolState (POS: Cursor 稳定池的持久状态与纯转移)
 // [OUTPUT] PoolCatalog · RankedCandidates · PoolLivenessProbe · PoolPorts · PoolRuntimeMemory · MaintenanceOutcome · INITIAL_POOL_MEMORY · maintainCursorStablePool
 // [POS] Cursor 稳定池的维护编排：对账订阅与成员 → 记存活 → 补位，成员集合变化时落盘并让内核采用新配置。
 // 探测、订阅读取、控制器与时钟全部由端口注入，本模块不碰 IO，行为可以脱离 mihomo 直接测试。
 // 原则：宁可不动也不乱动。没有证据（控制器不可达、探测设施不可用、全员同时失联、订阅暂空）一律不淘汰、不改成员；
-// 淘汰只有「连续两轮被内核判死」与「订阅下架」，不做下载吞吐在位复查淘汰（避免拿网页速率误杀长流并制造整配置重载）；
+// 淘汰只有「连续两轮被内核判死」与「订阅下架」，补位结果也不回写 `自动选择` 的沉底缓存，各组故障隔离；
 // 且从不主动关闭已有连接（切断流式响应会让 Cursor 重试并重复计费）。
 
-import type { WalkOutcome } from './autoSelectQualityWalk'
 import {
   CURSOR_STABLE_POOL_SIZE,
   planPoolAdmissions,
   type PoolCandidate,
   type PoolCatalogEntry,
-  type PoolLiveness
+  type PoolLiveness,
+  type PoolWalkOutcome
 } from './cursorStablePoolCore'
 import {
   admitMember,
@@ -40,7 +39,7 @@ export interface PoolCatalog {
 }
 
 export interface RankedCandidates {
-  /** 按稳定度证据、地区优先级与延迟排好的候选名，只含已知存活、未沉底、未锁区的节点。 */
+  /** 按稳定度证据、地区优先级与延迟排好的候选名，不受 `自动选择` 沉底与 Gemini 地区锁约束。 */
   readonly names: readonly string[]
   /** 经稳定度台账证明稳定的节点名，用于在同档内做跨地区分散而不让未证明节点越级。 */
   readonly proven: ReadonlySet<string>
@@ -63,10 +62,8 @@ export interface PoolPorts {
   saveState: (state: PoolState) => Promise<void>
   /** 池在内核里的运行状态；区分「组不在内核」与「控制器不可达」。 */
   readLiveness: () => Promise<PoolLivenessProbe>
-  /** 依次验证候选（地区 → 下载吞吐 → 对照站点），返回第一个达标者。 */
-  walk: (candidates: readonly string[]) => Promise<WalkOutcome>
-  /** 记下被比较证据判劣的节点，与 `自动选择` 共享这份沉底记录。 */
-  markSunk: (names: readonly string[]) => Promise<void>
+  /** 依次直测候选对 `api2.cursor.sh` 的可达性，返回第一个连续通过者。 */
+  walk: (candidates: readonly string[], profileId: string) => Promise<PoolWalkOutcome>
   /** 成员集合变化后重新生成配置并让内核采用。 */
   applyMembership: (profileId: string) => Promise<void>
   log: (message: string) => Promise<void>
@@ -169,18 +166,16 @@ async function admitNext(
       continue
     }
     walked = true
-    const outcome = await ports.walk(candidates)
+    const outcome = await ports.walk(candidates, context.catalog.profileId)
     if (outcome.kind === 'passed') {
-      // 只有找到了达标者才沉底落选者（比较证据）：没有替代时沉底只会让候选池更差。
-      await ports.markSunk(outcome.rejected.map((item) => item.node))
       await ports.log(`admitted ${outcome.node} (${outcome.detail})`)
       return { kind: 'admitted', state: admitMember(state, outcome.node) }
     }
     if (outcome.kind !== 'exhausted') {
       return { kind: 'blocked' }
     }
-    for (const item of outcome.rejected) {
-      rejected.add(item.node)
+    for (const node of outcome.rejected) {
+      rejected.add(node)
     }
   }
   return walked ? { kind: 'exhausted' } : { kind: 'empty' }

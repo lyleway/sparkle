@@ -3,10 +3,9 @@
 //         cursorStablePoolState::PoolState/poolMemberNames (POS: Cursor 稳定池的持久状态与纯转移) ·
 //         profileGroupNormalize::ProxyGroupConfig (POS: 订阅分组规范化) ·
 //         regionPriority::DEFAULT_REGION_PRIORITY/nodeMatchesRegion (POS: 地区优先级与地区匹配) ·
-//         sparkleNodeQualityCore::MAX_WALK_CANDIDATES (POS: `自动选择` 节点质量闸门的纯决策层) ·
 //         vpsProviderSplitCore::isVpsLeafProxy (POS: VPS 节点与商用节点的拆分)
-// [OUTPUT] CURSOR_STABLE_POOL_SIZE · CURSOR_POOL_ADMISSION_KBPS · POOL_HEALTH_CHECK · PoolTransport · PoolCandidate · PoolCatalogEntry · PoolLiveness · failureDomainOf · toPoolCandidate · selectPoolCatalog · planPoolAdmissions · resolveStablePoolMembers · injectCursorStablePool · omitStablePoolNodes · poolNodeNameOf · originalNodeNameOf · resolvePoolLiveness
-// [POS] Cursor 稳定池的纯逻辑：候选建模与故障域（默认只收纯 TCP 节点，避开 hysteria2/QUIC 静默卡死）、补位候选规划（同档内软偏好跨地区且不破坏 proven 优先）、把成员以内联节点 + fallback 组注入运行时配置并收窄 Cursor 专用组、从控制器快照读出成员存活。
+// [OUTPUT] CURSOR_STABLE_POOL_SIZE · CURSOR_POOL_MAX_CANDIDATES · CURSOR_POOL_ADMISSION_PROBES · POOL_HEALTH_CHECK · PoolTransport · PoolCandidate · PoolCatalogEntry · PoolLiveness · CursorProbeOutcome · PoolWalkOutcome · failureDomainOf · toPoolCandidate · selectPoolCatalog · planPoolAdmissions · walkCursorPoolCandidates · resolveStablePoolMembers · injectCursorStablePool · omitStablePoolNodes · poolNodeNameOf · originalNodeNameOf · resolvePoolLiveness
+// [POS] Cursor 稳定池的纯逻辑：候选建模与故障域（默认只收纯 TCP 节点，避开 hysteria2/QUIC 静默卡死）、补位候选规划（同档内软偏好跨地区且不破坏 proven 优先）、独立双次直测 api2.cursor.sh 准入遍历（完全独立于自动选择吞吐闸门与 Gemini 地区锁）、把成员以内联节点 + fallback 组注入运行时配置并收窄 Cursor 专用组、从控制器快照读出成员存活。
 // 为什么是内联节点：provider 节点在整配置重载时被替换，其上的长连接随之被切断；
 // 顶层 `proxies` 里的节点副本不属于任何 provider，整配置重载甚至移除副本都不切断已有的流，成员只在池维护流程明确换人时才变化。
 // 为什么是 fallback：它总是取首个存活成员，节点被判死后新连接立即改走后备；
@@ -23,7 +22,6 @@ import {
 import { poolMemberNames, type PoolState } from './cursorStablePoolState'
 import type { ProxyGroupConfig } from './profileGroupNormalize'
 import { DEFAULT_REGION_PRIORITY, nodeMatchesRegion } from './regionPriority'
-import { MAX_WALK_CANDIDATES } from './sparkleNodeQualityCore'
 import { isVpsLeafProxy } from './vpsProviderSplitCore'
 
 type ProxyRecord = Record<string, unknown>
@@ -38,8 +36,11 @@ interface FallbackGroupConfig extends ProxyGroupConfig {
 /** 池容量：一个在位、一个后备、一个给换班或复核期间的替补；再多只会增加探测量与整配置重载的机会。 */
 export const CURSOR_STABLE_POOL_SIZE = 3
 
-/** Cursor 长流不吃 4 MB 网页首屏带宽：准入线设在 150 KB/s，拦掉真劣质慢节点而不误杀低延迟高稳 TCP 专线。 */
-export const CURSOR_POOL_ADMISSION_KBPS = 150
+/** 单次补位最多顺次验证的候选数：足够覆盖优先档位，又避免坏网时漫无止境地扫描全量订阅。 */
+export const CURSOR_POOL_MAX_CANDIDATES = 8
+
+/** 入池前对 api2.cursor.sh 连续直测成功的次数：过滤单次偶发连通或握手抖动的节点。 */
+export const CURSOR_POOL_ADMISSION_PROBES = 2
 
 /** 内联副本的名字前缀：与 provider 节点、分组都不会重名，也让池节点在代理页一眼可辨。 */
 const POOL_NODE_PREFIX = '稳定池·'
@@ -184,7 +185,7 @@ function preferNewRegions(
 }
 
 /**
- * 本轮补位要依次验证的候选（至多 {@link MAX_WALK_CANDIDATES} 个）。
+ * 本轮补位要依次验证的候选（至多 {@link CURSOR_POOL_MAX_CANDIDATES} 个）。
  * 故障域不同是硬过滤（放宽前）；跨地区只在 `proven` 与其余两档各自内部做软偏好，既避免 3 席全压在同一条海缆，
  * 也绝不让未证明节点压过已证明稳定的节点。
  */
@@ -214,7 +215,57 @@ export function planPoolAdmissions(input: AdmissionPlanInput): string[] {
           )
         ]
       : preferNewRegions(eligible, usedRegions)
-  return ordered.slice(0, MAX_WALK_CANDIDATES).map((candidate) => candidate.name)
+  return ordered.slice(0, CURSOR_POOL_MAX_CANDIDATES).map((candidate) => candidate.name)
+}
+
+export type CursorProbeOutcome =
+  | { readonly kind: 'ok'; readonly delayMs: number }
+  | { readonly kind: 'failed' }
+  /** 控制器不可达、provider 未加载或本地探测槽超时：不能归咎于候选节点。 */
+  | { readonly kind: 'unavailable'; readonly reason: string }
+
+export type PoolWalkOutcome =
+  | {
+      readonly kind: 'passed'
+      readonly node: string
+      readonly detail: string
+      readonly rejected: readonly string[]
+    }
+  | { readonly kind: 'exhausted'; readonly rejected: readonly string[] }
+  | { readonly kind: 'unverified'; readonly reason: string; readonly rejected: readonly string[] }
+
+/**
+ * 按序验证候选对 `api2.cursor.sh` 的直连可达性：每个候选连续成功 {@link attempts} 次即入池；
+ * 任一次返回 `unavailable` 立即中止遍历（不消耗冷静期、不归咎候选）。
+ */
+export async function walkCursorPoolCandidates(
+  candidates: readonly string[],
+  probe: (node: string) => Promise<CursorProbeOutcome>,
+  attempts: number = CURSOR_POOL_ADMISSION_PROBES
+): Promise<PoolWalkOutcome> {
+  const required = Math.max(1, Math.floor(attempts))
+  const rejected: string[] = []
+  for (const node of candidates) {
+    const delays: number[] = []
+    let failed = false
+    for (let attempt = 0; attempt < required; attempt += 1) {
+      const result = await probe(node)
+      if (result.kind === 'unavailable') {
+        return { kind: 'unverified', reason: result.reason, rejected }
+      }
+      if (result.kind === 'failed') {
+        failed = true
+        break
+      }
+      delays.push(result.delayMs)
+    }
+    if (!failed) {
+      const detail = `api2.cursor.sh ${delays.map((ms) => `${Math.round(ms)}ms`).join(' / ')}`
+      return { kind: 'passed', node, detail, rejected }
+    }
+    rejected.push(node)
+  }
+  return { kind: 'exhausted', rejected }
 }
 
 /** 状态里的成员名按序对应到当前订阅的节点记录；订阅里已不存在的成员（改名、下架）自然落空，由维护流程补位。 */

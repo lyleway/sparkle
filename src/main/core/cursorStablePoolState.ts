@@ -1,9 +1,7 @@
-// [INPUT] sparkleNodeQualityCore::SINK_TTL_MS (POS: `自动选择` 节点质量闸门的纯决策层)
+// [INPUT] 无本地依赖
 // [OUTPUT] PoolMemberState · PoolState · LivenessUpdate · DEAD_STRIKES_TO_EVICT · RETIRE_TTL_MS · emptyPoolState · parsePoolState · poolMemberNames · pruneRetired · recordLiveness · evictMembers · removeMembers · admitMember
 // [POS] Cursor 稳定池的持久状态与纯转移：成员（按入池先后，即 fallback 优先级）、连续死亡计数、被淘汰节点的冷却记录。
 // 不碰 IO 与时钟（时间由调用方传入），落盘在 cursorStablePoolStore，编排在 cursorStablePoolMaintainer。
-
-import { SINK_TTL_MS } from './sparkleNodeQualityCore'
 
 export interface PoolMemberState {
   /** 订阅里的原始节点名（池内副本带前缀，见 cursorStablePoolCore::poolNodeNameOf）。 */
@@ -27,8 +25,8 @@ export interface PoolState {
  */
 export const DEAD_STRIKES_TO_EVICT = 2
 
-/** 与吞吐沉底同一个有效期：节点质量按小时级变化，冷却过后给它重新证明自己的机会。 */
-export const RETIRE_TTL_MS = SINK_TTL_MS
+/** 被淘汰节点冷却 12 小时：线路质量按小时级变化，冷却过后给它重新证明自己的机会。 */
+export const RETIRE_TTL_MS = 12 * 60 * 60 * 1000
 
 export function emptyPoolState(profileId: string): PoolState {
   return { profileId, members: [], retiredAtMs: {} }
