@@ -75,13 +75,8 @@ describe('parseCursorLogLine', () => {
       }
     })
 
-    it('classifies failures to non-Cursor hosts as other-failure evidence', () => {
-      assert.deepEqual(parseCursorLogLine(failure('github.com', 'i/o timeout')), {
-        kind: 'other-failure',
-        atMs: AT_MS,
-        group: '🎯 Cursor 专用',
-        connection: '198.18.0.1:60432>github.com'
-      })
+    it('ignores failures to non-Cursor hosts', () => {
+      assert.equal(parseCursorLogLine(failure('github.com', 'i/o timeout')), undefined)
     })
   })
 

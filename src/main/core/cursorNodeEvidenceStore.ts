@@ -2,7 +2,7 @@
 //         cursorNodeEvidenceParse::parseCursorLogLine/CursorLogEvent (POS: 节点稳定度台账的日志解析) ·
 //         cursorNodeEvidenceCore (POS: 节点稳定度台账的纯逻辑)
 // [OUTPUT] refreshCursorNodeEvidence
-// [POS] 节点稳定度台账的 IO：把核心日志里还没读过的部分增量并入台账、结算已过系统性观察窗的失败并落盘，给出每个节点的稳定度证据。
+// [POS] 节点稳定度台账的 IO：把核心日志里还没读过的部分增量并入台账并落盘，给出每个节点的稳定度证据。
 // 首次运行会回填磁盘上现存的全部核心日志（上百 MB，实测不到 1 秒），之后每次只读各文件新增的完整行。
 // 台账内存为准、写穿到磁盘，重启后接着上次的读取位置继续；文件缺失、损坏或不可读都按「没有证据」处理，
 // 日志目录读不到时稳定池照旧挑座位，只是少了稳定度这一项排序依据。永不抛出。
@@ -17,7 +17,6 @@ import path from 'path'
 import { dataDir, logDir } from '../utils/dirs'
 import {
   emptyEvidenceLedger,
-  flushPendingFailures,
   openEventWindow,
   parseEvidenceLedger,
   pruneEvidenceLedger,
@@ -172,7 +171,6 @@ async function scanFile(
 
 async function absorbNewLogLines(ledger: EvidenceLedger, nowMs: number): Promise<boolean> {
   const watermarkBefore = ledger.watermarkMs
-  const pendingBefore = ledger.pendingFailures.length
   const window = openEventWindow(ledger, nowMs)
   let changed = false
   const files = await listCoreLogs()
@@ -184,7 +182,6 @@ async function absorbNewLogLines(ledger: EvidenceLedger, nowMs: number): Promise
       changed = true
     }
   }
-  flushPendingFailures(ledger, nowMs)
   // 日志被清理后不再保留它的读取位置，台账不会随历史文件无限增长
   const present = new Set(files.map((file) => file.name))
   for (const name of Object.keys(ledger.scanned)) {
@@ -193,11 +190,7 @@ async function absorbNewLogLines(ledger: EvidenceLedger, nowMs: number): Promise
       changed = true
     }
   }
-  return (
-    changed ||
-    ledger.watermarkMs !== watermarkBefore ||
-    ledger.pendingFailures.length !== pendingBefore
-  )
+  return changed || ledger.watermarkMs !== watermarkBefore
 }
 
 async function runRefresh(nowMs: number): Promise<ReadonlyMap<string, NodeEvidence>> {

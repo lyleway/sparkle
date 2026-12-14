@@ -142,7 +142,7 @@ describe('maintainCursorStablePool: when filling cannot proceed', () => {
   it('uses a 2-hour cooldown when the pool already has active seats and remaining candidates fail', async () => {
     const world = worldOf({
       stored: poolOf(['台湾-a']),
-      livenessProbe: livenessOf({ '台湾-a': true }, '台湾-a'),
+      livenessProbe: livenessOf({ '台湾-a': true }),
       failing: new Set(CATALOG.entries.map((item) => item.candidate.name))
     })
 
@@ -164,7 +164,7 @@ describe('maintainCursorStablePool: members that stop working', () => {
   it('evicts a member only after it was seen dead in consecutive rounds, then fills the seat', async () => {
     const world = worldOf({
       stored: poolOf(['台湾-a', '台湾-c', '韩国-d']),
-      livenessProbe: livenessOf({ '台湾-a': true, '台湾-c': false, '韩国-d': true }, '台湾-a')
+      livenessProbe: livenessOf({ '台湾-a': true, '台湾-c': false, '韩国-d': true })
     })
 
     for (let round = 1; round < DEAD_STRIKES_TO_EVICT; round += 1) {
@@ -208,7 +208,7 @@ describe('maintainCursorStablePool: members that stop working', () => {
   it('treats every member being dead at once as a local outage and keeps the pool', async () => {
     const world = worldOf({
       stored: poolOf(['台湾-a', '台湾-c', '韩国-d']),
-      livenessProbe: livenessOf({ '台湾-a': false, '台湾-c': false, '韩国-d': false }, '台湾-a')
+      livenessProbe: livenessOf({ '台湾-a': false, '台湾-c': false, '韩国-d': false })
     })
 
     for (let round = 0; round <= DEAD_STRIKES_TO_EVICT; round += 1) {
@@ -258,7 +258,7 @@ describe('maintainCursorStablePool: members that stop working', () => {
   it('leaves a healthy, complete, consistent pool alone without throughput eviction', async () => {
     const world = worldOf({
       stored: poolOf(['台湾-a', '台湾-c', '韩国-d']),
-      livenessProbe: livenessOf({ '台湾-a': true, '台湾-c': true, '韩国-d': true }, '台湾-a')
+      livenessProbe: livenessOf({ '台湾-a': true, '台湾-c': true, '韩国-d': true })
     })
 
     const outcome = await run(world)

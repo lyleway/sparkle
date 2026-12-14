@@ -184,7 +184,7 @@ describe('cursorNodeEvidenceStore', () => {
   it('rebuilds the ledger from the logs when the saved copy is corrupt', async () => {
     writeLog('core-2026-12-8.log', traffic('甲', NOW - 400_000, 2200, 0).lines, 1000)
     const expected = (await refresh()).get('甲')
-    writeFileSync(ledgerFile(), '{"version":3,"days":', 'utf8')
+    writeFileSync(ledgerFile(), '{"version":4,"days":', 'utf8')
 
     store = freshStore()
 

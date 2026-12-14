@@ -1,7 +1,7 @@
 // [INPUT] cursorNodeEvidenceParse::CursorLogEvent (POS: 节点稳定度台账的日志解析) ·
 //         cursorStablePoolCore::originalNodeNameOf (POS: Cursor 稳定池的纯逻辑)
-// [OUTPUT] EvidenceLedger · NodeTally · ScanPosition · EventWindow · PendingFailure · OtherFailureRecord · EvidenceTier · NodeEvidence · emptyEvidenceLedger ·
-//          openEventWindow · recordCursorLogEvent · flushPendingFailures · pruneEvidenceLedger · scoreNodeEvidence · rankByEvidence ·
+// [OUTPUT] EvidenceLedger · NodeTally · ScanPosition · EventWindow · EvidenceTier · NodeEvidence · emptyEvidenceLedger ·
+//          openEventWindow · recordCursorLogEvent · pruneEvidenceLedger · scoreNodeEvidence · rankByEvidence ·
 //          parseEvidenceLedger
 // [POS] 节点稳定度台账的纯逻辑：把 Cursor 流量的「路由 / 拨号失败」事件按日累计到节点上，
 // 再按半衰期加权成每个节点的失败率与分档，供稳定池挑座位时优先已被证明稳定的节点、排除已被证明不稳的节点。
@@ -9,8 +9,8 @@
 // 为什么按「最近一次成功路由」归属失败：失败行只有最外层分组名，没有节点；成功路由行是拨号成功之后才打的，
 // 所以某分组最近一次成功路由所在的节点，就是它此刻在用、也最可能拨号失败的节点。
 //
-// 为什么失败要延迟 60 秒结算：系统性故障（内核重启/装包、上游或大网整体中断）会让多个代理组同时失败，
-// 暂存 60 秒待前后 ±60 秒启动标记与其它组去重失败齐备后再结算，避免把无辜在位节点误判成 bad。
+// 为什么豁免内核启动后 60 秒内的失败：内核重启/装包重载会瞬间切断连接并产生集中拨号失败，与节点质量无关；
+// 不做「多分组同时失败」豁免：同一出口常同时服务多个分组，单节点掉线即可触发多分组报错，反而会洗白坏节点。
 // 为什么记时间水位线：日志服务会从头部原地裁剪核心日志，水位线让重读幂等；超前于时钟的水位线作废，防冻结台账。
 
 import type { CursorLogEvent } from './cursorNodeEvidenceParse'
@@ -19,10 +19,7 @@ import { originalNodeNameOf } from './cursorStablePoolCore'
 const DAY_MS = 24 * 60 * 60_000
 const ATTRIBUTION_WINDOW_MS = 120_000
 const FAILURE_DEDUPE_MS = 30_000
-const SYSTEMIC_WINDOW_MS = 60_000
-const STARTUP_DEDUPE_MS = 5_000
-const SYSTEMIC_MIN_OTHER_FAILURES = 5
-const SYSTEMIC_MIN_OTHER_GROUPS = 2
+const STARTUP_GRACE_MS = 60_000
 const HALF_LIFE_DAYS = 7
 const RETENTION_DAYS = 21
 const WILSON_Z = 1.96
@@ -42,33 +39,16 @@ export interface ScanPosition {
   head: string
 }
 
-export interface PendingFailure {
-  readonly atMs: number
-  readonly group: string
-  readonly leaf: string
-}
-
-export interface OtherFailureRecord {
-  readonly atMs: number
-  readonly group: string
-}
-
 export interface EvidenceLedger {
-  readonly version: 3
+  readonly version: 4
   /** UTC 日期 → 订阅原名 → [成功路由数, 归属到该节点的失败连接数]。 */
   days: Record<string, Record<string, NodeTally>>
   /** 分组名 → 它最近一次成功路由的节点与时间，失败归属就看它。 */
   lastRoute: Record<string, { leaf: string; atMs: number }>
   /** 连接 → 最近一次记账的失败时间，用来合并同一连接的重复失败行。 */
   recentFailures: Record<string, number>
-  /** 其它目标连接 → 最近一次失败时间，用于对系统性旁证做同口径去重。 */
-  recentOtherFailures: Record<string, number>
-  /** 待过 ±60 秒系统性核验的 Cursor 失败。 */
-  pendingFailures: PendingFailure[]
-  /** 近期其它分组的去重失败，作为系统性故障旁证。 */
-  otherFailures: OtherFailureRecord[]
-  /** 近期内核启动时间戳，用于剔除重启/装包宽限窗内的失败。 */
-  recentStartups: number[]
+  /** 最近一次内核启动时间戳（毫秒）：之后 {@link STARTUP_GRACE_MS} 内的失败属于重启冲击，不记到节点头上。 */
+  lastStartupAtMs: number
   /** 已入账事件的最晚时间戳（毫秒）：不晚于它的事件都记过账，重读日志时据此跳过。 */
   watermarkMs: number
   /** 核心日志文件名 → 读取位置。 */
@@ -94,14 +74,11 @@ export interface NodeEvidence {
 
 export function emptyEvidenceLedger(): EvidenceLedger {
   return {
-    version: 3,
+    version: 4,
     days: {},
     lastRoute: {},
     recentFailures: {},
-    recentOtherFailures: {},
-    pendingFailures: [],
-    otherFailures: [],
-    recentStartups: [],
+    lastStartupAtMs: 0,
     watermarkMs: 0,
     scanned: {}
   }
@@ -147,58 +124,6 @@ function rememberConnectionFailure(
   return true
 }
 
-function isSystemicFailure(ledger: EvidenceLedger, failure: PendingFailure): boolean {
-  if (
-    ledger.recentStartups.some(
-      (startedAt) => Math.abs(failure.atMs - startedAt) <= SYSTEMIC_WINDOW_MS
-    )
-  ) {
-    return true
-  }
-  const otherGroups = new Set<string>()
-  let otherCount = 0
-  for (const record of ledger.otherFailures) {
-    if (Math.abs(record.atMs - failure.atMs) > SYSTEMIC_WINDOW_MS) {
-      continue
-    }
-    if (record.group !== failure.group) {
-      otherCount += 1
-      otherGroups.add(record.group)
-    }
-  }
-  return otherCount >= SYSTEMIC_MIN_OTHER_FAILURES && otherGroups.size >= SYSTEMIC_MIN_OTHER_GROUPS
-}
-
-/** 结算所有已过 `+60 秒` 观察窗的待定失败，并裁剪不再需要的旁证窗口。 */
-export function flushPendingFailures(ledger: EvidenceLedger, upToMs: number): void {
-  const cutoffMs = upToMs - SYSTEMIC_WINDOW_MS
-  if (ledger.pendingFailures.length > 0) {
-    const remaining: PendingFailure[] = []
-    for (const item of ledger.pendingFailures) {
-      if (item.atMs > cutoffMs) {
-        remaining.push(item)
-        continue
-      }
-      if (!isSystemicFailure(ledger, item)) {
-        tallyOf(ledger, item.atMs, item.leaf)[1] += 1
-      }
-    }
-    ledger.pendingFailures = remaining
-  }
-
-  const oldestPendingMs = ledger.pendingFailures.reduce(
-    (min, item) => Math.min(min, item.atMs),
-    upToMs
-  )
-  const keepAfterMs = Math.min(oldestPendingMs, upToMs) - SYSTEMIC_WINDOW_MS
-  if (ledger.otherFailures.length > 0 && ledger.otherFailures[0].atMs < keepAfterMs) {
-    ledger.otherFailures = ledger.otherFailures.filter((item) => item.atMs >= keepAfterMs)
-  }
-  if (ledger.recentStartups.length > 0 && ledger.recentStartups[0] < keepAfterMs) {
-    ledger.recentStartups = ledger.recentStartups.filter((startedAt) => startedAt >= keepAfterMs)
-  }
-}
-
 /**
  * 事件按日志顺序喂入（日志是追加写的）；窗口之外的事件整条忽略：不晚于下沿的已记过账，晚于上沿的时间戳不可信。
  * 稳定池里的节点是订阅节点的内联副本，记账一律记回订阅原名。
@@ -214,19 +139,7 @@ export function recordCursorLogEvent(
   ledger.watermarkMs = Math.max(ledger.watermarkMs, event.atMs)
 
   if (event.kind === 'startup') {
-    const lastStartup = ledger.recentStartups.at(-1)
-    if (lastStartup === undefined || event.atMs - lastStartup >= STARTUP_DEDUPE_MS) {
-      ledger.recentStartups.push(event.atMs)
-    }
-    flushPendingFailures(ledger, event.atMs)
-    return
-  }
-
-  if (event.kind === 'other-failure') {
-    if (rememberConnectionFailure(ledger.recentOtherFailures, event.connection, event.atMs)) {
-      ledger.otherFailures.push({ atMs: event.atMs, group: event.group })
-    }
-    flushPendingFailures(ledger, event.atMs)
+    ledger.lastStartupAtMs = Math.max(ledger.lastStartupAtMs, event.atMs)
     return
   }
 
@@ -234,24 +147,28 @@ export function recordCursorLogEvent(
     const leaf = originalNodeNameOf(event.leaf) ?? event.leaf
     ledger.lastRoute[event.group] = { leaf, atMs: event.atMs }
     tallyOf(ledger, event.atMs, leaf)[0] += 1
-    flushPendingFailures(ledger, event.atMs)
+    return
+  }
+
+  if (
+    ledger.lastStartupAtMs > 0 &&
+    event.atMs >= ledger.lastStartupAtMs &&
+    event.atMs - ledger.lastStartupAtMs <= STARTUP_GRACE_MS
+  ) {
     return
   }
 
   const last = ledger.lastRoute[event.group]
   if (!last) {
-    flushPendingFailures(ledger, event.atMs)
     return
   }
   const age = event.atMs - last.atMs
   if (age < 0 || age > ATTRIBUTION_WINDOW_MS) {
-    flushPendingFailures(ledger, event.atMs)
     return
   }
   if (rememberConnectionFailure(ledger.recentFailures, event.connection, event.atMs)) {
-    ledger.pendingFailures.push({ atMs: event.atMs, group: event.group, leaf: last.leaf })
+    tallyOf(ledger, event.atMs, last.leaf)[1] += 1
   }
-  flushPendingFailures(ledger, event.atMs)
 }
 
 export function pruneEvidenceLedger(ledger: EvidenceLedger, nowMs: number): void {
@@ -348,32 +265,12 @@ const isRoute = (value: unknown): boolean =>
 const isScanPosition = (value: unknown): value is ScanPosition =>
   isRecord(value) && isCount(value.offset) && typeof value.head === 'string'
 
-const isPendingFailure = (value: unknown): value is PendingFailure =>
-  isRecord(value) &&
-  isCount(value.atMs) &&
-  typeof value.group === 'string' &&
-  typeof value.leaf === 'string'
-
-function parseOtherFailureRecord(value: unknown): value is OtherFailureRecord {
-  return isRecord(value) && isCount(value.atMs) && typeof value.group === 'string'
-}
-
 /** 落盘内容可能被截断或来自别的版本：任何一处对不上就整份当作没有，由核心日志重新回填。 */
 export function parseEvidenceLedger(value: unknown): EvidenceLedger | undefined {
-  if (!isRecord(value) || value.version !== 3) {
+  if (!isRecord(value) || value.version !== 4) {
     return undefined
   }
-  const {
-    days,
-    lastRoute,
-    recentFailures,
-    recentOtherFailures,
-    pendingFailures,
-    otherFailures,
-    recentStartups,
-    watermarkMs,
-    scanned
-  } = value
+  const { days, lastRoute, recentFailures, lastStartupAtMs, watermarkMs, scanned } = value
   const valid =
     isRecord(days) &&
     Object.values(days).every((nodes) => isRecord(nodes) && Object.values(nodes).every(isTally)) &&
@@ -381,14 +278,7 @@ export function parseEvidenceLedger(value: unknown): EvidenceLedger | undefined 
     Object.values(lastRoute).every(isRoute) &&
     isRecord(recentFailures) &&
     Object.values(recentFailures).every(isCount) &&
-    isRecord(recentOtherFailures) &&
-    Object.values(recentOtherFailures).every(isCount) &&
-    Array.isArray(pendingFailures) &&
-    pendingFailures.every(isPendingFailure) &&
-    Array.isArray(otherFailures) &&
-    otherFailures.every(parseOtherFailureRecord) &&
-    Array.isArray(recentStartups) &&
-    recentStartups.every(isCount) &&
+    isCount(lastStartupAtMs) &&
     isCount(watermarkMs) &&
     isRecord(scanned) &&
     Object.values(scanned).every(isScanPosition)

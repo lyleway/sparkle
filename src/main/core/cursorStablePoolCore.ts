@@ -47,7 +47,7 @@ const POOL_NODE_PREFIX = '稳定池·'
 
 /**
  * lazy:false 持续探测：默认的 lazy 在没有流量时停止探测，冷启动或长时间空闲后的第一次拨号仍会落在已死的节点上。
- * 周期 15 秒 + 超时 5 秒，假死节点最迟约 20 秒被判死（低于 Cursor 30 秒静默超时），同时减少无鉴权探测频次与并发超时误杀。
+ * 按周期 15 秒 + 超时 5 秒推算，假死节点最坏约 20 秒被判死（低于 Cursor 30 秒静默超时；原 10 秒间隔沙箱实测 16 秒内换走）。
  */
 export const POOL_HEALTH_CHECK = { interval: 15, timeout: 5000, lazy: false } as const
 
@@ -363,18 +363,15 @@ export function omitStablePoolNodes(config: MihomoConfig): MihomoConfig {
 /** 控制器 `/proxies` 里与池有关的字段子集。 */
 interface ControllerProxyView {
   alive?: boolean
-  now?: string
   all?: string[]
 }
 
 export interface PoolLiveness {
-  /** 当前承载新连接的存活成员（订阅里的原始名）；全员判死或无存活成员时为 undefined。 */
-  readonly active: string | undefined
   /** 内核已知的成员（原始名）→ 是否判活；配置尚未载入的成员不在其中。 */
   readonly observed: ReadonlyMap<string, boolean>
 }
 
-/** 从控制器的代理快照读出池的运行状态；池组不在快照里（配置尚未载入）返回 undefined。 */
+/** 从控制器的代理快照读出池成员的存活状态；池组不在快照里（配置尚未载入）返回 undefined。 */
 export function resolvePoolLiveness(
   proxies: Readonly<Record<string, ControllerProxyView | undefined>>
 ): PoolLiveness | undefined {
@@ -390,8 +387,5 @@ export function resolvePoolLiveness(
       observed.set(original, alive)
     }
   }
-  const rawActive = group.now ? originalNodeNameOf(group.now) : undefined
-  // 全员判死时 fallback 的 now 仍指向首个成员，不能把它当成存活的在位成员
-  const active = rawActive !== undefined && observed.get(rawActive) === true ? rawActive : undefined
-  return { active, observed }
+  return { observed }
 }

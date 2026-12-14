@@ -411,14 +411,13 @@ describe('omitStablePoolNodes', () => {
 describe('resolvePoolLiveness', () => {
   const [jp, tw] = [poolNodeNameOf('日本 01'), poolNodeNameOf('台湾 01')]
 
-  it('reads the active member and each member’s kernel verdict by original name', () => {
+  it('reads each member’s kernel verdict by original name', () => {
     const liveness = resolvePoolLiveness({
-      [CURSOR_STABLE_POOL_GROUP_NAME]: { all: [jp, tw], now: tw, alive: true },
+      [CURSOR_STABLE_POOL_GROUP_NAME]: { all: [jp, tw], alive: true },
       [jp]: { alive: false },
       [tw]: { alive: true }
     })
 
-    assert.equal(liveness?.active, '台湾 01')
     assert.deepEqual(
       [...(liveness?.observed ?? [])],
       [
@@ -428,32 +427,14 @@ describe('resolvePoolLiveness', () => {
     )
   })
 
-  it('has no active member when the group reports none, and skips members the kernel cannot judge', () => {
+  it('skips non-pool members and members without a boolean kernel verdict', () => {
     const liveness = resolvePoolLiveness({
-      [CURSOR_STABLE_POOL_GROUP_NAME]: { all: [jp, tw, 'DIRECT'], now: '' },
+      [CURSOR_STABLE_POOL_GROUP_NAME]: { all: [jp, tw, 'DIRECT'] },
       [jp]: { alive: true },
       DIRECT: { alive: true }
     })
 
-    assert.equal(liveness?.active, undefined)
     assert.deepEqual([...(liveness?.observed ?? [])], [['日本 01', true]])
-  })
-
-  it('reports no active member when every member is dead even if fallback still reports now', () => {
-    const liveness = resolvePoolLiveness({
-      [CURSOR_STABLE_POOL_GROUP_NAME]: { all: [jp, tw], now: jp, alive: false },
-      [jp]: { alive: false },
-      [tw]: { alive: false }
-    })
-
-    assert.equal(liveness?.active, undefined)
-    assert.deepEqual(
-      [...(liveness?.observed ?? [])],
-      [
-        ['日本 01', false],
-        ['台湾 01', false]
-      ]
-    )
   })
 
   it('reports nothing while the pool group is not in the kernel', () => {

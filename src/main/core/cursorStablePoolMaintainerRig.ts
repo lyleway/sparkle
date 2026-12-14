@@ -121,10 +121,8 @@ export const poolOf = (names: string[], overrides: Partial<PoolState> = {}): Poo
   ...overrides
 })
 
-export const livenessOf = (alive: Record<string, boolean>, active?: string): PoolLivenessProbe => {
-  const observed = new Map(Object.entries(alive))
-  const resolvedActive = active !== undefined && observed.get(active) === true ? active : undefined
-  const liveness: PoolLiveness = { active: resolvedActive, observed }
+export const livenessOf = (alive: Record<string, boolean>): PoolLivenessProbe => {
+  const liveness: PoolLiveness = { observed: new Map(Object.entries(alive)) }
   return { kind: 'ok', liveness }
 }
 
