@@ -25,35 +25,30 @@ import { MAIL_PROBE_LISTENER_PORT } from './sparkleMailProviderCore'
 
 describe('customProxyGroups', () => {
   it('prependCursorDedicatedDirectOption dedupes and keeps DIRECT first', () => {
-    assert.deepEqual(prependCursorDedicatedDirectOption(['KR-VPS-HY2']), [
+    assert.deepEqual(prependCursorDedicatedDirectOption(['JP-01']), [
       CURSOR_DEDICATED_DIRECT_PROXY,
-      'KR-VPS-HY2'
+      'JP-01'
     ])
-    assert.deepEqual(prependCursorDedicatedDirectOption(['DIRECT', 'KR-VPS-HY2']), [
+    assert.deepEqual(prependCursorDedicatedDirectOption(['DIRECT', 'JP-01']), [
       CURSOR_DEDICATED_DIRECT_PROXY,
-      'KR-VPS-HY2'
+      'JP-01'
     ])
-    assert.deepEqual(prependCursorDedicatedDirectOption(['KR-VPS-HY2', 'DIRECT', 'KR-VPS-HY2']), [
+    assert.deepEqual(prependCursorDedicatedDirectOption(['JP-01', 'DIRECT', 'JP-01']), [
       CURSOR_DEDICATED_DIRECT_PROXY,
-      'KR-VPS-HY2',
-      'KR-VPS-HY2'
+      'JP-01',
+      'JP-01'
     ])
   })
 
-  it('builds a provider-backed Cursor group with DIRECT and the VPS provider', () => {
+  it('builds a clean select Cursor group seeded with DIRECT ahead of subscription groups', () => {
     const profile = {
       'proxy-groups': [
-        { name: '🚀 节点选择', type: 'select', proxies: ['SG-01', 'KR-VPS-HY2', 'TW-01'] },
+        { name: '🚀 节点选择', type: 'select', proxies: ['SG-01', 'TW-01'] },
         { name: '自动选择', type: 'url-test', proxies: ['SG-01', 'TW-01'] }
       ]
     } as unknown as MihomoConfig
 
-    ensureCustomProxyGroups(
-      profile,
-      ['SG-01', 'KR-VPS-HY2', 'TW-01', 'HK-01'],
-      ALL_GROUPS_ON,
-      'test-profile'
-    )
+    ensureCustomProxyGroups(profile, ['SG-01', 'TW-01', 'HK-01'], ALL_GROUPS_ON, 'test-profile')
 
     assert.deepEqual(groupProxies(profile, CURSOR_DEDICATED_GROUP_NAME), [
       CURSOR_DEDICATED_DIRECT_PROXY
@@ -66,30 +61,12 @@ describe('customProxyGroups', () => {
         proxies?: string[]
       }[]) ?? []
     ).find((group) => group.name === CURSOR_DEDICATED_GROUP_NAME)
-    assert.deepEqual(cursorGroup?.use, ['test-profile-vps'])
+    assert.equal(cursorGroup?.use, undefined)
+    assert.equal(cursorGroup?.filter, undefined)
     assert.deepEqual(cursorGroup?.proxies, [CURSOR_DEDICATED_DIRECT_PROXY])
-    // 与 cursorProxyGroup 的 CURSOR_VPS_PROVIDER_FILTER 对齐（Reality 优先，HY2 次选）。
-    assert.equal(cursorGroup?.filter, '(?i)-VPS-(Reality|HY2)$')
     assert.ok(groupNames(profile).includes(HONG_KONG_FILTER_GROUP_NAME))
     assert.ok(groupNames(profile).includes('🚀 节点选择'))
     assert.equal(groupNames(profile)[0], CURSOR_DEDICATED_GROUP_NAME)
-  })
-
-  it('keeps Cursor group without VPS provider when there are no VPS nodes', () => {
-    const profile = { 'proxy-groups': [] } as unknown as MihomoConfig
-
-    ensureCustomProxyGroups(profile, ['SG-01', 'JP-02'], ALL_GROUPS_ON, 'test-profile')
-
-    const cursorGroup = (
-      (profile['proxy-groups'] as { name: string; use?: string[]; filter?: string }[]) ?? []
-    ).find((group) => group.name === CURSOR_DEDICATED_GROUP_NAME)
-    assert.ok(cursorGroup)
-    assert.equal(cursorGroup.use, undefined)
-    assert.equal(cursorGroup.filter, undefined)
-    assert.deepEqual(groupProxies(profile, CURSOR_DEDICATED_GROUP_NAME), [
-      CURSOR_DEDICATED_DIRECT_PROXY
-    ])
-    assert.ok(groupNames(profile).includes(HONG_KONG_FILTER_GROUP_NAME))
   })
 
   it('refreshes Sparkle groups and drops stale subscription copies', () => {
@@ -109,12 +86,7 @@ describe('customProxyGroups', () => {
       ]
     } as unknown as MihomoConfig
 
-    ensureCustomProxyGroups(
-      profile,
-      ['MY-VPS-01', '香港-A', 'SG-01'],
-      ALL_GROUPS_ON,
-      'test-profile'
-    )
+    ensureCustomProxyGroups(profile, ['JP-01', '香港-A', 'SG-01'], ALL_GROUPS_ON, 'test-profile')
 
     assert.deepEqual(groupProxies(profile, CURSOR_DEDICATED_GROUP_NAME), [
       CURSOR_DEDICATED_DIRECT_PROXY
@@ -202,12 +174,7 @@ describe('customProxyGroups', () => {
   it('injects nothing but Cursor / Hong Kong / the probe channel when every switch is off', () => {
     const profile = profileOf([{ name: '套餐', type: 'select', proxies: ['SG-01'] }])
 
-    ensureCustomProxyGroups(
-      profile,
-      ['MY-VPS-HY2', '香港-A', 'SG-01'],
-      ALL_GROUPS_OFF,
-      'test-profile'
-    )
+    ensureCustomProxyGroups(profile, ['JP-01', '香港-A', 'SG-01'], ALL_GROUPS_OFF, 'test-profile')
 
     assert.deepEqual(groupNames(profile), [
       CURSOR_DEDICATED_GROUP_NAME,
@@ -277,11 +244,10 @@ describe('customProxyGroups', () => {
       ]
     } as unknown as MihomoConfig
 
-    ensureCustomProxyGroups(profile, ['MY-VPS-01', 'SG-01'], ALL_GROUPS_ON)
+    ensureCustomProxyGroups(profile, ['JP-01', 'SG-01'], ALL_GROUPS_ON)
 
     assert.deepEqual(groupProxies(profile, CURSOR_DEDICATED_GROUP_NAME), [
-      CURSOR_DEDICATED_DIRECT_PROXY,
-      'MY-VPS-01'
+      CURSOR_DEDICATED_DIRECT_PROXY
     ])
   })
 
@@ -298,12 +264,7 @@ describe('customProxyGroups', () => {
       ]
     } as unknown as MihomoConfig
 
-    const migrated = ensureCustomProxyGroups(
-      profile,
-      ['KR-VPS-Reality'],
-      ALL_GROUPS_ON,
-      'test-profile'
-    )
+    const migrated = ensureCustomProxyGroups(profile, ['JP-01'], ALL_GROUPS_ON, 'test-profile')
 
     assert.equal(migrated, true)
     assert.deepEqual(profile.rules, [
@@ -319,12 +280,7 @@ describe('customProxyGroups', () => {
   it('puts the Sparkle groups ahead of the subscription groups in a fixed order', () => {
     const profile = profileOf([{ name: '套餐', type: 'select', proxies: ['SG-01'] }])
 
-    ensureCustomProxyGroups(
-      profile,
-      ['MY-VPS-HY2', '香港-A', 'SG-01'],
-      ALL_GROUPS_ON,
-      'test-profile'
-    )
+    ensureCustomProxyGroups(profile, ['JP-01', '香港-A', 'SG-01'], ALL_GROUPS_ON, 'test-profile')
 
     assert.deepEqual(groupNames(profile), [
       CURSOR_DEDICATED_GROUP_NAME,
@@ -341,23 +297,6 @@ describe('customProxyGroups', () => {
       listeners.map(({ port, proxy }) => ({ port, proxy })),
       [{ port: MAIL_PROBE_LISTENER_PORT, proxy: MAIL_PROBE_HIDDEN_GROUP_NAME }]
     )
-  })
-
-  it('builds the inline Cursor group from eligible VPS leaves only, sorted', () => {
-    const profile = profileOf([])
-
-    ensureCustomProxyGroups(
-      profile,
-      ['B-VPS-HY2', 'A-VPS-Reality', 'A-VPS-Reality', 'KR-VPS-TLS', 'SG-01'],
-      ALL_GROUPS_ON
-    )
-
-    assert.deepEqual(groupProxies(profile, CURSOR_DEDICATED_GROUP_NAME), [
-      CURSOR_DEDICATED_DIRECT_PROXY,
-      'A-VPS-Reality',
-      'B-VPS-HY2'
-    ])
-    assert.equal(profile.listeners, undefined)
   })
 
   it('creates only the Cursor group while there is no node to build the others from', () => {

@@ -99,14 +99,14 @@ describe('createCursorPoolHealthTracker', () => {
 
   it('quarantines switched-away nodes for 15 minutes to prevent ping-pong and only picks pool copies', () => {
     const tracker = createCursorPoolHealthTracker()
-    const all = [A, B, C, '自建-VPS']
+    const all = [A, B, C, '非池节点']
     tracker.observeActive(A, START)
     tracker.markSwitched(A, B, START + 100_000)
 
     assert.equal(tracker.snapshot().activeNode, B)
     assert.equal(tracker.snapshot().sinceMs, START + 100_000)
 
-    // A 在隔离期内，且非稳定池副本的自建 VPS 不参与池内降级轮换
+    // A 在隔离期内，且非稳定池副本节点不参与池内降级轮换
     assert.deepEqual(tracker.pickReplacements(all, B, START + 200_000), [C])
     // 15 分钟隔离到期后 A 重新可被选作替代
     assert.deepEqual(

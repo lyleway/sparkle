@@ -88,10 +88,9 @@ function createHarness(
     releaseCachedPins: async () => {
       events.push('release')
     },
-    reloadProviders: async (profileId, hasVpsProvider) => {
-      events.push(`providers:${profileId}:${hasVpsProvider}`)
+    reloadProviders: async (profileId) => {
+      events.push(`providers:${profileId}`)
     },
-    resolveVpsProviderId: (profileId) => `vps-${profileId}`,
     log: async (line) => {
       if (behavior.logError) {
         throw behavior.logError
@@ -343,37 +342,20 @@ describe('runtime config sync: regenerateAndSync', () => {
   })
 
   it('only refreshes provider nodes when nothing needs a full reload', async () => {
-    const cfg = configWith(RULES_A, { 'vps-p1': { type: 'file' } })
+    const cfg = configWith(RULES_A, { p1: { type: 'file' } })
     const h = createHarness(cfg, RULES_A.length, {
       persistedFingerprint: fingerprintRuntimeConfig(cfg)
     })
 
     assert.equal(await h.regenerateAndSync('p1'), false)
-    assert.deepEqual(h.events, ['generate', 'live', 'providers:p1:true'])
-  })
-
-  it('tells the refresh when the profile has no VPS provider', async () => {
-    const cfgOther = configWith(RULES_A, { other: { type: 'file' } })
-    const h = createHarness(cfgOther, RULES_A.length, {
-      persistedFingerprint: fingerprintRuntimeConfig(cfgOther)
-    })
-    assert.equal(await h.regenerateAndSync('p1'), false)
-
-    const cfgBare = configWith(RULES_A)
-    const bare = createHarness(cfgBare, RULES_A.length, {
-      persistedFingerprint: fingerprintRuntimeConfig(cfgBare)
-    })
-    assert.equal(await bare.regenerateAndSync('p2'), false)
-
-    assert.equal(h.events.at(-1), 'providers:p1:false')
-    assert.equal(bare.events.at(-1), 'providers:p2:false')
+    assert.deepEqual(h.events, ['generate', 'live', 'providers:p1'])
   })
 
   it('still refreshes providers when no runtime config exists after regenerating', async () => {
     const h = createHarness(undefined, 3)
 
     assert.equal(await h.regenerateAndSync('p1'), false)
-    assert.deepEqual(h.events, ['generate', 'providers:p1:false'])
+    assert.deepEqual(h.events, ['generate', 'providers:p1'])
   })
 
   it('stops at a failed regeneration and keeps working afterwards', async () => {

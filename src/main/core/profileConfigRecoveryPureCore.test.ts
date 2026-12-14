@@ -59,7 +59,6 @@ describe('profileIdFromSubscriptionFile', () => {
     assert.equal(profileIdFromSubscriptionFile('abc.yml'), null)
     assert.equal(profileIdFromSubscriptionFile('abc.json'), null)
     assert.equal(profileIdFromSubscriptionFile('abc-proxies.yaml'), null)
-    assert.equal(profileIdFromSubscriptionFile('abc-vps-proxies.yaml'), null)
     assert.equal(profileIdFromSubscriptionFile('abc-raw-download.yaml'), null)
   })
 })
@@ -105,7 +104,7 @@ describe('buildRecoveredProfileItemFromDisk', () => {
       substore: false,
       interval: 240,
       updateTime: '07:00',
-      override: ['c7sgvps01'],
+      override: [],
       useProxy: false,
       updated: 1_700_000_000_000,
       locked: false

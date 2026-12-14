@@ -10,10 +10,9 @@
 //         utils/dirs::mihomoWorkDir/profilesDir (POS: 应用目录与路径常量) ·
 //         utils/log::appendAppLog (POS: 应用日志与内核日志) ·
 //         utils/yaml::stringifyYaml (POS: YAML 解析与序列化) ·
-//         vlessVisionMuxGuardCore::applyVlessVisionMuxGuard/summarizeVlessVisionMuxGuard (POS: VLESS Vision 与 mux 互斥防护) ·
-//         vpsProviderSplitCore::partitionLeafProxies/resolveVpsProviderId (POS: VPS 节点拆分与 provider id)
+//         vlessVisionMuxGuardCore::applyVlessVisionMuxGuard/summarizeVlessVisionMuxGuard (POS: VLESS Vision 与 mux 互斥防护)
 // [OUTPUT] extractProxies · generateProxyProvider · setupProfileProviders · reloadMihomoProfileProviders · generateBaseConfigWithProvider · deleteProvider
-// [POS] 订阅节点到 provider 文件的转换层：节点经 VLESS Vision 与 AnyTLS 会话复用防护后拆成商用与 VPS provider 文件落盘，生成使用 provider 的基础配置，订阅刷新时让内核热重载 provider。
+// [POS] 订阅节点到 provider 文件的转换层：节点经 VLESS Vision 与 AnyTLS 会话复用防护后写入订阅 provider 文件落盘，生成使用 provider 的基础配置，订阅刷新时让内核热重载 provider。
 //       五个派生 provider（fast / mail / agy / grok / gemini）的节点都取自 `extractProxies`，防护在这里一次到位；
 //       基础配置里 mail / agy / grok / gemini 四个 provider 按专用组开关注册（关闭即不声明，fast 始终声明）。
 
@@ -25,7 +24,6 @@ import { mihomoWorkDir, profilesDir } from '../utils/dirs'
 import { mihomoUpdateProxyProviders } from './mihomoApi'
 import { applyAnytlsReuseGuard, summarizeAnytlsReuseGuard } from './anytlsReuseGuardCore'
 import { applyVlessVisionMuxGuard, summarizeVlessVisionMuxGuard } from './vlessVisionMuxGuardCore'
-import { partitionLeafProxies, resolveVpsProviderId } from './vpsProviderSplitCore'
 import { buildBaseConfigWithProviders } from './providerConfigCore'
 import { FAST_NODE_PROVIDER_ID } from './sparkleFastProviderCore'
 import { MAIL_NODE_PROVIDER_ID } from './sparkleMailProviderCore'
@@ -33,8 +31,6 @@ import { AGY_NODE_PROVIDER_ID } from './sparkleAgyProviderCore'
 import { GEMINI_NODE_PROVIDER_ID } from './sparkleGeminiProviderCore'
 import { GROK_NODE_PROVIDER_ID } from './sparkleGrokProviderCore'
 import { appendAppLog } from '../utils/log'
-
-export { resolveVpsProviderId, partitionLeafProxies } from './vpsProviderSplitCore'
 
 /**
  * proxy-provider 文件绝对路径（读写磁盘用）
@@ -58,11 +54,9 @@ function stabilizeProviderProxies(proxies: unknown[]): unknown[] {
   return applyAnytlsReuseGuard(applyVlessVisionMuxGuard(proxies))
 }
 
-/** 从订阅配置中提取 proxies，并拆分为商业节点与自建 VPS 节点。 */
+/** 从订阅配置中提取 proxies 并施加协议级防护。 */
 export function extractProxies(config: MihomoConfig): unknown[] {
-  const stabilized = stabilizeProviderProxies(config.proxies || [])
-  const { commercial, vps } = partitionLeafProxies(stabilized)
-  return [...commercial, ...vps]
+  return stabilizeProviderProxies(config.proxies || [])
 }
 
 async function logVlessVisionMuxGuard(proxies: unknown[]): Promise<void> {
@@ -103,43 +97,16 @@ export async function generateProxyProvider(
   return filePath
 }
 
-async function removeProviderFile(profileId: string): Promise<void> {
-  const filePath = getProviderFilePath(profileId)
-  if (existsSync(filePath)) {
-    await rm(filePath)
-  }
-}
-
-/**
- * Write commercial + optional VPS provider files for a profile.
- */
-export async function setupProfileProviders(
-  profileId: string,
-  proxies: unknown[]
-): Promise<{ commercial: unknown[]; vps: unknown[] }> {
+/** 写入订阅主 provider 文件并记录协议级防护命中情况。 */
+export async function setupProfileProviders(profileId: string, proxies: unknown[]): Promise<void> {
   await logAnytlsReuseGuard(proxies)
-  const { commercial, vps } = partitionLeafProxies(proxies)
-  if (vps.length === 0) {
-    await generateProxyProvider(profileId, proxies)
-    await removeProviderFile(resolveVpsProviderId(profileId))
-    return { commercial: proxies, vps: [] }
-  }
-
-  await generateProxyProvider(profileId, commercial)
-  await generateProxyProvider(resolveVpsProviderId(profileId), vps)
-  await logVlessVisionMuxGuard(vps)
-  return { commercial, vps }
+  await logVlessVisionMuxGuard(proxies)
+  await generateProxyProvider(profileId, proxies)
 }
 
-/** 热刷新 proxy-provider 节点文件（订阅主 / 可选 VPS / sparkle-*），随后释放因节点变动成为孤儿的自动组固定。 */
-export async function reloadMihomoProfileProviders(
-  profileId: string,
-  hasVpsProvider: boolean
-): Promise<void> {
+/** 热刷新 proxy-provider 节点文件（订阅主与 sparkle-*），随后释放因节点变动成为孤儿的自动组固定。 */
+export async function reloadMihomoProfileProviders(profileId: string): Promise<void> {
   await mihomoUpdateProxyProviders(profileId)
-  if (hasVpsProvider) {
-    await mihomoUpdateProxyProviders(resolveVpsProviderId(profileId))
-  }
   try {
     await mihomoUpdateProxyProviders(FAST_NODE_PROVIDER_ID)
   } catch {
@@ -197,12 +164,7 @@ export function generateBaseConfigWithProvider(
  */
 export async function deleteProvider(profileId: string): Promise<void> {
   const proxiesPath = getProviderFilePath(profileId)
-  const vpsProxiesPath = getProviderFilePath(resolveVpsProviderId(profileId))
-
   if (existsSync(proxiesPath)) {
     await rm(proxiesPath)
-  }
-  if (existsSync(vpsProxiesPath)) {
-    await rm(vpsProxiesPath)
   }
 }

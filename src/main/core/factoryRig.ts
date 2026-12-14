@@ -76,7 +76,6 @@ export interface RigState {
   notifications: Json[]
   providerFileWrites: unknown[][]
   buildDriftCalls: number
-  vpsBypassCalls: unknown[][]
   /** 稳定池落盘状态；未设置即没有池。 */
   stablePool: PoolState | undefined
 }
@@ -117,7 +116,6 @@ const initialState = (): RigState => ({
   notifications: [],
   providerFileWrites: [],
   buildDriftCalls: 0,
-  vpsBypassCalls: [],
   stablePool: undefined
 })
 
@@ -184,13 +182,6 @@ export async function loadFactoryRig(): Promise<FactoryRig> {
     exports: {
       writeSparkleProviderFiles: async (...args: unknown[]): Promise<void> => {
         state.providerFileWrites.push(args)
-      }
-    }
-  })
-  mock.module('./vpsDirectBypass', {
-    exports: {
-      ensureVpsDirectBypass: async (...args: unknown[]): Promise<void> => {
-        state.vpsBypassCalls.push(args)
       }
     }
   })

@@ -28,10 +28,9 @@
 //         utils/merge::deepMerge (POS: 对象深合并) ·
 //         utils/notification::showNotification (POS: 应用通知) ·
 //         utils/yaml::parseYaml/stringifyYaml (POS: YAML 解析与序列化) ·
-//         vlessVisionMuxGuardCore::applyVlessVisionMuxGuard/summarizeVlessVisionMuxGuard (POS: VLESS Vision 与 mux 互斥防护) ·
-//         vpsDirectBypass::ensureVpsDirectBypass (POS: VPS 直连规则)
+//         vlessVisionMuxGuardCore::applyVlessVisionMuxGuard/summarizeVlessVisionMuxGuard (POS: VLESS Vision 与 mux 互斥防护)
 // [OUTPUT] generateProfile: 生成 work/config.yaml · loadRuntimeConfigFromDisk · hydrateRuntimeConfigFromDiskIfEmpty · getRuntimeConfig(Str) · getRawProfileStr · getCurrentProfileStr · getOverrideProfileStr
-// [POS] runtime 配置生成流水线的编排与落盘：覆写 → 节点 provider 与基础配置 → Vision 防护 → Sparkle 分组与专用流量规则 → 规则目标修复 → 自动选路组 → Cursor 稳定池 → 分组排序与成员清理 → provider 文件 → VPS 直连旁路、Cursor / 公司直连规则、DNS 与 fake-ip 完整性 → agy 与地区组流量规则 → 国内直连基线 → 兜底 `MATCH` → QUIC 阻断 → 序列化写盘；每一步职责在各自模块；四个可开关专用组的开关在一次生成开头只读一次，基础配置、分组注入与 provider 文件写入共用这一份，避免出现悬空引用。
+// [POS] runtime 配置生成流水线的编排与落盘：覆写 → 节点 provider 与基础配置 → Vision 防护 → Sparkle 分组与专用流量规则 → 规则目标修复 → 自动选路组 → Cursor 稳定池 → 分组排序与成员清理 → provider 文件 → Cursor / 公司直连规则、DNS 与 fake-ip 完整性 → agy 与地区组流量规则 → 国内直连基线 → 兜底 `MATCH` → QUIC 阻断 → 序列化写盘；每一步职责在各自模块；四个可开关专用组的开关在一次生成开头只读一次，基础配置、分组注入与 provider 文件写入共用这一份，避免出现悬空引用。
 
 import {
   getControledMihomoConfig,
@@ -76,7 +75,6 @@ import { injectQuicTrafficRules } from './quicTrafficRuleInjection'
 import { ensureSelectGroupsDefaultToAutoSwitch } from './defaultAutoSwitchProxy'
 import { orderProxyGroups } from './proxyGroupOrder'
 import { resolveEffectiveRegionPriority } from './regionPriority'
-import { ensureVpsDirectBypass } from './vpsDirectBypass'
 import { injectCursorDomainRules } from './cursorRuleInjection'
 import { injectCursorStablePool, resolveStablePoolMembers } from './cursorStablePoolCore'
 import { loadCursorStablePoolState } from './cursorStablePoolStore'
@@ -259,7 +257,7 @@ async function generateProfileImpl(): Promise<void> {
     cursorDedicatedGroupRenameNotified = true
     const detail =
       `Cursor 代理组已统一为「${CURSOR_DEDICATED_GROUP_NAME}」，所有 Cursor 流量走专用组。` +
-      '请在 Sparkle 代理页重新确认 VPS 节点（建议 KR-VPS-HY2）。'
+      '请在 Sparkle 代理页查看稳定池出口状态。'
     await appendAppLog(`[Factory]: ${detail}\n`)
     void showNotification({
       title: 'Cursor 代理组已更新',
@@ -303,8 +301,6 @@ async function generateProfileImpl(): Promise<void> {
     await appendAppLog(`[Factory]: dropped unknown group members: ${summary}\n`)
   }
   await writeSparkleProviderFiles(currentProfile, proxySwitchPriority, dedicatedSwitches)
-  await ensureVpsDirectBypass(profile, subscriptionNodes)
-  await logGenerateProfileStep('vps_direct_bypass', stepStartedAtMs)
   if (cursorBidiOptimize !== false) {
     injectCursorDomainRules(profile, cursorProxyAppPathPrefixes ?? [])
   }

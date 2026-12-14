@@ -14,15 +14,11 @@ import {
   DEFAULT_GENERAL_DELAY_TEST_URL,
   isSparkleAutoSelectSubGroup,
   isSparkleRegionalAutoSelectGroup,
-  filterCursorEligibleVpsLeaves,
   prependCursorDedicatedDirectOption
 } from './cursorProxyGroup'
 import { DEFAULT_REGION_PRIORITY, resolveEffectiveRegionPriority } from './regionPriority'
 import type { MihomoChangeProxyOptions } from './mihomoApi'
-import {
-  buildRegionalUrlTestGroup,
-  type ProxyCatalogEntry
-} from './regionalAutoSelectGroupsCore'
+import { buildRegionalUrlTestGroup, type ProxyCatalogEntry } from './regionalAutoSelectGroupsCore'
 import { FAST_NODE_PROVIDER_ID, listFlatAutoSelectProxyNames } from './sparkleFastProviderCore'
 
 export interface MihomoAutoSwitchApi {
@@ -287,8 +283,8 @@ export function ensureSelectGroupsDefaultToAutoSwitch(
 }
 
 /**
- * Cursor 专用组：DIRECT + 自建 VPS 节点 + 各地区 Sparkle 自动组（不含香港）+ 自动选择。
- * 可手动点选；程序不自动 change_proxy。重复调用结果不变。
+ * Cursor 专用组（未建池前的 select 形态）：DIRECT + 已有成员 + 各地区 Sparkle 自动组（不含香港）+ 自动选择。
+ * 重复调用结果不变。
  */
 export function appendRegionalAutoGroupsToCursorDedicated(profile: MihomoConfig): void {
   const groups = (profile['proxy-groups'] as ProxyGroupConfig[] | undefined) ?? []
@@ -304,12 +300,8 @@ export function appendRegionalAutoGroupsToCursorDedicated(profile: MihomoConfig)
   const hasAutoSelect = groups.some((group) => group.name === AUTO_SELECT_GROUP_NAME)
 
   const existing = cursorGroup.proxies ?? []
-  // provider 模式下 VPS 节点由 use 提供，proxies 里只会有 DIRECT；静态模式则只留合格的 VPS 叶子。
-  const nodeMembers = cursorGroup.use?.length
-    ? existing
-    : filterCursorEligibleVpsLeaves(existing.filter((ref) => /vps/i.test(ref)))
   const regionalSet = new Set(regionalRefs)
-  const baseMembers = prependCursorDedicatedDirectOption(nodeMembers).filter(
+  const baseMembers = prependCursorDedicatedDirectOption(existing).filter(
     (name) => name !== AUTO_SELECT_GROUP_NAME && !regionalSet.has(name)
   )
 

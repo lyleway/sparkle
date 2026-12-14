@@ -20,17 +20,6 @@ describe('cursorDedicatedManualOnlyCore', () => {
     )
   })
 
-  it('allows bootstrap only when group has no real selection yet', () => {
-    assert.equal(
-      isCursorDedicatedManualOnlySwitchAllowed({ source: 'bootstrap', fromNode: undefined }),
-      true
-    )
-    assert.equal(
-      isCursorDedicatedManualOnlySwitchAllowed({ source: 'bootstrap', fromNode: 'SDK DNS' }),
-      true
-    )
-  })
-
   it('blocks auto source once a leaf is selected', () => {
     assert.equal(
       isCursorDedicatedManualOnlySwitchAllowed({

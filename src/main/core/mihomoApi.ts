@@ -4,7 +4,6 @@
 //         cursorStablePoolPinRuntime::notifyStablePoolUnfixed (POS: Cursor 稳定池粘性固定接线) ·
 //         config::getAppConfig/getControledMihomoConfig (POS: 应用 / 内核 / 订阅 / 覆写配置读写) ·
 //         cursorDedicatedManualOnlyCore::isCursorDedicatedManualOnlySwitchAllowed/formatCursorDedicatedManualOnlyBlockedLogLine (POS: Cursor 专用组仅手动切换判定) ·
-//         cursorDedicatedSelectionCore::writeCursorDedicatedManualSelection (POS: Cursor 专用组手选持久化) ·
 //         cursorProxyGroup::DEFAULT_GENERAL_DELAY_TEST_URL/isCursorSelectorGroupName (POS: Sparkle 分组名常量与判定谓词) ·
 //         mihomoGroupMembersCore::buildProviderProxyLookup/resolveGroupMemberProxies (POS: 分组成员解析) ·
 //         mihomoProbeCoordinator::withMihomoDelayProbeSlot (POS: 全局 delay 并发槽) ·
@@ -47,10 +46,10 @@ export {
   subscribeMihomoLogs
 } from './mihomoStreams'
 
-export type MihomoChangeProxySource = 'auto' | 'manual' | 'bootstrap' | 'stable-pool-pin'
+export type MihomoChangeProxySource = 'auto' | 'manual' | 'stable-pool-pin'
 
 export interface MihomoChangeProxyOptions {
-  /** Cursor 专用组仅接受 manual / 首次 bootstrap 默认值。Default: auto. */
+  /** Cursor 专用组仅接受 manual 与 stable-pool-pin。Default: auto. */
   source?: MihomoChangeProxySource
 }
 
@@ -300,11 +299,6 @@ export const mihomoChangeProxy = async (
 
   const instance = await getAxios()
   await instance.put(`/proxies/${encodeURIComponent(group)}`, { name: proxy })
-
-  if (source === 'manual' && isCursorGroup) {
-    const { writeCursorDedicatedManualSelection } = await import('./cursorDedicatedSelectionCore')
-    await writeCursorDedicatedManualSelection(proxy)
-  }
 
   // 仅手选切组时按配置清理旧连接；自动探测通道与专用守卫各自管理断连范围
   if (source === 'manual') {

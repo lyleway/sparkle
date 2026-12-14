@@ -10,13 +10,12 @@ import type * as Provider from './provider'
 type Proxy = Record<string, unknown>
 
 const commercial = (name: string): Proxy => ({ name, type: 'ss', server: `${name}.example.com` })
-const vpsNode = (name: string): Proxy => ({ name, type: 'trojan', server: 'vps.example.com' })
 const visionNode = (name: string): Proxy => ({
   name,
   type: 'vless',
   flow: 'xtls-rprx-vision',
   multiplex: { enabled: true },
-  server: 'vps.example.com'
+  server: 'vision.example.com'
 })
 
 const anytlsNode = (name: string, extra: Proxy = {}): Proxy => ({
@@ -93,16 +92,10 @@ describe('provider files', () => {
     const profileWith = (...proxies: Proxy[]): MihomoConfig =>
       ({ proxies }) as unknown as MihomoConfig
 
-    it('lists the commercial nodes first and the VPS nodes last', () => {
-      const proxies = provider.extractProxies(
-        profileWith(vpsNode('KR-VPS-HY2'), commercial('a'), commercial('b'))
-      )
+    it('preserves subscription node order while stabilizing protocols', () => {
+      const proxies = provider.extractProxies(profileWith(commercial('a'), commercial('b')))
 
-      assert.deepEqual(proxies, [commercial('a'), commercial('b'), vpsNode('KR-VPS-HY2')])
-    })
-
-    it('returns just the commercial nodes when there is no VPS node', () => {
-      assert.deepEqual(provider.extractProxies(profileWith(commercial('a'))), [commercial('a')])
+      assert.deepEqual(proxies, [commercial('a'), commercial('b')])
     })
 
     it('copes with a profile that has no proxies', () => {
@@ -116,15 +109,15 @@ describe('provider files', () => {
       assert.equal('multiplex' in node, false)
     })
 
-    it('stops AnyTLS nodes from reusing sessions, commercial and VPS alike, and leaves the rest alone', () => {
+    it('stops AnyTLS nodes from reusing sessions and leaves the rest alone', () => {
       const proxies = provider.extractProxies(
-        profileWith(anytlsNode('台湾 01'), commercial('a'), anytlsNode('KR-VPS-AnyTLS'))
+        profileWith(anytlsNode('台湾 01'), commercial('a'), anytlsNode('日本 01'))
       )
 
       assert.deepEqual(proxies, [
         anytlsNode('台湾 01', { 'disable-reuse': true }),
         commercial('a'),
-        anytlsNode('KR-VPS-AnyTLS', { 'disable-reuse': true })
+        anytlsNode('日本 01', { 'disable-reuse': true })
       ])
     })
 
@@ -161,57 +154,25 @@ describe('provider files', () => {
   })
 
   describe('setupProfileProviders', () => {
-    it('writes one provider file when there are no VPS nodes, and clears a stale VPS file', async () => {
-      writeFileSync(fileOf('p1-vps'), 'proxies: []\n')
-
-      const result = await provider.setupProfileProviders('p1', [commercial('a'), commercial('b')])
+    it('writes a single provider file for all subscription nodes', async () => {
+      await provider.setupProfileProviders('p1', [commercial('a'), commercial('b')])
 
       assert.deepEqual(namesIn('p1'), ['a', 'b'])
-      assert.equal(existsSync(fileOf('p1-vps')), false)
-      assert.deepEqual(result.vps, [])
-      assert.deepEqual(result.commercial, [commercial('a'), commercial('b')])
-    })
-
-    it('keeps no VPS file around when there never was one', async () => {
-      await provider.setupProfileProviders('p1', [commercial('a')])
-
-      assert.equal(existsSync(fileOf('p1-vps')), false)
-    })
-
-    it('splits VPS nodes into their own provider file', async () => {
-      const result = await provider.setupProfileProviders('p1', [
-        commercial('a'),
-        vpsNode('KR-VPS-HY2'),
-        commercial('b')
-      ])
-
-      assert.deepEqual(namesIn('p1'), ['a', 'b'])
-      assert.deepEqual(namesIn('p1-vps'), ['KR-VPS-HY2'])
-      assert.deepEqual(result.commercial, [commercial('a'), commercial('b')])
-      assert.deepEqual(result.vps, [vpsNode('KR-VPS-HY2')])
       assert.deepEqual(logs, [])
     })
 
-    it('logs what the Vision guard changed on the VPS nodes', async () => {
-      await provider.setupProfileProviders('p1', [commercial('a'), visionNode('KR-VPS-Reality')])
+    it('logs what the Vision guard changed on subscription nodes', async () => {
+      await provider.setupProfileProviders('p1', [commercial('a'), visionNode('日本 VLESS')])
 
       assert.deepEqual(logs, [
-        '[Provider]: vless_vision_mux_guard vision=1 stripped_multiplex=1 ensured_smux_off=1 nodes=[KR-VPS-Reality]\n'
+        '[Provider]: vless_vision_mux_guard vision=1 stripped_multiplex=1 ensured_smux_off=1 nodes=[日本 VLESS]\n'
       ])
     })
 
-    it('writes every AnyTLS node with session reuse off, in the commercial and the VPS file alike', async () => {
-      await provider.setupProfileProviders('p1', [
-        anytlsNode('a'),
-        vpsNode('KR-VPS-HY2'),
-        anytlsNode('KR-VPS-AnyTLS')
-      ])
+    it('writes every AnyTLS node with session reuse off', async () => {
+      await provider.setupProfileProviders('p1', [anytlsNode('a'), commercial('b')])
 
-      assert.deepEqual(nodesIn('p1'), [anytlsNode('a', { 'disable-reuse': true })])
-      assert.deepEqual(nodesIn('p1-vps'), [
-        vpsNode('KR-VPS-HY2'),
-        anytlsNode('KR-VPS-AnyTLS', { 'disable-reuse': true })
-      ])
+      assert.deepEqual(nodesIn('p1'), [anytlsNode('a', { 'disable-reuse': true }), commercial('b')])
     })
 
     it('logs how many AnyTLS nodes have session reuse off, so an explicit opt-out shows up', async () => {
@@ -229,11 +190,10 @@ describe('provider files', () => {
 
   describe('reloadMihomoProfileProviders', () => {
     it('reloads every provider, then lets go of pins that lost their node', async () => {
-      await provider.reloadMihomoProfileProviders('p1', true)
+      await provider.reloadMihomoProfileProviders('p1')
 
       assert.deepEqual(calls, [
         'update:p1',
-        'update:p1-vps',
         'update:sparkle-fast',
         'update:sparkle-mail',
         'update:sparkle-agy',
@@ -241,13 +201,6 @@ describe('provider files', () => {
         'update:gemini专用',
         'release:orphans'
       ])
-    })
-
-    it('skips the VPS provider when the profile has none', async () => {
-      await provider.reloadMihomoProfileProviders('p1', false)
-
-      assert.ok(!calls.includes('update:p1-vps'))
-      assert.equal(calls.at(-1), 'release:orphans')
     })
 
     it('carries on when a sparkle provider is not enabled', async () => {
@@ -259,7 +212,7 @@ describe('provider files', () => {
         'gemini专用'
       ])
 
-      await provider.reloadMihomoProfileProviders('p1', false)
+      await provider.reloadMihomoProfileProviders('p1')
 
       assert.deepEqual(calls, [
         'update:p1',
@@ -275,54 +228,44 @@ describe('provider files', () => {
     it('fails when the subscription provider itself cannot be reloaded', async () => {
       failing = new Set(['p1'])
 
-      await assert.rejects(provider.reloadMihomoProfileProviders('p1', true), /p1 not found/)
+      await assert.rejects(provider.reloadMihomoProfileProviders('p1'), /p1 not found/)
 
       assert.deepEqual(calls, ['update:p1'])
-    })
-
-    it('fails when the VPS provider cannot be reloaded', async () => {
-      failing = new Set(['p1-vps'])
-
-      await assert.rejects(provider.reloadMihomoProfileProviders('p1', true), /p1-vps not found/)
-
-      assert.deepEqual(calls, ['update:p1', 'update:p1-vps'])
     })
   })
 
   describe('deleteProvider', () => {
-    it('removes the provider file and the VPS provider file', async () => {
+    it('removes the provider file when present and ignores missing files', async () => {
       writeFileSync(fileOf('p1'), 'proxies: []\n')
-      writeFileSync(fileOf('p1-vps'), 'proxies: []\n')
 
       await provider.deleteProvider('p1')
 
       assert.equal(existsSync(fileOf('p1')), false)
-      assert.equal(existsSync(fileOf('p1-vps')), false)
-    })
-
-    it('removes whichever of the two exists, and none is fine too', async () => {
-      writeFileSync(fileOf('p1-vps'), 'proxies: []\n')
-      await provider.deleteProvider('p1')
-      assert.equal(existsSync(fileOf('p1-vps')), false)
-
-      writeFileSync(fileOf('p2'), 'proxies: []\n')
       await provider.deleteProvider('p2')
-      assert.equal(existsSync(fileOf('p2')), false)
-
-      await provider.deleteProvider('p3')
     })
   })
 
   describe('generateBaseConfigWithProvider', () => {
-    it('points the subscription provider at its file relative to the core work dir', () => {
+    it('points the subscription provider at its file relative to the core work dir with lazy health-check', () => {
       const config = provider.generateBaseConfigWithProvider(
         { proxies: [commercial('a')], rules: [] } as unknown as MihomoConfig,
         'p1',
-        ALL_GROUPS_ON
+        ALL_GROUPS_ON,
+        { enable: true, interval: 300, url: 'http://example.com/custom' }
       )
 
-      const providers = config['proxy-providers'] as Record<string, { path: string }>
+      const providers = config['proxy-providers'] as Record<
+        string,
+        {
+          path: string
+          'health-check': { enable: boolean; url: string; interval: number; lazy?: boolean }
+        }
+      >
       assert.equal(providers.p1.path, path.relative(workDir, fileOf('p1')))
+      assert.equal(providers.p1['health-check'].url, 'http://example.com/custom')
+      assert.equal(providers.p1['health-check'].interval, 300)
+      assert.equal(providers.p1['health-check'].lazy, true)
+      assert.equal(providers['sparkle-fast']['health-check'].lazy, true)
     })
   })
 })

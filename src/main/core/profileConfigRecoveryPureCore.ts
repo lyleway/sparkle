@@ -11,7 +11,7 @@ export function isEmptyPersistableProfileConfig(config: ProfileConfig): boolean 
   return !Array.isArray(config.items) || config.items.length === 0
 }
 
-const AUX_PROFILE_SUFFIXES = ['-proxies.yaml', '-vps-proxies.yaml', '-raw-download.yaml'] as const
+const AUX_PROFILE_SUFFIXES = ['-proxies.yaml', '-raw-download.yaml'] as const
 
 export function profileIdFromSubscriptionFile(fileName: string): string | null {
   if (!fileName.endsWith('.yaml')) {
@@ -52,7 +52,7 @@ export function buildRecoveredProfileItemFromDisk(id: string, updatedMs: number)
     substore: false,
     interval: 240,
     updateTime: '07:00',
-    override: ['c7sgvps01'],
+    override: [],
     useProxy: false,
     updated: updatedMs,
     locked: false

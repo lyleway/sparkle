@@ -1,5 +1,4 @@
-// [INPUT] vpsProviderSplitCore::partitionLeafProxies/resolveVpsProviderId/buildCommercialProviderHealthCheck/buildVpsProviderHealthCheck/rewriteVpsFilteredGroupsToDedicatedProvider (POS: VPS 节点拆分与 provider id) ·
-//         sparkleFastProviderCore::FAST_NODE_PROVIDER_ID (POS: sparkle-fast provider 文件生成) ·
+// [INPUT] sparkleFastProviderCore::FAST_NODE_PROVIDER_ID (POS: sparkle-fast provider 文件生成) ·
 //         sparkleMailProviderCore::MAIL_NODE_PROVIDER_ID (POS: 邮件 provider 与分组配置) ·
 //         sparkleAgyProviderCore::AGY_NODE_PROVIDER_ID (POS: agy provider 与分组配置) ·
 //         sparkleGeminiProviderCore::GEMINI_NODE_PROVIDER_ID (POS: gemini provider 与分组配置) ·
@@ -7,16 +6,9 @@
 //         cursorProxyGroup::DEFAULT_GENERAL_DELAY_TEST_URL/GEMINI_REACHABILITY_PROBE_URL/MAIL_DELAY_TEST_URL (POS: Sparkle 分组名常量与判定谓词) ·
 //         defaultAutoSwitchProxy::AUTO_SELECT_DELAY_PROBE_URL/AUTO_SELECT_DELAY_PROBE_TIMEOUT_MS (POS: 自动选择与地区组默认配置)
 // [OUTPUT] buildBaseConfigWithProviders: 订阅配置 → 按 provider 引用节点的基础配置 · ProviderHealthCheckOverride: 调用方覆盖体检开关 / 地址 / 间隔的形状
-// [POS] provider 文档与健康检查配置（纯函数，无文件系统 / Electron 依赖，可直接 node:test）：商用 / VPS / `sparkle-fast` provider 始终声明，
+// [POS] provider 文档与健康检查配置（纯函数，无文件系统 / Electron 依赖，可直接 node:test）：订阅主 provider 与 `sparkle-fast` provider 始终声明，
 //       mail / gemini / agy / grok 四个专用 provider 按专用组开关声明（关闭即不声明，与分组注入同一份开关），分组里的节点引用改为 `use` provider。
 
-import {
-  buildCommercialProviderHealthCheck,
-  buildVpsProviderHealthCheck,
-  partitionLeafProxies,
-  resolveVpsProviderId,
-  rewriteVpsFilteredGroupsToDedicatedProvider
-} from './vpsProviderSplitCore'
 import { FAST_NODE_PROVIDER_ID } from './sparkleFastProviderCore'
 import { MAIL_NODE_PROVIDER_ID } from './sparkleMailProviderCore'
 import { AGY_NODE_PROVIDER_ID } from './sparkleAgyProviderCore'
@@ -65,22 +57,17 @@ export function buildBaseConfigWithProviders(
     baseConfig['proxy-providers'] = {}
   }
 
-  const leafProxies = (originalConfig.proxies as unknown[]) || []
-  const { commercial, vps } = partitionLeafProxies(leafProxies)
-  const mainProxies = vps.length > 0 ? commercial : leafProxies
-  const commercialHealthCheck = buildCommercialProviderHealthCheck(mainProxies, {
-    enable: healthCheck?.enable,
-    interval: healthCheck?.interval
-  })
+  const healthCheckEnable = healthCheck?.enable ?? true
+  const healthCheckInterval = healthCheck?.interval ?? 300
 
   baseConfig['proxy-providers'][profileId] = {
     type: 'file',
     path: resolveProviderPath(profileId),
     'health-check': {
-      enable: commercialHealthCheck.enable,
-      url: healthCheck?.url || commercialHealthCheck.url,
-      interval: commercialHealthCheck.interval,
-      ...(commercialHealthCheck.lazy ? { lazy: true } : {})
+      enable: healthCheckEnable,
+      url: healthCheck?.url || 'http://www.gstatic.com/generate_204',
+      interval: healthCheckInterval,
+      lazy: true
     }
   }
 
@@ -88,9 +75,9 @@ export function buildBaseConfigWithProviders(
     type: 'file',
     path: resolveProviderPath(FAST_NODE_PROVIDER_ID),
     'health-check': {
-      enable: commercialHealthCheck.enable,
+      enable: healthCheckEnable,
       url: AUTO_SELECT_DELAY_PROBE_URL,
-      interval: commercialHealthCheck.interval,
+      interval: healthCheckInterval,
       timeout: AUTO_SELECT_DELAY_PROBE_TIMEOUT_MS,
       lazy: true
     }
@@ -99,9 +86,9 @@ export function buildBaseConfigWithProviders(
   // grok / gemini / 邮件 / agy 四个专用 provider 由开关控制：关闭即不注册，
   // 对应分组同样不会注入（见 ensureCustomProxyGroups），不会出现悬空引用。
   const dedicatedHealthCheck = (url: string): Record<string, string | number | boolean> => ({
-    enable: commercialHealthCheck.enable,
+    enable: healthCheckEnable,
     url,
-    interval: commercialHealthCheck.interval,
+    interval: healthCheckInterval,
     timeout: AUTO_SELECT_DELAY_PROBE_TIMEOUT_MS,
     lazy: true
   })
@@ -141,23 +128,6 @@ export function buildBaseConfigWithProviders(
       type: 'file',
       path: resolveProviderPath(GROK_NODE_PROVIDER_ID),
       'health-check': { enable: false }
-    }
-  }
-
-  if (vps.length > 0) {
-    const vpsProviderId = resolveVpsProviderId(profileId)
-    const vpsHealthCheck = buildVpsProviderHealthCheck({
-      enable: healthCheck?.enable
-    })
-    baseConfig['proxy-providers'][vpsProviderId] = {
-      type: 'file',
-      path: resolveProviderPath(vpsProviderId),
-      'health-check': {
-        enable: vpsHealthCheck.enable,
-        url: vpsHealthCheck.url,
-        interval: vpsHealthCheck.interval,
-        ...(vpsHealthCheck.lazy ? { lazy: true } : {})
-      }
     }
   }
 
@@ -201,8 +171,6 @@ export function buildBaseConfigWithProviders(
       return newGroup
     }) as MihomoConfig['proxy-groups']
   }
-
-  rewriteVpsFilteredGroupsToDedicatedProvider(baseConfig, profileId, vps.length)
 
   return baseConfig
 }

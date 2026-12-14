@@ -4,7 +4,7 @@ import type { regenerateAndSyncProfile, syncRuntimeConfigToCore } from './runtim
 
 const logs: string[] = []
 const calls: string[] = []
-const providerReloads: [string, boolean][] = []
+const providerReloads: string[] = []
 const state: {
   runtime: MihomoConfig | undefined
   liveRules: number | Error
@@ -61,13 +61,9 @@ describe('runtimeConfigSync wiring', () => {
     })
     mock.module('./provider', {
       exports: {
-        reloadMihomoProfileProviders: async (
-          profileId: string,
-          hasVpsProvider: boolean
-        ): Promise<void> => {
-          providerReloads.push([profileId, hasVpsProvider])
-        },
-        resolveVpsProviderId: (profileId: string): string => `vps-${profileId}`
+        reloadMihomoProfileProviders: async (profileId: string): Promise<void> => {
+          providerReloads.push(profileId)
+        }
       }
     })
     mock.module('./runtimeFingerprintStore', {
@@ -143,7 +139,7 @@ describe('runtimeConfigSync wiring', () => {
   })
 
   it('only refreshes provider nodes after regenerating when config is unchanged', async () => {
-    state.runtime = runtimeWith(5, ['vps-p1'])
+    state.runtime = runtimeWith(5, ['p1'])
     state.liveRules = 5
     await sync({ force: true })
     calls.length = 0
@@ -151,12 +147,12 @@ describe('runtimeConfigSync wiring', () => {
     assert.equal(await regenerate('p1'), false)
 
     assert.deepEqual(calls, ['generate'])
-    assert.deepEqual(providerReloads, [['p1', true]])
+    assert.deepEqual(providerReloads, ['p1'])
   })
 
   it('reloads the whole config instead of refreshing providers when dns policy changed', async () => {
     state.runtime = {
-      ...runtimeWith(5, ['vps-p1']),
+      ...runtimeWith(5, ['p1']),
       dns: {
         enable: true,
         'proxy-server-nameserver-policy': {
@@ -169,7 +165,7 @@ describe('runtimeConfigSync wiring', () => {
     calls.length = 0
 
     state.runtime = {
-      ...runtimeWith(5, ['vps-p1']),
+      ...runtimeWith(5, ['p1']),
       dns: {
         enable: true,
         'proxy-server-nameserver-policy': {
@@ -182,16 +178,6 @@ describe('runtimeConfigSync wiring', () => {
 
     assert.deepEqual(calls, ['generate', 'reload', 'release:all'])
     assert.deepEqual(providerReloads, [])
-  })
-
-  it('reports that no VPS provider exists when the generated config has none', async () => {
-    state.runtime = runtimeWith(5)
-    await sync({ force: true })
-    calls.length = 0
-
-    assert.equal(await regenerate('p1'), false)
-
-    assert.deepEqual(providerReloads, [['p1', false]])
   })
 
   it('reloads the whole config instead of refreshing providers when rules changed', async () => {

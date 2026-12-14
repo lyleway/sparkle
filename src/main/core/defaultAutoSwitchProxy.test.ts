@@ -183,10 +183,10 @@ describe('defaultAutoSwitchProxy', () => {
     assert.equal(aiGroup?.proxies?.includes('🇸🇬 新加坡 02'), true)
   })
 
-  it('appends 自动选择 to non-Cursor select groups and gives Cursor DIRECT + VPS + regional groups', () => {
+  it('appends 自动选择 to non-Cursor select groups and gives Cursor DIRECT + existing + regional groups', () => {
     const profile = {
       'proxy-groups': [
-        { name: CURSOR_DEDICATED_GROUP_NAME, type: 'select', proxies: ['KR-VPS-HY2'] },
+        { name: CURSOR_DEDICATED_GROUP_NAME, type: 'select', proxies: ['手选节点'] },
         { name: '自动选择', type: 'url-test', proxies: ['SG-01', 'TW-01'] },
         { name: '故障转移', type: 'fallback', proxies: ['SG-01'] },
         { name: '🚀 节点选择', type: 'select', proxies: ['SG-01', 'TW-01'] },
@@ -202,7 +202,7 @@ describe('defaultAutoSwitchProxy', () => {
     const cursorGroup = groups.find((group) => group.name === CURSOR_DEDICATED_GROUP_NAME)
     assert.deepEqual(cursorGroup?.proxies, [
       CURSOR_DEDICATED_DIRECT_PROXY,
-      'KR-VPS-HY2',
+      '手选节点',
       ...REGIONAL_GROUPS_WITHOUT_HONG_KONG,
       '自动选择'
     ])

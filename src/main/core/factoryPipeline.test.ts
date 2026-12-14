@@ -94,7 +94,6 @@ describe('factory: runtime config pipeline', () => {
         'merge_provider_base',
         'clean_profile',
         'auto_switch_groups',
-        'vps_direct_bypass',
         'cursor_rules',
         'corporate_dns',
         'integrity_patches',
@@ -193,17 +192,6 @@ describe('factory: runtime config pipeline', () => {
       const [profile, priority] = state.providerFileWrites[0] as [Json, string[]]
       assert.equal((profile.proxies as unknown[]).length, 2)
       assert.deepEqual(priority, ['日本', '台湾'])
-    })
-
-    it('hands the subscription’s nodes to the VPS direct bypass', async () => {
-      await rig.generate()
-
-      assert.equal(state.vpsBypassCalls.length, 1)
-      const [, nodes] = state.vpsBypassCalls[0] as [Json, Json[]]
-      assert.deepEqual(
-        nodes.map(({ name }) => name),
-        ['台湾 01', '日本 01']
-      )
     })
 
     it('exposes the profile at each stage of the pipeline', async () => {

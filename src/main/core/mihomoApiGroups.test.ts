@@ -1,8 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
-import { tmpdir } from 'node:os'
-import path from 'node:path'
-import { after, before, beforeEach, describe, it } from 'node:test'
+import { before, beforeEach, describe, it } from 'node:test'
 import {
   CURSOR_DEDICATED_GROUP_NAME,
   LEGACY_CURSOR_DEDICATED_GROUP_NAMES
@@ -43,13 +40,8 @@ const names = (groups: Array<{ name: string }>): string[] => groups.map((entry) 
 
 describe('mihomoApi groups and selection', () => {
   let api: typeof MihomoApi
-  let selectionDir: string
-  let selectionFile: string
 
   before(async () => {
-    selectionDir = mkdtempSync(path.join(tmpdir(), 'sparkle-mihomo-api-'))
-    selectionFile = path.join(selectionDir, 'selection.json')
-    process.env.SPARKLE_CURSOR_SELECTION_FILE = selectionFile
     installMihomoApiMocks()
     api = await import('./mihomoApi')
   })
@@ -59,15 +51,8 @@ describe('mihomoApi groups and selection', () => {
     rig.reply = () => ({})
     await api.getAxios(true)
     rig.calls = []
-    clearSelection()
   })
 
-  after(() => {
-    delete process.env.SPARKLE_CURSOR_SELECTION_FILE
-    rmSync(selectionDir, { recursive: true, force: true })
-  })
-
-  const clearSelection = (): void => rmSync(selectionFile, { force: true })
   const putCalls = (): string[] =>
     rig.calls.filter(({ method }) => method === 'put').map(({ url }) => url)
 
@@ -246,18 +231,17 @@ describe('mihomoApi groups and selection', () => {
     it('keeps automatic switching away from the Cursor group once it has a node', async () => {
       cursorGroupIs('A')
 
-      for (const source of ['auto', undefined, 'bootstrap'] as const) {
+      for (const source of ['auto', undefined] as const) {
         const switched = await api.mihomoChangeProxy(CURSOR, 'B', source ? { source } : undefined)
 
         assert.equal(switched, false, String(source))
       }
       assert.deepEqual(putCalls(), [])
-      assert.equal(rig.logs.length, 3)
+      assert.equal(rig.logs.length, 2)
       assert.equal(
         rig.logs[0],
         `[CursorDedicatedManualOnly]: outcome=blocked source=auto from=A to=B reason=cursor_dedicated_manual_only\n`
       )
-      assert.match(rig.logs[2], /source=bootstrap from=A to=B/)
     })
 
     it('applies the same protection to the legacy Cursor group names', async () => {
@@ -269,28 +253,16 @@ describe('mihomoApi groups and selection', () => {
       assert.deepEqual(putCalls(), [])
     })
 
-    it('lets a person choose any node, and remembers the choice', async () => {
+    it('lets a person or stable-pool-pin switch the Cursor group', async () => {
       cursorGroupIs('A')
 
       assert.equal(await api.mihomoChangeProxy(CURSOR, 'B', { source: 'manual' }), true)
+      assert.equal(await api.mihomoChangeProxy(CURSOR, 'C', { source: 'stable-pool-pin' }), true)
 
-      assert.deepEqual(putCalls(), [`/proxies/${encodeURIComponent(CURSOR)}`])
-      const saved = JSON.parse(readFileSync(selectionFile, 'utf8')) as { node: string }
-      assert.equal(saved.node, 'B')
-    })
-
-    it('seeds a default only while the Cursor group has no real selection', async () => {
-      for (const current of ['', 'SDK DNS']) {
-        cursorGroupIs(current)
-
-        assert.equal(
-          await api.mihomoChangeProxy(CURSOR, 'B', { source: 'bootstrap' }),
-          true,
-          current
-        )
-      }
-      assert.equal(putCalls().length, 2)
-      assert.throws(() => readFileSync(selectionFile, 'utf8'), { code: 'ENOENT' })
+      assert.deepEqual(putCalls(), [
+        `/proxies/${encodeURIComponent(CURSOR)}`,
+        `/proxies/${encodeURIComponent(CURSOR)}`
+      ])
     })
 
     it('does not block re-applying the node the group already uses', async () => {
@@ -305,12 +277,6 @@ describe('mihomoApi groups and selection', () => {
       serve({ GLOBAL: group('GLOBAL', 'A', ['A']), A: node('A') })
 
       assert.equal(await api.mihomoChangeProxy(CURSOR, 'A'), true)
-    })
-
-    it('does not remember manual choices made on other groups', async () => {
-      await api.mihomoChangeProxy('🚀 节点选择', 'B', { source: 'manual' })
-
-      assert.throws(() => readFileSync(selectionFile, 'utf8'), { code: 'ENOENT' })
     })
 
     it('closes stale connections in the switched group on manual switch when closeMode is group', async () => {

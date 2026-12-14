@@ -1,5 +1,5 @@
 // [INPUT] dedicatedGroups::DEDICATED_GROUPS（POS: 可开关专用组注册表与开关解析）
-// [OUTPUT] AUTO_SELECT_GROUP_NAME · *_DEDICATED_GROUP_NAME（含旧组名）· GENERAL_PROXY_GROUP_NAME(S) · *_DELAY_TEST_URL · is*GroupName 谓词 · resolveDelayTestUrl · resolveCursorStableSelectorGroup · resolveGeneralProxySelectGroup · filterCursorEligibleVpsLeaves
+// [OUTPUT] AUTO_SELECT_GROUP_NAME · *_DEDICATED_GROUP_NAME（含旧组名）· GENERAL_PROXY_GROUP_NAME(S) · *_DELAY_TEST_URL · is*GroupName 谓词 · resolveDelayTestUrl · resolveCursorStableSelectorGroup · resolveGeneralProxySelectGroup
 // [POS] Sparkle 分组命名、类型判定与延迟测试地址的唯一出处：分组名常量与按名认组的谓词、各组探测地址，以及 Cursor 专用 selector 组与通用选择组的解析。
 
 /** Shared helpers: Cursor traffic must use fixed Selector nodes, never UrlTest auto-hop. */
@@ -39,21 +39,11 @@ export const GEMINI_DEDICATED_GROUP_NAME = DEDICATED_GROUPS.gemini.name
 /** Antigravity / Code Assist（cloudcode-pa）专用出口组：只收真实 agy 请求验证通过的节点。 */
 export const AGY_DEDICATED_GROUP_NAME = DEDICATED_GROUPS.agy.name
 
-/** Cursor 专用组 provider 模式的 VPS 过滤器：只收 Reality / HY2 叶子。 */
-export const CURSOR_VPS_PROVIDER_FILTER = '(?i)-VPS-(Reality|HY2)$'
-
-const CURSOR_EXCLUDED_VPS_LEAF_RE = /-VPS-TLS$/i
-
-/** Cursor 专用组不收录 TLS canary（:18443）VPS 叶子。 */
-export function filterCursorEligibleVpsLeaves(leaves: readonly string[]): string[] {
-  return leaves.filter((name) => !CURSOR_EXCLUDED_VPS_LEAF_RE.test(name.trim()))
-}
-
 export const GENERAL_PROXY_GROUP_NAME = '🚀 节点选择' as const
 
 export const GENERAL_PROXY_GROUP_NAMES = [GENERAL_PROXY_GROUP_NAME, AUTO_SELECT_GROUP_NAME] as const
 
-/** Built-in Mihomo leaf — lets operators bypass VPS for Cursor traffic (L1 baseline / company network). */
+/** Built-in Mihomo leaf — lets operators bypass proxy for Cursor traffic (L1 baseline / company network). */
 export const CURSOR_DEDICATED_DIRECT_PROXY = 'DIRECT' as const
 
 export function prependCursorDedicatedDirectOption(members: readonly string[]): string[] {
@@ -76,7 +66,7 @@ export const MAIL_DELAY_TEST_URL = 'https://mail.google.com' as const
 
 export const REGION_AUTO_SELECT_PREFIX = 'Sparkle-' as const
 
-/** Url-test sub-group inside 自动选择 fallback — Cursor-eligible VPS leaves only. */
+/** Dedicated Cursor url-test sub-group name reserved by Sparkle. */
 export const CURSOR_AUTO_SELECT_GROUP_NAME = 'Sparkle-自动-Cursor' as const
 
 export function isSparkleCursorAutoSelectGroup(groupName: string): boolean {

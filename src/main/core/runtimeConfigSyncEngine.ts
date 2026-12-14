@@ -27,8 +27,7 @@ export interface RuntimeConfigSyncDeps {
   reloadFromDisk: () => Promise<void>
   /** 整配置重载后释放缓存恢复的固定。 */
   releaseCachedPins: () => Promise<unknown>
-  reloadProviders: (profileId: string, hasVpsProvider: boolean) => Promise<void>
-  resolveVpsProviderId: (profileId: string) => string
+  reloadProviders: (profileId: string) => Promise<void>
   log: (line: string) => Promise<void>
 }
 
@@ -107,11 +106,7 @@ export function createRuntimeConfigSync(deps: RuntimeConfigSyncDeps): RuntimeCon
     if (await sync()) {
       return true
     }
-    const runtime = await deps.getRuntimeConfig()
-    const hasVpsProvider = Boolean(
-      runtime?.['proxy-providers']?.[deps.resolveVpsProviderId(profileId)]
-    )
-    await deps.reloadProviders(profileId, hasVpsProvider)
+    await deps.reloadProviders(profileId)
     return false
   }
 

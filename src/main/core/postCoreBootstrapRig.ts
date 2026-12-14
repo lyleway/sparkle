@@ -21,7 +21,6 @@ export const behavior: {
   probe: () => Promise<void>
   syncResult: boolean
   warmedGroups: number
-  cursorSwitched: boolean
   logFails: boolean
   failing: Set<string>
   enabled: Record<DedicatedGroupId, boolean>
@@ -29,7 +28,6 @@ export const behavior: {
   probe: async () => undefined,
   syncResult: true,
   warmedGroups: 0,
-  cursorSwitched: true,
   logFails: false,
   failing: new Set(),
   enabled: allEnabled()
@@ -180,15 +178,6 @@ export function usePostCoreBootstrapRig(): () => typeof PostCoreBootstrap {
     mock.module('./profileUpdater', {
       exports: { initProfileUpdater: syncStep('profile-updater') }
     })
-    mock.module('./cursorDedicatedDefault', {
-      exports: {
-        applyCursorDedicatedVpsSelection: async (): Promise<boolean> => {
-          calls.push('cursor-default')
-          if (behavior.failing.has('cursor-default')) throw new Error('cursor-default boom')
-          return behavior.cursorSwitched
-        }
-      }
-    })
     mock.module('./cursorStablePoolRuntime', {
       exports: { startCursorStablePoolLoop: syncStep('stable-pool') }
     })
@@ -225,7 +214,6 @@ export function usePostCoreBootstrapRig(): () => typeof PostCoreBootstrap {
     behavior.probe = async () => undefined
     behavior.syncResult = true
     behavior.warmedGroups = 0
-    behavior.cursorSwitched = true
     behavior.logFails = false
     behavior.failing = new Set()
     behavior.enabled = allEnabled()

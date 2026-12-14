@@ -78,7 +78,6 @@ describe('postCoreBootstrap', () => {
       'sticky-pin',
       'failover',
       'profile-updater',
-      'cursor-default',
       'stable-pool',
       'stable-pool-pin'
     ]
@@ -192,7 +191,6 @@ describe('postCoreBootstrap', () => {
         'agy:bootstrap',
         'sticky-pin',
         'profile-updater',
-        'cursor-default',
         'stable-pool',
         'stable-pool-pin'
       ])
@@ -200,7 +198,6 @@ describe('postCoreBootstrap', () => {
       await run()
 
       assert.ok(calls.includes('failover'))
-      assert.ok(calls.includes('cursor-default'))
       assert.ok(calls.includes('stable-pool'))
       assert.ok(calls.includes('stable-pool-pin'))
       for (const prefix of [
@@ -216,7 +213,6 @@ describe('postCoreBootstrap', () => {
         '[SparkleAgyProbe]: bootstrap failed: agy:bootstrap boom',
         '[AutoSelectSticky]: start failed: sticky-pin boom',
         '[ProfileUpdater]: init failed: profile-updater boom',
-        '[PostCoreBootstrap]: Cursor dedicated VPS default failed: cursor-default boom',
         '[CursorStablePool]: start failed: stable-pool boom',
         '[CursorStablePool]: pin start failed: stable-pool-pin boom'
       ]) {
@@ -238,16 +234,6 @@ describe('postCoreBootstrap', () => {
       assert.ok(calls.includes('profile-updater'))
     })
 
-    it('says so when the Cursor default was left alone', async () => {
-      behavior.cursorSwitched = false
-
-      await run()
-
-      assert.ok(
-        logs.some((line) => line.includes('Cursor dedicated VPS default unchanged or skipped'))
-      )
-    })
-
     it('never rejects and still closes the warm-up window when every step fails', async () => {
       behavior.failing = new Set([
         'sync',
@@ -255,7 +241,6 @@ describe('postCoreBootstrap', () => {
         'sticky-pin',
         'failover',
         'profile-updater',
-        'cursor-default',
         'warmup:regional'
       ])
 
@@ -275,7 +260,7 @@ describe('postCoreBootstrap', () => {
       await run()
 
       assert.ok(calls.includes('failover'))
-      assert.ok(calls.includes('cursor-default'))
+      assert.ok(calls.includes('stable-pool'))
     })
 
     describe('regional warm-up after the grace period', () => {

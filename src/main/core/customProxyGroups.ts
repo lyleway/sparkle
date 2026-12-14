@@ -1,21 +1,17 @@
 // [INPUT] cursorDedicatedRuleRewrite::migrateLegacyCursorDedicatedGroupReferences/rewriteBroadCursorDedicatedRules (POS: Cursor 专用组规则整理) ·
-//         cursorProxyGroup::CURSOR_DEDICATED_GROUP_NAME/CURSOR_DEDICATED_DIRECT_PROXY/CURSOR_VPS_PROVIDER_FILTER/filterCursorEligibleVpsLeaves… (POS: Sparkle 分组名常量与判定谓词) ·
+//         cursorProxyGroup::CURSOR_DEDICATED_GROUP_NAME/CURSOR_DEDICATED_DIRECT_PROXY… (POS: Sparkle 分组名常量与判定谓词) ·
 //         ruleSyntax::rewriteRulePolicies (POS: 规则文本解析与策略改写) ·
 //         sparkleAgyProviderCore::buildAgyGroupConfig (POS: agy provider 与分组配置) ·
 //         sparkleGeminiProviderCore::buildGeminiGroupConfig (POS: gemini provider 与分组配置) ·
 //         sparkleGrokProviderCore::GROK_NODE_PROVIDER_ID (POS: grok provider 与快照) ·
-//         sparkleMailProviderCore::buildMailGroupConfig/buildMailProbeHiddenGroupConfig/ensureMailProbeListener (POS: 邮件 provider 与分组配置) ·
-//         vpsProviderSplitCore::resolveVpsProviderId (POS: VPS 节点拆分与 provider id)
+//         sparkleMailProviderCore::buildMailGroupConfig/buildMailProbeHiddenGroupConfig/ensureMailProbeListener (POS: 邮件 provider 与分组配置)
 // [OUTPUT] HONG_KONG_FILTER_GROUP_NAME · ensureCustomProxyGroups: 注入 / 刷新 Sparkle 自有分组
 // [POS] Sparkle 自有分组注入：`🎯 Cursor 专用`、`Sparkle-香港`、`grok 专用`、`gemini专用`、`📧 邮件专用`、隐藏探测组与 `🎯 agy 专用` 放在订阅分组之前（grok / gemini / 邮件 / agy 四个专用组按 `DedicatedGroupSwitches` 开关注入，关闭即不注入；隐藏探测组为探测通道，常驻）；订阅自带分组原样保留，并迁移指向旧 Cursor 组名的引用与规则。
 
 import {
   CURSOR_DEDICATED_GROUP_NAME,
   CURSOR_DEDICATED_DIRECT_PROXY,
-  CURSOR_VPS_PROVIDER_FILTER,
-  filterCursorEligibleVpsLeaves,
   LEGACY_CURSOR_DEDICATED_GROUP_NAMES,
-  prependCursorDedicatedDirectOption,
   AGY_DEDICATED_GROUP_NAME,
   GEMINI_DEDICATED_GROUP_NAME,
   HONG_KONG_DELAY_TEST_URL,
@@ -36,7 +32,6 @@ import {
 } from './sparkleMailProviderCore'
 import { GROK_NODE_PROVIDER_ID } from './sparkleGrokProviderCore'
 import { rewriteRulePolicies } from './ruleSyntax'
-import { resolveVpsProviderId } from './vpsProviderSplitCore'
 
 /** Sparkle-injected HK filter group — members rebuilt on every generateProfile(). */
 export const HONG_KONG_FILTER_GROUP_NAME = 'Sparkle-香港' as const
@@ -67,10 +62,6 @@ interface ProxyGroupConfig {
   proxies?: string[]
   use?: string[]
   filter?: string
-}
-
-function matchesVpsNode(name: string): boolean {
-  return /vps/i.test(name)
 }
 
 function matchesHongKongNode(name: string): boolean {
@@ -128,32 +119,12 @@ function dropRedundantHongKongWrapperGroups(
   return kept
 }
 
-function buildCursorGroupConfig(
-  leafNames: string[],
-  profileId: string | undefined
-): ProxyGroupConfig {
-  const vpsNodes = filterCursorEligibleVpsLeaves([
-    ...new Set(leafNames.filter(matchesVpsNode))
-  ]).sort((a, b) => a.localeCompare(b, 'zh-CN'))
-
-  // 没有自建节点时组依然存在：成员由地区组 / 自动选择补齐，而不是整组消失导致规则悬空。
-  if (profileId) {
-    const group: ProxyGroupConfig = {
-      name: CURSOR_DEDICATED_GROUP_NAME,
-      type: 'select',
-      proxies: [CURSOR_DEDICATED_DIRECT_PROXY]
-    }
-    if (vpsNodes.length > 0) {
-      group.use = [resolveVpsProviderId(profileId)]
-      group.filter = CURSOR_VPS_PROVIDER_FILTER
-    }
-    return group
-  }
-
+function buildCursorGroupConfig(): ProxyGroupConfig {
+  // 建池前为 select（后续由地区组 / 自动选择补齐），稳定池就位后由 injectCursorStablePool 原地升级为 fallback。
   return {
     name: CURSOR_DEDICATED_GROUP_NAME,
     type: 'select',
-    proxies: prependCursorDedicatedDirectOption(vpsNodes)
+    proxies: [CURSOR_DEDICATED_DIRECT_PROXY]
   }
 }
 
@@ -231,7 +202,7 @@ export function ensureCustomProxyGroups(
     (group) => !SPARKLE_INJECTED_GROUP_NAMES.has(group.name)
   )
 
-  const injected: ProxyGroupConfig[] = [buildCursorGroupConfig(leafProxyNames, profileId)]
+  const injected: ProxyGroupConfig[] = [buildCursorGroupConfig()]
   const hkGroup = buildHongKongGroupConfig(leafProxyNames, profileId)
   const grokGroup = switches.grok ? buildGrokGroupConfig(leafProxyNames, profileId) : null
   const geminiGroup = switches.gemini ? buildGeminiGroupConfig(leafProxyNames, profileId) : null

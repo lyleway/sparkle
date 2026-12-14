@@ -382,7 +382,7 @@ export async function applyProfileStr(id: string, content: string): Promise<void
   await writeFile(profilePath(id), content, 'utf-8')
 
   if (current === id) {
-    // 重新生成合并配置（订阅 + 全局覆写的 VPS 节点）并让内核采用：规则 / 分组变化整配置重载，否则只热刷新 provider。
+    // 重新生成合并配置（订阅 + 全局覆写）并让内核采用：规则 / 分组变化整配置重载，否则只热刷新 provider。
     try {
       const { regenerateAndSyncProfile } = await import('../core/runtimeConfigSync')
       await regenerateAndSyncProfile(id)

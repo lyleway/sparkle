@@ -2,8 +2,7 @@
 //         cursorProxyGroup::CURSOR_DEDICATED_GROUP_NAME/CURSOR_DELAY_TEST_URL (POS: Sparkle 分组命名的唯一出处) ·
 //         cursorStablePoolState::PoolState/poolMemberNames (POS: Cursor 稳定池的持久状态与纯转移) ·
 //         profileGroupNormalize::ProxyGroupConfig (POS: 订阅分组规范化) ·
-//         regionPriority::isBlockedRegionNodeName (POS: 地区优先级与地区匹配) ·
-//         vpsProviderSplitCore::isVpsLeafProxy (POS: VPS 节点与商用节点的拆分)
+//         regionPriority::isBlockedRegionNodeName (POS: 地区优先级与地区匹配)
 // [OUTPUT] CURSOR_STABLE_POOL_SIZE · CURSOR_POOL_MAX_CANDIDATES · CURSOR_POOL_ADMISSION_PROBES · CURSOR_POOL_MIN_THROUGHPUT_KBPS · CURSOR_POOL_MAX_UNMEASURED_FAILURES · POOL_HEALTH_CHECK · PoolCandidate · PoolCatalogEntry · PoolLiveness · CursorProbeOutcome · CursorThroughputOutcome · PoolWalkOutcome · failureDomainOf · isCursorBlockedNodeName · toPoolCandidate · selectPoolCatalog · planPoolAdmissions · walkCursorPoolCandidates · resolveStablePoolMembers · injectCursorStablePool · omitStablePoolNodes · poolNodeNameOf · originalNodeNameOf · resolvePoolLiveness
 // [POS] Cursor 稳定池的纯逻辑：候选建模与故障域（排除 Cursor 封禁地区，不按地区选优、不按协议一刀切，TCP 与 hysteria2/QUIC 全部凭实战稳定度与带宽公平竞争）、补位候选规划（严格按稳定度→延迟顺序与故障域去重）、独立双次直测 api2.cursor.sh + 独立带宽底线准入遍历（不读不写自动选择沉底与 Gemini 地区锁）、把成员以内联节点副本原地注入单一 `🎯 Cursor 专用` fallback 组（不建第二个池组、不放 DIRECT）、从控制器快照读出成员存活。
 // 为什么是内联节点：provider 节点在整配置重载时被替换，其上的长连接随之被切断；
@@ -18,7 +17,6 @@ import { CURSOR_DEDICATED_GROUP_NAME, CURSOR_DELAY_TEST_URL } from './cursorProx
 import { poolMemberNames, type PoolState } from './cursorStablePoolState'
 import type { ProxyGroupConfig } from './profileGroupNormalize'
 import { isBlockedRegionNodeName } from './regionPriority'
-import { isVpsLeafProxy } from './vpsProviderSplitCore'
 
 type ProxyRecord = Record<string, unknown>
 
@@ -131,14 +129,14 @@ export function toPoolCandidate(proxy: ProxyRecord): PoolCandidate | undefined {
 }
 
 /**
- * 订阅叶子里可入池的商用节点（自建 VPS 另有专属通道，不占池位），同名只取第一条。
+ * 订阅叶子里可入池的节点，同名只取第一条。
  * 仅排除 Cursor/模型服务商封禁地区（香港、俄罗斯）；不做协议歧视，TCP 与 hysteria2 等全协议凭稳定度与带宽公平竞争。
  */
 export function selectPoolCatalog(proxies: readonly unknown[]): PoolCatalogEntry[] {
   const seen = new Set<string>()
   const catalog: PoolCatalogEntry[] = []
   for (const proxy of proxies) {
-    if (typeof proxy !== 'object' || proxy === null || isVpsLeafProxy(proxy)) {
+    if (typeof proxy !== 'object' || proxy === null) {
       continue
     }
     const record = proxy as ProxyRecord
@@ -271,7 +269,7 @@ export function resolveStablePoolMembers(
   }
   const recordByName = new Map<string, ProxyRecord>()
   for (const proxy of proxies) {
-    if (typeof proxy !== 'object' || proxy === null || isVpsLeafProxy(proxy)) {
+    if (typeof proxy !== 'object' || proxy === null) {
       continue
     }
     const record = proxy as ProxyRecord
@@ -294,7 +292,7 @@ function isVolatileCursorMember(name: string): boolean {
 
 /**
  * 把成员以带前缀的内联副本加进顶层 `proxies`，并将 `🎯 Cursor 专用` 原地升级为 `fallback` 池组
- * （保留尾部自建 VPS 节点，移走易变自动组与 `DIRECT`——绝不让 `fallback` 在代理短暂全挂时跌落直连泄露国内 IP）。
+ * （移走易变自动组与 `DIRECT`——绝不让 `fallback` 在代理短暂全挂时跌落直连泄露国内 IP）。
  * 没有成员、没有 Cursor 专用组或该组已注入池副本时不动配置。返回新增的内联节点名（供未知成员清理放行）。
  */
 export function injectCursorStablePool(

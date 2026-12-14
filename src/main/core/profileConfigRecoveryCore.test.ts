@@ -24,9 +24,9 @@ describe('profileConfigRecoveryCore', () => {
     )
   })
 
-  it('buildRecoveredProfileItemFromDisk keeps override linkage', () => {
+  it('buildRecoveredProfileItemFromDisk initializes empty override list', () => {
     const item = buildRecoveredProfileItemFromDisk('77caf1sub001', 123)
-    assert.equal(item.override?.[0], 'c7sgvps01')
+    assert.deepEqual(item.override, [])
     assert.equal(item.name, '移动订阅')
   })
 })

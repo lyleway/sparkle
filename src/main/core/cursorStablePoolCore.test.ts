@@ -107,12 +107,11 @@ describe('toPoolCandidate', () => {
 })
 
 describe('selectPoolCatalog', () => {
-  it('keeps non-blocked commercial nodes of all protocols (TCP and hysteria2/UDP), once per name, in subscription order', () => {
+  it('keeps non-blocked subscription nodes of all protocols (TCP and hysteria2/UDP), once per name, in subscription order', () => {
     const entries = selectPoolCatalog([
       node('a'),
       node('🇭🇰 香港 01'),
       node('🇯🇵 俄罗斯 B75 | 日本隧道 | 2x'),
-      node('KR-VPS-Reality'),
       node('hy2', { type: 'hysteria2' }),
       null,
       'text',
@@ -327,13 +326,7 @@ describe('injectCursorStablePool', () => {
   const members = [node('日本 01'), node('台湾 01', { type: 'hysteria2' })]
 
   it('adds inline copies, a fallback pool group, and makes the pool the Cursor group default', () => {
-    const profile = profileWith([
-      'DIRECT',
-      'KR-VPS-Reality',
-      'Sparkle-日本',
-      'Sparkle-台湾',
-      '自动选择'
-    ])
+    const profile = profileWith(['DIRECT', '手动备用', 'Sparkle-日本', 'Sparkle-台湾', '自动选择'])
 
     const names = injectCursorStablePool(profile, members)
 
@@ -347,7 +340,7 @@ describe('injectCursorStablePool', () => {
     assert.deepEqual(cursor, {
       name: CURSOR_DEDICATED_GROUP_NAME,
       type: 'fallback',
-      proxies: [...names, 'KR-VPS-Reality'],
+      proxies: [...names, '手动备用'],
       url: CURSOR_DELAY_TEST_URL,
       interval: 15,
       timeout: 5000,
@@ -473,9 +466,9 @@ describe('resolvePoolLiveness', () => {
 
   it('skips non-pool members and members without a boolean kernel verdict', () => {
     const liveness = resolvePoolLiveness({
-      [CURSOR_DEDICATED_GROUP_NAME]: { all: [jp, tw, 'KR-VPS-Reality'] },
+      [CURSOR_DEDICATED_GROUP_NAME]: { all: [jp, tw, '手动备用'] },
       [jp]: { alive: true },
-      'KR-VPS-Reality': { alive: true }
+      手动备用: { alive: true }
     })
 
     assert.deepEqual([...(liveness?.observed ?? [])], [['日本 01', true]])

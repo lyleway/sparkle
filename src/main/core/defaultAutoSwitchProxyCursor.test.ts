@@ -12,13 +12,13 @@ import {
 } from './defaultAutoSwitchProxyRig'
 
 describe('defaultAutoSwitchProxy · Cursor 专用组', () => {
-  it('appendRegionalAutoGroupsToCursorDedicated is idempotent for DIRECT', () => {
+  it('appendRegionalAutoGroupsToCursorDedicated is idempotent for DIRECT and existing members', () => {
     const profile = {
       'proxy-groups': [
         {
           name: CURSOR_DEDICATED_GROUP_NAME,
           type: 'select',
-          proxies: [CURSOR_DEDICATED_DIRECT_PROXY, 'KR-VPS-HY2', 'KR-VPS-TLS']
+          proxies: [CURSOR_DEDICATED_DIRECT_PROXY, 'JP-01']
         }
       ]
     } as unknown as MihomoConfig
@@ -27,7 +27,7 @@ describe('defaultAutoSwitchProxy · Cursor 专用组', () => {
     appendRegionalAutoGroupsToCursorDedicated(profile)
 
     const cursorGroup = (profile['proxy-groups'] as { proxies?: string[] }[])[0]
-    assert.deepEqual(cursorGroup?.proxies, [CURSOR_DEDICATED_DIRECT_PROXY, 'KR-VPS-HY2'])
+    assert.deepEqual(cursorGroup?.proxies, [CURSOR_DEDICATED_DIRECT_PROXY, 'JP-01'])
   })
 
   it('appendRegionalAutoGroupsToCursorDedicated adds regional groups before 自动选择, never Hong Kong', () => {
@@ -57,16 +57,20 @@ describe('defaultAutoSwitchProxy · Cursor 专用组', () => {
     ])
   })
 
-  it('prepends DIRECT to Cursor dedicated provider-mode group', () => {
+  it('prepends DIRECT to Cursor dedicated group alongside regional groups and 自动选择', () => {
     const profile = {
       'proxy-groups': [
-        { name: CURSOR_DEDICATED_GROUP_NAME, type: 'select', use: ['test-profile-vps'] },
+        {
+          name: CURSOR_DEDICATED_GROUP_NAME,
+          type: 'select',
+          proxies: [CURSOR_DEDICATED_DIRECT_PROXY]
+        },
         { name: '🚀 节点选择', type: 'select', proxies: ['SG-01'] }
       ]
     } as unknown as MihomoConfig
 
     ensureSelectGroupsDefaultToAutoSwitch(profile, 'test-profile', {
-      leafProxyNames: ['SG-01', 'JP-01', 'TW-01', 'KR-01', 'US-01', 'KR-VPS-HY2']
+      leafProxyNames: ['SG-01', 'JP-01', 'TW-01', 'KR-01', 'US-01']
     })
 
     const cursorGroup = (
@@ -82,7 +86,6 @@ describe('defaultAutoSwitchProxy · Cursor 专用组', () => {
       ...REGIONAL_GROUPS_WITHOUT_HONG_KONG,
       '自动选择'
     ])
-    assert.deepEqual(cursorGroup?.use, ['test-profile-vps'])
   })
 
   it('adds the five regional groups (no Hong Kong) and 自动选择 to 🎯 Cursor 专用', () => {
@@ -91,16 +94,14 @@ describe('defaultAutoSwitchProxy · Cursor 专用组', () => {
         {
           name: CURSOR_DEDICATED_GROUP_NAME,
           type: 'select',
-          proxies: [CURSOR_DEDICATED_DIRECT_PROXY],
-          use: ['test-profile-vps'],
-          filter: '(?i)-VPS-(HY2|Reality|TUIC)$'
+          proxies: [CURSOR_DEDICATED_DIRECT_PROXY]
         },
         { name: '🚀 节点选择', type: 'select', proxies: ['SG-01'] }
       ]
     } as unknown as MihomoConfig
 
     ensureSelectGroupsDefaultToAutoSwitch(profile, 'test-profile', {
-      leafProxyNames: ['SG-01', 'JP-01', 'TW-01', 'KR-01', 'US-01', 'KR-VPS-HY2']
+      leafProxyNames: ['SG-01', 'JP-01', 'TW-01', 'KR-01', 'US-01']
     })
 
     const groups = profile['proxy-groups'] as {
@@ -121,12 +122,11 @@ describe('defaultAutoSwitchProxy · Cursor 专用组', () => {
     )
   })
 
-  it('keeps the members of a provider-backed Cursor group and stays stable on repeat', () => {
+  it('keeps explicit members of Cursor group and stays stable on repeat', () => {
     const profile = profileOf([
       {
         name: CURSOR_DEDICATED_GROUP_NAME,
         type: 'select',
-        use: ['p-vps'],
         proxies: [CURSOR_DEDICATED_DIRECT_PROXY, '手选节点']
       },
       { name: 'Sparkle-台湾', type: 'url-test', use: ['p'] },

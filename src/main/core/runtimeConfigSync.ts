@@ -1,6 +1,6 @@
 // [INPUT] factory::generateProfile/getRuntimeConfig (POS: runtime 配置生成) ·
 //         mihomoApi::mihomoRules/reloadMihomoConfigFromDisk (POS: mihomo 控制器访问层) ·
-//         provider::reloadMihomoProfileProviders/resolveVpsProviderId (POS: provider 文件热刷新) ·
+//         provider::reloadMihomoProfileProviders (POS: provider 文件热刷新) ·
 //         autoSwitchPinRelease::releaseAutoSwitchPins (POS: 自动切换组固定释放执行层) ·
 //         runtimeFingerprintStore::readAppliedRuntimeFingerprint/writeAppliedRuntimeFingerprint (POS: 跨进程指纹基线持久化) ·
 //         runtimeConfigSyncEngine::createRuntimeConfigSync (POS: 对齐编排层) · utils/log::appendAppLog
@@ -11,7 +11,7 @@ import { appendAppLog } from '../utils/log'
 import { releaseAutoSwitchPins } from './autoSwitchPinRelease'
 import { generateProfile, getRuntimeConfig } from './factory'
 import { mihomoRules, reloadMihomoConfigFromDisk } from './mihomoApi'
-import { reloadMihomoProfileProviders, resolveVpsProviderId } from './provider'
+import { reloadMihomoProfileProviders } from './provider'
 import { createRuntimeConfigSync } from './runtimeConfigSyncEngine'
 import {
   readAppliedRuntimeFingerprint,
@@ -27,7 +27,6 @@ const runtimeConfigSync = createRuntimeConfigSync({
   reloadFromDisk: reloadMihomoConfigFromDisk,
   releaseCachedPins: () => releaseAutoSwitchPins('all'),
   reloadProviders: reloadMihomoProfileProviders,
-  resolveVpsProviderId,
   log: appendAppLog
 })
 

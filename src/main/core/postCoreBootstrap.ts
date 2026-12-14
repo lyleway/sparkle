@@ -6,7 +6,6 @@
 //         sparkleMailProbe/sparkleMailCurrentNodeProbe (POS: 邮件 provider 全量探测/当前节点按需复测) ·
 //         regionalUrlTestWarmup (POS: 地区组按需预热) · utils/bestEffortLog · utils/errorMessage::describeError ·
 //         autoSelectStickyPin::startAutoSelectStickyPin (POS: `自动选择` 粘性固定) ·
-//         cursorDedicatedDefault::applyCursorDedicatedVpsSelection (POS: Cursor 专用组默认节点) ·
 //         cursorStablePoolRuntime::startCursorStablePoolLoop (POS: Cursor 稳定池维护的运行时接线) ·
 //         cursorStablePoolPinRuntime::startCursorStablePoolPin (POS: Cursor 稳定池粘性固定接线) ·
 //         cursorStablePoolHealthRuntime::startCursorStablePoolHealthGuard (POS: Cursor 稳定池实时数据面自愈与连续时长零写盘运行时) ·
@@ -24,7 +23,7 @@
 //         sparkleGrokProbe::bootstrapSparkleGrokProvider/startSparkleGrokProbeLoop (POS: grok 选路探针) ·
 //         utils/log::appendAppLog (POS: 应用日志与内核日志)
 // [OUTPUT] runPostCoreBootstrap: 内核就绪后的单一启动编排入口 · waitForMihomoControllerReady
-// [POS] 内核就绪后的单一启动编排入口。运行时配置对齐与自动组固定释放、延迟序、Gemini 地区审计与队首守护 / 存活层 / 邮件 / grok / agy 探测（后台并行）、粘性固定、故障转移、订阅更新、Cursor 默认节点、Cursor 稳定池维护 / 钉住 / 实时数据面自愈、地区组按需预热。
+// [POS] 内核就绪后的单一启动编排入口。运行时配置对齐与自动组固定释放、延迟序、Gemini 地区审计与队首守护 / 存活层 / 邮件 / grok / agy 探测（后台并行）、粘性固定、故障转移、订阅更新、Cursor 稳定池维护 / 钉住 / 实时数据面自愈、地区组按需预热。
 //       每个服务各自隔离：任一服务启动失败只记日志，不影响其余服务（尤其是故障转移）；日志写入失败同样不改变启动流程。
 
 import { bestEffortLog } from '../utils/bestEffortLog'
@@ -79,7 +78,7 @@ export async function waitForMihomoControllerReady(
   return false
 }
 
-/** 内核就绪后：自动选择延迟排序与粘性固定、故障转移、订阅更新器、Cursor 专用组默认节点、地区 url-test 预热。 */
+/** 内核就绪后：自动选择延迟排序与粘性固定、故障转移、订阅更新器、Cursor 稳定池维护/钉住/自愈、地区 url-test 预热。 */
 export async function runPostCoreBootstrap(coreInitPromise: Promise<void>): Promise<void> {
   await Promise.race([coreInitPromise, delay(CORE_INIT_RACE_MS)])
 
@@ -182,14 +181,6 @@ async function runPostReadyServices(): Promise<void> {
   await guarded('[ProfileUpdater]: init failed', async () => {
     const { initProfileUpdater } = await import('./profileUpdater')
     initProfileUpdater()
-  })
-
-  await guarded('[PostCoreBootstrap]: Cursor dedicated VPS default failed', async () => {
-    const { mihomoGroups, mihomoChangeProxy } = await import('./mihomoApi')
-    const { applyCursorDedicatedVpsSelection } = await import('./cursorDedicatedDefault')
-    if (!(await applyCursorDedicatedVpsSelection({ mihomoGroups, mihomoChangeProxy }))) {
-      await writeLog('[PostCoreBootstrap]: Cursor dedicated VPS default unchanged or skipped\n')
-    }
   })
 
   await guarded('[CursorStablePool]: start failed', async () => {
