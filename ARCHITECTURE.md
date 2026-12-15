@@ -1,6 +1,6 @@
 # Sparkle — 系统架构
 
-Electron 桌面代理 GUI，主进程驱动 mihomo 内核；`自动选择` 按延迟选节点（不分地区；延迟快照仅在 provider 指纹一致且成功覆盖 ≥80% 时复用，否则启动补测）；`🎯 Cursor 专用` 与 Cursor 路由规则固定 Cursor 流量（建池后原地升级为 `fallback` 稳定池 + 粘性钉住 + 实时数据面自愈，受订阅余量/临期门禁保护，不按地区选、不按协议一刀切）；`📧 邮件专用` 经 Sparkle 侧 993/465 真实探测筛节点（全量入库 + 当前节点按需复测）后承载 macOS Mail 等海外 IMAP/SMTP；`grok 专用` 以 mixed-port 真实 HEAD 请求（200 且无 Cloudflare challenge）筛选可用出口并每 60 秒复核；`gemini专用` 只收录经 vXmutd 地区探测确认解锁的节点（fallback + 地区合格 provider，与 `自动选择` 共用同一份地区审计，队首另由守护按用量复验）；`🎯 agy 专用` 只收录通过官方 agy CLI 真实请求的节点；grok / gemini / 邮件 / agy 四个专用组可在代理页分组标题上逐个开关（grok 默认关），关闭后组、规则、provider 与探测一起消失；运行时配置与内核对账重载，`Sparkle-<地区>` 组由故障转移引擎兜底；AI API 端点不内置直连预设，是否直连只由用户的全局覆写决定。
+Electron 桌面代理 GUI，主进程驱动 mihomo 内核；`自动选择` 按延迟选节点（不分地区；延迟快照仅在 provider 指纹一致且成功覆盖 ≥80% 时复用，否则启动补测）；`🎯 Cursor 专用` 与 Cursor 路由规则固定 Cursor 流量（建池后原地升级为 `fallback` 稳定池 + 粘性钉住 + 实时数据面自愈，受订阅余量/临期门禁保护，不按地区选、真实 IP 故障域去重并在准入门槛内优先保留前 2 席纯 TCP）；`📧 邮件专用` 经 Sparkle 侧 993/465 真实探测筛节点（全量入库 + 当前节点按需复测）后承载 macOS Mail 等海外 IMAP/SMTP；`grok 专用` 以 mixed-port 真实 HEAD 请求（200 且无 Cloudflare challenge）筛选可用出口并每 60 秒复核；`gemini专用` 只收录经 vXmutd 地区探测确认解锁的节点（fallback + 地区合格 provider，与 `自动选择` 共用同一份地区审计，队首另由守护按用量复验）；`🎯 agy 专用` 只收录通过官方 agy CLI 真实请求的节点；grok / gemini / 邮件 / agy 四个专用组可在代理页分组标题上逐个开关（grok 默认关），关闭后组、规则、provider 与探测一起消失；运行时配置与内核对账重载，`Sparkle-<地区>` 组由故障转移引擎兜底；AI API 端点不内置直连预设，是否直连只由用户的全局覆写决定。
 
 ## 模块导航
 

@@ -239,16 +239,16 @@ index.ts → runCoreReadinessPipeline('gui') (coreReadinessGate.ts)
 
 ## App 配置路径
 
-| 路径                                                                       | 内容                                                                                                          |
-| -------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
-| `~/Library/Application Support/sparkle/config.yaml`                        | UI 与行为开关                                                                                                 |
-| `~/Library/Application Support/sparkle/sparkle-fast-delays.json`           | `sparkle-fast` 延迟快照 v2：`{version, providerFingerprint, samples}`；旧格式/指纹不匹配/覆盖不足时视为空快照 |
-| `~/Library/Application Support/sparkle/sparkle-gemini-nodes.json`          | Gemini 真实地区解锁（`vXmutd` 国家码）探测缓存                                                                |
-| `~/Library/Application Support/sparkle/sparkle-gemini-stability.json`      | Gemini 节点稳定度台账：节点名 → 累计明确判定次数与最近封锁时刻（原子写）                                      |
-| `~/Library/Application Support/sparkle/sparkle-mail-nodes.json`            | 邮件 993/465 双通探测缓存（按节点指纹 TTL）                                                                   |
-| `~/Library/Application Support/sparkle/profiles/sparkle-mail-proxies.yaml` | `📧 邮件专用` 的 provider 成员（仅双通节点）                                                                  |
-| `~/Library/Application Support/sparkle/cursor-stable-pool.json`            | `🎯 Cursor 专用` 稳定池持久状态（v3：成员列表、连续判死计数、淘汰冷却，原子写）                               |
-| `~/Library/Application Support/sparkle/cursor-node-evidence.json`          | Cursor 节点稳定度台账（v6：21 天日累计、水位线、核心与客户端日志扫描位置，原子写）                            |
+| 路径                                                                       | 内容                                                                                                                         |
+| -------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
+| `~/Library/Application Support/sparkle/config.yaml`                        | UI 与行为开关                                                                                                                |
+| `~/Library/Application Support/sparkle/sparkle-fast-delays.json`           | `sparkle-fast` 延迟快照 v2：`{version, providerFingerprint, samples}`；旧格式/指纹不匹配/覆盖不足时视为空快照                |
+| `~/Library/Application Support/sparkle/sparkle-gemini-nodes.json`          | Gemini 真实地区解锁（`vXmutd` 国家码）探测缓存                                                                               |
+| `~/Library/Application Support/sparkle/sparkle-gemini-stability.json`      | Gemini 节点稳定度台账：节点名 → 累计明确判定次数与最近封锁时刻（原子写）                                                     |
+| `~/Library/Application Support/sparkle/sparkle-mail-nodes.json`            | 邮件 993/465 双通探测缓存（按节点指纹 TTL）                                                                                  |
+| `~/Library/Application Support/sparkle/profiles/sparkle-mail-proxies.yaml` | `📧 邮件专用` 的 provider 成员（仅双通节点）                                                                                 |
+| `~/Library/Application Support/sparkle/cursor-stable-pool.json`            | `🎯 Cursor 专用` 稳定池持久状态（v4：成员列表、连续判死计数、淘汰冷却、24h 频死重载冷却时刻，原子写）                        |
+| `~/Library/Application Support/sparkle/cursor-node-evidence.json`          | Cursor 节点稳定度台账（v7：21 天日累计、30 秒拨号突发限额、72 小时强换时间戳、水位线、核心/客户端/应用日志扫描位置，原子写） |
 
 修改 `config.yaml` 后须完全退出并重启 Sparkle 方生效（主进程内存缓存）。
 
