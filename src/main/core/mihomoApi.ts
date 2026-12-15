@@ -351,7 +351,9 @@ export const mihomoGroupDetail = async (group: string): Promise<ControllerGroupD
   return await instance.get(`/proxies/${encodeURIComponent(group)}`)
 }
 
-const DEFAULT_DELAY_TEST_TIMEOUT_MS = 10000
+const DEFAULT_DELAY_TEST_TIMEOUT_MS = 5000
+/** 单点延迟 HTTP 客户端兜底宽限：比传给 mihomo 的超时多留 3 秒，防止极端挂起导致前端按钮永久转圈。 */
+const DELAY_HTTP_TIMEOUT_BUFFER_MS = 3000
 
 export interface MihomoDelayOptions {
   timeoutMs?: number
@@ -388,6 +390,7 @@ export async function mihomoProviderLeafDelay(
   return await instance.get(
     `/providers/proxies/${encodeURIComponent(providerName)}/${encodeURIComponent(proxy)}/healthcheck`,
     {
+      timeout: timeoutMs + DELAY_HTTP_TIMEOUT_BUFFER_MS,
       params: {
         url,
         timeout: timeoutMs,
@@ -408,6 +411,7 @@ async function mihomoProxyDelayUnchecked(
   const instance = await getAxios()
   try {
     return await instance.get(`/proxies/${encodeURIComponent(proxy)}/delay`, {
+      timeout: timeoutMs + DELAY_HTTP_TIMEOUT_BUFFER_MS,
       params: {
         url: probeUrl,
         timeout: timeoutMs,

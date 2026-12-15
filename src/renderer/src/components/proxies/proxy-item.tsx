@@ -67,7 +67,7 @@ interface ProxyDelayControlProps {
   historicalDelay?: number
   sampleTime?: string
   loading: boolean
-  /** 预热窗口内没有可信样本（未测或超时）：显示 loading 而不是「测试」/「超时」。 */
+  /** 预热窗口内尚无样本（delay < 0，未测）：显示 loading 而不是「测试」；已测出超时（delay === 0）立刻如实显示「超时」。 */
   warmingUp: boolean
   /** 不稳定：最近一次失败但近期成功过，如实显示「超时」并标明上次成功时间与历史延迟。 */
   flaky: boolean
@@ -114,7 +114,7 @@ const ProxyDelayControl: React.FC<ProxyDelayControlProps> = ({
   const button = (
     <Button
       isIconOnly
-      isLoading={loading || (warmingUp && delay <= 0)}
+      isLoading={loading || (warmingUp && delay < 0)}
       color={delayColor(delay, flaky)}
       onPress={onDelay}
       variant="light"
@@ -273,6 +273,7 @@ const ProxyItem: React.FC<Props> = (props) => {
   }, [showTooltip])
 
   const onDelay = (): void => {
+    if (loading) return
     setLoading(true)
     onProxyDelay(proxy.name, group)
       .then((result) => {
@@ -316,7 +317,9 @@ const ProxyItem: React.FC<Props> = (props) => {
             return
           }
           if (fixed) {
-            void mihomoUnfixedProxy(group.name).then(() => mutateProxies())
+            void mihomoUnfixedProxy(group.name)
+              .catch(() => undefined)
+              .finally(() => mutateProxies())
             return
           }
           onSelect(group.name, proxy.name)

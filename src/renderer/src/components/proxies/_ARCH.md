@@ -4,30 +4,30 @@
 
 ## AppConfig 开关
 
-| 配置键 | 默认值 | 行为 |
-|--------|--------|------|
-| `showProxyDetailTooltip` | `true` | hover **600ms** → 详情弹窗（测速柱图等） |
-| `showGroupSelectedProxy` | `false` | 代理组显示 `→ 当前子节点` |
-| `rememberProxyGroupOpenState` | `false` | 记住代理组展开状态 |
+| 配置键                        | 默认值  | 行为                                     |
+| ----------------------------- | ------- | ---------------------------------------- |
+| `showProxyDetailTooltip`      | `true`  | hover **600ms** → 详情弹窗（测速柱图等） |
+| `showGroupSelectedProxy`      | `false` | 代理组显示 `→ 当前子节点`                |
+| `rememberProxyGroupOpenState` | `false` | 记住代理组展开状态                       |
 
 配置 SSOT：`~/Library/Application Support/sparkle/config.yaml`（`src/main/utils/template.ts` 默认值）。修改磁盘上的 yaml 后须**完全退出并重启** Sparkle；UI 内 Switch 经 `patchAppConfig` 即时生效。
 
 ## 文件清单
 
-| 文件 | 职责 |
-|------|------|
-| `proxy-item.tsx` | 节点卡片；测速按钮；条件绑定 hover/touch → 详情弹窗（agy/grok 组不绑定、分别改用 `agy-delay-control.tsx` / `grok-delay-control.tsx`）；对 `🎯 Cursor 专用` 当前激活节点渲染 `cursor-uptime-badge.tsx`；对已锁定节点支持点击卡片/图钉一键解钉（Toggle Off）恢复自动优选 |
-| `proxy-item.tsx` 延迟显示 | 经 `judgeProxyForUrl(proxy, probeUrl)` 判定：最新一次失败诚实显示「超时」，近期成功过在悬停与小标提供「N分前成功」客观溯源，绝不把旧延迟当成当前有效数值展示；`📧 邮件专用` 的 993/465 真实故障切换由主进程按需探测负责 |
-| `group-header.tsx` | 分组标题：名称 / 当前节点 / 数量 / 测速入口；grok / gemini / 邮件 / agy 四个专用组的标题最前面带启用开关（`dedicated-group-switch.tsx`）；agy / grok 组按口径显示「实测」标记并隐藏 mihomo 手动测速 |
-| `dedicated-group-switch.tsx` | 专用组启用开关：悬停说明取自 `DEDICATED_GROUPS[id].summary`，切换进行中禁用并在滑块里转圈 |
-| `disabled-group-header.tsx` | 已关闭专用组的占位标题：置灰组名 +「已关闭 · 不再检测」（切换进行中改为「正在开启… / 正在关闭…」），可在原位置重新开启；不可展开 |
-| `probe-delay-control.tsx` | 应用层实测 Chip 的共同外壳：短文案 + 色调 + tooltip + 样本年龄；不参与口径换算 |
-| `agy-delay-control.tsx` | `🎯 agy 专用` 组的延迟展示：只显示**真实 agy 结论**：可用显示秒级 + 距上次探测时间，失败显示「失败」+ 原因，锁区显示「锁区」，未探测显示「—」；该组组头显示「agy 实测」、隐藏 group 手动测速按钮、不渲染 mihomo 详情弹窗/柱图，避免用 gstatic 网络 RTT 冒充 agy 响应时间 |
-| `grok-delay-control.tsx` | `grok 专用` 组的延迟展示：只显示**真实 grok.com HEAD 结论**：200 显示毫秒 + 样本年龄，403 显示「403」（Cloudflare 挑战），超时显示「超时」，未探测显示「—」；该组组头显示「grok 实测」、隐藏会误判 403 的 mihomo 手动测速、不渲染 mihomo 详情弹窗 |
-| `cursor-uptime-badge.tsx` | `🎯 Cursor 专用` 当前激活出口的紧凑连续运行时长徽章（`· 连续 3h 20m`），悬停展示起始时刻与主进程缓存台账实绩（`近期 N 次 / M 失败`） |
-| `probe-warmup-chip.tsx` | 页头「测速预热中」提示；状态来自 `@renderer/hooks/use-probe-warmup`，窗口内 `proxy-item.tsx` 对无可信样本的节点显示 loading 而非「测试」/「超时」 |
-| `proxy-detail-tooltip.tsx` | Portal 浮层：展示完整节点名（不省略，支持自适应折行）、该组探测地址上的测速柱图、探测地址、其它探测地址上的表现（区分「只对该地址不通」与「整个节点不通」）与存活状态 |
-| `proxy-setting-drawer.tsx` | 代理页设置抽屉（含上述 Switch） |
+| 文件                         | 职责                                                                                                                                                                                                                                                                     |
+| ---------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `proxy-item.tsx`             | 节点卡片；测速按钮；条件绑定 hover/touch → 详情弹窗（agy/grok 组不绑定、分别改用 `agy-delay-control.tsx` / `grok-delay-control.tsx`）；对 `🎯 Cursor 专用` 当前激活节点渲染 `cursor-uptime-badge.tsx`；对已锁定节点支持点击卡片/图钉一键解钉（Toggle Off）恢复自动优选   |
+| `proxy-item.tsx` 延迟显示    | 经 `judgeProxyForUrl(proxy, probeUrl)` 判定：最新一次失败诚实显示「超时」，近期成功过在悬停与小标提供「N分前成功」客观溯源，绝不把旧延迟当成当前有效数值展示；`📧 邮件专用` 的 993/465 真实故障切换由主进程按需探测负责                                                  |
+| `group-header.tsx`           | 分组标题：名称 / 当前节点 / 数量 / 测速入口；grok / gemini / 邮件 / agy 四个专用组的标题最前面带启用开关（`dedicated-group-switch.tsx`）；agy / grok 组按口径显示「实测」标记并隐藏 mihomo 手动测速                                                                      |
+| `dedicated-group-switch.tsx` | 专用组启用开关：悬停说明取自 `DEDICATED_GROUPS[id].summary`，切换进行中禁用并在滑块里转圈                                                                                                                                                                                |
+| `disabled-group-header.tsx`  | 已关闭专用组的占位标题：置灰组名 +「已关闭 · 不再检测」（切换进行中改为「正在开启… / 正在关闭…」），可在原位置重新开启；不可展开                                                                                                                                         |
+| `probe-delay-control.tsx`    | 应用层实测 Chip 的共同外壳：短文案 + 色调 + tooltip + 样本年龄；不参与口径换算                                                                                                                                                                                           |
+| `agy-delay-control.tsx`      | `🎯 agy 专用` 组的延迟展示：只显示**真实 agy 结论**：可用显示秒级 + 距上次探测时间，失败显示「失败」+ 原因，锁区显示「锁区」，未探测显示「—」；该组组头显示「agy 实测」、隐藏 group 手动测速按钮、不渲染 mihomo 详情弹窗/柱图，避免用 gstatic 网络 RTT 冒充 agy 响应时间 |
+| `grok-delay-control.tsx`     | `grok 专用` 组的延迟展示：只显示**真实 grok.com HEAD 结论**：200 显示毫秒 + 样本年龄，403 显示「403」（Cloudflare 挑战），超时显示「超时」，未探测显示「—」；该组组头显示「grok 实测」、隐藏会误判 403 的 mihomo 手动测速、不渲染 mihomo 详情弹窗                        |
+| `cursor-uptime-badge.tsx`    | `🎯 Cursor 专用` 当前激活出口的紧凑连续运行时长徽章（`· 连续 3h 20m`），悬停展示起始时刻与主进程缓存台账实绩（`近期 N 次 / M 失败`）                                                                                                                                     |
+| `probe-warmup-chip.tsx`      | 页头「测速预热中」提示；状态来自 `@renderer/hooks/use-probe-warmup`，窗口内 `proxy-item.tsx` 仅对尚无样本（`delay < 0`）的未测节点显示 loading，已测出超时（`delay === 0`）立刻如实显示「超时」                                                                          |
+| `proxy-detail-tooltip.tsx`   | Portal 浮层：展示完整节点名（不省略，支持自适应折行）、该组探测地址上的测速柱图、探测地址、其它探测地址上的表现（区分「只对该地址不通」与「整个节点不通」）与存活状态                                                                                                    |
+| `proxy-setting-drawer.tsx`   | 代理页设置抽屉（含上述 Switch）                                                                                                                                                                                                                                          |
 
 ## 详情弹窗数据源
 

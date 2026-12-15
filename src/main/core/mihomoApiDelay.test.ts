@@ -67,15 +67,15 @@ describe('mihomoApi delay tests', () => {
   it('falls back from an unusable override to the app setting, then to the default', async () => {
     assert.equal(await timeoutFor(4321.7, 0), 4321)
     assert.equal(await timeoutFor(4321, Number.NaN), 4321)
-    assert.equal(await timeoutFor(-5, -1), 10000)
-    assert.equal(await timeoutFor(undefined, undefined), 10000)
+    assert.equal(await timeoutFor(-5, -1), 5000)
+    assert.equal(await timeoutFor(undefined, undefined), 5000)
     assert.equal(delayCall().params.url, DEFAULT_GENERAL_DELAY_TEST_URL)
   })
 
   it('accepts one millisecond as a timeout but not zero', async () => {
     assert.equal(await timeoutFor(4321, 1), 1)
     assert.equal(await timeoutFor(1, undefined), 1)
-    assert.equal(await timeoutFor(0, undefined), 10000)
+    assert.equal(await timeoutFor(0, undefined), 5000)
   })
 
   it('does not send an expected status the group test was not given', async () => {
@@ -126,6 +126,7 @@ describe('mihomoApi delay tests', () => {
       assert.deepEqual(
         rig.calls.at(-1),
         callOf('get', '/providers/proxies/sparkle-fast/leaf%201/healthcheck', undefined, {
+          timeout: 7321,
           params: { url: 'https://probe.example', timeout: 4321, expected: '200' }
         })
       )

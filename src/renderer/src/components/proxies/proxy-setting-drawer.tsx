@@ -323,11 +323,18 @@ const ProxySettingDrawer: React.FC<Props> = (props) => {
                   <InputGroup.Input
                     aria-label="延迟测试超时时间"
                     type="number"
-                    value={delayTestTimeout?.toString()}
-                    placeholder="默认 10000"
+                    value={delayTestTimeout?.toString() ?? ''}
+                    placeholder="默认 5000"
                     onChange={(event) => {
-                      const v = event.target.value
-                      patchAppConfig({ delayTestTimeout: parseInt(v) })
+                      const v = event.target.value.trim()
+                      if (v === '') {
+                        patchAppConfig({ delayTestTimeout: undefined })
+                        return
+                      }
+                      const parsed = Number.parseInt(v, 10)
+                      if (Number.isFinite(parsed) && parsed > 0) {
+                        patchAppConfig({ delayTestTimeout: parsed })
+                      }
                     }}
                   />
                   <InputGroup.Suffix>ms</InputGroup.Suffix>
