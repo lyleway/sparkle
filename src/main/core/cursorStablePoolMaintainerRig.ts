@@ -6,6 +6,7 @@
 //       端口调用按类别记账，测试只摆世界、跑一轮、断言记账与落盘结果。仅供测试使用。
 
 import assert from 'node:assert/strict'
+import type { NodeEvidence } from './cursorNodeEvidenceCore'
 import {
   toPoolCandidate,
   type PoolCatalogEntry,
@@ -57,6 +58,10 @@ export interface World {
   /** 仅稳态延迟超标的慢节点（节点名 → minDelayMs），常规轮延后、兜底轮放宽通过。 */
   slowDelays: Map<string, number>
   walkMode: 'normal' | 'unverified'
+  evidence?: ReadonlyMap<string, NodeEvidence>
+  evidenceLoads: number
+  resolvedDomains?: ReadonlyMap<string, readonly string[]>
+  protectedMembers?: ReadonlySet<string> | undefined | (() => ReadonlySet<string> | undefined)
   walkCalls: string[][]
   walkProfiles: string[]
   saved: PoolState[]
@@ -73,6 +78,10 @@ export const worldOf = (overrides: Partial<World> = {}): World => ({
   failing: new Set(),
   slowDelays: new Map(),
   walkMode: 'normal',
+  evidence: undefined,
+  evidenceLoads: 0,
+  resolvedDomains: undefined,
+  protectedMembers: new Set(),
   walkCalls: [],
   walkProfiles: [],
   saved: [],
@@ -84,7 +93,16 @@ export const worldOf = (overrides: Partial<World> = {}): World => ({
 const portsOf = (world: World): PoolPorts => ({
   now: () => world.nowMs,
   loadCatalog: async () => world.catalog,
+  loadEvidence: async () => {
+    world.evidenceLoads += 1
+    return world.evidence ?? new Map()
+  },
   rankCandidates: async () => world.ranked,
+  resolveDomains: world.resolvedDomains ? async () => world.resolvedDomains! : undefined,
+  readProtectedMembers: async () =>
+    typeof world.protectedMembers === 'function'
+      ? world.protectedMembers()
+      : world.protectedMembers,
   loadState: async () => world.stored,
   saveState: async (state) => {
     world.saved.push(state)

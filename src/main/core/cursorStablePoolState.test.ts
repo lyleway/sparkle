@@ -5,6 +5,7 @@ import {
   DEAD_STRIKES_TO_EVICT,
   emptyPoolState,
   evictMembers,
+  markEvictionReload,
   parsePoolState,
   POOL_STATE_VERSION,
   poolMemberNames,
@@ -29,10 +30,17 @@ const observe = (entries: Record<string, boolean>): ReadonlyMap<string, boolean>
   new Map(Object.entries(entries))
 
 describe('parsePoolState', () => {
-  it('round-trips what the store writes', () => {
+  it('round-trips what the store writes (including optional lastEvictionReloadAtMs)', () => {
     const state = poolOf(['a', 'b'], { retiredAtMs: { c: NOW } })
-
     assert.deepEqual(parsePoolState(JSON.parse(JSON.stringify(state))), state)
+
+    const withReload = markEvictionReload(state, NOW + 5000)
+    assert.deepEqual(parsePoolState(JSON.parse(JSON.stringify(withReload))), withReload)
+    assert.equal(
+      parsePoolState({ ...state, lastEvictionReloadAtMs: -1 }),
+      undefined,
+      'negative lastEvictionReloadAtMs is rejected'
+    )
   })
 
   it('rejects anything that is not exactly the expected shape', () => {

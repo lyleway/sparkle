@@ -1,14 +1,16 @@
-// [INPUT] cursorStablePoolCore::CURSOR_STABLE_POOL_SIZE/CURSOR_POOL_MAX_ADMISSION_DELAY_MS/PoolCatalogEntry/PoolCandidate/PoolLiveness/PoolWalkOutcome/planPoolAdmissions (POS: Cursor 稳定池的纯逻辑) ·
+// [INPUT] cursorNodeEvidenceCore::NodeEvidence (POS: 节点稳定度台账的评分与排序纯逻辑) ·
+//         cursorStablePoolCore::CURSOR_STABLE_POOL_SIZE/CURSOR_POOL_TARGET_TCP_SEATS/CURSOR_POOL_MAX_ADMISSION_DELAY_MS/planPoolAdmissions/PoolCatalogEntry/PoolCandidate/PoolLiveness/PoolWalkOutcome (POS: Cursor 稳定池的纯逻辑) ·
+//         cursorStablePoolRetireCore (POS: 在位频死安全淘汰与按需 DNS 预取纯决策) ·
 //         cursorStablePoolState (POS: Cursor 稳定池的持久状态与纯转移)
-// [OUTPUT] PoolCatalog · PoolLivenessProbe · PoolPorts · PoolRuntimeMemory · MaintenanceOutcome · INITIAL_POOL_MEMORY · maintainCursorStablePool
-// [POS] Cursor 稳定池的维护编排：对账订阅与成员 → 记存活 → 补位，成员集合变化时落盘并让内核采用新配置。
-// 探测、订阅读取、控制器与时钟全部由端口注入，本模块不碰 IO，行为可以脱离 mihomo 直接测试。
-// 原则：宁可不动也不乱动。没有证据（控制器不可达、探测设施不可用、全员同时失联、订阅暂空）一律不淘汰、不改成员；
-// 淘汰只有「连续两轮被内核判死」与「订阅下架」，补位结果也不回写 `自动选择` 的沉底缓存，各组故障隔离；
-// 且从不主动关闭已有连接（切断流式响应会让 Cursor 重试并重复计费）。
+// [OUTPUT] INCUMBENT_EVICTION_RETIRE_THRESHOLD · INCUMBENT_EVICTION_RELOAD_COOLDOWN_MS · PoolCatalog · PoolLivenessProbe · PoolPorts · PoolRuntimeMemory · MaintenanceOutcome · INITIAL_POOL_MEMORY · maintainCursorStablePool
+// [POS] Cursor 稳定池的维护编排：刷新稳定度台账 → 对账订阅与成员 → 记存活 → 真实 IP 故障域去重 + TCP 席位优先补位 →
+//       带双安全闸门（活跃连接保护 + 6 小时重载限频 + 先验替补再淘汰）的 24h 频死在位淘汰；成员集合变化时落盘并让内核采用新配置。
+// 探测、订阅读取、DNS 解析、控制器与时钟全部由端口注入，本模块不碰 IO，行为可以脱离 mihomo 直接测试。
 
+import type { NodeEvidence } from './cursorNodeEvidenceCore'
 import {
   CURSOR_POOL_MAX_ADMISSION_DELAY_MS,
+  CURSOR_POOL_TARGET_TCP_SEATS,
   CURSOR_STABLE_POOL_SIZE,
   planPoolAdmissions,
   type PoolCandidate,
@@ -17,10 +19,19 @@ import {
   type PoolWalkOutcome
 } from './cursorStablePoolCore'
 import {
+  applyResolvedDomainsToMap,
+  collectDnsPrefetchNames,
+  INCUMBENT_EVICTION_RELOAD_COOLDOWN_MS,
+  INCUMBENT_EVICTION_RETIRE_THRESHOLD,
+  isEvictionReloadCoolingDown,
+  pickFrequentDeadIncumbent
+} from './cursorStablePoolRetireCore'
+import {
   admitMember,
   DEAD_STRIKES_TO_EVICT,
   emptyPoolState,
   evictMembers,
+  markEvictionReload,
   poolMemberNames,
   pruneRetired,
   recordLiveness,
@@ -28,10 +39,9 @@ import {
   type PoolState
 } from './cursorStablePoolState'
 
-/** 池已有成员时一整轮候选都不达标后的补位冷静期：网络差时不要每个周期都重测同一批候选。 */
-const FILL_RETRY_COOLDOWN_MS = 2 * 60 * 60 * 1000
+export { INCUMBENT_EVICTION_RELOAD_COOLDOWN_MS, INCUMBENT_EVICTION_RETIRE_THRESHOLD }
 
-/** 池还是空的（尚未建成）时缩短冷静期：冷启动遇短暂波动后尽快重试，不能空池干等两小时。 */
+const FILL_RETRY_COOLDOWN_MS = 2 * 60 * 60 * 1000
 const FILL_EMPTY_RETRY_COOLDOWN_MS = 10 * 60 * 1000
 
 export interface PoolCatalog {
@@ -41,35 +51,35 @@ export interface PoolCatalog {
 
 export type PoolLivenessProbe =
   | { readonly kind: 'ok'; readonly liveness: PoolLiveness }
-  /** 控制器可达，但池组尚未载入内核配置。 */
   | { readonly kind: 'missing' }
-  /** 控制器不可达：本轮缺乏运行态证据，跳过而不当成池未载入。 */
   | { readonly kind: 'unreachable' }
 
 export interface PoolPorts {
   now: () => number
-  /** 当前订阅的可入池节点；没有订阅或读取失败时为 undefined。 */
   loadCatalog: () => Promise<PoolCatalog | undefined>
-  /** 按稳定度证据与延迟排好的候选名（不含任何地区偏置）。 */
-  rankCandidates: (catalog: PoolCatalog) => Promise<readonly string[]>
+  /** 可选：每轮维护刷新一次稳定度台账（供排序与 24h 频死淘汰共用，避免同轮重复扫盘）。 */
+  loadEvidence?: () => Promise<ReadonlyMap<string, NodeEvidence>>
+  rankCandidates: (
+    catalog: PoolCatalog,
+    evidence?: ReadonlyMap<string, NodeEvidence>
+  ) => Promise<readonly string[]>
+  /** 可选：按规范化主机名批量解析真实公网 IP 故障域（绕过 TUN fake-ip）。 */
+  resolveDomains?: (servers: readonly string[]) => Promise<ReadonlyMap<string, readonly string[]>>
+  /** 可选：返回当前受活跃 Cursor 流量保护的原始成员名集合；undefined 表示无法确认，fail-safe 跳过淘汰。 */
+  readProtectedMembers?: () => Promise<ReadonlySet<string> | undefined>
   loadState: () => Promise<PoolState | undefined>
   saveState: (state: PoolState) => Promise<void>
-  /** 池在内核里的运行状态；区分「组不在内核」与「控制器不可达」。 */
   readLiveness: () => Promise<PoolLivenessProbe>
-  /** 依次直测候选对 `api2.cursor.sh` 的可达性、稳态延迟红线与有效带宽底线，返回第一个通过者。 */
   walk: (
     candidates: readonly string[],
     profileId: string,
     options?: { readonly maxDelayMs?: number }
   ) => Promise<PoolWalkOutcome>
-  /** 成员集合变化后重新生成配置并让内核采用。 */
   applyMembership: (profileId: string) => Promise<void>
   log: (message: string) => Promise<void>
 }
 
-/** 进程内记忆：重启后重新开始，不落盘。 */
 export interface PoolRuntimeMemory {
-  /** 此刻之前不再尝试补位。 */
   readonly fillRetryAtMs: number
 }
 
@@ -77,9 +87,7 @@ export const INITIAL_POOL_MEMORY: PoolRuntimeMemory = { fillRetryAtMs: 0 }
 
 export interface MaintenanceOutcome {
   readonly memory: PoolRuntimeMemory
-  /** 本轮是否改变了成员集合或顺序。 */
   readonly changed: boolean
-  /** 池仍未满席且未进入补位冷静期（如冷启动尚缺延迟样本），运行时可短间隔重试而不干等 30 分钟。 */
   readonly needsBootstrapRetry: boolean
 }
 
@@ -87,15 +95,17 @@ interface RunContext {
   readonly ports: PoolPorts
   readonly catalog: PoolCatalog
   readonly byName: ReadonlyMap<string, PoolCatalogEntry>
+  readonly evidence: ReadonlyMap<string, NodeEvidence> | undefined
+  readonly resolvedCandidates: Map<string, PoolCandidate>
+  rankedCache: readonly PoolCandidate[] | undefined
 }
 
-function sameMembers(a: PoolState, b: PoolState): boolean {
+const sameMembers = (a: PoolState, b: PoolState): boolean => {
   const left = poolMemberNames(a)
   const right = poolMemberNames(b)
   return left.length === right.length && left.every((name, index) => name === right[index])
 }
 
-/** 内核里的池与状态不一致（上次采用失败、被外部重载等）：成员集合没变也要重新采用。 */
 function isRuntimeStale(liveness: PoolLiveness | undefined, state: PoolState): boolean {
   const expected = poolMemberNames(state)
   if (!liveness) {
@@ -109,6 +119,45 @@ function isRuntimeStale(liveness: PoolLiveness | undefined, state: PoolState): b
 
 const describeNames = (state: PoolState): string => `[${poolMemberNames(state).join(', ')}]`
 
+const candidateOf = (context: RunContext, name: string): PoolCandidate | undefined =>
+  context.resolvedCandidates.get(name) ?? context.byName.get(name)?.candidate
+
+const memberCandidates = (context: RunContext, state: PoolState): PoolCandidate[] =>
+  state.members.flatMap((member) => {
+    const candidate = candidateOf(context, member.name)
+    return candidate ? [candidate] : []
+  })
+
+async function ensureRankedWithDomains(
+  context: RunContext,
+  state: PoolState
+): Promise<readonly PoolCandidate[]> {
+  if (context.rankedCache) {
+    return context.rankedCache
+  }
+  const rankedNames = await context.ports.rankCandidates(context.catalog, context.evidence)
+  const baseRanked = rankedNames.flatMap((name) => {
+    const entry = context.byName.get(name)
+    return entry ? [entry.candidate] : []
+  })
+  if (context.ports.resolveDomains) {
+    const targetNames = collectDnsPrefetchNames(state, baseRanked)
+    const servers = [...targetNames].flatMap((name) => {
+      const server = context.byName.get(name)?.record.server
+      return typeof server === 'string' && server.trim().length > 0 ? [server] : []
+    })
+    const resolvedByHost = await context.ports.resolveDomains(servers).catch(() => new Map())
+    applyResolvedDomainsToMap(
+      targetNames,
+      context.byName,
+      resolvedByHost,
+      context.resolvedCandidates
+    )
+  }
+  context.rankedCache = baseRanked.map((item) => candidateOf(context, item.name) ?? item)
+  return context.rankedCache
+}
+
 async function observeLiveness(
   context: RunContext,
   state: PoolState,
@@ -121,28 +170,17 @@ async function observeLiveness(
   if (evict.length === 0) {
     return updated
   }
-  const { ports } = context
-  await ports.log(
+  await context.ports.log(
     `evicted ${evict.join(', ')} (judged dead for ${DEAD_STRIKES_TO_EVICT} consecutive rounds)`
   )
-  return evictMembers(updated, evict, ports.now())
+  return evictMembers(updated, evict, context.ports.now())
 }
 
 type AdmitStep =
-  | { kind: 'admitted'; state: PoolState }
-  /** 候选都验证过了，没有一个达标。 */
+  | { kind: 'admitted'; node: string; detail: string; state: PoolState }
   | { kind: 'exhausted' }
-  /** 本轮没有可验证的候选（探测目标还没有存活样本等），不是节点质量问题。 */
   | { kind: 'empty' }
-  /** 探测设施不可用或被取消：不能据此判断任何节点。 */
   | { kind: 'blocked' }
-
-function memberCandidates(context: RunContext, state: PoolState): PoolCandidate[] {
-  return state.members.flatMap((member) => {
-    const entry = context.byName.get(member.name)
-    return entry ? [entry.candidate] : []
-  })
-}
 
 function absorbWalkRejections(
   outcome: PoolWalkOutcome,
@@ -167,107 +205,109 @@ async function admitFromCandidates(
   excluded: ReadonlySet<string>,
   rejected: Set<string>,
   deferred: Map<string, number>,
-  maxDelayMs: number | undefined
+  maxDelayMs: number | undefined,
+  logAdmission: boolean
 ): Promise<AdmitStep> {
-  const { ports } = context
+  const members = memberCandidates(context, state)
+  const tcpSeats = members.filter((member) => member.transport !== 'udp').length
+  // 准入门槛内优先保留前 2 席纯 TCP；同故障域层面若合格纯 TCP 不足则无缝放宽到全协议（含 HY2）
+  const tcpPasses = tcpSeats < CURSOR_POOL_TARGET_TCP_SEATS ? [true, false] : [false]
   let walked = false
-  // 先只收新故障域的节点；没有合格者再放宽到同域，宁可同域凑满也不留空位。
   for (const relaxDomain of [false, true]) {
-    const candidates = planPoolAdmissions({
-      ranked,
-      members: memberCandidates(context, state),
-      excluded: new Set([...excluded, ...rejected]),
-      relaxDomain
-    })
-    if (candidates.length === 0) {
-      continue
-    }
-    walked = true
-    const outcome = await ports.walk(
-      candidates,
-      context.catalog.profileId,
-      maxDelayMs === undefined ? undefined : { maxDelayMs }
-    )
-    absorbWalkRejections(outcome, rejected, deferred)
-    if (outcome.kind === 'passed') {
-      deferred.delete(outcome.node)
-      await ports.log(`admitted ${outcome.node} (${outcome.detail})`)
-      return { kind: 'admitted', state: admitMember(state, outcome.node) }
-    }
-    if (outcome.kind !== 'exhausted') {
-      return { kind: 'blocked' }
+    for (const preferTcpOnly of tcpPasses) {
+      const candidates = planPoolAdmissions({
+        ranked,
+        members,
+        excluded: new Set([...excluded, ...rejected]),
+        relaxDomain,
+        preferTcpOnly
+      })
+      if (candidates.length === 0) {
+        continue
+      }
+      walked = true
+      const outcome = await context.ports.walk(
+        candidates,
+        context.catalog.profileId,
+        maxDelayMs === undefined ? undefined : { maxDelayMs }
+      )
+      absorbWalkRejections(outcome, rejected, deferred)
+      if (outcome.kind === 'passed') {
+        deferred.delete(outcome.node)
+        if (logAdmission) {
+          await context.ports.log(`admitted ${outcome.node} (${outcome.detail})`)
+        }
+        return {
+          kind: 'admitted',
+          node: outcome.node,
+          detail: outcome.detail,
+          state: admitMember(state, outcome.node)
+        }
+      }
+      if (outcome.kind !== 'exhausted') {
+        return { kind: 'blocked' }
+      }
     }
   }
   return walked ? { kind: 'exhausted' } : { kind: 'empty' }
-}
-
-function deferredCandidatesByDelay(
-  context: RunContext,
-  deferred: ReadonlyMap<string, number>
-): PoolCandidate[] {
-  return [...deferred.entries()]
-    .sort((a, b) => a[1] - b[1])
-    .flatMap(([name]) => {
-      const entry = context.byName.get(name)
-      return entry ? [entry.candidate] : []
-    })
 }
 
 async function admitNext(
   context: RunContext,
   state: PoolState,
   ranked: readonly PoolCandidate[],
+  extraExcluded: ReadonlySet<string>,
   rejected: Set<string>,
-  deferred: Map<string, number>
+  deferred: Map<string, number>,
+  logAdmission = true
 ): Promise<AdmitStep> {
-  // 常规轮排除已延后慢节点，避免跨席重复直测；仅在快速候选耗尽后才按延迟升序放宽兜底。
   const fastStep = await admitFromCandidates(
     context,
     state,
     ranked,
-    new Set([...Object.keys(state.retiredAtMs), ...deferred.keys()]),
+    new Set([...Object.keys(state.retiredAtMs), ...extraExcluded, ...deferred.keys()]),
     rejected,
     deferred,
-    CURSOR_POOL_MAX_ADMISSION_DELAY_MS
+    CURSOR_POOL_MAX_ADMISSION_DELAY_MS,
+    logAdmission
   )
   if (fastStep.kind === 'admitted' || fastStep.kind === 'blocked' || deferred.size === 0) {
     return fastStep
   }
+  const deferredRanked = [...deferred.entries()]
+    .sort((a, b) => a[1] - b[1])
+    .flatMap(([name]) => {
+      const candidate = candidateOf(context, name)
+      return candidate ? [candidate] : []
+    })
   return admitFromCandidates(
     context,
     state,
-    deferredCandidatesByDelay(context, deferred),
-    new Set(Object.keys(state.retiredAtMs)),
+    deferredRanked,
+    new Set([...Object.keys(state.retiredAtMs), ...extraExcluded]),
     rejected,
     deferred,
-    undefined
+    undefined,
+    logAdmission
   )
-}
-
-interface FillResult {
-  readonly state: PoolState
-  readonly fillRetryAtMs: number
 }
 
 async function fillSeats(
   context: RunContext,
   initial: PoolState,
   fillRetryAtMs: number
-): Promise<FillResult> {
-  const { ports, byName } = context
+): Promise<{ readonly state: PoolState; readonly fillRetryAtMs: number }> {
+  const { ports } = context
   if (initial.members.length >= CURSOR_STABLE_POOL_SIZE || ports.now() < fillRetryAtMs) {
     return { state: initial, fillRetryAtMs }
   }
-  const rankedNames = await ports.rankCandidates(context.catalog)
-  const ranked = rankedNames.flatMap((name) => {
-    const entry = byName.get(name)
-    return entry ? [entry.candidate] : []
-  })
+  const ranked = await ensureRankedWithDomains(context, initial)
   const rejected = new Set<string>()
   const deferred = new Map<string, number>()
+  const emptyExtra = new Set<string>()
   let state = initial
   while (state.members.length < CURSOR_STABLE_POOL_SIZE) {
-    const step = await admitNext(context, state, ranked, rejected, deferred)
+    const step = await admitNext(context, state, ranked, emptyExtra, rejected, deferred)
     if (step.kind === 'admitted') {
       state = step.state
       continue
@@ -283,6 +323,69 @@ async function fillSeats(
     return { state, fillRetryAtMs: 0 }
   }
   return { state, fillRetryAtMs: 0 }
+}
+
+/** 24h 频死在位安全淘汰（单轮最多 1 席）：6h 限频 + 活跃流保护（探测前后双复核）+ 先验替补再原子替换。 */
+async function retireFrequentDeadIncumbent(
+  context: RunContext,
+  state: PoolState,
+  liveness: PoolLiveness | undefined
+): Promise<PoolState> {
+  const { ports, evidence } = context
+  const nowMs = ports.now()
+  if (!evidence || evidence.size === 0 || !liveness || isEvictionReloadCoolingDown(state, nowMs)) {
+    return state
+  }
+  const hasCandidate = state.members.some(
+    (member) =>
+      (evidence.get(member.name)?.evictions24h ?? 0) >= INCUMBENT_EVICTION_RETIRE_THRESHOLD
+  )
+  if (!hasCandidate) {
+    return state
+  }
+  const protectedMembers = ports.readProtectedMembers
+    ? await ports.readProtectedMembers().catch(() => undefined)
+    : new Set<string>()
+  if (!protectedMembers) {
+    return state
+  }
+  const target = pickFrequentDeadIncumbent(state, liveness, evidence, protectedMembers)
+  if (!target) {
+    return state
+  }
+  const withoutTarget = removeMembers(state, [target.name])
+  const ranked = await ensureRankedWithDomains(context, withoutTarget)
+  const step = await admitNext(
+    context,
+    withoutTarget,
+    ranked,
+    new Set([target.name]),
+    new Set<string>(),
+    new Map<string, number>(),
+    false
+  )
+  if (step.kind !== 'admitted') {
+    await ports.log(
+      `deferred retiring frequent-dead member ${target.name} (24h evictions: ${target.evictions24h}): no qualified replacement`
+    )
+    return state
+  }
+  if (ports.readProtectedMembers) {
+    const rechecked = await ports.readProtectedMembers().catch(() => undefined)
+    if (!rechecked || rechecked.has(target.name)) {
+      await ports.log(
+        `deferred retiring frequent-dead member ${target.name}: became active during replacement probe`
+      )
+      return state
+    }
+  }
+  await ports.log(
+    `retired frequent-dead member ${target.name} (24h evictions: ${target.evictions24h}), replaced with ${step.node} (${step.detail})`
+  )
+  return markEvictionReload(
+    admitMember(evictMembers(state, [target.name], nowMs), step.node),
+    nowMs
+  )
 }
 
 /**
@@ -302,6 +405,9 @@ export async function maintainCursorStablePool(
     return { memory, changed: false, needsBootstrapRetry: false }
   }
   const liveness = probe.kind === 'ok' ? probe.liveness : undefined
+  const evidence = ports.loadEvidence
+    ? await ports.loadEvidence().catch(() => undefined)
+    : undefined
 
   const stored = await ports.loadState()
   const initial =
@@ -311,7 +417,10 @@ export async function maintainCursorStablePool(
   const context: RunContext = {
     ports,
     catalog,
-    byName: new Map(catalog.entries.map((entry) => [entry.candidate.name, entry]))
+    byName: new Map(catalog.entries.map((entry) => [entry.candidate.name, entry])),
+    evidence,
+    resolvedCandidates: new Map(),
+    rankedCache: undefined
   }
 
   const vanished = initial.members
@@ -321,6 +430,9 @@ export async function maintainCursorStablePool(
   state = await observeLiveness(context, state, liveness)
   const filled = await fillSeats(context, state, memory.fillRetryAtMs)
   state = filled.state
+  if (sameMembers(initial, state)) {
+    state = await retireFrequentDeadIncumbent(context, state, liveness)
+  }
 
   const changed = !sameMembers(initial, state)
   if (state !== initial) {

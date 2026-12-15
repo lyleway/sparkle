@@ -413,7 +413,9 @@ describe('scoreNodeEvidence', () => {
     const flaky = withTally(emptyEvidenceLedger(), NOON, 'US02', 4500, 1)
     recordCursorLogEvent(flaky, eviction(NOON - 30 * 60_000, 'US02'), ANYTIME)
     recordCursorLogEvent(flaky, eviction(NOON - 10 * 60_000, 'US02'), ANYTIME)
-    assert.equal(scoreNodeEvidence(flaky, NOON).get('US02')?.tier, 'bad')
+    const flakyEv = scoreNodeEvidence(flaky, NOON).get('US02')
+    assert.equal(flakyEv?.tier, 'bad')
+    assert.equal(flakyEv?.evictions24h, 2)
 
     // 2) 跨 UTC 零点相隔 10 分钟（23:55Z 与 00:05Z）仍命中滚动 24h 窗口判 bad
     const crossMidnightNow = Date.parse('2026-12-15T01:00:00Z')

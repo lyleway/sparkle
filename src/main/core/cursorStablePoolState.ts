@@ -1,5 +1,5 @@
 // [INPUT] 无本地依赖
-// [OUTPUT] POOL_STATE_VERSION · PoolMemberState · PoolState · LivenessUpdate · DEAD_STRIKES_TO_EVICT · RETIRE_TTL_MS · emptyPoolState · parsePoolState · poolMemberNames · pruneRetired · recordLiveness · evictMembers · removeMembers · admitMember
+// [OUTPUT] POOL_STATE_VERSION · PoolMemberState · PoolState · LivenessUpdate · DEAD_STRIKES_TO_EVICT · RETIRE_TTL_MS · emptyPoolState · parsePoolState · poolMemberNames · pruneRetired · recordLiveness · evictMembers · removeMembers · admitMember · markEvictionReload
 // [POS] Cursor 稳定池的持久状态与纯转移：成员（按入池先后，即 fallback 优先级）、连续死亡计数、被淘汰节点的冷却记录。
 // 不碰 IO 与时钟（时间由调用方传入），落盘在 cursorStablePoolStore，编排在 cursorStablePoolMaintainer。
 
@@ -21,6 +21,8 @@ export interface PoolState {
   readonly members: readonly PoolMemberState[]
   /** 被淘汰节点名 → 淘汰时刻，冷却期内不再入池，防止刚被换下的抖动节点通过准入后被反复收回。 */
   readonly retiredAtMs: Readonly<Record<string, number>>
+  /** 最近一次因 24 小时频死在位淘汰触发整配置重载的时刻（毫秒）；用于跨重启 6 小时限频。 */
+  readonly lastEvictionReloadAtMs?: number
 }
 
 /**
@@ -60,7 +62,10 @@ export function parsePoolState(raw: unknown): PoolState | undefined {
   if (typeof raw !== 'object' || raw === null) {
     return undefined
   }
-  const { version, profileId, members, retiredAtMs } = raw as Record<string, unknown>
+  const { version, profileId, members, retiredAtMs, lastEvictionReloadAtMs } = raw as Record<
+    string,
+    unknown
+  >
   if (
     version !== POOL_STATE_VERSION ||
     typeof profileId !== 'string' ||
@@ -70,6 +75,14 @@ export function parsePoolState(raw: unknown): PoolState | undefined {
     return undefined
   }
   if (typeof retiredAtMs !== 'object' || retiredAtMs === null || Array.isArray(retiredAtMs)) {
+    return undefined
+  }
+  if (
+    lastEvictionReloadAtMs !== undefined &&
+    (typeof lastEvictionReloadAtMs !== 'number' ||
+      !Number.isFinite(lastEvictionReloadAtMs) ||
+      lastEvictionReloadAtMs < 0)
+  ) {
     return undefined
   }
   const unique = new Map<string, PoolMemberState>()
@@ -91,7 +104,8 @@ export function parsePoolState(raw: unknown): PoolState | undefined {
     version: POOL_STATE_VERSION,
     profileId,
     members: [...unique.values()],
-    retiredAtMs: retired
+    retiredAtMs: retired,
+    ...(lastEvictionReloadAtMs !== undefined ? { lastEvictionReloadAtMs } : {})
   }
 }
 
@@ -176,4 +190,9 @@ export function admitMember(state: PoolState, name: string): PoolState {
     return state
   }
   return { ...state, members: [...state.members, { name, deadStrikes: 0 }] }
+}
+
+/** 记录一次因 24 小时频死在位淘汰触发整配置重载的时刻（供跨重启冷却限频）。 */
+export function markEvictionReload(state: PoolState, nowMs: number): PoolState {
+  return { ...state, lastEvictionReloadAtMs: nowMs }
 }

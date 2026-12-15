@@ -1,6 +1,8 @@
 // [INPUT] cursorStablePoolMaintainer::maintainCursorStablePool/INITIAL_POOL_MEMORY/PoolPorts/PoolLivenessProbe (POS: Cursor 稳定池的维护编排) ·
-//         cursorStablePoolCore::CURSOR_POOL_MIN_THROUGHPUT_KBPS/POOL_HEALTH_CHECK/CursorProbeOutcome/CursorThroughputOutcome/selectPoolCatalog/resolvePoolLiveness/walkCursorPoolCandidates (POS: Cursor 稳定池的纯逻辑) ·
-//         cursorProxyGroup::CURSOR_DELAY_TEST_URL (POS: Sparkle 分组名与目标地址常量) ·
+//         cursorStablePoolCore::POOL_HEALTH_CHECK/CursorProbeOutcome/originalNodeNameOf/selectPoolCatalog/resolvePoolLiveness/walkCursorPoolCandidates (POS: Cursor 稳定池的纯逻辑) ·
+//         cursorStablePoolDns::resolvePoolServerDomains (POS: 真实 IP 故障域解析) ·
+//         cursorStablePoolProbe::classifyCursorProbeError/probeCursorThroughput/probeCursorThroughputWithLog (POS: 准入带宽实测与探测错误分类) ·
+//         cursorProxyGroup::CURSOR_DEDICATED_GROUP_NAME/CURSOR_DELAY_TEST_URL (POS: Sparkle 分组名与目标地址常量) ·
 //         cursorStablePoolPinRuntime::pollStablePoolPinNow (POS: Cursor 稳定池粘性固定接线) ·
 //         cursorStablePoolStore::loadCursorStablePoolState/saveCursorStablePoolState (POS: 稳定池状态的落盘) ·
 //         cursorNodeEvidenceStore::refreshCursorNodeEvidence · cursorNodeEvidenceCore::GOOD_MAX_FAILURE_RATE/rankByEvidence/NodeEvidence (POS: 节点稳定度台账) ·
@@ -8,41 +10,34 @@
 //         sparkleFastLatencyOrder::loadSparkleFastDelaySnapshot (POS: sparkle-fast 延迟序) ·
 //         sparkleFastLatencyOrderCore::collectNodeDelays (POS: 历史折算与迟滞) ·
 //         sparkleFastProviderCore::FAST_NODE_PROVIDER_FILENAME/FAST_NODE_PROVIDER_ID/NodeDelayMap (POS: sparkle-fast provider 文件生成) ·
-//         sparkleThroughputProbe::measureNodeThroughput/GOOGLE_TARGET/CONTROL_TARGET/ThroughputTarget (POS: 单节点下载吞吐实测) ·
-//         sparkleNodeQualityCore::ADMISSION_KBPS/ThroughputReading (POS: 节点质量闸门纯决策层) ·
-//         nodeThroughputMemory::rememberHealthyThroughputNode (POS: 跨组健康吞吐缓存) ·
 //         subscriptionQuotaCore::filterHealthySubscriptionEntries/formatExcludedSubscriptions/resolveSubscriptionOwners (POS: 订阅余量与到期健康判定) ·
 //         overrideProfile::overrideProfile (POS: 覆写层) · provider::extractProxies (POS: provider 文件热刷新) ·
-//         mihomoApi::mihomoProxies/mihomoProxyProviders/mihomoProviderLeafDelay (POS: mihomo 控制器访问层) ·
+//         mihomoApi::mihomoGetConnections/mihomoGroupDetail/mihomoProxies/mihomoProxyProviders/mihomoProviderLeafDelay (POS: mihomo 控制器访问层) ·
 //         mihomoProbeCoordinator::withMihomoDelayProbeSlot (POS: 全局 delay 并发槽) ·
-//         mihomoProxyDelayCore::isMihomoApiResourceNotFoundError (POS: 节点延迟探测错误判定) ·
-//         service/serviceErrors::ServiceAPIError/isServiceConnectionError (POS: service API 连接/拒绝错误分类) ·
 //         runtimeConfigSync::regenerateAndSyncProfile (POS: 运行时配置对齐接线) · utils/dirs::profilesDir · utils/yaml::parseYaml · utils/log::appendAppLog
-// [OUTPUT] RankCandidateDeps · classifyCursorProbeError · probeCursorThroughput · loadFastDelays · rankPoolCandidates · runCursorStablePoolMaintenance · startCursorStablePoolLoop
-// [POS] Cursor 稳定池维护的运行时接线：把订阅、主 provider 双次直测 api2.cursor.sh + 独立下载吞吐底线（≥150 KB/s，仅入池把关、不读写自动选择沉底与 Gemini 地区锁）、控制器与配置对齐装配成维护编排的端口；
-// 排序严格以稳定度台账优先、延迟次之，严禁按地区选优；延迟样本优先合并主订阅 provider 与 sparkle-fast 的实时内存记录，回退磁盘快照时按 sparkle-fast-proxies.yaml 原集校验指纹。
-// 开关与 Cursor 规则注入同源：`cursorBidiOptimize` 关闭时规则不会把 Cursor 流量引向专用组，池既不注入也不维护。
+// [OUTPUT] RankCandidateDeps · classifyCursorProbeError · probeCursorThroughput · loadFastDelays · rankPoolCandidates · readProtectedCursorPoolMembers · runCursorStablePoolMaintenance · startCursorStablePoolLoop
+// [POS] Cursor 稳定池维护的运行时接线：把订阅、真实 IP 故障域 DNS 解析、活跃连接保护、台账刷新、主 provider 双次直测 api2.cursor.sh + 独立下载吞吐底线、控制器与配置对齐装配成维护编排的端口；
+// 排序严格以稳定度台账优先、延迟次之，严禁按地区选优；开关与 Cursor 规则注入同源：`cursorBidiOptimize` 关闭时池既不注入也不维护。
 
 import { readFile } from 'fs/promises'
 import path from 'path'
 import { getAppConfig, getProfile, getProfileConfig } from '../config'
-import { isServiceConnectionError, ServiceAPIError } from '../service/serviceErrors'
 import { profilesDir } from '../utils/dirs'
 import { describeError } from '../utils/errorMessage'
 import { appendAppLog } from '../utils/log'
 import { parseYaml } from '../utils/yaml'
 import { GOOD_MAX_FAILURE_RATE, rankByEvidence, type NodeEvidence } from './cursorNodeEvidenceCore'
 import { refreshCursorNodeEvidence } from './cursorNodeEvidenceStore'
-import { CURSOR_DELAY_TEST_URL } from './cursorProxyGroup'
+import { CURSOR_DEDICATED_GROUP_NAME, CURSOR_DELAY_TEST_URL } from './cursorProxyGroup'
 import {
-  CURSOR_POOL_MIN_THROUGHPUT_KBPS,
+  originalNodeNameOf,
   POOL_HEALTH_CHECK,
   resolvePoolLiveness,
   selectPoolCatalog,
   walkCursorPoolCandidates,
-  type CursorProbeOutcome,
-  type CursorThroughputOutcome
+  type CursorProbeOutcome
 } from './cursorStablePoolCore'
+import { resolvePoolServerDomains } from './cursorStablePoolDns'
 import {
   INITIAL_POOL_MEMORY,
   maintainCursorStablePool,
@@ -52,11 +47,21 @@ import {
   type PoolRuntimeMemory
 } from './cursorStablePoolMaintainer'
 import { pollStablePoolPinNow } from './cursorStablePoolPinRuntime'
+import {
+  classifyCursorProbeError,
+  probeCursorThroughput,
+  probeCursorThroughputWithLog
+} from './cursorStablePoolProbe'
 import { loadCursorStablePoolState, saveCursorStablePoolState } from './cursorStablePoolStore'
 import { AUTO_SELECT_DELAY_PROBE_URL } from './defaultAutoSwitchProxy'
-import { mihomoProviderLeafDelay, mihomoProxies, mihomoProxyProviders } from './mihomoApi'
+import {
+  mihomoGetConnections,
+  mihomoGroupDetail,
+  mihomoProviderLeafDelay,
+  mihomoProxies,
+  mihomoProxyProviders
+} from './mihomoApi'
 import { withMihomoDelayProbeSlot } from './mihomoProbeCoordinator'
-import { isMihomoApiResourceNotFoundError } from './mihomoProxyDelayCore'
 import { overrideProfile } from './overrideProfile'
 import { extractProxies } from './provider'
 import { loadSparkleFastDelaySnapshot } from './sparkleFastLatencyOrder'
@@ -66,19 +71,13 @@ import {
   FAST_NODE_PROVIDER_ID,
   type NodeDelayMap
 } from './sparkleFastProviderCore'
-import { ADMISSION_KBPS, type ThroughputReading } from './sparkleNodeQualityCore'
-import { rememberHealthyThroughputNode } from './nodeThroughputMemory'
-import {
-  CONTROL_TARGET,
-  GOOGLE_TARGET,
-  measureNodeThroughput,
-  type ThroughputTarget
-} from './sparkleThroughputProbe'
 import {
   filterHealthySubscriptionEntries,
   formatExcludedSubscriptions,
   resolveSubscriptionOwners
 } from './subscriptionQuotaCore'
+
+export { classifyCursorProbeError, probeCursorThroughput }
 
 /** 节点质量以小时级速度变化，半小时一轮足够及时；更密只会多做无意义的重载与探测。 */
 const MAINTENANCE_INTERVAL_MS = 30 * 60 * 1000
@@ -196,11 +195,12 @@ function hasPositiveStabilityEvidence(ev: NodeEvidence | undefined): boolean {
  */
 export async function rankPoolCandidates(
   catalog: PoolCatalog,
-  deps: RankCandidateDeps
+  deps: RankCandidateDeps,
+  preloadedEvidence?: ReadonlyMap<string, NodeEvidence>
 ): Promise<string[]> {
   const [delays, evidence] = await Promise.all([
     deps.loadDelays(catalog.profileId),
-    deps.loadEvidence()
+    preloadedEvidence ? Promise.resolve(preloadedEvidence) : deps.loadEvidence()
   ])
   const eligible = catalog.entries
     .map((entry, index) => ({
@@ -234,65 +234,48 @@ const runtimeRankDeps: RankCandidateDeps = {
 }
 
 /**
- * 单节点准入带宽实测（完全不读不写 `自动选择` 沉底缓存）：
- * 先测 `GOOGLE_TARGET`（128 KiB）：测出速率即直接回报（低速立即拦截，不给本地 CDN 边缘绕过漏洞）；
- * 仅在主目标零数据失败时再测 `CONTROL_TARGET`，避免仅屏蔽 Google 的高速节点被误杀。
+ * 读取当前受活跃 Cursor 连接保护的原始节点名集合：
+ * - 任何正在承载 `🎯 Cursor 专用` 活跃连接的池成员一律受保护，严禁频死在位淘汰；
+ * - 若连接接口短暂失败，保守保护当前出口（`now` / `fixed`）；若连分组详情都不可读则返回 undefined（整步跳过）。
  */
-export async function probeCursorThroughput(
-  node: string,
-  measure: (
-    name: string,
-    target: ThroughputTarget
-  ) => Promise<ThroughputReading> = measureNodeThroughput
-): Promise<CursorThroughputOutcome> {
-  const primary = await measure(node, GOOGLE_TARGET)
-  if (primary.kind === 'unavailable') {
-    return { kind: 'unavailable', reason: 'throughput probe channel unavailable' }
+export async function readProtectedCursorPoolMembers(
+  deps: {
+    loadGroup?: () => Promise<{ now?: string; fixed?: string } | undefined>
+    loadConnections?: () => Promise<ControllerConnections>
+  } = {}
+): Promise<ReadonlySet<string> | undefined> {
+  const group = await (
+    deps.loadGroup ?? (() => mihomoGroupDetail(CURSOR_DEDICATED_GROUP_NAME))
+  )().catch(() => undefined)
+  if (!group) {
+    return undefined
   }
-  if (primary.kind === 'measured') {
-    return { kind: 'measured', kbps: primary.kbps }
+  const protectedMembers = new Set<string>()
+  const protect = (poolName: string | undefined): void => {
+    if (!poolName) {
+      return
+    }
+    const original = originalNodeNameOf(poolName)
+    if (original) {
+      protectedMembers.add(original)
+    }
   }
-  const control = await measure(node, CONTROL_TARGET)
-  if (control.kind === 'unavailable') {
-    return { kind: 'unavailable', reason: 'throughput probe channel unavailable' }
+  try {
+    const { connections } = await (deps.loadConnections ?? mihomoGetConnections)()
+    for (const conn of connections ?? []) {
+      if (!conn.chains?.includes(CURSOR_DEDICATED_GROUP_NAME)) {
+        continue
+      }
+      for (const hop of conn.chains) {
+        protect(hop)
+      }
+    }
+    return protectedMembers
+  } catch {
+    protect(group.now)
+    protect(group.fixed)
+    return protectedMembers
   }
-  return control.kind === 'measured' ? { kind: 'measured', kbps: control.kbps } : { kind: 'failed' }
-}
-
-async function probeCursorThroughputWithLog(node: string): Promise<CursorThroughputOutcome> {
-  const outcome = await probeCursorThroughput(node)
-  if (outcome.kind === 'measured' && outcome.kbps >= ADMISSION_KBPS) {
-    rememberHealthyThroughputNode(node)
-  }
-  if (outcome.kind === 'measured' && outcome.kbps < CURSOR_POOL_MIN_THROUGHPUT_KBPS) {
-    await log(
-      `skipped ${node} (throughput ${Math.round(outcome.kbps)} KB/s < ${CURSOR_POOL_MIN_THROUGHPUT_KBPS} KB/s)`
-    )
-  } else if (outcome.kind === 'failed') {
-    await log(`skipped ${node} (throughput probe returned no data)`)
-  }
-  return outcome
-}
-
-/**
- * 区分单节点 `api2.cursor.sh` 探测失败与本地探测设施不可用：
- * mihomo 单点延迟测试失败会返回 HTTP 503/504，不能按服务 503 一概视为控制器不可用；
- * 仅连接断联、provider/节点 404、服务鉴权拒绝（401/403/409）或本地并发槽超时判为 unavailable。
- */
-export function classifyCursorProbeError(error: unknown): 'failed' | 'unavailable' {
-  if (isServiceConnectionError(error) || isMihomoApiResourceNotFoundError(error)) {
-    return 'unavailable'
-  }
-  if (
-    error instanceof ServiceAPIError &&
-    (error.status === 401 || error.status === 403 || error.status === 409)
-  ) {
-    return 'unavailable'
-  }
-  if (error instanceof Error && error.message.includes('delay probe slot wait timeout')) {
-    return 'unavailable'
-  }
-  return 'failed'
 }
 
 async function probeCursorCandidate(profileId: string, node: string): Promise<CursorProbeOutcome> {
@@ -325,7 +308,10 @@ function createPorts(): PoolPorts {
   return {
     now: Date.now,
     loadCatalog,
-    rankCandidates: (catalog) => rankPoolCandidates(catalog, runtimeRankDeps),
+    loadEvidence: () => refreshCursorNodeEvidence(),
+    rankCandidates: (catalog, evidence) => rankPoolCandidates(catalog, runtimeRankDeps, evidence),
+    resolveDomains: (servers) => resolvePoolServerDomains(servers),
+    readProtectedMembers: () => readProtectedCursorPoolMembers(),
     loadState: loadCursorStablePoolState,
     saveState: saveCursorStablePoolState,
     readLiveness: async (): Promise<PoolLivenessProbe> => {

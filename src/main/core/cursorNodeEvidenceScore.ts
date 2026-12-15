@@ -36,6 +36,8 @@ export interface NodeEvidence {
   readonly upperBound: number
   /** 半衰期加权后的尝试次数。 */
   readonly attempts: number
+  /** 滚动 24 小时内被稳定池强制换出的次数（供在位频死安全淘汰判定）。 */
+  readonly evictions24h?: number
 }
 
 function wilsonInterval(failures: number, attempts: number): [lower: number, upper: number] {
@@ -134,7 +136,8 @@ export function scoreNodeEvidence(
       tier: classify(bad, lower, upperBound, recentFailures.has(node), evictions24h, evictions72h),
       failureRate,
       upperBound,
-      attempts
+      attempts,
+      evictions24h
     })
   }
   return scores

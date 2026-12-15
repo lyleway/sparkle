@@ -4,8 +4,8 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { after, before, beforeEach, describe, it, mock } from 'node:test'
 import type { NodeEvidence } from './cursorNodeEvidenceCore'
-import { CURSOR_DELAY_TEST_URL } from './cursorProxyGroup'
-import { selectPoolCatalog } from './cursorStablePoolCore'
+import { CURSOR_DEDICATED_GROUP_NAME, CURSOR_DELAY_TEST_URL } from './cursorProxyGroup'
+import { poolNodeNameOf, selectPoolCatalog } from './cursorStablePoolCore'
 import type { PoolCatalog } from './cursorStablePoolMaintainer'
 import type * as Runtime from './cursorStablePoolRuntime'
 import { AUTO_SELECT_DELAY_PROBE_URL } from './defaultAutoSwitchProxy'
@@ -82,6 +82,7 @@ describe('cursorStablePoolRuntime', () => {
           }
         },
         mihomoGroupDetail: async () => ({ type: 'Fallback', now: '', all: [] }),
+        mihomoGetConnections: async () => ({ connections: [] }),
         mihomoChangeProxy: async () => true,
         mihomoUnfixedProxy: async () => ({}),
         mihomoProxyDelay: async () => ({ delay: 0 }),
@@ -302,5 +303,65 @@ describe('cursorStablePoolRuntime', () => {
       'failed'
     )
     assert.equal(runtime.classifyCursorProbeError({ message: 'Timeout' }), 'failed')
+  })
+
+  it('reuses preloaded evidence in rankPoolCandidates without invoking loadEvidence twice', async () => {
+    let evidenceCalls = 0
+    const catalog = catalogOf(node('🇹🇼 台湾 01', 'tw1.example.com'))
+    const preloaded = new Map<string, NodeEvidence>([
+      ['🇹🇼 台湾 01', { tier: 'proven', failureRate: 0, upperBound: 0.001, attempts: 5000 }]
+    ])
+    const ranked = await runtime.rankPoolCandidates(
+      catalog,
+      {
+        loadDelays: async () => new Map([['🇹🇼 台湾 01', 60]]),
+        loadEvidence: async () => {
+          evidenceCalls += 1
+          return new Map()
+        },
+        log: async () => undefined
+      },
+      preloaded
+    )
+    assert.deepEqual(ranked, ['🇹🇼 台湾 01'])
+    assert.equal(evidenceCalls, 0)
+  })
+
+  it('readProtectedCursorPoolMembers protects nodes carrying active Cursor streams and fails safe on API errors', async () => {
+    const active = await runtime.readProtectedCursorPoolMembers({
+      loadGroup: async () => ({
+        now: poolNodeNameOf('台湾 02'),
+        fixed: poolNodeNameOf('台湾 02')
+      }),
+      loadConnections: async () =>
+        ({
+          connections: [
+            { chains: [poolNodeNameOf('日本 HY2'), CURSOR_DEDICATED_GROUP_NAME] },
+            { chains: ['香港 01', '自动选择'] }
+          ]
+        }) as unknown as ControllerConnections
+    })
+    assert.deepEqual(active, new Set(['日本 HY2']))
+
+    // /connections 报错时保守保护 now 与 fixed
+    const fallback = await runtime.readProtectedCursorPoolMembers({
+      loadGroup: async () => ({
+        now: poolNodeNameOf('台湾 02'),
+        fixed: poolNodeNameOf('日本 HY2')
+      }),
+      loadConnections: async () => {
+        throw new Error('socket busy')
+      }
+    })
+    assert.deepEqual(fallback, new Set(['台湾 02', '日本 HY2']))
+
+    // 连分组详情都读不到时返回 undefined，由编排层 fail-safe 跳过淘汰
+    const unreachable = await runtime.readProtectedCursorPoolMembers({
+      loadGroup: async () => {
+        throw new Error('ECONNREFUSED')
+      },
+      loadConnections: async () => ({ connections: [] }) as unknown as ControllerConnections
+    })
+    assert.equal(unreachable, undefined)
   })
 })

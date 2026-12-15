@@ -2,12 +2,14 @@ import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import { CURSOR_DEDICATED_GROUP_NAME, CURSOR_DELAY_TEST_URL } from './cursorProxyGroup'
 import {
+  applyResolvedDomains,
   CURSOR_POOL_MAX_CANDIDATES,
   CURSOR_POOL_MAX_UNMEASURED_FAILURES,
   CURSOR_POOL_MIN_THROUGHPUT_KBPS,
   failureDomainOf,
   injectCursorStablePool,
   isCursorBlockedNodeName,
+  isUdpTransportProxy,
   omitStablePoolNodes,
   originalNodeNameOf,
   planPoolAdmissions,
@@ -69,22 +71,26 @@ describe('failureDomainOf', () => {
 })
 
 describe('toPoolCandidate', () => {
-  it('models nodes across all protocols (TCP and UDP/QUIC) without protocol or region bias', () => {
+  it('models nodes across all protocols (TCP and UDP/QUIC) and tags transport accurately', () => {
     assert.deepEqual(toPoolCandidate(node('🇹🇼 台湾 V1')), {
       name: '🇹🇼 台湾 V1',
-      domain: '🇹🇼 台湾 v1.example.com'
+      domain: '🇹🇼 台湾 v1.example.com',
+      transport: 'tcp'
     })
-    assert.deepEqual(toPoolCandidate(node('a')), {
+    assert.deepEqual(toPoolCandidate(node('a', { type: 'anytls' })), {
       name: 'a',
-      domain: 'a.example.com'
+      domain: 'a.example.com',
+      transport: 'tcp'
     })
     for (const type of ['hysteria', 'hysteria2', 'tuic', 'wireguard', ' Hysteria2 ']) {
       assert.deepEqual(
         toPoolCandidate(node('u', { type })),
-        { name: 'u', domain: 'u.example.com' },
+        { name: 'u', domain: 'u.example.com', transport: 'udp' },
         type
       )
     }
+    assert.equal(isUdpTransportProxy(node('q', { type: 'vmess', network: 'quic' })), true)
+    assert.equal(isUdpTransportProxy(node('t', { type: 'vless', network: 'ws' })), false)
   })
 
   it('refuses nodes that cannot be copied on their own', () => {
@@ -175,6 +181,66 @@ describe('planPoolAdmissions', () => {
     })
 
     assert.equal(planned.length, CURSOR_POOL_MAX_CANDIDATES)
+  })
+
+  it('deduplicates different subdomains that resolve to the same real IP /24 (and overlapping multi-A sets)', () => {
+    const resolved = new Map<string, readonly string[]>([
+      ['tw02.example.com', ['203.0.113.0/24']],
+      ['jp02.example.com', ['203.0.113.0/24', '198.51.100.0/24']],
+      ['sg01.example.com', ['192.0.2.0/24']]
+    ])
+    const tw02 = applyResolvedDomains(
+      candidate('台湾 02', 'tw02.example.com'),
+      'tw02.example.com',
+      resolved
+    )
+    const jp02 = applyResolvedDomains(
+      candidate('日本 02', 'jp02.example.com'),
+      'jp02.example.com',
+      resolved
+    )
+    const sg01 = applyResolvedDomains(
+      candidate('新加坡 01', 'sg01.example.com'),
+      'sg01.example.com',
+      resolved
+    )
+
+    assert.deepEqual(
+      planPoolAdmissions({
+        ranked: [tw02, jp02, sg01],
+        members: [tw02],
+        excluded: new Set(),
+        relaxDomain: false
+      }),
+      ['新加坡 01'],
+      'jp02 shares 203.0.113.0/24 with tw02 despite having a different subdomain'
+    )
+  })
+
+  it('filters TCP-only candidates before slicing to CURSOR_POOL_MAX_CANDIDATES when preferTcpOnly is enabled', () => {
+    const manyUdp: PoolCandidate[] = Array.from(
+      { length: CURSOR_POOL_MAX_CANDIDATES + 2 },
+      (_, i) => ({
+        name: `hy2-${i}`,
+        domain: `u${i}.example.com`,
+        transport: 'udp'
+      })
+    )
+    const tcpAfterUdp: PoolCandidate[] = [
+      { name: 'tcp-1', domain: 't1.example.com', transport: 'tcp' },
+      { name: 'tcp-2', domain: 't2.example.com', transport: 'tcp' }
+    ]
+
+    assert.deepEqual(
+      planPoolAdmissions({
+        ranked: [...manyUdp, ...tcpAfterUdp],
+        members: [],
+        excluded: new Set(),
+        relaxDomain: false,
+        preferTcpOnly: true
+      }),
+      ['tcp-1', 'tcp-2']
+    )
   })
 })
 

@@ -1,6 +1,11 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
+import type { NodeEvidence } from './cursorNodeEvidenceCore'
 import { CURSOR_STABLE_POOL_SIZE } from './cursorStablePoolCore'
+import {
+  INCUMBENT_EVICTION_RELOAD_COOLDOWN_MS,
+  INCUMBENT_EVICTION_RETIRE_THRESHOLD
+} from './cursorStablePoolMaintainer'
 import {
   CATALOG,
   catalogOf,
@@ -13,7 +18,12 @@ import {
   START,
   worldOf
 } from './cursorStablePoolMaintainerRig'
-import { DEAD_STRIKES_TO_EVICT, RETIRE_TTL_MS, type PoolState } from './cursorStablePoolState'
+import {
+  DEAD_STRIKES_TO_EVICT,
+  markEvictionReload,
+  RETIRE_TTL_MS,
+  type PoolState
+} from './cursorStablePoolState'
 
 describe('maintainCursorStablePool: building the pool', () => {
   it('fills every seat strictly by stability rank and failure-domain diversity without region bias', async () => {
@@ -298,5 +308,195 @@ describe('maintainCursorStablePool: members that stop working', () => {
     assert.deepEqual(world.saved, [])
     assert.deepEqual(world.applied, [])
     assert.deepEqual(world.walkCalls, [])
+    assert.equal(world.evidenceLoads, 1, 'evidence ledger refreshes even when pool is already full')
+  })
+})
+
+describe('maintainCursorStablePool: real-IP domain deduplication, TCP-priority seats and safe 24h retirement', () => {
+  const evOf = (evictions24h: number): NodeEvidence => ({
+    tier: evictions24h >= 2 ? 'bad' : 'unknown',
+    failureRate: 0,
+    upperBound: 0.01,
+    attempts: 100,
+    evictions24h
+  })
+
+  it('deduplicates different subdomains resolving to the same real IP /24 (bypassing fake-ip)', async () => {
+    const world = worldOf({
+      catalog: catalogOf(
+        entry('台湾 02', 'tw02.example.com'),
+        entry('日本 02', 'jp02.example.com'),
+        entry('韩国 01', 'kr01.example.com'),
+        entry('新加坡 01', 'sg01.example.com')
+      ),
+      ranked: ['台湾 02', '日本 02', '韩国 01', '新加坡 01'],
+      resolvedDomains: new Map([
+        ['tw02.example.com', ['203.0.113.0/24']],
+        ['jp02.example.com', ['203.0.113.0/24']],
+        ['kr01.example.com', ['198.51.100.0/24']],
+        ['sg01.example.com', ['192.0.2.0/24']]
+      ])
+    })
+
+    await run(world)
+
+    assert.deepEqual(membersOf(world), ['台湾 02', '韩国 01', '新加坡 01'])
+  })
+
+  it('prefers up to 2 qualified pure-TCP seats ahead of HY2/UDP, while relaxing to HY2 when TCP fails admission', async () => {
+    const world = worldOf({
+      catalog: catalogOf(
+        entry('日本 HY2-1', 'u1.example.com', 'hysteria2'),
+        entry('台湾 HY2-2', 'u2.example.com', 'hysteria2'),
+        entry('美国 HY2-3', 'u3.example.com', 'tuic'),
+        entry('台湾 TCP-1', 't1.example.com', 'trojan'),
+        entry('韩国 TCP-2', 't2.example.com', 'anytls'),
+        entry('新加坡 TCP-3', 't3.example.com', 'vless')
+      ),
+      ranked: ['日本 HY2-1', '台湾 HY2-2', '美国 HY2-3', '台湾 TCP-1', '韩国 TCP-2', '新加坡 TCP-3']
+    })
+
+    await run(world)
+    assert.deepEqual(
+      membersOf(world),
+      ['台湾 TCP-1', '韩国 TCP-2', '日本 HY2-1'],
+      'first 2 seats prefer pure TCP; 3rd seat allows top-ranked HY2'
+    )
+
+    // 纯 TCP 仅 1 个合格时，不降准入门槛，无缝放宽到 HY2 补满 3 席
+    const fallbackWorld = worldOf({
+      catalog: world.catalog,
+      ranked: world.ranked,
+      failing: new Set(['韩国 TCP-2', '新加坡 TCP-3'])
+    })
+    await run(fallbackWorld)
+    assert.deepEqual(membersOf(fallbackWorld), ['台湾 TCP-1', '日本 HY2-1', '台湾 HY2-2'])
+  })
+
+  it('retires an idle standby incumbent with >=3 24h evictions, replaces it atomically, and enforces 6h reload cooldown', async () => {
+    const catalog = catalogOf(
+      entry('台湾 02', 'tw02.example.com', 'hysteria2'),
+      entry('日本 HY2', 'jp-hy2.example.com', 'hysteria2'),
+      entry('美国 01', 'us01.example.com', 'hysteria2'),
+      entry('韩国 TCP', 'kr-tcp.example.com', 'anytls'),
+      entry('新加坡 TCP', 'sg-tcp.example.com', 'trojan')
+    )
+    const world = worldOf({
+      catalog,
+      ranked: ['韩国 TCP', '新加坡 TCP'],
+      stored: poolOf(['台湾 02', '日本 HY2', '美国 01']),
+      livenessProbe: livenessOf({ '台湾 02': true, '日本 HY2': true, '美国 01': true }),
+      evidence: new Map([
+        ['日本 HY2', evOf(INCUMBENT_EVICTION_RETIRE_THRESHOLD)],
+        ['美国 01', evOf(INCUMBENT_EVICTION_RETIRE_THRESHOLD)]
+      ]),
+      protectedMembers: new Set(['台湾 02'])
+    })
+
+    const first = await run(world)
+    assert.equal(first.changed, true)
+    assert.deepEqual(membersOf(world), ['台湾 02', '日本 HY2', '韩国 TCP'])
+    assert.equal(world.stored?.lastEvictionReloadAtMs, START)
+    assert.ok('美国 01' in (world.stored?.retiredAtMs ?? {}))
+    assert.deepEqual(world.applied, [PROFILE])
+
+    // 6 小时冷却期内，另一个频死节点不得再次触发整配置重载
+    world.nowMs = START + INCUMBENT_EVICTION_RELOAD_COOLDOWN_MS - 60_000
+    world.livenessProbe = livenessOf({ '台湾 02': true, '日本 HY2': true, '韩国 TCP': true })
+    const duringCooldown = await run(world)
+    assert.equal(duringCooldown.changed, false)
+    assert.equal(world.applied.length, 1)
+
+    // 满 6 小时后才允许淘汰下一个频死成员
+    world.nowMs = START + INCUMBENT_EVICTION_RELOAD_COOLDOWN_MS
+    const afterCooldown = await run(world)
+    assert.equal(afterCooldown.changed, true)
+    assert.deepEqual(membersOf(world), ['台湾 02', '韩国 TCP', '新加坡 TCP'])
+    assert.equal(world.applied.length, 2)
+  })
+
+  it('never retires a protected active node, sole alive node, when recheck flips active, or when no replacement passes', async () => {
+    const baseCatalog = catalogOf(
+      entry('主节点', 'a.example.com'),
+      entry('备胎', 'b.example.com'),
+      entry('替补', 'c.example.com')
+    )
+    const freqEvidence = new Map([['主节点', evOf(4)]])
+
+    // 1) 活跃流保护：受保护不淘汰
+    const protectedWorld = worldOf({
+      catalog: baseCatalog,
+      ranked: ['替补'],
+      stored: poolOf(['主节点', '备胎']),
+      livenessProbe: livenessOf({ 主节点: true, 备胎: true }),
+      evidence: freqEvidence,
+      protectedMembers: new Set(['主节点'])
+    })
+    // 注意：仅 2 席时先补满第 3 席，这里构造满 3 席以隔离测试频死淘汰阶段
+    const threeCatalog = catalogOf(
+      entry('主节点', 'a.example.com'),
+      entry('备胎1', 'b1.example.com'),
+      entry('备胎2', 'b2.example.com'),
+      entry('替补', 'c.example.com')
+    )
+    protectedWorld.catalog = threeCatalog
+    protectedWorld.stored = poolOf(['主节点', '备胎1', '备胎2'])
+    protectedWorld.livenessProbe = livenessOf({ 主节点: true, 备胎1: true, 备胎2: true })
+    assert.equal((await run(protectedWorld)).changed, false)
+    assert.deepEqual(protectedWorld.applied, [])
+
+    // 2) readProtectedMembers 返回 undefined（控制器连接接口异常）：fail-safe 不淘汰
+    const unreadableWorld = worldOf({
+      catalog: threeCatalog,
+      ranked: ['替补'],
+      stored: poolOf(['主节点', '备胎1', '备胎2']),
+      livenessProbe: livenessOf({ 主节点: true, 备胎1: true, 备胎2: true }),
+      evidence: freqEvidence,
+      protectedMembers: undefined
+    })
+    assert.equal((await run(unreadableWorld)).changed, false)
+
+    // 3) TOCTOU 二次复核：首次空闲，探测替补后变为活跃 → 放弃提交、零重载
+    let checks = 0
+    const toctouWorld = worldOf({
+      catalog: threeCatalog,
+      ranked: ['替补'],
+      stored: poolOf(['主节点', '备胎1', '备胎2']),
+      livenessProbe: livenessOf({ 主节点: true, 备胎1: true, 备胎2: true }),
+      evidence: freqEvidence,
+      protectedMembers: () => {
+        checks += 1
+        return checks === 1 ? new Set() : new Set(['主节点'])
+      }
+    })
+    assert.equal((await run(toctouWorld)).changed, false)
+    assert.equal(checks, 2)
+    assert.deepEqual(toctouWorld.applied, [])
+
+    // 4) 唯一存活成员严禁淘汰
+    const soleAliveWorld = worldOf({
+      catalog: threeCatalog,
+      ranked: ['替补'],
+      stored: poolOf(['主节点', '备胎1', '备胎2']),
+      livenessProbe: livenessOf({ 主节点: true, 备胎1: false, 备胎2: false }),
+      evidence: freqEvidence,
+      protectedMembers: new Set()
+    })
+    assert.equal((await run(soleAliveWorld)).changed, false)
+    assert.deepEqual(soleAliveWorld.applied, [])
+
+    // 5) 没有合格替补时不淘汰原成员、零重载
+    const noReplacementWorld = worldOf({
+      catalog: threeCatalog,
+      ranked: ['替补'],
+      failing: new Set(['替补']),
+      stored: markEvictionReload(poolOf(['主节点', '备胎1', '备胎2']), 0),
+      livenessProbe: livenessOf({ 主节点: true, 备胎1: true, 备胎2: true }),
+      evidence: freqEvidence,
+      protectedMembers: new Set()
+    })
+    assert.equal((await run(noReplacementWorld)).changed, false)
+    assert.deepEqual(membersOf(noReplacementWorld), ['主节点', '备胎1', '备胎2'])
+    assert.deepEqual(noReplacementWorld.applied, [])
   })
 })

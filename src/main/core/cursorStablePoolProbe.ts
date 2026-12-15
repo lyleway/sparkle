@@ -1,0 +1,89 @@
+// [INPUT] cursorStablePoolCore::CURSOR_POOL_MIN_THROUGHPUT_KBPS/CursorThroughputOutcome (POS: Cursor 稳定池的纯逻辑) ·
+//         mihomoProxyDelayCore::isMihomoApiResourceNotFoundError (POS: 节点延迟探测错误判定) ·
+//         nodeThroughputMemory::rememberHealthyThroughputNode (POS: 跨组健康吞吐缓存) ·
+//         service/serviceErrors::ServiceAPIError/isServiceConnectionError (POS: service API 连接/拒绝错误分类) ·
+//         sparkleNodeQualityCore::ADMISSION_KBPS/ThroughputReading (POS: 节点质量闸门纯决策层) ·
+//         sparkleThroughputProbe::measureNodeThroughput/GOOGLE_TARGET/CONTROL_TARGET/ThroughputTarget (POS: 单节点下载吞吐实测) ·
+//         utils/log::appendAppLog (POS: 应用日志)
+// [OUTPUT] probeCursorThroughput · probeCursorThroughputWithLog · classifyCursorProbeError
+// [POS] Cursor 稳定池准入探测辅助：封装独立带宽实测（不读写自动选择沉底）与 mihomo 单点延迟探测错误分类（区分节点失败与设施不可用）。
+
+import { isServiceConnectionError, ServiceAPIError } from '../service/serviceErrors'
+import { appendAppLog } from '../utils/log'
+import {
+  CURSOR_POOL_MIN_THROUGHPUT_KBPS,
+  type CursorThroughputOutcome
+} from './cursorStablePoolCore'
+import { isMihomoApiResourceNotFoundError } from './mihomoProxyDelayCore'
+import { rememberHealthyThroughputNode } from './nodeThroughputMemory'
+import { ADMISSION_KBPS, type ThroughputReading } from './sparkleNodeQualityCore'
+import {
+  CONTROL_TARGET,
+  GOOGLE_TARGET,
+  measureNodeThroughput,
+  type ThroughputTarget
+} from './sparkleThroughputProbe'
+
+const log = (message: string): Promise<void> => appendAppLog(`[CursorStablePool]: ${message}\n`)
+
+/**
+ * 单节点准入带宽实测（完全不读不写 `自动选择` 沉底缓存）：
+ * 先测 `GOOGLE_TARGET`（128 KiB）：测出速率即直接回报（低速立即拦截，不给本地 CDN 边缘绕过漏洞）；
+ * 仅在主目标零数据失败时再测 `CONTROL_TARGET`，避免仅屏蔽 Google 的高速节点被误杀。
+ */
+export async function probeCursorThroughput(
+  node: string,
+  measure: (
+    name: string,
+    target: ThroughputTarget
+  ) => Promise<ThroughputReading> = measureNodeThroughput
+): Promise<CursorThroughputOutcome> {
+  const primary = await measure(node, GOOGLE_TARGET)
+  if (primary.kind === 'unavailable') {
+    return { kind: 'unavailable', reason: 'throughput probe channel unavailable' }
+  }
+  if (primary.kind === 'measured') {
+    return { kind: 'measured', kbps: primary.kbps }
+  }
+  const control = await measure(node, CONTROL_TARGET)
+  if (control.kind === 'unavailable') {
+    return { kind: 'unavailable', reason: 'throughput probe channel unavailable' }
+  }
+  return control.kind === 'measured' ? { kind: 'measured', kbps: control.kbps } : { kind: 'failed' }
+}
+
+export async function probeCursorThroughputWithLog(node: string): Promise<CursorThroughputOutcome> {
+  const outcome = await probeCursorThroughput(node)
+  if (outcome.kind === 'measured' && outcome.kbps >= ADMISSION_KBPS) {
+    rememberHealthyThroughputNode(node)
+  }
+  if (outcome.kind === 'measured' && outcome.kbps < CURSOR_POOL_MIN_THROUGHPUT_KBPS) {
+    await log(
+      `skipped ${node} (throughput ${Math.round(outcome.kbps)} KB/s < ${CURSOR_POOL_MIN_THROUGHPUT_KBPS} KB/s)`
+    )
+  } else if (outcome.kind === 'failed') {
+    await log(`skipped ${node} (throughput probe returned no data)`)
+  }
+  return outcome
+}
+
+/**
+ * 区分单节点 `api2.cursor.sh` 探测失败与本地探测设施不可用：
+ * mihomo 单点延迟测试失败会返回 HTTP 503/504，不能按服务 503 一概视为控制器不可用；
+ * 仅连接断联、provider/节点 404、服务鉴权拒绝（401/403/409）或本地并发槽超时判为 unavailable。
+ */
+export function classifyCursorProbeError(error: unknown): 'failed' | 'unavailable' {
+  if (isServiceConnectionError(error) || isMihomoApiResourceNotFoundError(error)) {
+    return 'unavailable'
+  }
+  if (
+    error instanceof ServiceAPIError &&
+    (error.status === 401 || error.status === 403 || error.status === 409)
+  ) {
+    return 'unavailable'
+  }
+  if (error instanceof Error && error.message.includes('delay probe slot wait timeout')) {
+    return 'unavailable'
+  }
+  return 'failed'
+}
