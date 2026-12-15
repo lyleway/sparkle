@@ -616,12 +616,15 @@ describe('parseEvidenceLedger', () => {
       { ...valid, version: 5 },
       { ...valid, version: 6 },
       { ...valid, version: 7 },
-      { ...valid, version: 9 },
+      { ...valid, version: 8 },
+      { ...valid, version: 10 },
       { ...valid, days: [] },
       { ...valid, days: { '2026-12-14': { A: [1, 0] } } },
       { ...valid, days: { '2026-12-14': { A: [1, -1, 0] } } },
       { ...valid, dialBurst: { A: [1] } },
       { ...valid, activePoolPin: { node: 1, atMs: 0 } },
+      { ...valid, pendingConfirmedDead: { node: 1, atMs: 0 } },
+      { ...valid, pendingConfirmedDead: { node: 'A', atMs: 1000, previousPinAtMs: -1 } },
       { ...valid, poolEvictions: { A: 'bad' } },
       { ...valid, poolEvictions: { A: [[1000, 2]] } },
       { ...valid, lastRoute: { g: { leaf: 1, atMs: 0 } } },
@@ -637,5 +640,60 @@ describe('parseEvidenceLedger', () => {
     ]) {
       assert.equal(parseEvidenceLedger(broken), undefined, JSON.stringify(broken))
     }
+  })
+
+  it('rolls back confirmed-dead eviction on same-node re-pin within 30s (including across scans) and keeps veteran uptime', () => {
+    const ledger = emptyEvidenceLedger()
+    const veteranSince = NOON - 2 * 60 * 60_000
+    recordCursorLogEvent(ledger, pin(veteranSince, '🇯🇵 日本 02'), ANYTIME)
+    recordCursorLogEvent(
+      ledger,
+      { kind: 'pool-eviction', atMs: NOON, node: '🇯🇵 日本 02', confirmedDead: true },
+      ANYTIME
+    )
+    assert.equal(ledger.days['2026-12-14']['🇯🇵 日本 02'][2], 1)
+    assert.equal(ledger.poolEvictions['🇯🇵 日本 02']?.length, 1)
+
+    // Persist across scans and re-pin the same node 15s later (configd / Wi-Fi local outage)
+    const reloaded = parseEvidenceLedger(JSON.parse(JSON.stringify(ledger)))
+    assert.ok(reloaded)
+    recordCursorLogEvent(reloaded, pin(NOON + 15_000, '🇯🇵 日本 02'), ANYTIME)
+
+    assert.equal(reloaded.days['2026-12-14']['🇯🇵 日本 02'][2], 0)
+    assert.equal(reloaded.poolEvictions['🇯🇵 日本 02'], undefined)
+    assert.deepEqual(reloaded.activePoolPin, { node: '🇯🇵 日本 02', atMs: veteranSince })
+    assert.equal(reloaded.pendingConfirmedDead, undefined)
+  })
+
+  it('keeps confirmed-dead eviction when re-pinned after 30s or after failing over to another node', () => {
+    const late = emptyEvidenceLedger()
+    recordCursorLogEvent(
+      late,
+      { kind: 'pool-eviction', atMs: NOON, node: 'A', confirmedDead: true },
+      ANYTIME
+    )
+    recordCursorLogEvent(late, pin(NOON + 31_000, 'A'), ANYTIME)
+    assert.equal(late.days['2026-12-14'].A[2], 1)
+    assert.equal(late.poolEvictions.A?.length, 1)
+
+    const failedOver = emptyEvidenceLedger()
+    recordCursorLogEvent(
+      failedOver,
+      { kind: 'pool-eviction', atMs: NOON, node: 'A', confirmedDead: true },
+      ANYTIME
+    )
+    recordCursorLogEvent(failedOver, route(NOON + 5_000, '稳定池·B'), ANYTIME)
+    recordCursorLogEvent(failedOver, pin(NOON + 15_000, 'A'), ANYTIME)
+    assert.equal(failedOver.days['2026-12-14'].A[2], 1)
+    assert.equal(failedOver.poolEvictions.A?.length, 1)
+
+    const degraded = emptyEvidenceLedger()
+    recordCursorLogEvent(
+      degraded,
+      { kind: 'pool-eviction', atMs: NOON, node: 'A', nextNode: 'B' },
+      ANYTIME
+    )
+    recordCursorLogEvent(degraded, pin(NOON + 10_000, 'A'), ANYTIME)
+    assert.equal(degraded.days['2026-12-14'].A[2], 1)
   })
 })

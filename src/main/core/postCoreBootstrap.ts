@@ -22,6 +22,7 @@
 //         sparkleGeminiLiveness::startSparkleGeminiLiveness (POS: gemini专用 存活层) ·
 //         sparkleGeminiProbe::bootstrapSparkleGeminiRegionAudit/startSparkleGeminiRegionAuditLoop (POS: Gemini 地区探测与缓存) ·
 //         sparkleGrokProbe::bootstrapSparkleGrokProvider/startSparkleGrokProbeLoop (POS: grok 选路探针) ·
+//         tunRouteGuard::startTunRouteGuard (POS: macOS 运行期 TUN 路由自愈守卫) ·
 //         utils/log::appendAppLog (POS: 应用日志与内核日志)
 // [OUTPUT] runPostCoreBootstrap: 内核就绪后的单一启动编排入口 · waitForMihomoControllerReady
 // [POS] 内核就绪后的单一启动编排入口。运行时配置对齐与自动组固定释放、延迟序、Gemini 地区审计与队首守护 / 存活层 / 邮件 / grok / agy 探测（后台并行）、粘性固定、故障转移、订阅更新、Cursor 稳定池维护 / 钉住 / 实时数据面自愈、地区组按需预热。
@@ -107,6 +108,11 @@ async function runPostReadyServices(): Promise<void> {
       const { releaseAutoSwitchPins } = await import('./autoSwitchPinRelease')
       await releaseAutoSwitchPins('all')
     }
+  })
+
+  await guarded('[TunRouteGuard]: start failed', async () => {
+    const { startTunRouteGuard } = await import('./tunRouteGuard')
+    startTunRouteGuard()
   })
 
   // Cursor 稳定池与 `自动选择` / `SparkleFastOrder` 完全解耦：配置对齐后立即启动，

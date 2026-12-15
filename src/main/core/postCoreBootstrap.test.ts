@@ -73,6 +73,7 @@ describe('postCoreBootstrap', () => {
     const GATED = [
       'warmup:begin',
       'sync',
+      'tun-route-guard',
       'stable-pool',
       'stable-pool-pin',
       'fast:bootstrap',

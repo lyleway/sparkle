@@ -184,6 +184,9 @@ export function usePostCoreBootstrapRig(): () => typeof PostCoreBootstrap {
     mock.module('./cursorStablePoolPinRuntime', {
       exports: { startCursorStablePoolPin: syncStep('stable-pool-pin') }
     })
+    mock.module('./tunRouteGuard', {
+      exports: { startTunRouteGuard: syncStep('tun-route-guard') }
+    })
     mock.module('./mihomoApi', {
       exports: {
         mihomoGroups: step('groups', []),

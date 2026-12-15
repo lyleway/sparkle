@@ -46,6 +46,8 @@ export interface PoolEvictionEvent {
   readonly atMs: number
   readonly node: string
   readonly nextNode?: string
+  /** 仅 `pin lost on X, confirmed dead;` 置为 true：若 30 秒内原样重新钉回同一节点且期间未切走，说明是本机断网/清路由误报，账本可撤销。 */
+  readonly confirmedDead?: boolean
 }
 
 export type CursorLogEvent =
@@ -62,6 +64,8 @@ const CURSOR_HOST = new RegExp(
 )
 
 const LOCAL_NETWORK_FAILURE = /network is unreachable|no route to host|network is down/i
+/** Cursor 客户端日志里的本机无路由/网卡断开错误（如 macOS `configd` 崩溃清路由）：非代理节点故障，不计入节点台账。 */
+const LOCAL_CLIENT_NETWORK_FAILURE = /"code":"(?:EHOSTUNREACH|ENETUNREACH|ENETDOWN)"/i
 
 /** 内核启动 / 配置初始加载标记：启动后 60 秒宽限窗内的拨号失败属于重启或装包冲击，不记到节点头上。 */
 const STARTUP_LINE =
@@ -139,6 +143,9 @@ export function parseCursorClientLogLine(line: string): ClientDisconnectEvent | 
   ) {
     return undefined
   }
+  if (LOCAL_CLIENT_NETWORK_FAILURE.test(line)) {
+    return undefined
+  }
   const match = CLIENT_TIMESTAMP.exec(line)
   if (!match) {
     return undefined
@@ -170,7 +177,7 @@ export function parseCursorAppLogLine(line: string): PoolPinEvent | PoolEviction
   const body = match[2]
   const confirmedDead = CONFIRMED_DEAD_EVICTION.exec(body)?.[1]?.trim()
   if (confirmedDead) {
-    return { kind: 'pool-eviction', atMs, node: confirmedDead }
+    return { kind: 'pool-eviction', atMs, node: confirmedDead, confirmedDead: true }
   }
   const cooldownLeft = COOLDOWN_LEFT_EVICTION.exec(body)
   if (cooldownLeft) {

@@ -137,6 +137,9 @@ describe('parseCursorClientLogLine', () => {
       `${localTs} [warning] [AGENT_ERROR_DIAGNOSTICS] decision=RETRY (countAsServerError=false, countAsTransportError=true) {"transportFailureKind":"other","stallAborted":false,"connectCode":"ResourceExhausted"}`,
       `${localTs} [warning] [AGENT_ERROR_DIAGNOSTICS] decision=THROW (countAsServerError=true, countAsTransportError=false) {"transportFailureKind":"socket_reset","stallAborted":false}`,
       `${localTs} [info] unrelated line mentioning socket_reset`,
+      '2026-12-15 20:58:04.968 [warning] [AGENT_ERROR_DIAGNOSTICS] countAsTransportError=true {"transportFailureKind":"socket_reset","connectCause":{"code":"EHOSTUNREACH","name":"Error"}}',
+      '2026-12-15 20:58:04.968 [warning] [AGENT_ERROR_DIAGNOSTICS] countAsTransportError=true {"transportFailureKind":"socket_reset","connectCause":{"code":"ENETUNREACH","name":"Error"}}',
+      '2026-12-15 20:58:04.968 [warning] [AGENT_ERROR_DIAGNOSTICS] countAsTransportError=true {"transportFailureKind":"socket_reset","connectCause":{"code":"ENETDOWN","name":"Error"}}',
       'not-a-timestamp [warning] [AGENT_ERROR_DIAGNOSTICS] countAsTransportError=true {"transportFailureKind":"socket_reset"}'
     ]) {
       assert.equal(parseCursorClientLogLine(line), undefined, line)
@@ -158,7 +161,7 @@ describe('parseCursorAppLogLine', () => {
       parseCursorAppLogLine(
         `${ts} [CursorStablePool]: pin lost on 🇺🇸 美国 02, confirmed dead; following the pool's fallback`
       ),
-      { kind: 'pool-eviction', atMs: expectedMs, node: '🇺🇸 美国 02' }
+      { kind: 'pool-eviction', atMs: expectedMs, node: '🇺🇸 美国 02', confirmedDead: true }
     )
     assert.deepEqual(
       parseCursorAppLogLine(

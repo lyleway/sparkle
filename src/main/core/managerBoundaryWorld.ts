@@ -281,6 +281,9 @@ function mockCoreInternals(): void {
   mock.module('./startup-chain', {
     exports: { createCoreEnvironment: () => ({}), createCoreSpawnArgs: () => [] }
   })
+  mock.module('./tunRouteGuard', {
+    exports: { stopTunRouteGuard: () => undefined }
+  })
   mock.module('./tunStartupGuard', {
     exports: {
       ensureTunCorePermissionBeforeStart: async () => undefined,

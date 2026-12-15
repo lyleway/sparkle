@@ -16,6 +16,7 @@
 //         serviceModeFallback::createServiceModeFallback/ignoreServiceFallbackRefusal (POS: 「服务不可用」之后的执行者) ·
 //         startup-chain::createCoreEnvironment/createCoreSpawnArgs (POS: 内核启动参数、环境与启动日志判定) ·
 //         startupHook::createCoreHookWaiter/createCoreStartupHook (POS: 内核启动钩子文件) ·
+//         tunRouteGuard::stopTunRouteGuard (POS: macOS 运行期 TUN 路由自愈守卫) ·
 //         tunStartupGuard::ensureTunCorePermissionBeforeStart/requestElevatedCorePermission/resetTunStartupGuardState (POS: TUN 启动守卫) ·
 //         utils/delay::delay · utils/dirs::dataDir/coreLogPath/ensureLogDir/mihomoCorePath… (POS: 应用目录与路径常量) ·
 //         utils/log::appendAppLog/setMihomoLogSource (POS: 应用日志与内核日志) ·
@@ -58,6 +59,7 @@ import { probeMihomoCoreLive, probeServiceCoreBeforeStart } from './serviceCoreL
 import { createServiceCoreSession } from './serviceCoreSession'
 import { createServiceModeFallback, ignoreServiceFallbackRefusal } from './serviceModeFallback'
 import { createCoreEnvironment, createCoreSpawnArgs } from './startup-chain'
+import { stopTunRouteGuard } from './tunRouteGuard'
 import {
   ensureTunCorePermissionBeforeStart,
   requestElevatedCorePermission,
@@ -227,6 +229,7 @@ export async function startCore(detached = false): Promise<Promise<void>[]> {
 }
 
 export async function stopCore(force = false): Promise<void> {
+  stopTunRouteGuard()
   try {
     if (!force) {
       await recoverDNS()
