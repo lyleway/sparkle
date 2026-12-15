@@ -3,7 +3,7 @@ import { describe, it } from 'node:test'
 import {
   buildSparkleFastProviderDocument,
   listFlatAutoSelectProxyNames,
-  orderProxiesByRegionPriority
+  orderProxiesByLatency
 } from './sparkleFastProviderCore'
 
 const NODES = [
@@ -17,33 +17,24 @@ const NODES = [
 ]
 
 describe('sparkleFastProviderCore', () => {
-  it('orders by region priority with JP before TW, then other nodes last', () => {
-    const ordered = orderProxiesByRegionPriority([...NODES], ['日本', '台湾'])
+  it('keeps subscription order when no node has delay data', () => {
+    const ordered = orderProxiesByLatency([...NODES])
     assert.deepEqual(
       ordered.map((proxy) => proxy.name),
-      [
-        '🇯🇵 日本 01',
-        '🇯🇵 日本 02',
-        '🇯🇵 日本 03',
-        '🇹🇼 台湾 01',
-        '🇹🇼 台湾 02',
-        '🇹🇼 台湾 03',
-        'KR-VPS-Reality'
-      ]
+      NODES.map((node) => node.name)
     )
   })
 
-  it('keeps every protocol, anytls included, in its normal region position', () => {
+  it('keeps every protocol, anytls included, in subscription order', () => {
     const { proxies } = buildSparkleFastProviderDocument({
-      proxies: [...NODES],
-      regionPriority: ['日本', '台湾']
+      proxies: [...NODES]
     })
     const names = proxies.map((proxy) => proxy.name)
     assert.equal(names.includes('🇯🇵 日本 01'), true)
     assert.equal(names.includes('🇯🇵 日本 02'), true)
     assert.equal(names.includes('🇹🇼 台湾 01'), true)
     assert.equal(names.includes('🇹🇼 台湾 02'), true)
-    assert.deepEqual(listFlatAutoSelectProxyNames([...NODES], ['日本', '台湾']), names)
+    assert.deepEqual(listFlatAutoSelectProxyNames([...NODES]), names)
   })
 
   it('keeps anytls nodes regardless of type spelling', () => {
@@ -52,8 +43,7 @@ describe('sparkleFastProviderCore', () => {
         { name: 'A', type: 'AnyTLS' },
         { name: 'B', type: ' anytls ' },
         { name: 'C', type: 'hysteria2' }
-      ],
-      regionPriority: ['台湾']
+      ]
     })
     assert.deepEqual(
       proxies.map((proxy) => proxy.name),
@@ -66,8 +56,7 @@ describe('sparkleFastProviderCore', () => {
       proxies: [
         { name: '🇭🇰 香港 01', type: 'trojan' },
         { name: '🇯🇵 日本 01', type: 'trojan' }
-      ],
-      regionPriority: ['日本']
+      ]
     })
     assert.deepEqual(
       proxies.map((proxy) => proxy.name),
@@ -77,8 +66,7 @@ describe('sparkleFastProviderCore', () => {
 
   it('keeps a lone anytls node instead of yielding an empty member list', () => {
     const { proxies } = buildSparkleFastProviderDocument({
-      proxies: [{ name: 'A', type: 'anytls' }],
-      regionPriority: ['台湾']
+      proxies: [{ name: 'A', type: 'anytls' }]
     })
     assert.deepEqual(
       proxies.map((proxy) => proxy.name),
@@ -86,13 +74,13 @@ describe('sparkleFastProviderCore', () => {
     )
   })
 
-  it('sorts each region segment by latency, keeping region order and placing unsampled nodes globally last', () => {
+  it('sorts sampled nodes by latency globally, keeping unsampled nodes last in subscription order', () => {
     const delays = new Map([
       ['🇯🇵 日本 03', 90],
       ['🇯🇵 日本 02', 40],
       ['🇹🇼 台湾 03', 30]
     ])
-    const ordered = orderProxiesByRegionPriority([...NODES], ['台湾', '日本'], {
+    const ordered = orderProxiesByLatency([...NODES], {
       delayMs: delays
     })
     assert.deepEqual(
@@ -115,18 +103,18 @@ describe('sparkleFastProviderCore', () => {
       ['🇹🇼 台湾 02', 50],
       ['🇹🇼 台湾 03', 20]
     ])
-    const ordered = orderProxiesByRegionPriority([...NODES], ['台湾'], { delayMs: delays })
+    const ordered = orderProxiesByLatency([...NODES], { delayMs: delays })
     assert.deepEqual(
       ordered.slice(0, 3).map((proxy) => proxy.name),
       ['🇹🇼 台湾 03', '🇹🇼 台湾 01', '🇹🇼 台湾 02']
     )
   })
 
-  it('keeps source order inside a segment when no node has delay data', () => {
-    const ordered = orderProxiesByRegionPriority([...NODES], ['日本'], { delayMs: new Map() })
+  it('keeps subscription order when the delay map is empty', () => {
+    const ordered = orderProxiesByLatency([...NODES], { delayMs: new Map() })
     assert.deepEqual(
       ordered.slice(0, 2).map((proxy) => proxy.name),
-      ['🇯🇵 日本 01', '🇯🇵 日本 02']
+      ['🇹🇼 台湾 01', '🇹🇼 台湾 02']
     )
   })
 
@@ -134,12 +122,11 @@ describe('sparkleFastProviderCore', () => {
     const blocked = new Set(['🇯🇵 日本 02', '🇹🇼 台湾 02'])
     const { proxies } = buildSparkleFastProviderDocument({
       proxies: [...NODES],
-      regionPriority: ['日本', '台湾'],
       blockedNodeNames: blocked
     })
     assert.deepEqual(
       proxies.map((proxy) => proxy.name),
-      ['🇯🇵 日本 01', '🇯🇵 日本 03', '🇹🇼 台湾 01', '🇹🇼 台湾 03', 'KR-VPS-Reality']
+      ['🇹🇼 台湾 01', '🇹🇼 台湾 03', '🇯🇵 日本 01', '🇯🇵 日本 03', 'KR-VPS-Reality']
     )
 
     const allBlocked = new Set([
@@ -151,7 +138,7 @@ describe('sparkleFastProviderCore', () => {
       '🇹🇼 台湾 03',
       'KR-VPS-Reality'
     ])
-    const fallback = orderProxiesByRegionPriority([...NODES], ['日本', '台湾'], {
+    const fallback = orderProxiesByLatency([...NODES], {
       blockedNodeNames: allBlocked
     })
     assert.equal(fallback.length, 7)
@@ -162,23 +149,23 @@ describe('sparkleFastProviderCore', () => {
       proxies.map((proxy) => String(proxy.name))
 
     it('moves them to the very end, keeping the order of everything else and of the sunk ones', () => {
-      const ordered = orderProxiesByRegionPriority([...NODES], ['日本', '台湾'], {
+      const ordered = orderProxiesByLatency([...NODES], {
         sunkNodeNames: new Set(['🇯🇵 日本 01', '🇹🇼 台湾 02'])
       })
 
       assert.deepEqual(names(ordered), [
-        '🇯🇵 日本 02',
-        '🇯🇵 日本 03',
         '🇹🇼 台湾 01',
         '🇹🇼 台湾 03',
+        '🇯🇵 日本 02',
+        '🇯🇵 日本 03',
         'KR-VPS-Reality',
-        '🇯🇵 日本 01',
-        '🇹🇼 台湾 02'
+        '🇹🇼 台湾 02',
+        '🇯🇵 日本 01'
       ])
     })
 
     it('sinks after latency ordering, even below the nodes that have no delay sample', () => {
-      const ordered = orderProxiesByRegionPriority([...NODES], ['台湾', '日本'], {
+      const ordered = orderProxiesByLatency([...NODES], {
         delayMs: new Map([
           ['🇯🇵 日本 03', 90],
           ['🇯🇵 日本 02', 40],
@@ -199,9 +186,9 @@ describe('sparkleFastProviderCore', () => {
     })
 
     it('keeps every node, in the usual order, when all of them are sunk', () => {
-      const usual = names(orderProxiesByRegionPriority([...NODES], ['日本', '台湾']))
+      const usual = names(orderProxiesByLatency([...NODES]))
 
-      const ordered = orderProxiesByRegionPriority([...NODES], ['日本', '台湾'], {
+      const ordered = orderProxiesByLatency([...NODES], {
         sunkNodeNames: new Set(usual)
       })
 
@@ -209,25 +196,25 @@ describe('sparkleFastProviderCore', () => {
     })
 
     it('does not resurrect a blocked node, and sinks the others as usual', () => {
-      const ordered = orderProxiesByRegionPriority([...NODES], ['日本', '台湾'], {
+      const ordered = orderProxiesByLatency([...NODES], {
         blockedNodeNames: new Set(['🇯🇵 日本 02']),
         sunkNodeNames: new Set(['🇯🇵 日本 02', '🇹🇼 台湾 01'])
       })
 
       assert.deepEqual(names(ordered), [
-        '🇯🇵 日本 01',
-        '🇯🇵 日本 03',
         '🇹🇼 台湾 02',
         '🇹🇼 台湾 03',
+        '🇯🇵 日本 01',
+        '🇯🇵 日本 03',
         'KR-VPS-Reality',
         '🇹🇼 台湾 01'
       ])
     })
 
     it('ignores sunk names that are not in the subscription', () => {
-      const usual = orderProxiesByRegionPriority([...NODES], ['日本', '台湾'])
+      const usual = orderProxiesByLatency([...NODES])
 
-      const ordered = orderProxiesByRegionPriority([...NODES], ['日本', '台湾'], {
+      const ordered = orderProxiesByLatency([...NODES], {
         sunkNodeNames: new Set(['no-such-node'])
       })
 
@@ -237,11 +224,10 @@ describe('sparkleFastProviderCore', () => {
     it('is honoured when building the provider document', () => {
       const { proxies } = buildSparkleFastProviderDocument({
         proxies: [...NODES],
-        regionPriority: ['日本'],
         sunkNodeNames: new Set(['🇯🇵 日本 01'])
       })
 
-      assert.equal(names(proxies)[0], '🇯🇵 日本 02')
+      assert.equal(names(proxies)[0], '🇹🇼 台湾 01')
       assert.equal(names(proxies).at(-1), '🇯🇵 日本 01')
     })
   })

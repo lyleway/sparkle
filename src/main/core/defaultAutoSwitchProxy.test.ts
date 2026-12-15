@@ -84,7 +84,7 @@ describe('defaultAutoSwitchProxy', () => {
     assert.deepEqual(autoSelect?.use, ['sparkle-fast'])
   })
 
-  it('rewrites subscription 自动选择 into flat fallback proxy list (TW before JP)', () => {
+  it('rewrites subscription 自动选择 into flat fallback proxy list in subscription order', () => {
     const profile = {
       'proxy-groups': [
         { name: '自动选择', type: 'url-test', proxies: ['SG-01', 'JP-01', 'TW-01'] },
@@ -104,7 +104,7 @@ describe('defaultAutoSwitchProxy', () => {
     }[]
     const autoSelect = groups.find((group) => group.name === '自动选择')
     assert.equal(autoSelect?.type, 'fallback')
-    assert.deepEqual(autoSelect?.proxies, ['TW-01', 'JP-01', 'KR-01', 'SG-01', 'US-01'])
+    assert.deepEqual(autoSelect?.proxies, ['SG-01', 'JP-01', 'TW-01', 'KR-01', 'US-01'])
     assert.deepEqual(groups.find((group) => group.name === 'Sparkle-新加坡')?.proxies, ['SG-01'])
     assert.deepEqual(groups.find((group) => group.name === 'Sparkle-日本')?.proxies, ['JP-01'])
   })

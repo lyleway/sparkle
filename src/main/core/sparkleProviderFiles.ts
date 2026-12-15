@@ -35,7 +35,7 @@ type ProxyRecord = Record<string, unknown>
 
 interface ProviderInput {
   proxies: ProxyRecord[]
-  /** fast / mail 沿用的全局地区优先级。 */
+  /** mail 沿用的全局地区优先级（fast 不再按地区排序）。 */
   regionPriority: string[]
   /** agy / gemini 专用组的地区优先级：在全局优先级之上把首选地区提到最前。 */
   aiRegionPriority: string[]
@@ -53,23 +53,29 @@ type ProviderFileBuilder = (input: ProviderInput) => Promise<ProviderFile>
  * 构建模块与探测缓存按需加载：它们依赖 mihomo / 日志，只在写 provider 时才用得到。
  */
 
-const buildFastProviderFile: ProviderFileBuilder = async ({ proxies, regionPriority }) => {
+const buildFastProviderFile: ProviderFileBuilder = async ({ proxies }) => {
   const { buildSparkleFastProviderDocument, FAST_NODE_PROVIDER_FILENAME } =
     await import('./sparkleFastProviderCore')
   const { loadSparkleFastDelaySnapshot } = await import('./sparkleFastLatencyOrder')
   const { loadFastProviderExclusions } = await import('./sparkleFastProviderExclusions')
-  const [delaySnapshot, exclusions] = await Promise.all([
-    loadSparkleFastDelaySnapshot(proxies),
-    loadFastProviderExclusions(proxies)
-  ])
+  const exclusions = await loadFastProviderExclusions(proxies)
+  // 快照按 sparkle-fast 落盘后的过滤节点集算指纹（不含香港与锁区节点），
+  // 必须用同一候选集校验指纹，否则快照永远失配并退回未测延迟的订阅顺序。
+  const unfilteredDoc = buildSparkleFastProviderDocument({
+    proxies,
+    ...exclusions
+  })
+  const delaySnapshot = await loadSparkleFastDelaySnapshot(unfilteredDoc.proxies)
   return {
     filename: FAST_NODE_PROVIDER_FILENAME,
-    document: buildSparkleFastProviderDocument({
-      proxies,
-      regionPriority,
-      delayMs: delaySnapshot,
-      ...exclusions
-    })
+    document:
+      delaySnapshot.size === 0
+        ? unfilteredDoc
+        : buildSparkleFastProviderDocument({
+            proxies,
+            delayMs: delaySnapshot,
+            ...exclusions
+          })
   }
 }
 

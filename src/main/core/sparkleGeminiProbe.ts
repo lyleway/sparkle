@@ -1,11 +1,9 @@
 // [INPUT] localProbeChannel::withLocalProbeChannelLock (POS: 本地隐藏探测监听器串行化入口) ·
 //         sparkleGeminiStreamProbe::streamProbeGeminiRegionViaLocalListener (POS: 流式地区探测) · 当前订阅节点 ·
-//         config::getAppConfig (POS: 应用 / 内核 / 订阅 / 覆写配置读写) ·
 //         cursorProxyGroup::AUTO_SELECT_GROUP_NAME (POS: Sparkle 分组名常量与判定谓词) ·
 //         defaultAutoSwitchProxy::AUTO_SELECT_DELAY_PROBE_URL (POS: 自动选择与地区组默认配置) ·
 //         mihomoApi::mihomoGroupDetail/mihomoProxyProviders/mihomoUnfixedProxy/mihomoUpdateProxyProviders (POS: mihomo 控制器访问层) ·
 //         proxyNodeFingerprintCore::computeProxyNodeFingerprint (POS: 节点指纹) ·
-//         regionPriority::resolveEffectiveRegionPriority (POS: 地区优先级与地区匹配) ·
 //         sparkleFastLatencyOrder::loadSparkleFastDelaySnapshot (POS: sparkle-fast 延迟序运行时) ·
 //         sparkleFastProviderCore::buildSparkleFastProviderDocument/FAST_NODE_PROVIDER_FILENAME/FAST_NODE_PROVIDER_ID (POS: sparkle-fast provider 文件生成) ·
 //         sparkleFastProviderExclusions::loadFastProviderExclusions (POS: sparkle-fast 剔除/沉底依据) ·
@@ -28,7 +26,6 @@
 
 import { writeFile } from 'fs/promises'
 import path from 'path'
-import { getAppConfig } from '../config'
 import { profilesDir } from '../utils/dirs'
 import { appendAppLog } from '../utils/log'
 import { stringifyYaml } from '../utils/yaml'
@@ -40,7 +37,6 @@ import {
   mihomoUnfixedProxy,
   mihomoUpdateProxyProviders
 } from './mihomoApi'
-import { resolveEffectiveRegionPriority } from './regionPriority'
 import {
   buildSparkleFastProviderDocument,
   FAST_NODE_PROVIDER_FILENAME,
@@ -113,18 +109,22 @@ export async function rebuildAndReloadSparkleFastProvider(): Promise<void> {
     if (proxies.length === 0) {
       return
     }
-    const { proxySwitchPriority = [] } = await getAppConfig()
     const { loadSparkleFastDelaySnapshot } = await import('./sparkleFastLatencyOrder')
-    const [delaySnapshot, exclusions] = await Promise.all([
-      loadSparkleFastDelaySnapshot(proxies),
-      loadFastProviderExclusions(proxies)
-    ])
-    const doc = buildSparkleFastProviderDocument({
+    const exclusions = await loadFastProviderExclusions(proxies)
+    // 与 buildFastProviderFile 同口径：按过滤后的 sparkle-fast 候选集校验快照指纹。
+    const unfilteredDoc = buildSparkleFastProviderDocument({
       proxies,
-      regionPriority: resolveEffectiveRegionPriority(proxySwitchPriority),
-      delayMs: delaySnapshot,
       ...exclusions
     })
+    const delaySnapshot = await loadSparkleFastDelaySnapshot(unfilteredDoc.proxies)
+    const doc =
+      delaySnapshot.size === 0
+        ? unfilteredDoc
+        : buildSparkleFastProviderDocument({
+            proxies,
+            delayMs: delaySnapshot,
+            ...exclusions
+          })
     await writeFile(
       path.join(profilesDir(), FAST_NODE_PROVIDER_FILENAME),
       stringifyYaml(doc),

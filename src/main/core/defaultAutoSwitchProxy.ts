@@ -167,10 +167,10 @@ function resolveAutoSelectLeafNames(
 
 /**
  * Sparkle-* 地区组仅供用户在父组手动选路，组内节点仍由 url-test 自动选择/切换；
- * `自动选择` = 平铺节点 + fallback（按地区优先级用第一个可用节点，挂了才降级）。
+ * `自动选择` = 平铺节点 + fallback（按延迟序用第一个可用节点，无延迟样本时按订阅顺序，挂了才降级）。
  * 不把 🎯 Cursor 专用 嵌进 自动选择：Cursor 专用已包含 自动选择，反向嵌套会成环。
  */
-function ensureRegionPriorityAutoSelect(
+function ensureAutoSelectAndRegionalGroups(
   groups: ProxyGroupConfig[],
   profileId: string | undefined,
   regionPriority: readonly string[],
@@ -206,8 +206,7 @@ function ensureRegionPriorityAutoSelect(
     autoSelectGroup.use = [FAST_NODE_PROVIDER_ID]
   } else {
     const flatNames = listFlatAutoSelectProxyNames(
-      catalogProxies.length > 0 ? catalogProxies : nameOnlyProxies,
-      [...regionPriority]
+      catalogProxies.length > 0 ? catalogProxies : nameOnlyProxies
     )
     if (flatNames.length === 0 && regionalGroups.length === 0) {
       return
@@ -261,7 +260,7 @@ export function ensureSelectGroupsDefaultToAutoSwitch(
   )
 
   ensureAutoSelectUrlTestGroup(groups)
-  ensureRegionPriorityAutoSelect(
+  ensureAutoSelectAndRegionalGroups(
     groups,
     profileId,
     regionPriority,

@@ -1,15 +1,13 @@
-// [INPUT] sparkleFastDelaySnapshotCore (POS: 延迟快照指纹/覆盖率/序列化) · sparkleFastLatencyOrderCore (POS: 历史折算与迟滞) · sparkleFastProviderCore (POS: provider 排序) · mihomo provider 探测历史 · sparkle-fast-proxies.yaml · proxySwitchPriority ·
-//         config::getAppConfig (POS: 应用 / 内核 / 订阅 / 覆写配置读写) ·
+// [INPUT] sparkleFastDelaySnapshotCore (POS: 延迟快照指纹/覆盖率/序列化) · sparkleFastLatencyOrderCore (POS: 历史折算与迟滞) · sparkleFastProviderCore (POS: provider 排序) · mihomo provider 探测历史 · sparkle-fast-proxies.yaml ·
 //         cursorProxyGroup::AUTO_SELECT_GROUP_NAME (POS: Sparkle 分组名常量与判定谓词) ·
 //         defaultAutoSwitchProxy::AUTO_SELECT_DELAY_PROBE_URL (POS: 自动选择与地区组默认配置) ·
 //         mihomoApi::mihomoGroupDetail/mihomoProxyProviders/mihomoUnfixedProxy/mihomoUpdateProxyProviders (POS: mihomo 控制器访问层) ·
 //         providerLeafProbe::probeProviderLeavesGently (POS: provider 叶子低并发拨测) ·
-//         regionPriority::resolveEffectiveRegionPriority (POS: 地区优先级与地区匹配) ·
 //         sparkleFastProviderExclusions::loadFastProviderExclusions (POS: sparkle-fast 剔除/沉底依据) ·
 //         utils/dirs::dataDir/profilesDir (POS: 应用目录与路径常量) ·
 //         utils/log::appendAppLog (POS: 应用日志与内核日志)
 // [OUTPUT] bootstrapSparkleFastLatencyOrder · loadSparkleFastDelaySnapshot · startSparkleFastLatencyOrderLoop
-// [POS] 内核就绪后按实测延迟重排 `自动选择` 的节点（地区分段不变，无样本节点全局垫底，吞吐判劣沉底的节点排在最后），并让 mihomo 重读 provider。
+// [POS] 内核就绪后按实测延迟重排 `自动选择` 的节点（有样本节点全局按延迟升序，无样本节点垫底，吞吐判劣沉底的节点排在最后），并让 mihomo 重读 provider。
 // 启动时先看内存成功样本覆盖率；不足再看磁盘 v2 快照（provider 指纹一致且覆盖 ≥80% 才沿用）；仍不足则逐点补测后重排。
 // 每轮实测延迟按 v2 落盘；生成配置重写 sparkle-fast 时读取快照，避免订阅刷新后退回「未测延迟」的订阅顺序。
 // 文件序只决定「下一次选节点」选谁：`自动选择` 固定（autoSelectStickyPin）后，存活的当前节点不受重排影响。
@@ -18,7 +16,6 @@
 
 import { readFile, writeFile } from 'fs/promises'
 import path from 'path'
-import { getAppConfig } from '../config'
 import { dataDir, profilesDir } from '../utils/dirs'
 import { appendAppLog } from '../utils/log'
 import { parseYaml, stringifyYaml } from '../utils/yaml'
@@ -31,7 +28,6 @@ import {
   mihomoUpdateProxyProviders
 } from './mihomoApi'
 import { probeProviderLeavesGently } from './providerLeafProbe'
-import { resolveEffectiveRegionPriority } from './regionPriority'
 import {
   hasSufficientSnapshotCoverage,
   parseSparkleFastDelaySnapshot,
@@ -122,21 +118,23 @@ async function refillProviderSamplesAfterReorder(): Promise<void> {
  * 仅 force 且当前固定节点不存活时解除 `自动选择` 的固定；周期复查保留固定。
  * @returns 是否重排并通知了 mihomo。
  */
-async function applyLatencyOrder(force: boolean): Promise<boolean> {
-  const provider = (await mihomoProxyProviders()).providers[FAST_NODE_PROVIDER_ID]
+async function applyLatencyOrder(force: boolean, overrideDelays?: NodeDelayMap): Promise<boolean> {
   const filePath = path.join(profilesDir(), FAST_NODE_PROVIDER_FILENAME)
   const current = (parseYaml<{ proxies?: ProxyRecord[] }>(await readFile(filePath, 'utf8'))
     .proxies ?? []) as ProxyRecord[]
-  const delays = await resolveSparkleFastDelayMap(provider?.proxies ?? [], current)
+  const delays =
+    overrideDelays ??
+    (await resolveSparkleFastDelayMap(
+      (await mihomoProxyProviders()).providers[FAST_NODE_PROVIDER_ID]?.proxies ?? [],
+      current
+    ))
   if (delays.size === 0) {
     await appendAppLog('[SparkleFastOrder]: skipped, no probe samples yet\n')
     return false
   }
-  const { proxySwitchPriority = [] } = await getAppConfig()
   const exclusions = await loadFastProviderExclusions(current)
   const { proxies: ordered } = buildSparkleFastProviderDocument({
     proxies: current,
-    regionPriority: resolveEffectiveRegionPriority(proxySwitchPriority),
     delayMs: delays,
     ...exclusions
   })
@@ -195,10 +193,13 @@ export async function bootstrapSparkleFastLatencyOrder(): Promise<void> {
     const snapshot = await loadSparkleFastDelaySnapshot(fingerprintProxies)
     if (hasSufficientSnapshotCoverage(fingerprintProxies, snapshot)) {
       const coverage = snapshotCoverage(fingerprintProxies, snapshot)
-      await releaseAutoSelectPinIfUnhealthy(snapshot)
       await appendAppLog(
         `[SparkleFastOrder]: bootstrap using disk snapshot samples=${snapshot.size} covered=${coverage.covered}/${coverage.total}\n`
       )
+      // 文件已按快照排序时零写盘、零重载、零补测；若文件序落后（如算法升级或生成期未命中快照），当场按快照重排。
+      if (await applyLatencyOrder(true, snapshot)) {
+        await refillProviderSamplesAfterReorder()
+      }
       return
     }
     const memoryCoverage = snapshotCoverage(fingerprintProxies, memorySamples)
@@ -207,7 +208,7 @@ export async function bootstrapSparkleFastLatencyOrder(): Promise<void> {
       `[SparkleFastOrder]: bootstrap samples insufficient memory=${memorySamples.size} disk=${snapshot.size} covered=${diskCoverage.covered}/${diskCoverage.total} action=probe\n`
     )
     try {
-      // 逐点低并发拨测：整个 provider 同时体检会把正常节点测成超时，进而被排到段尾。
+      // 逐点低并发拨测：整个 provider 同时体检会把正常节点测成超时，进而被排到末尾。
       await probeProviderLeavesGently(FAST_NODE_PROVIDER_ID)
     } catch (error) {
       await appendAppLog(

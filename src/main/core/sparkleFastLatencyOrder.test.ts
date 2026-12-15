@@ -18,10 +18,10 @@ import {
 
 const PROVIDER = 'sparkle-fast'
 const FILE_ORDER = ['台湾-1', '台湾-2', '日本-1', '美国-1']
-/** 台湾-2 比 台湾-1 快得多，其余地区不动：延迟序与文件序不同。 */
+/** 全局延迟序与文件序不同：美国最快、台湾-1 最慢。 */
 const FASTER_SECOND = { '台湾-1': 200, '台湾-2': 100, '日本-1': 80, '美国-1': 50 }
-/** 文件序已经是延迟序。 */
-const ALREADY_ORDERED = { '台湾-1': 100, '台湾-2': 200, '日本-1': 80, '美国-1': 50 }
+/** 文件序已经是全局延迟序。 */
+const ALREADY_ORDERED = { '台湾-1': 50, '台湾-2': 100, '日本-1': 150, '美国-1': 200 }
 
 describe('sparkleFastLatencyOrder bootstrap', () => {
   const fast = useFastOrderRig()
@@ -32,13 +32,13 @@ describe('sparkleFastLatencyOrder bootstrap', () => {
 
       await fast.bootstrap()
 
-      assert.deepEqual(readOrder(), ['台湾-2', '台湾-1', '日本-1', '美国-1'])
+      assert.deepEqual(readOrder(), ['美国-1', '日本-1', '台湾-2', '台湾-1'])
       assert.deepEqual(world.calls, [
         `update:${PROVIDER}`,
         `detail:${AUTO_SELECT_GROUP_NAME}`,
         `probe:${PROVIDER}`
       ])
-      assertLog('reordered by latency nodes=4 sampled=4 first=台湾-2')
+      assertLog('reordered by latency nodes=4 sampled=4 first=美国-1')
       assertLog('refilled probe samples after reorder')
     })
 
@@ -111,8 +111,8 @@ describe('sparkleFastLatencyOrder bootstrap', () => {
 
       await fast.bootstrap()
 
-      assert.deepEqual(readOrder(), ['台湾-1', '日本-1', '美国-1'])
-      assertLog('reordered by latency nodes=3 sampled=4 first=台湾-1')
+      assert.deepEqual(readOrder(), ['美国-1', '日本-1', '台湾-1'])
+      assertLog('reordered by latency nodes=3 sampled=4 first=美国-1')
     })
 
     it('puts nodes sunk for slow downloads last, though they stay listed', async () => {
@@ -121,13 +121,13 @@ describe('sparkleFastLatencyOrder bootstrap', () => {
 
       await fast.bootstrap()
 
-      assert.deepEqual(readOrder(), ['台湾-1', '日本-1', '美国-1', '台湾-2'])
-      assertLog('reordered by latency nodes=4 sampled=4 first=台湾-1')
+      assert.deepEqual(readOrder(), ['美国-1', '日本-1', '台湾-1', '台湾-2'])
+      assertLog('reordered by latency nodes=4 sampled=4 first=美国-1')
     })
 
-    it('follows the region priority from the app config', async () => {
+    it('ignores the region priority from the app config', async () => {
       world.providerProxies = samplesFor(FASTER_SECOND)
-      world.appConfig = { proxySwitchPriority: ['美国', '日本'] }
+      world.appConfig = { proxySwitchPriority: ['台湾', '日本'] }
 
       await fast.bootstrap()
 
@@ -172,8 +172,8 @@ describe('sparkleFastLatencyOrder bootstrap', () => {
   })
 
   describe('with the samples only on disk', () => {
-    it('uses a snapshot that matches the nodes and covers enough of them, without probing', async () => {
-      writeSnapshot(FASTER_SECOND)
+    it('uses a matching snapshot without probing or reloading when the file is already ordered', async () => {
+      writeSnapshot(ALREADY_ORDERED)
 
       await fast.bootstrap()
 
@@ -182,8 +182,30 @@ describe('sparkleFastLatencyOrder bootstrap', () => {
       assertLog('bootstrap using disk snapshot samples=4 covered=4/4')
     })
 
-    it('releases a pin that the snapshot does not know as alive', async () => {
+    it('reorders an out-of-order file from a matching disk snapshot without initial probing', async () => {
       writeSnapshot(FASTER_SECOND)
+      // 模拟内存仅有不足 80% 的残缺样本：不得用残缺样本覆盖磁盘快照，必须直接按完整快照重排。
+      world.providerProxies = samplesFor({ '台湾-1': 500 })
+
+      await fast.bootstrap()
+
+      assert.deepEqual(readOrder(), ['美国-1', '日本-1', '台湾-2', '台湾-1'])
+      assert.deepEqual(world.calls, [
+        `update:${PROVIDER}`,
+        `detail:${AUTO_SELECT_GROUP_NAME}`,
+        `probe:${PROVIDER}`
+      ])
+      assert.deepEqual(readSnapshot(), {
+        version: 2,
+        providerFingerprint: buildProviderFingerprint(NODES),
+        samples: FASTER_SECOND
+      })
+      assertLog('bootstrap using disk snapshot samples=4 covered=4/4')
+      assertLog('reordered by latency nodes=4 sampled=4 first=美国-1')
+    })
+
+    it('releases a pin that the snapshot does not know as alive', async () => {
+      writeSnapshot(ALREADY_ORDERED)
       world.pinned = '台湾-9'
 
       await fast.bootstrap()
@@ -227,7 +249,7 @@ describe('sparkleFastLatencyOrder bootstrap', () => {
         `detail:${AUTO_SELECT_GROUP_NAME}`,
         `probe:${PROVIDER}`
       ])
-      assert.deepEqual(readOrder(), ['台湾-2', '台湾-1', '日本-1', '美国-1'])
+      assert.deepEqual(readOrder(), ['美国-1', '日本-1', '台湾-2', '台湾-1'])
       assertLog('bootstrap samples insufficient memory=0 disk=0 covered=0/4 action=probe')
       assertLog('probe complete memory_before=0/4')
     })
@@ -270,7 +292,7 @@ describe('sparkleFastLatencyOrder bootstrap', () => {
 
       await fast.bootstrap()
 
-      assert.deepEqual(readOrder(), ['台湾-2', '台湾-1', '日本-1', '美国-1'])
+      assert.deepEqual(readOrder(), ['美国-1', '日本-1', '台湾-2', '台湾-1'])
       assertLog('refill failed: refill boom')
     })
 

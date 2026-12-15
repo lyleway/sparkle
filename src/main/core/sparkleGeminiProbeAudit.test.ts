@@ -51,7 +51,7 @@ describe('sparkleGeminiProbe rebuildAndReloadSparkleFastProvider', () => {
     })
   }
 
-  it('writes the nodes in region priority order and tells mihomo to reload', async () => {
+  it('writes the nodes in subscription order and tells mihomo to reload', async () => {
     await gemini().rebuildAndReloadSparkleFastProvider()
 
     assert.deepEqual(readProviderOrder(), ['台湾-1', '台湾-2', '日本-1'])
@@ -83,15 +83,15 @@ describe('sparkleGeminiProbe rebuildAndReloadSparkleFastProvider', () => {
 
     await gemini().rebuildAndReloadSparkleFastProvider()
 
-    assert.deepEqual(readProviderOrder(), ['台湾-2', '台湾-1', '日本-1'])
+    assert.deepEqual(readProviderOrder(), ['日本-1', '台湾-2', '台湾-1'])
   })
 
-  it('follows the region priority from the app config', async () => {
+  it('ignores the region priority from the app config', async () => {
     world.appConfig = { proxySwitchPriority: ['日本'] }
 
     await gemini().rebuildAndReloadSparkleFastProvider()
 
-    assert.deepEqual(readProviderOrder(), ['日本-1', '台湾-1', '台湾-2'])
+    assert.deepEqual(readProviderOrder(), ['台湾-1', '台湾-2', '日本-1'])
   })
 
   it('releases the pin when the pinned node is now region locked', async () => {

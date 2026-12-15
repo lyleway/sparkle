@@ -112,7 +112,7 @@ describe('defaultAutoSwitchProxy · 组的生成与引用', () => {
     assert.equal(groupNamed(profile, 'Sparkle-日本'), undefined)
   })
 
-  it('ranks the members of the subscription 自动选择 when no node list is passed', () => {
+  it('keeps the subscription order of 自动选择 members when no node list is passed', () => {
     const profile = profileOf([
       { name: '主代理', type: 'select', proxies: ['DIRECT'] },
       { name: '自动选择', type: 'url-test', proxies: ['US-01', 'JP-01', 'TW-01'] }
@@ -120,7 +120,7 @@ describe('defaultAutoSwitchProxy · 组的生成与引用', () => {
 
     ensureSelectGroupsDefaultToAutoSwitch(profile)
 
-    assert.deepEqual(groupNamed(profile, '自动选择')?.proxies, ['TW-01', 'JP-01', 'US-01'])
+    assert.deepEqual(groupNamed(profile, '自动选择')?.proxies, ['US-01', 'JP-01', 'TW-01'])
     assert.deepEqual(groupNamed(profile, 'Sparkle-日本')?.proxies, ['JP-01'])
   })
 

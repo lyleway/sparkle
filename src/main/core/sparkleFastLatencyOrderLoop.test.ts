@@ -24,7 +24,7 @@ describe('sparkleFastLatencyOrder periodic recheck', () => {
     fast.startLoop()
 
     await tickRefresh()
-    assert.deepEqual(readOrder(), ['台湾-2', '台湾-1', '日本-1', '美国-1'])
+    assert.deepEqual(readOrder(), ['美国-1', '日本-1', '台湾-2', '台湾-1'])
     assert.deepEqual(world.calls, [`update:${PROVIDER}`, `probe:${PROVIDER}`])
 
     await tickRefresh()
@@ -37,12 +37,12 @@ describe('sparkleFastLatencyOrder periodic recheck', () => {
 
     await tickRefresh()
 
-    assert.deepEqual(readOrder(), ['台湾-2', '台湾-1', '日本-1', '美国-1'])
+    assert.deepEqual(readOrder(), ['美国-1', '日本-1', '台湾-2', '台湾-1'])
     assert.deepEqual(world.calls, [`update:${PROVIDER}`, `probe:${PROVIDER}`])
   })
 
   it('keeps the current first node when the gain is within the noise', async () => {
-    world.providerProxies = samplesFor({ '台湾-1': 100, '台湾-2': 80, '日本-1': 80, '美国-1': 50 })
+    world.providerProxies = samplesFor({ '台湾-1': 100, '台湾-2': 80, '日本-1': 85, '美国-1': 90 })
     fast.startLoop()
 
     await tickRefresh()
@@ -62,7 +62,7 @@ describe('sparkleFastLatencyOrder periodic recheck', () => {
 
     await tickRefresh()
 
-    assert.deepEqual(readOrder(), ['台湾-2', '日本-1', '美国-1', '台湾-1'])
+    assert.deepEqual(readOrder(), ['美国-1', '日本-1', '台湾-2', '台湾-1'])
   })
 
   it('moves a first node that was sunk for slow downloads behind the others, though none is clearly faster', async () => {
@@ -72,7 +72,7 @@ describe('sparkleFastLatencyOrder periodic recheck', () => {
 
     await tickRefresh()
 
-    assert.deepEqual(readOrder(), ['台湾-2', '日本-1', '美国-1', '台湾-1'])
+    assert.deepEqual(readOrder(), ['美国-1', '日本-1', '台湾-2', '台湾-1'])
     assert.deepEqual(world.calls, [`update:${PROVIDER}`, `probe:${PROVIDER}`])
   })
 
@@ -119,7 +119,7 @@ describe('sparkleFastLatencyOrder periodic recheck', () => {
 
     await tickRefresh()
 
-    assert.deepEqual(readOrder(), ['台湾-2', '台湾-1', '日本-1', '美国-1'])
+    assert.deepEqual(readOrder(), ['美国-1', '日本-1', '台湾-2', '台湾-1'])
     assertLog('refill failed: refill boom')
   })
 

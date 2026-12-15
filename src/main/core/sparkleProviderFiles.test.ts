@@ -32,6 +32,7 @@ const state: {
   proxies: readonly Proxy[]
   extractFails: boolean
   delays: Map<string, number>
+  delaySnapshotInputs: string[][]
   blocked: Set<string>
   sunk: Set<string>
   mailCache: Map<string, unknown>
@@ -44,6 +45,7 @@ const state: {
   proxies: [],
   extractFails: false,
   delays: new Map(),
+  delaySnapshotInputs: [],
   blocked: new Set(),
   sunk: new Set(),
   mailCache: new Map(),
@@ -96,7 +98,12 @@ describe('writeSparkleProviderFiles', () => {
       }
     })
     mock.module('./sparkleFastLatencyOrder', {
-      exports: { loadSparkleFastDelaySnapshot: loader('fast-delays', () => state.delays) }
+      exports: {
+        loadSparkleFastDelaySnapshot: async (proxies: readonly Proxy[]) => {
+          state.delaySnapshotInputs.push(proxies.map((proxy) => String(proxy.name)))
+          return loader('fast-delays', () => state.delays)()
+        }
+      }
     })
     mock.module('./sparkleGeminiProbe', {
       exports: { loadGeminiBlockedNodeNames: loader('gemini', () => state.blocked) }
@@ -129,6 +136,7 @@ describe('writeSparkleProviderFiles', () => {
     state.proxies = [japan, taiwan, hongKong]
     state.extractFails = false
     state.delays = new Map()
+    state.delaySnapshotInputs = []
     state.blocked = new Set()
     state.sunk = new Set()
     state.mailCache = new Map()
@@ -146,7 +154,7 @@ describe('writeSparkleProviderFiles', () => {
   it('writes one provider file per Sparkle group, shaped by that group’s own rules', async () => {
     await write(profile, ['台湾', '日本'], ALL_GROUPS_ON)
 
-    assert.deepEqual(namesIn('fast'), ['台湾 01', '日本 01'], 'Hong Kong stays out of auto-select')
+    assert.deepEqual(namesIn('fast'), ['日本 01', '台湾 01'], 'Hong Kong stays out of auto-select')
     assert.deepEqual(
       namesIn('mail'),
       ['台湾 01', '日本 01', '香港 01'],
@@ -202,7 +210,7 @@ describe('writeSparkleProviderFiles', () => {
     assert.deepEqual(untouched(), ['grok'])
   })
 
-  it('applies the configured region priority to the fast and mail providers', async () => {
+  it('applies the configured region priority to the mail provider only, fast ignores it', async () => {
     await write(profile, ['日本', '台湾'], ALL_GROUPS_ON)
 
     assert.deepEqual(namesIn('fast'), ['日本 01', '台湾 01'])
@@ -210,7 +218,7 @@ describe('writeSparkleProviderFiles', () => {
 
     await write(profile, ['台湾', '日本'], ALL_GROUPS_ON)
 
-    assert.deepEqual(namesIn('fast'), ['台湾 01', '日本 01'])
+    assert.deepEqual(namesIn('fast'), ['日本 01', '台湾 01'])
     assert.deepEqual(namesIn('mail'), ['台湾 01', '日本 01', '香港 01'])
   })
 
@@ -250,6 +258,14 @@ describe('writeSparkleProviderFiles', () => {
     await write(profile, ['台湾'], ALL_GROUPS_ON)
 
     assert.deepEqual(namesIn('fast'), ['台湾 02', '台湾 03', '台湾 01'])
+  })
+
+  it('matches the fast delay snapshot against the filtered fast candidates, not raw subscription nodes', async () => {
+    state.blocked = new Set(['台湾 01'])
+
+    await write(profile, ['台湾', '日本'], ALL_GROUPS_OFF)
+
+    assert.deepEqual(state.delaySnapshotInputs, [['日本 01']])
   })
 
   it('narrows the mail, agy and grok providers to the nodes their probes verified', async () => {

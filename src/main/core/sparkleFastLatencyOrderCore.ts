@@ -1,6 +1,6 @@
 // [INPUT] mihomo provider 节点（history / extra[url].history） · sparkleFastDelaySnapshotCore (POS: 快照覆盖率阈值)
 // [OUTPUT] collectNodeDelays · hasPreferredUrlSamples · hasSameNodeOrder · shouldAdoptLatencyOrder
-// [POS] 把 mihomo 成功探测历史折算成「节点名 → 延迟」，供 sparkle-fast 段内按延迟排序；覆盖率阈值与快照层共用。
+// [POS] 把 mihomo 成功探测历史折算成「节点名 → 延迟」，供 sparkle-fast 全局按延迟排序；覆盖率阈值与快照层共用。
 // 纯函数模块，便于单测。
 
 import { MIN_PREFERRED_PROBE_COVERAGE_RATIO } from './sparkleFastDelaySnapshotCore'
@@ -62,7 +62,7 @@ export function hasPreferredUrlSamples(
 
 /**
  * 优先使用 `自动选择` 自身探测目标（Gemini）的历史，缺失时退回 provider 默认探测历史。
- * 不存活或没有成功样本的节点不入表（排序时垫在段尾）。
+ * 不存活或没有成功样本的节点不入表（排序时垫在末尾）。
  */
 export function collectNodeDelays(
   proxies: readonly ProviderNodeProbe[],
