@@ -65,11 +65,11 @@ describe('sparkleFastDelaySnapshotCore coverage', () => {
     assert.equal(hasSufficientSnapshotCoverage(proxies, samples), false)
   })
 
-  it('requires at least 80% coverage before trusting a disk snapshot', () => {
-    const nineteen = new Map(proxies.slice(0, 19).map((p) => [String(p.name), 100]))
-    const twenty = new Map(proxies.slice(0, 20).map((p) => [String(p.name), 100]))
-    assert.equal(hasSufficientSnapshotCoverage(proxies, nineteen), false)
-    assert.equal(hasSufficientSnapshotCoverage(proxies, twenty), true)
+  it('requires at least 50% coverage before trusting a disk snapshot', () => {
+    const eleven = new Map(proxies.slice(0, 11).map((p) => [String(p.name), 100]))
+    const twelve = new Map(proxies.slice(0, 12).map((p) => [String(p.name), 100]))
+    assert.equal(hasSufficientSnapshotCoverage(proxies, eleven), false)
+    assert.equal(hasSufficientSnapshotCoverage(proxies, twelve), true)
   })
 
   it('never trusts an empty provider or empty snapshot', () => {

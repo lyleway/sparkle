@@ -531,14 +531,16 @@ describe('omitStablePoolNodes', () => {
 
 describe('resolvePoolLiveness', () => {
   const [jp, tw] = [poolNodeNameOf('日本 01'), poolNodeNameOf('台湾 01')]
+  const sample = (delay: number) => [{ time: '2026-12-15T12:00:00Z', delay }]
 
-  it('reads each member’s kernel verdict by original name', () => {
+  it('reads each member’s kernel verdict by original name only when real probe history exists', () => {
     const liveness = resolvePoolLiveness({
       [CURSOR_DEDICATED_GROUP_NAME]: { all: [jp, tw], alive: true },
-      [jp]: { alive: false },
-      [tw]: { alive: true }
+      [jp]: { alive: false, history: sample(0) },
+      [tw]: { alive: true, history: sample(120) }
     })
 
+    assert.deepEqual([...(liveness?.loaded ?? [])], ['日本 01', '台湾 01'])
     assert.deepEqual(
       [...(liveness?.observed ?? [])],
       [
@@ -548,13 +550,25 @@ describe('resolvePoolLiveness', () => {
     )
   })
 
+  it('keeps cold-started members (empty history) in loaded for reconciliation without marking them observed alive', () => {
+    const liveness = resolvePoolLiveness({
+      [CURSOR_DEDICATED_GROUP_NAME]: { all: [jp, tw], alive: true },
+      [jp]: { alive: true, history: [] },
+      [tw]: { alive: true, history: sample(150) }
+    })
+
+    assert.deepEqual([...(liveness?.loaded ?? [])], ['日本 01', '台湾 01'])
+    assert.deepEqual([...(liveness?.observed ?? [])], [['台湾 01', true]])
+  })
+
   it('skips non-pool members and members without a boolean kernel verdict', () => {
     const liveness = resolvePoolLiveness({
       [CURSOR_DEDICATED_GROUP_NAME]: { all: [jp, tw, '手动备用'] },
-      [jp]: { alive: true },
-      手动备用: { alive: true }
+      [jp]: { alive: true, history: sample(90) },
+      手动备用: { alive: true, history: sample(50) }
     })
 
+    assert.deepEqual([...(liveness?.loaded ?? [])], ['日本 01'])
     assert.deepEqual([...(liveness?.observed ?? [])], [['日本 01', true]])
   })
 

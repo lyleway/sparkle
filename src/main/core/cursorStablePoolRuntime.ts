@@ -87,6 +87,11 @@ const FIRST_RUN_DELAY_MS = 2_000
 /** 首次全新安装既无台账又无延迟快照时，短间隔复试等待后台延迟样本落入，不空等 30 分钟。 */
 const BOOTSTRAP_RETRY_DELAY_MS = 15_000
 const MAX_BOOTSTRAP_RETRIES = 12
+/** 冷启动首轮维护在首次 5 秒体检返回前跑完时，短间隔补查一次（最多 2 次）以尽早拿到真实判活。 */
+const LIVENESS_RECHECK_DELAY_MS = 15_000
+const MAX_LIVENESS_RECHECKS = 2
+/** 池内成员首次被内核判死（deadStrikes === 1）后 5 分钟自动复核（20 次 15s 体检全死即淘汰，不再干晾 1 小时）。 */
+const DEAD_RECHECK_DELAY_MS = 5 * 60 * 1000
 /** 空池冷建前最多等待这么多轮（≈60 秒）延迟样本，防止少量节点先返回延迟时半盲抽抢占第 1 席。 */
 const BOOTSTRAP_DELAY_WAIT_RETRIES = 4
 /** 空池冷建要求达到的最低延迟样本覆盖数上限与目录占比（满 60 秒后仍不足则自动放行兜底）。 */
@@ -370,6 +375,9 @@ let running = false
 let loopTimer: NodeJS.Timeout | undefined
 let bootstrapRetryTimer: NodeJS.Timeout | undefined
 let bootstrapRetries = 0
+let livenessRecheckTimer: NodeJS.Timeout | undefined
+let livenessRechecks = 0
+let deadRecheckTimer: NodeJS.Timeout | undefined
 
 function scheduleBootstrapRetry(): void {
   if (bootstrapRetryTimer || bootstrapRetries >= MAX_BOOTSTRAP_RETRIES) {
@@ -381,6 +389,36 @@ function scheduleBootstrapRetry(): void {
     void runCursorStablePoolMaintenance()
   }, BOOTSTRAP_RETRY_DELAY_MS)
   bootstrapRetryTimer.unref()
+}
+
+function scheduleLivenessRecheck(): void {
+  if (livenessRecheckTimer || livenessRechecks >= MAX_LIVENESS_RECHECKS) {
+    return
+  }
+  livenessRechecks += 1
+  livenessRecheckTimer = setTimeout(() => {
+    livenessRecheckTimer = undefined
+    void runCursorStablePoolMaintenance()
+  }, LIVENESS_RECHECK_DELAY_MS)
+  livenessRecheckTimer.unref()
+}
+
+function scheduleDeadRecheck(): void {
+  if (deadRecheckTimer) {
+    return
+  }
+  deadRecheckTimer = setTimeout(() => {
+    deadRecheckTimer = undefined
+    void runCursorStablePoolMaintenance()
+  }, DEAD_RECHECK_DELAY_MS)
+  deadRecheckTimer.unref()
+}
+
+function clearDeadRecheck(): void {
+  if (deadRecheckTimer) {
+    clearTimeout(deadRecheckTimer)
+    deadRecheckTimer = undefined
+  }
 }
 
 /** 重入时直接跳过：一轮可能含探测等待，长于周期时下一个周期不应叠加。永不抛出。 */
@@ -400,6 +438,16 @@ export async function runCursorStablePoolMaintenance(): Promise<void> {
       scheduleBootstrapRetry()
     } else {
       bootstrapRetries = 0
+    }
+    if (outcome.needsLivenessRecheck) {
+      scheduleLivenessRecheck()
+    } else {
+      livenessRechecks = 0
+    }
+    if (outcome.hasPendingDeadCheck) {
+      scheduleDeadRecheck()
+    } else {
+      clearDeadRecheck()
     }
   } catch (error) {
     await log(`maintenance failed: ${describeError(error)}`).catch(() => undefined)

@@ -89,6 +89,10 @@ export interface MaintenanceOutcome {
   readonly memory: PoolRuntimeMemory
   readonly changed: boolean
   readonly needsBootstrapRetry: boolean
+  /** 存在已记 1 轮死亡（deadStrikes > 0）的成员，5 分钟后自动复查确认是否真死，避免死节点干晾 30 分钟。 */
+  readonly hasPendingDeadCheck: boolean
+  /** 池内成员刚冷启动尚缺首次实测历史，15 秒后补查一次避免错过首轮判活。 */
+  readonly needsLivenessRecheck: boolean
 }
 
 interface RunContext {
@@ -111,10 +115,8 @@ function isRuntimeStale(liveness: PoolLiveness | undefined, state: PoolState): b
   if (!liveness) {
     return expected.length > 0
   }
-  return (
-    liveness.observed.size !== expected.length ||
-    expected.some((name) => !liveness.observed.has(name))
-  )
+  const actual = liveness.loaded ?? liveness.observed
+  return actual.size !== expected.length || expected.some((name) => !actual.has(name))
 }
 
 const describeNames = (state: PoolState): string => `[${poolMemberNames(state).join(', ')}]`
@@ -396,11 +398,23 @@ export async function maintainCursorStablePool(
 ): Promise<MaintenanceOutcome> {
   const catalog = await ports.loadCatalog()
   if (!catalog || catalog.entries.length === 0) {
-    return { memory, changed: false, needsBootstrapRetry: false }
+    return {
+      memory,
+      changed: false,
+      needsBootstrapRetry: false,
+      hasPendingDeadCheck: false,
+      needsLivenessRecheck: false
+    }
   }
   const probe = await ports.readLiveness()
   if (probe.kind === 'unreachable') {
-    return { memory, changed: false, needsBootstrapRetry: false }
+    return {
+      memory,
+      changed: false,
+      needsBootstrapRetry: false,
+      hasPendingDeadCheck: false,
+      needsLivenessRecheck: false
+    }
   }
   const liveness = probe.kind === 'ok' ? probe.liveness : undefined
   const evidence = ports.loadEvidence
@@ -440,10 +454,18 @@ export async function maintainCursorStablePool(
     await ports.log(`pool members ${describeNames(state)}`)
     await ports.applyMembership(catalog.profileId)
   }
+  const hasPendingDeadCheck = state.members.some((member) => member.deadStrikes > 0)
+  const needsLivenessRecheck =
+    !changed &&
+    state.members.length > 0 &&
+    liveness !== undefined &&
+    state.members.some((member) => !liveness.observed.has(member.name))
   return {
     memory: { fillRetryAtMs: filled.fillRetryAtMs },
     changed,
     needsBootstrapRetry:
-      state.members.length < CURSOR_STABLE_POOL_SIZE && filled.fillRetryAtMs === 0
+      state.members.length < CURSOR_STABLE_POOL_SIZE && filled.fillRetryAtMs === 0,
+    hasPendingDeadCheck,
+    needsLivenessRecheck
   }
 }

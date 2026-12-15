@@ -17,7 +17,6 @@ import {
 } from '@renderer/utils/proxy-delay-sample-age'
 import { effectiveProxyDelay, judgeProxyForUrl } from '@sparkle-core/proxyDelayVerdictCore'
 import { mihomoUnfixedProxy } from '@renderer/utils/ipc'
-import { useProbeWarmup } from '@renderer/hooks/use-probe-warmup'
 import AgyDelayControl from './agy-delay-control'
 import CursorUptimeBadge from './cursor-uptime-badge'
 import GrokDelayControl from './grok-delay-control'
@@ -67,8 +66,6 @@ interface ProxyDelayControlProps {
   historicalDelay?: number
   sampleTime?: string
   loading: boolean
-  /** 预热窗口内尚无样本（delay < 0，未测）：显示 loading 而不是「测试」；已测出超时（delay === 0）立刻如实显示「超时」。 */
-  warmingUp: boolean
   /** 不稳定：最近一次失败但近期成功过，如实显示「超时」并标明上次成功时间与历史延迟。 */
   flaky: boolean
   onDelay: () => void
@@ -81,7 +78,6 @@ const ProxyDelayControl: React.FC<ProxyDelayControlProps> = ({
   historicalDelay,
   sampleTime,
   loading,
-  warmingUp,
   flaky,
   onDelay,
   buttonClassName,
@@ -114,7 +110,7 @@ const ProxyDelayControl: React.FC<ProxyDelayControlProps> = ({
   const button = (
     <Button
       isIconOnly
-      isLoading={loading || (warmingUp && delay < 0)}
+      isLoading={loading}
       color={delayColor(delay, flaky)}
       onPress={onDelay}
       variant="light"
@@ -180,7 +176,6 @@ const ProxyItem: React.FC<Props> = (props) => {
   const flaky = verdict.kind === 'flaky'
 
   const [loading, setLoading] = useState(false)
-  const warmingUp = useProbeWarmup()
   const wrapperRef = useRef<HTMLDivElement>(null)
   const hoverTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const touchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
@@ -379,7 +374,6 @@ const ProxyItem: React.FC<Props> = (props) => {
                       historicalDelay={verdict.kind === 'flaky' ? verdict.delay : undefined}
                       sampleTime={delaySampleTime}
                       loading={loading}
-                      warmingUp={warmingUp}
                       flaky={flaky}
                       onDelay={onDelay}
                       buttonClassName="h-8 w-8 min-w-8 p-0 text-xs"
@@ -431,7 +425,6 @@ const ProxyItem: React.FC<Props> = (props) => {
                         historicalDelay={verdict.kind === 'flaky' ? verdict.delay : undefined}
                         sampleTime={delaySampleTime}
                         loading={loading}
-                        warmingUp={warmingUp}
                         flaky={flaky}
                         onDelay={onDelay}
                         buttonClassName="h-full w-8 min-w-8 p-0 text-sm"

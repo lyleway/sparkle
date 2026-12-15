@@ -8,7 +8,7 @@ const ProbeWarmupChip: React.FC = () => {
   if (!warmingUp) return null
 
   return (
-    <Tooltip content="内核刚启动，未测节点正在批量测速（约 2~4 分钟）。已超时的节点会如实显示，可正常切换节点。">
+    <Tooltip content="内核刚启动，后台正在补全延迟排序。下方节点均展示真实状态，可正常切换。">
       <Chip
         size="sm"
         variant="flat"

@@ -8,7 +8,7 @@
 //         utils/log::appendAppLog (POS: 应用日志与内核日志)
 // [OUTPUT] bootstrapSparkleFastLatencyOrder · loadSparkleFastDelaySnapshot · startSparkleFastLatencyOrderLoop
 // [POS] 内核就绪后按实测延迟重排 `自动选择` 的节点（有样本节点全局按延迟升序，无样本节点垫底，吞吐判劣沉底的节点排在最后），并让 mihomo 重读 provider。
-// 启动时先看内存成功样本覆盖率；不足再看磁盘 v2 快照（provider 指纹一致且覆盖 ≥80% 才沿用）；仍不足则逐点补测后重排。
+// 启动时先看内存成功样本覆盖率；不足再看磁盘 v2 快照（provider 指纹一致且覆盖 ≥50% 才沿用）；仍不足则逐点补测后重排。
 // 每轮实测延迟按 v2 落盘；生成配置重写 sparkle-fast 时读取快照，避免订阅刷新后退回「未测延迟」的订阅顺序。
 // 文件序只决定「下一次选节点」选谁：`自动选择` 固定（autoSelectStickyPin）后，存活的当前节点不受重排影响。
 // 仅启动阶段且原固定节点不在实测存活表内时解除固定；周期复查绝不解除，避免存活节点被换掉。
@@ -178,8 +178,8 @@ async function readCurrentSparkleFastProxies(): Promise<ProxyRecord[]> {
 
 /**
  * API 就绪后的启动处理：
- * - 内存里已有 ≥80% 测速样本：直接按现有历史重排；
- * - 否则只有磁盘快照与当前 provider 配置指纹一致且覆盖率 ≥80% 时才沿用；
+ * - 内存里已有 ≥50% 测速样本：直接按现有历史重排；
+ * - 否则只有磁盘快照与当前 provider 配置指纹一致且覆盖率 ≥50% 时才沿用；
  * - 快照缺失、配置变化或覆盖不足时强制逐点补测，不能拿残缺快照跳过探测。
  */
 export async function bootstrapSparkleFastLatencyOrder(): Promise<void> {

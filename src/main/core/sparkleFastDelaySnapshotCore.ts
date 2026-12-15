@@ -7,8 +7,8 @@ import { createHash } from 'crypto'
 import type { NodeDelayMap } from './sparkleFastProviderCore'
 
 export const SPARKLE_FAST_DELAY_SNAPSHOT_VERSION = 2
-/** 至少 80% 的当前 provider 节点有可解析样本，才允许跳过启动补测。 */
-export const MIN_PREFERRED_PROBE_COVERAGE_RATIO = 0.8
+/** 至少 50% 的当前 provider 节点有可解析样本，才允许跳过启动补测（兼容订阅常年存在 25–35% 失效节点的常态）。 */
+export const MIN_PREFERRED_PROBE_COVERAGE_RATIO = 0.5
 
 export type ProxyRecord = Record<string, unknown>
 

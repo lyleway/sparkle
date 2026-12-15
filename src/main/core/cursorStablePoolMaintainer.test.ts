@@ -488,4 +488,55 @@ describe('maintainCursorStablePool: real-IP domain deduplication, protocol-agnos
     assert.deepEqual(membersOf(noReplacementWorld), ['主节点', '备胎1', '备胎2'])
     assert.deepEqual(noReplacementWorld.applied, [])
   })
+
+  it('signals needsLivenessRecheck without reloading on cold-started loaded members, and signals hasPendingDeadCheck on first dead strike', async () => {
+    const threeCatalog = catalogOf(
+      entry('主节点', 'a.example.com'),
+      entry('备胎1', 'b1.example.com'),
+      entry('备胎2', 'b2.example.com'),
+      entry('替补', 'c.example.com')
+    )
+    const world = worldOf({
+      catalog: threeCatalog,
+      ranked: ['替补'],
+      stored: poolOf(['主节点', '备胎1', '备胎2']),
+      livenessProbe: {
+        kind: 'ok',
+        liveness: {
+          loaded: new Set(['主节点', '备胎1', '备胎2']),
+          observed: new Map()
+        }
+      }
+    })
+
+    // 冷启动 2s 尚无探测历史：loaded 已对齐，不触发无意义重载，仅要求 15s 后补查判活
+    const cold = await run(world)
+    assert.equal(cold.changed, false)
+    assert.equal(cold.needsLivenessRecheck, true)
+    assert.equal(cold.hasPendingDeadCheck, false)
+    assert.deepEqual(world.applied, [])
+
+    // 15s 后拿到首次实测，备胎1 判死 → 记第 1 轮死亡并要求 5 分钟复核，不等待 30 分钟
+    world.livenessProbe = {
+      kind: 'ok',
+      liveness: {
+        loaded: new Set(['主节点', '备胎1', '备胎2']),
+        observed: new Map([
+          ['主节点', true],
+          ['备胎1', false],
+          ['备胎2', true]
+        ])
+      }
+    }
+    const strike1 = await run(world)
+    assert.equal(strike1.changed, false)
+    assert.equal(strike1.needsLivenessRecheck, false)
+    assert.equal(strike1.hasPendingDeadCheck, true)
+
+    // 5 分钟后仍死 → 第 2 轮确认淘汰并立即补入替补
+    const strike2 = await run(world)
+    assert.equal(strike2.changed, true)
+    assert.equal(strike2.hasPendingDeadCheck, false)
+    assert.deepEqual(membersOf(world), ['主节点', '备胎2', '替补'])
+  })
 })

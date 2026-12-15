@@ -184,7 +184,7 @@ describe('sparkleFastLatencyOrder bootstrap', () => {
 
     it('reorders an out-of-order file from a matching disk snapshot without initial probing', async () => {
       writeSnapshot(FASTER_SECOND)
-      // 模拟内存仅有不足 80% 的残缺样本：不得用残缺样本覆盖磁盘快照，必须直接按完整快照重排。
+      // 模拟内存仅有不足 50% 的残缺样本：不得用残缺样本覆盖磁盘快照，必须直接按完整快照重排。
       world.providerProxies = samplesFor({ '台湾-1': 500 })
 
       await fast.bootstrap()
@@ -226,12 +226,12 @@ describe('sparkleFastLatencyOrder bootstrap', () => {
     })
 
     it('does not trust a snapshot that covers too few nodes', async () => {
-      writeSnapshot({ '台湾-1': 100, '台湾-2': 200 })
+      writeSnapshot({ '台湾-1': 100 })
 
       await fast.bootstrap()
 
       assert.deepEqual(callsStarting('probe:'), [`probe:${PROVIDER}`])
-      assertLog('bootstrap samples insufficient memory=0 disk=2 covered=2/4 action=probe')
+      assertLog('bootstrap samples insufficient memory=0 disk=1 covered=1/4 action=probe')
     })
   })
 

@@ -4,6 +4,7 @@
 //         cursorStablePoolState::PoolState/poolMemberNames (POS: Cursor 稳定池的持久状态与纯转移) ·
 //         cursorStablePoolWalkCore (POS: 稳定池准入遍历纯逻辑) ·
 //         profileGroupNormalize::ProxyGroupConfig (POS: 订阅分组规范化) ·
+//         proxyProbeHistoryCore::resolveProbeRecord/ProbeSource (POS: 节点探测样本唯一取数口径) ·
 //         regionPriority::isBlockedRegionNodeName (POS: 地区优先级与地区匹配)
 // [OUTPUT] CURSOR_STABLE_POOL_SIZE · CURSOR_POOL_MAX_CANDIDATES · CURSOR_POOL_ADMISSION_PROBES · CURSOR_POOL_MAX_ADMISSION_DELAY_MS · CURSOR_POOL_MIN_THROUGHPUT_KBPS · CURSOR_POOL_MAX_UNMEASURED_FAILURES · POOL_HEALTH_CHECK · PoolCandidate · PoolCatalogEntry · PoolLiveness · AdmissionPlanInput · CursorProbeOutcome · CursorThroughputOutcome · DeferredSlowCandidate · PoolWalkOptions · PoolWalkOutcome · failureDomainOf · candidateDomainsOf · applyResolvedDomains · isCursorBlockedNodeName · isDynamicIpNodeName · toPoolCandidate · selectPoolCatalog · planPoolAdmissions · walkCursorPoolCandidates · resolveStablePoolMembers · injectCursorStablePool · omitStablePoolNodes · poolNodeNameOf · originalNodeNameOf · resolvePoolLiveness
 // [POS] Cursor 稳定池的纯逻辑：候选建模（含真实 IP 故障域去重，排除封禁地区与动态 IP 节点，不做地区与协议偏置，TCP 与 hysteria2/QUIC 全部凭实战稳定度与延迟公平竞争）、
@@ -20,6 +21,7 @@ import { CURSOR_DEDICATED_GROUP_NAME, CURSOR_DELAY_TEST_URL } from './cursorProx
 import { normalizeServerHost } from './cursorStablePoolDnsCore'
 import { poolMemberNames, type PoolState } from './cursorStablePoolState'
 import type { ProxyGroupConfig } from './profileGroupNormalize'
+import { resolveProbeRecord, type ProbeSource } from './proxyProbeHistoryCore'
 import { isBlockedRegionNodeName } from './regionPriority'
 
 export {
@@ -313,17 +315,18 @@ export function omitStablePoolNodes(config: MihomoConfig): MihomoConfig {
 }
 
 /** 控制器 `/proxies` 里与池有关的字段子集。 */
-interface ControllerProxyView {
-  alive?: boolean
+interface ControllerProxyView extends ProbeSource {
   all?: string[]
 }
 
 export interface PoolLiveness {
-  /** 内核已知的成员（原始名）→ 是否判活；配置尚未载入的成员不在其中。 */
+  /** 内核 `🎯 Cursor 专用` 组内已载入的池成员（原始名，用于与状态对账，不依赖首次体检是否已返回）。 */
+  readonly loaded?: ReadonlySet<string>
+  /** 内核已完成至少一次实测的成员（原始名）→ 是否判活；冷启动尚无探测历史的成员不在其中，防止误清零死亡计数。 */
   readonly observed: ReadonlyMap<string, boolean>
 }
 
-/** 从控制器的代理快照读出池成员的存活状态；`🎯 Cursor 专用` 尚未载入任何池副本时返回 undefined。 */
+/** 从控制器的代理快照读出池成员的载入与存活状态；`🎯 Cursor 专用` 尚未载入任何池副本时返回 undefined。 */
 export function resolvePoolLiveness(
   proxies: Readonly<Record<string, ControllerProxyView | undefined>>
 ): PoolLiveness | undefined {
@@ -331,13 +334,19 @@ export function resolvePoolLiveness(
   if (!group?.all || !group.all.some((name) => originalNodeNameOf(name) !== undefined)) {
     return undefined
   }
+  const loaded = new Set<string>()
   const observed = new Map<string, boolean>()
   for (const poolName of group.all) {
     const original = originalNodeNameOf(poolName)
-    const alive = proxies[poolName]?.alive
-    if (original !== undefined && typeof alive === 'boolean') {
-      observed.set(original, alive)
+    const proxy = proxies[poolName]
+    if (original === undefined || !proxy) {
+      continue
+    }
+    loaded.add(original)
+    const record = resolveProbeRecord(proxy, CURSOR_DELAY_TEST_URL)
+    if (typeof record.alive === 'boolean' && record.history.length > 0) {
+      observed.set(original, record.alive)
     }
   }
-  return { observed }
+  return { loaded, observed }
 }
