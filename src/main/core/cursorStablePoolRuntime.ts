@@ -16,7 +16,6 @@
 //         mihomoProbeCoordinator::withMihomoDelayProbeSlot (POS: 全局 delay 并发槽) ·
 //         mihomoProxyDelayCore::isMihomoApiResourceNotFoundError (POS: 节点延迟探测错误判定) ·
 //         service/serviceErrors::ServiceAPIError/isServiceConnectionError (POS: service API 连接/拒绝错误分类) ·
-//         networkStartupGraceCore::NETWORK_MONITOR_STARTUP_GRACE_MS (POS: 内核就绪后的启动宽限常量) ·
 //         runtimeConfigSync::regenerateAndSyncProfile (POS: 运行时配置对齐接线) · utils/dirs::profilesDir · utils/yaml::parseYaml · utils/log::appendAppLog
 // [OUTPUT] RankCandidateDeps · classifyCursorProbeError · probeCursorThroughput · loadFastDelays · rankPoolCandidates · runCursorStablePoolMaintenance · startCursorStablePoolLoop
 // [POS] Cursor 稳定池维护的运行时接线：把订阅、主 provider 双次直测 api2.cursor.sh + 独立下载吞吐底线（≥150 KB/s，仅入池把关、不读写自动选择沉底与 Gemini 地区锁）、控制器与配置对齐装配成维护编排的端口；
@@ -57,7 +56,6 @@ import { AUTO_SELECT_DELAY_PROBE_URL } from './defaultAutoSwitchProxy'
 import { mihomoProviderLeafDelay, mihomoProxies, mihomoProxyProviders } from './mihomoApi'
 import { withMihomoDelayProbeSlot } from './mihomoProbeCoordinator'
 import { isMihomoApiResourceNotFoundError } from './mihomoProxyDelayCore'
-import { NETWORK_MONITOR_STARTUP_GRACE_MS } from './networkStartupGraceCore'
 import { overrideProfile } from './overrideProfile'
 import { extractProxies } from './provider'
 import { loadSparkleFastDelaySnapshot } from './sparkleFastLatencyOrder'
@@ -83,8 +81,11 @@ import {
 /** 节点质量以小时级速度变化，半小时一轮足够及时；更密只会多做无意义的重载与探测。 */
 const MAINTENANCE_INTERVAL_MS = 30 * 60 * 1000
 
-/** 首轮要等延迟快照有了存活样本：内核就绪宽限的两倍给 sparkle-fast 重排与首轮探测留出时间。 */
-const FIRST_RUN_DELAY_MS = NETWORK_MONITOR_STARTUP_GRACE_MS * 2
+/** 首轮极速启动延迟：已有台账或磁盘快照时 2 秒内即刻建池（~15 秒完成），不再盲等 90 秒。 */
+const FIRST_RUN_DELAY_MS = 2_000
+/** 首次全新安装既无台账又无延迟快照时，短间隔复试等待后台延迟样本落入，不空等 30 分钟。 */
+const BOOTSTRAP_RETRY_DELAY_MS = 15_000
+const MAX_BOOTSTRAP_RETRIES = 12
 
 const log = (message: string): Promise<void> => appendAppLog(`[CursorStablePool]: ${message}\n`)
 
@@ -351,6 +352,20 @@ function createPorts(): PoolPorts {
 let memory: PoolRuntimeMemory = INITIAL_POOL_MEMORY
 let running = false
 let loopTimer: NodeJS.Timeout | undefined
+let bootstrapRetryTimer: NodeJS.Timeout | undefined
+let bootstrapRetries = 0
+
+function scheduleBootstrapRetry(): void {
+  if (bootstrapRetryTimer || bootstrapRetries >= MAX_BOOTSTRAP_RETRIES) {
+    return
+  }
+  bootstrapRetries += 1
+  bootstrapRetryTimer = setTimeout(() => {
+    bootstrapRetryTimer = undefined
+    void runCursorStablePoolMaintenance()
+  }, BOOTSTRAP_RETRY_DELAY_MS)
+  bootstrapRetryTimer.unref()
+}
 
 /** 重入时直接跳过：一轮可能含探测等待，长于周期时下一个周期不应叠加。永不抛出。 */
 export async function runCursorStablePoolMaintenance(): Promise<void> {
@@ -363,7 +378,13 @@ export async function runCursorStablePoolMaintenance(): Promise<void> {
     if (cursorBidiOptimize === false) {
       return
     }
-    memory = (await maintainCursorStablePool(createPorts(), memory)).memory
+    const outcome = await maintainCursorStablePool(createPorts(), memory)
+    memory = outcome.memory
+    if (outcome.needsBootstrapRetry) {
+      scheduleBootstrapRetry()
+    } else {
+      bootstrapRetries = 0
+    }
   } catch (error) {
     await log(`maintenance failed: ${describeError(error)}`).catch(() => undefined)
   } finally {
@@ -371,7 +392,7 @@ export async function runCursorStablePoolMaintenance(): Promise<void> {
   }
 }
 
-/** 幂等：内核重启后无需重复注册；首轮延后，等内核与延迟快照就绪。 */
+/** 幂等：内核重启后无需重复注册；首轮 2 秒极速启动，若全新冷启动尚缺样本则自动短重试。 */
 export function startCursorStablePoolLoop(): void {
   if (loopTimer) {
     return

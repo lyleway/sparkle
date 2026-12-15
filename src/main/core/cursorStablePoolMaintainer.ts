@@ -79,6 +79,8 @@ export interface MaintenanceOutcome {
   readonly memory: PoolRuntimeMemory
   /** 本轮是否改变了成员集合或顺序。 */
   readonly changed: boolean
+  /** 池仍未满席且未进入补位冷静期（如冷启动尚缺延迟样本），运行时可短间隔重试而不干等 30 分钟。 */
+  readonly needsBootstrapRetry: boolean
 }
 
 interface RunContext {
@@ -293,11 +295,11 @@ export async function maintainCursorStablePool(
 ): Promise<MaintenanceOutcome> {
   const catalog = await ports.loadCatalog()
   if (!catalog || catalog.entries.length === 0) {
-    return { memory, changed: false }
+    return { memory, changed: false, needsBootstrapRetry: false }
   }
   const probe = await ports.readLiveness()
   if (probe.kind === 'unreachable') {
-    return { memory, changed: false }
+    return { memory, changed: false, needsBootstrapRetry: false }
   }
   const liveness = probe.kind === 'ok' ? probe.liveness : undefined
 
@@ -330,6 +332,8 @@ export async function maintainCursorStablePool(
   }
   return {
     memory: { fillRetryAtMs: filled.fillRetryAtMs },
-    changed
+    changed,
+    needsBootstrapRetry:
+      state.members.length < CURSOR_STABLE_POOL_SIZE && filled.fillRetryAtMs === 0
   }
 }

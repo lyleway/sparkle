@@ -73,13 +73,13 @@ describe('postCoreBootstrap', () => {
     const GATED = [
       'warmup:begin',
       'sync',
+      'stable-pool',
+      'stable-pool-pin',
       'fast:bootstrap',
       'fast:loop',
       'sticky-pin',
       'failover',
-      'profile-updater',
-      'stable-pool',
-      'stable-pool-pin'
+      'profile-updater'
     ]
 
     const run = (coreInit?: Promise<void>): Promise<void> => runBootstrap(bootstrap(), coreInit)

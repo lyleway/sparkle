@@ -181,12 +181,13 @@ describe('maintainCursorStablePool: when filling cannot proceed', () => {
     assert.equal(first.memory.fillRetryAtMs, START + 2 * 60 * 60 * 1000)
   })
 
-  it('does not wait out a pause when there was simply nothing to test', async () => {
+  it('does not wait out a pause when there was simply nothing to test, and signals bootstrap retry', async () => {
     const world = worldOf({ ranked: [] })
 
     const outcome = await run(world)
 
     assert.equal(outcome.memory.fillRetryAtMs, 0)
+    assert.equal(outcome.needsBootstrapRetry, true)
     assert.deepEqual(world.walkCalls, [])
   })
 })

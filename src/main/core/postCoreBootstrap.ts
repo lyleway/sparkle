@@ -108,6 +108,23 @@ async function runPostReadyServices(): Promise<void> {
     }
   })
 
+  // Cursor 稳定池与 `自动选择` / `SparkleFastOrder` 完全解耦：配置对齐后立即启动，
+  // 避免被 `SparkleFastOrder` 两轮全量探测阻塞 2 分钟以上（重启零空窗、冷建池 ~15 秒完成）。
+  await guarded('[CursorStablePool]: start failed', async () => {
+    const { startCursorStablePoolLoop } = await import('./cursorStablePoolRuntime')
+    startCursorStablePoolLoop()
+  })
+
+  await guarded('[CursorStablePool]: pin start failed', async () => {
+    const { startCursorStablePoolPin } = await import('./cursorStablePoolPinRuntime')
+    startCursorStablePoolPin()
+  })
+
+  await guarded('[CursorStablePool]: health guard start failed', async () => {
+    const { startCursorStablePoolHealthGuard } = await import('./cursorStablePoolHealthRuntime')
+    startCursorStablePoolHealthGuard()
+  })
+
   await guarded('[SparkleFastOrder]: failed', async () => {
     const { bootstrapSparkleFastLatencyOrder, startSparkleFastLatencyOrderLoop } =
       await import('./sparkleFastLatencyOrder')
@@ -181,21 +198,6 @@ async function runPostReadyServices(): Promise<void> {
   await guarded('[ProfileUpdater]: init failed', async () => {
     const { initProfileUpdater } = await import('./profileUpdater')
     initProfileUpdater()
-  })
-
-  await guarded('[CursorStablePool]: start failed', async () => {
-    const { startCursorStablePoolLoop } = await import('./cursorStablePoolRuntime')
-    startCursorStablePoolLoop()
-  })
-
-  await guarded('[CursorStablePool]: pin start failed', async () => {
-    const { startCursorStablePoolPin } = await import('./cursorStablePoolPinRuntime')
-    startCursorStablePoolPin()
-  })
-
-  await guarded('[CursorStablePool]: health guard start failed', async () => {
-    const { startCursorStablePoolHealthGuard } = await import('./cursorStablePoolHealthRuntime')
-    startCursorStablePoolHealthGuard()
   })
 
   setTimeout(() => {
