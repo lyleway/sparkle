@@ -9,7 +9,7 @@ import {
   failureDomainOf,
   injectCursorStablePool,
   isCursorBlockedNodeName,
-  isUdpTransportProxy,
+  isDynamicIpNodeName,
   omitStablePoolNodes,
   originalNodeNameOf,
   planPoolAdmissions,
@@ -71,26 +71,22 @@ describe('failureDomainOf', () => {
 })
 
 describe('toPoolCandidate', () => {
-  it('models nodes across all protocols (TCP and UDP/QUIC) and tags transport accurately', () => {
+  it('models nodes across all protocols (TCP and UDP/QUIC) without protocol or region bias', () => {
     assert.deepEqual(toPoolCandidate(node('🇹🇼 台湾 V1')), {
       name: '🇹🇼 台湾 V1',
-      domain: '🇹🇼 台湾 v1.example.com',
-      transport: 'tcp'
+      domain: '🇹🇼 台湾 v1.example.com'
     })
     assert.deepEqual(toPoolCandidate(node('a', { type: 'anytls' })), {
       name: 'a',
-      domain: 'a.example.com',
-      transport: 'tcp'
+      domain: 'a.example.com'
     })
     for (const type of ['hysteria', 'hysteria2', 'tuic', 'wireguard', ' Hysteria2 ']) {
       assert.deepEqual(
         toPoolCandidate(node('u', { type })),
-        { name: 'u', domain: 'u.example.com', transport: 'udp' },
+        { name: 'u', domain: 'u.example.com' },
         type
       )
     }
-    assert.equal(isUdpTransportProxy(node('q', { type: 'vmess', network: 'quic' })), true)
-    assert.equal(isUdpTransportProxy(node('t', { type: 'vless', network: 'ws' })), false)
   })
 
   it('refuses nodes that cannot be copied on their own', () => {
@@ -113,11 +109,13 @@ describe('toPoolCandidate', () => {
 })
 
 describe('selectPoolCatalog', () => {
-  it('keeps non-blocked subscription nodes of all protocols (TCP and hysteria2/UDP), once per name, in subscription order', () => {
+  it('keeps non-blocked static-IP subscription nodes of all protocols, excluding HK/RU and dynamic-IP nodes', () => {
     const entries = selectPoolCatalog([
       node('a'),
       node('🇭🇰 香港 01'),
       node('🇯🇵 俄罗斯 B75 | 日本隧道 | 2x'),
+      node('🇯🇵 日本 I0 | AWS、IPv6、动态IP | 2x'),
+      node('🇺🇸 US-01 Dynamic IP'),
       node('hy2', { type: 'hysteria2' }),
       null,
       'text',
@@ -130,6 +128,9 @@ describe('selectPoolCatalog', () => {
     assert.equal(isCursorBlockedNodeName('🇭🇰 香港 01'), true)
     assert.equal(isCursorBlockedNodeName('Russia-01'), true)
     assert.equal(isCursorBlockedNodeName('🇭🇰 台湾 V3 | 深港隧道'), false)
+    assert.equal(isDynamicIpNodeName('🇯🇵 日本 I0 | AWS、IPv6、动态IP | 2x'), true)
+    assert.equal(isDynamicIpNodeName('🇺🇸 US-01 Dynamic IP'), true)
+    assert.equal(isDynamicIpNodeName('🇯🇵 日本 I1 | AI、Netflix(JP) | 3x'), false)
     assert.deepEqual(
       entries.map((entry) => entry.candidate.name),
       ['a', 'hy2', 'b', '🇭🇰 台湾 V3 | 深港隧道']
@@ -214,32 +215,6 @@ describe('planPoolAdmissions', () => {
       }),
       ['新加坡 01'],
       'jp02 shares 203.0.113.0/24 with tw02 despite having a different subdomain'
-    )
-  })
-
-  it('filters TCP-only candidates before slicing to CURSOR_POOL_MAX_CANDIDATES when preferTcpOnly is enabled', () => {
-    const manyUdp: PoolCandidate[] = Array.from(
-      { length: CURSOR_POOL_MAX_CANDIDATES + 2 },
-      (_, i) => ({
-        name: `hy2-${i}`,
-        domain: `u${i}.example.com`,
-        transport: 'udp'
-      })
-    )
-    const tcpAfterUdp: PoolCandidate[] = [
-      { name: 'tcp-1', domain: 't1.example.com', transport: 'tcp' },
-      { name: 'tcp-2', domain: 't2.example.com', transport: 'tcp' }
-    ]
-
-    assert.deepEqual(
-      planPoolAdmissions({
-        ranked: [...manyUdp, ...tcpAfterUdp],
-        members: [],
-        excluded: new Set(),
-        relaxDomain: false,
-        preferTcpOnly: true
-      }),
-      ['tcp-1', 'tcp-2']
     )
   })
 })

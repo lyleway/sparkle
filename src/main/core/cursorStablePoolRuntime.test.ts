@@ -327,34 +327,54 @@ describe('cursorStablePoolRuntime', () => {
     assert.equal(evidenceCalls, 0)
   })
 
-  it('defers building an empty pool when waitForDelays is set and no delay samples exist yet', async () => {
+  it('defers building an empty pool when waitForDelays is set and delay coverage is below min threshold', async () => {
     const logs: string[] = []
-    const catalog = catalogOf(
-      node('🇯🇵 日本 02', 'jp2.example.com', 'hysteria2'),
-      node('🇸🇬 新加坡 01', 'sg1.example.com', 'anytls')
+    const records = Array.from({ length: 10 }, (_, idx) =>
+      node(`node-${idx}`, `n${idx}.example.com`, idx === 0 ? 'hysteria2' : 'trojan')
     )
+    const catalog = catalogOf(...records)
     const evidence = new Map<string, NodeEvidence>([
-      ['🇯🇵 日本 02', { tier: 'unknown', failureRate: 0.002, upperBound: 0.0036, attempts: 6000 }]
+      ['node-0', { tier: 'unknown', failureRate: 0.002, upperBound: 0.0036, attempts: 6000 }]
     ])
-    const deps = {
-      loadDelays: async () => new Map<string, number>(),
+
+    // 10 个节点要求至少覆盖 30% = 3 个样本；仅 2 个样本时继续等待，避免半盲抽
+    const sparseDeps = {
+      loadDelays: async () =>
+        new Map<string, number>([
+          ['node-1', 120],
+          ['node-2', 150]
+        ]),
       loadEvidence: async () => evidence,
       log: async (message: string) => {
         logs.push(message)
       }
     }
-
     assert.deepEqual(
-      await runtime.rankPoolCandidates(catalog, deps, evidence, { waitForDelays: true }),
-      [],
-      'waits for delay samples instead of letting a single solid UDP node claim seat 1'
+      await runtime.rankPoolCandidates(catalog, sparseDeps, evidence, { waitForDelays: true }),
+      []
     )
-    assert.match(logs[0] ?? '', /waiting for initial delay samples/)
+    assert.match(logs[0] ?? '', /waiting for initial delay samples \(2\/3\)/)
 
-    // 超过等待窗口（waitForDelays=false）后仍放行历史稳健节点兜底，永不饿死
+    // 覆盖达到 3/10 后立即放行排序
+    const readyDeps = {
+      ...sparseDeps,
+      loadDelays: async () =>
+        new Map<string, number>([
+          ['node-1', 120],
+          ['node-2', 150],
+          ['node-3', 90]
+        ])
+    }
     assert.deepEqual(
-      await runtime.rankPoolCandidates(catalog, deps, evidence, { waitForDelays: false }),
-      ['🇯🇵 日本 02']
+      await runtime.rankPoolCandidates(catalog, readyDeps, evidence, { waitForDelays: true }),
+      ['node-0', 'node-3', 'node-1', 'node-2']
+    )
+
+    // 超过等待窗口（waitForDelays=false）后即使 0 延迟样本也放行历史稳健节点兜底，永不饿死
+    const emptyDeps = { ...sparseDeps, loadDelays: async () => new Map<string, number>() }
+    assert.deepEqual(
+      await runtime.rankPoolCandidates(catalog, emptyDeps, evidence, { waitForDelays: false }),
+      ['node-0']
     )
   })
 

@@ -5,9 +5,9 @@
 //         cursorStablePoolWalkCore (POS: 稳定池准入遍历纯逻辑) ·
 //         profileGroupNormalize::ProxyGroupConfig (POS: 订阅分组规范化) ·
 //         regionPriority::isBlockedRegionNodeName (POS: 地区优先级与地区匹配)
-// [OUTPUT] CURSOR_STABLE_POOL_SIZE · CURSOR_POOL_TARGET_TCP_SEATS · CURSOR_POOL_MAX_CANDIDATES · CURSOR_POOL_ADMISSION_PROBES · CURSOR_POOL_MAX_ADMISSION_DELAY_MS · CURSOR_POOL_MIN_THROUGHPUT_KBPS · CURSOR_POOL_MAX_UNMEASURED_FAILURES · POOL_HEALTH_CHECK · PoolTransport · PoolCandidate · PoolCatalogEntry · PoolLiveness · AdmissionPlanInput · CursorProbeOutcome · CursorThroughputOutcome · DeferredSlowCandidate · PoolWalkOptions · PoolWalkOutcome · failureDomainOf · isUdpTransportProxy · candidateDomainsOf · applyResolvedDomains · isCursorBlockedNodeName · toPoolCandidate · selectPoolCatalog · planPoolAdmissions · walkCursorPoolCandidates · resolveStablePoolMembers · injectCursorStablePool · omitStablePoolNodes · poolNodeNameOf · originalNodeNameOf · resolvePoolLiveness
-// [POS] Cursor 稳定池的纯逻辑：候选建模（含真实 IP 故障域去重与 TCP/UDP 传输分类，排除 Cursor 封禁地区、不做地区偏置）、
-//       补位候选规划（稳定度→延迟序 + 真实 IP 故障域去重 + 准入门槛内优先保留前 2 席纯 TCP、不足时无缝放宽到全协议）、
+// [OUTPUT] CURSOR_STABLE_POOL_SIZE · CURSOR_POOL_MAX_CANDIDATES · CURSOR_POOL_ADMISSION_PROBES · CURSOR_POOL_MAX_ADMISSION_DELAY_MS · CURSOR_POOL_MIN_THROUGHPUT_KBPS · CURSOR_POOL_MAX_UNMEASURED_FAILURES · POOL_HEALTH_CHECK · PoolCandidate · PoolCatalogEntry · PoolLiveness · AdmissionPlanInput · CursorProbeOutcome · CursorThroughputOutcome · DeferredSlowCandidate · PoolWalkOptions · PoolWalkOutcome · failureDomainOf · candidateDomainsOf · applyResolvedDomains · isCursorBlockedNodeName · isDynamicIpNodeName · toPoolCandidate · selectPoolCatalog · planPoolAdmissions · walkCursorPoolCandidates · resolveStablePoolMembers · injectCursorStablePool · omitStablePoolNodes · poolNodeNameOf · originalNodeNameOf · resolvePoolLiveness
+// [POS] Cursor 稳定池的纯逻辑：候选建模（含真实 IP 故障域去重，排除封禁地区与动态 IP 节点，不做地区与协议偏置，TCP 与 hysteria2/QUIC 全部凭实战稳定度与延迟公平竞争）、
+//       补位候选规划（严格保持稳定度→延迟序 + 真实 IP 故障域去重）、
 //       把成员以内联节点副本原地注入单一 `🎯 Cursor 专用` fallback 组（不建第二个池组、不放 DIRECT）、从控制器快照读出成员存活。
 // 为什么是内联节点：provider 节点在整配置重载时被替换，其上的长连接随之被切断；
 // 顶层 `proxies` 里的节点副本不属于任何 provider，整配置重载甚至移除副本都不切断已有的流，成员只在池维护流程明确换人时才变化。
@@ -47,13 +47,6 @@ interface FallbackGroupConfig extends ProxyGroupConfig {
 /** 池容量：一个在位、一个后备、一个给换班或复核期间的替补；再多只会增加探测量与整配置重载的机会。 */
 export const CURSOR_STABLE_POOL_SIZE = 3
 
-/**
- * 在不放宽延迟/吞吐准入门槛的前提下，池内优先保留的纯 TCP 席位数（共 3 席中的前 2 席）：
- * 避免全池被 UDP/QUIC（hysteria2/tuic）占满暴露在运营商 UDP 限速与静默断流下，同时与 `自动选择` 自然分流；
- * 当合格纯 TCP 节点不足时无缝放宽至全协议，绝不硬封禁任何协议或留空位。
- */
-export const CURSOR_POOL_TARGET_TCP_SEATS = 2
-
 /** 单次补位最多顺次验证的候选数：足够覆盖优先档位，又避免坏网时漫无止境地扫描全量订阅。 */
 export const CURSOR_POOL_MAX_CANDIDATES = 8
 
@@ -67,17 +60,12 @@ const POOL_NODE_PREFIX = '稳定池·'
 export const POOL_HEALTH_CHECK = { interval: 15, timeout: 5000, lazy: false } as const
 
 const IPV4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.\d{1,3}$/
-const UDP_PROXY_TYPES = new Set(['hysteria', 'hysteria2', 'tuic', 'wireguard'])
-
-export type PoolTransport = 'tcp' | 'udp'
 
 export interface PoolCandidate {
   /** 订阅里的原始节点名。 */
   readonly name: string
   /** 故障域（静态基准）：IPv4 `/24`、IPv6 `/48` 或规范化域名。 */
   readonly domain: string
-  /** 传输层分类：纯 TCP 优先保留前 2 席，UDP/QUIC 不封禁但让位于合格纯 TCP。 */
-  readonly transport?: PoolTransport
   /** 经真实 DNS（绕过 TUN fake-ip）解析后的公网 IP 故障域列表；缺失时回退 {@link domain}。 */
   readonly resolvedDomains?: readonly string[]
 }
@@ -114,16 +102,6 @@ export function failureDomainOf(server: string): string {
   return host
 }
 
-/** 判定节点底层传输是否为 UDP/QUIC（hysteria/hysteria2/tuic/wireguard 或 network=quic）。 */
-export function isUdpTransportProxy(proxy: ProxyRecord): boolean {
-  const type = typeof proxy.type === 'string' ? proxy.type.trim().toLowerCase() : ''
-  if (UDP_PROXY_TYPES.has(type)) {
-    return true
-  }
-  const network = typeof proxy.network === 'string' ? proxy.network.trim().toLowerCase() : ''
-  return network === 'quic'
-}
-
 /** 候选生效的故障域集合：优先使用真实公网 IP 解析域，无解析结果时回退静态 {@link PoolCandidate.domain}。 */
 export function candidateDomainsOf(candidate: PoolCandidate): readonly string[] {
   return candidate.resolvedDomains && candidate.resolvedDomains.length > 0
@@ -147,9 +125,14 @@ export function applyResolvedDomains(
   return { ...candidate, resolvedDomains: domains }
 }
 
-/** AI 模型服务商明令封禁的合规黑名单（香港、俄罗斯）：不是按地区选优，其余所有地区一律平等按稳定度与带宽竞争。 */
+/** AI 模型服务商明令封禁的合规黑名单（香港、俄罗斯）：不是按地区选优，其余所有地区一律平等按稳定度与延迟竞争。 */
 export function isCursorBlockedNodeName(name: string): boolean {
   return isBlockedRegionNodeName(name) || /俄罗斯|\brussia\b/i.test(name)
+}
+
+/** 显式标注「动态 IP」的节点会周期性重拨换 IP 或重启端口，必然切断在途 Cursor HTTP/2 长流，不纳入稳定池。 */
+export function isDynamicIpNodeName(name: string): boolean {
+  return /动态\s*ip|\bdynamic\s*ip\b/i.test(name)
 }
 
 /**
@@ -173,14 +156,13 @@ export function toPoolCandidate(proxy: ProxyRecord): PoolCandidate | undefined {
   }
   return {
     name,
-    domain: failureDomainOf(server),
-    transport: isUdpTransportProxy(proxy) ? 'udp' : 'tcp'
+    domain: failureDomainOf(server)
   }
 }
 
 /**
  * 订阅叶子里可入池的节点，同名只取第一条。
- * 仅排除 Cursor/模型服务商封禁地区（香港、俄罗斯）；全协议纳入目录，由准入规划在不降门槛的前提下优先纯 TCP 席位。
+ * 排除 AI 服务商封禁地区（香港、俄罗斯）与显式动态 IP 节点；全协议（TCP / hysteria2 等）完全平等按实战稳定度与延迟竞争。
  */
 export function selectPoolCatalog(proxies: readonly unknown[]): PoolCatalogEntry[] {
   const seen = new Set<string>()
@@ -191,7 +173,12 @@ export function selectPoolCatalog(proxies: readonly unknown[]): PoolCatalogEntry
     }
     const record = proxy as ProxyRecord
     const candidate = toPoolCandidate(record)
-    if (!candidate || seen.has(candidate.name) || isCursorBlockedNodeName(candidate.name)) {
+    if (
+      !candidate ||
+      seen.has(candidate.name) ||
+      isCursorBlockedNodeName(candidate.name) ||
+      isDynamicIpNodeName(candidate.name)
+    ) {
       continue
     }
     seen.add(candidate.name)
@@ -201,23 +188,21 @@ export function selectPoolCatalog(proxies: readonly unknown[]): PoolCatalogEntry
 }
 
 export interface AdmissionPlanInput {
-  /** 已严格按稳定度证据与延迟排好、剔除了不可用节点的候选（不含任何地区偏置）。 */
+  /** 已严格按稳定度证据与延迟排好、剔除了不可用节点的候选（不含地区与协议偏置）。 */
   readonly ranked: readonly PoolCandidate[]
   readonly members: readonly PoolCandidate[]
   /** 冷却中或本轮已被否决的节点名。 */
   readonly excluded: ReadonlySet<string>
   /** 默认只收新故障域的节点；放宽后同域节点也可入选，宁可同域凑满也不留空位。 */
   readonly relaxDomain: boolean
-  /** 为 true 时仅筛选纯 TCP 候选（在截断前过滤，避免低延迟 UDP 节点挤出前 8 位）。 */
-  readonly preferTcpOnly?: boolean
 }
 
 /**
  * 本轮补位要依次验证的候选（至多 {@link CURSOR_POOL_MAX_CANDIDATES} 个）。
- * 严格保持传入的稳定度→延迟顺序，按真实 IP/静态故障域集合去重，并支持在截断前优先筛选纯 TCP。
+ * 严格保持传入的稳定度→延迟顺序，按真实 IP/静态故障域集合去重，不做地区或协议重排。
  */
 export function planPoolAdmissions(input: AdmissionPlanInput): string[] {
-  const { ranked, members, excluded, relaxDomain, preferTcpOnly = false } = input
+  const { ranked, members, excluded, relaxDomain } = input
   const memberNames = new Set(members.map((member) => member.name))
   const usedDomains = new Set<string>()
   for (const member of members) {
@@ -230,7 +215,6 @@ export function planPoolAdmissions(input: AdmissionPlanInput): string[] {
       (candidate) =>
         !memberNames.has(candidate.name) &&
         !excluded.has(candidate.name) &&
-        (!preferTcpOnly || candidate.transport !== 'udp') &&
         (relaxDomain || !candidateDomainsOf(candidate).some((domain) => usedDomains.has(domain)))
     )
     .slice(0, CURSOR_POOL_MAX_CANDIDATES)

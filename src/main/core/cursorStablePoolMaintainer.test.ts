@@ -312,7 +312,7 @@ describe('maintainCursorStablePool: members that stop working', () => {
   })
 })
 
-describe('maintainCursorStablePool: real-IP domain deduplication, TCP-priority seats and safe 24h retirement', () => {
+describe('maintainCursorStablePool: real-IP domain deduplication, protocol-agnostic ranking and safe 24h retirement', () => {
   const evOf = (evictions24h: number): NodeEvidence => ({
     tier: evictions24h >= 2 ? 'bad' : 'unknown',
     failureRate: 0,
@@ -343,34 +343,23 @@ describe('maintainCursorStablePool: real-IP domain deduplication, TCP-priority s
     assert.deepEqual(membersOf(world), ['台湾 02', '韩国 01', '新加坡 01'])
   })
 
-  it('prefers up to 2 qualified pure-TCP seats ahead of HY2/UDP, while relaxing to HY2 when TCP fails admission', async () => {
+  it('ranks TCP and hysteria2/UDP strictly by stability and latency with zero protocol bias across distinct domains', async () => {
     const world = worldOf({
       catalog: catalogOf(
         entry('日本 HY2-1', 'u1.example.com', 'hysteria2'),
-        entry('台湾 HY2-2', 'u2.example.com', 'hysteria2'),
-        entry('美国 HY2-3', 'u3.example.com', 'tuic'),
         entry('台湾 TCP-1', 't1.example.com', 'trojan'),
-        entry('韩国 TCP-2', 't2.example.com', 'anytls'),
-        entry('新加坡 TCP-3', 't3.example.com', 'vless')
+        entry('韩国 HY2-2', 'u2.example.com', 'hysteria2'),
+        entry('新加坡 TCP-2', 't2.example.com', 'vless')
       ),
-      ranked: ['日本 HY2-1', '台湾 HY2-2', '美国 HY2-3', '台湾 TCP-1', '韩国 TCP-2', '新加坡 TCP-3']
+      ranked: ['日本 HY2-1', '台湾 TCP-1', '韩国 HY2-2', '新加坡 TCP-2']
     })
 
     await run(world)
     assert.deepEqual(
       membersOf(world),
-      ['台湾 TCP-1', '韩国 TCP-2', '日本 HY2-1'],
-      'first 2 seats prefer pure TCP; 3rd seat allows top-ranked HY2'
+      ['日本 HY2-1', '台湾 TCP-1', '韩国 HY2-2'],
+      'strictly honors stability/latency rank without protocol bias'
     )
-
-    // 纯 TCP 仅 1 个合格时，不降准入门槛，无缝放宽到 HY2 补满 3 席
-    const fallbackWorld = worldOf({
-      catalog: world.catalog,
-      ranked: world.ranked,
-      failing: new Set(['韩国 TCP-2', '新加坡 TCP-3'])
-    })
-    await run(fallbackWorld)
-    assert.deepEqual(membersOf(fallbackWorld), ['台湾 TCP-1', '日本 HY2-1', '台湾 HY2-2'])
   })
 
   it('retires an idle standby incumbent with >=3 24h evictions, replaces it atomically, and enforces 6h reload cooldown', async () => {

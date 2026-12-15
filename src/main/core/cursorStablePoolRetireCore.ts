@@ -1,7 +1,7 @@
 // [INPUT] cursorNodeEvidenceCore::NodeEvidence (POS: 节点稳定度台账评分) ·
 //         cursorStablePoolCore::applyResolvedDomains/PoolCandidate/PoolCatalogEntry/PoolLiveness (POS: Cursor 稳定池纯逻辑) ·
 //         cursorStablePoolState::PoolState (POS: Cursor 稳定池状态)
-// [OUTPUT] INCUMBENT_EVICTION_RETIRE_THRESHOLD · INCUMBENT_EVICTION_RELOAD_COOLDOWN_MS · DNS_PREFETCH_PER_BUCKET · FrequentDeadTarget · isEvictionReloadCoolingDown · pickFrequentDeadIncumbent · collectDnsPrefetchNames · applyResolvedDomainsToMap
+// [OUTPUT] INCUMBENT_EVICTION_RETIRE_THRESHOLD · INCUMBENT_EVICTION_RELOAD_COOLDOWN_MS · DNS_PREFETCH_LIMIT · FrequentDeadTarget · isEvictionReloadCoolingDown · pickFrequentDeadIncumbent · collectDnsPrefetchNames · applyResolvedDomainsToMap
 // [POS] Cursor 稳定池在位频死安全淘汰与按需 DNS 预取的纯决策逻辑：判断 6 小时重载冷却、筛选满足 24h 频死阈值且不受活跃流保护、
 //       且移除后仍保留至少 1 个存活成员的在位节点（单轮最多 1 席），并收集/合并需预解析真实 IP 故障域的少量入围节点。
 
@@ -20,8 +20,8 @@ export const INCUMBENT_EVICTION_RETIRE_THRESHOLD = 3
 /** 频死在位淘汰触发整配置重载的最短间隔（6 小时），避免频繁重载切断 provider 组连接。 */
 export const INCUMBENT_EVICTION_RELOAD_COOLDOWN_MS = 6 * 60 * 60 * 1000
 
-/** 单轮按需解析真实 IP 故障域时，纯 TCP 与全协议各自预取的排名上限（控制 DNS 并发规模）。 */
-export const DNS_PREFETCH_PER_BUCKET = 16
+/** 单轮按需解析真实 IP 故障域时预取的排名前 N 候选上限（控制 DNS 并发规模）。 */
+export const DNS_PREFETCH_LIMIT = 24
 
 export interface FrequentDeadTarget {
   readonly name: string
@@ -68,26 +68,14 @@ export function pickFrequentDeadIncumbent(
   return top ? { name: top.name, evictions24h: top.evictions24h } : undefined
 }
 
-/** 收集本轮需要解析真实公网 IP 的节点名（当前池成员 + 前 N 纯 TCP 候选 + 前 N 全协议候选）。 */
+/** 收集本轮需要解析真实公网 IP 的节点名（当前池成员 + 排名前 N 候选）。 */
 export function collectDnsPrefetchNames(
   state: PoolState,
   ranked: readonly PoolCandidate[]
 ): Set<string> {
   const targetNames = new Set<string>(state.members.map((member) => member.name))
-  let tcpSeen = 0
-  let anySeen = 0
-  for (const candidate of ranked) {
-    if (anySeen < DNS_PREFETCH_PER_BUCKET) {
-      targetNames.add(candidate.name)
-      anySeen += 1
-    }
-    if (candidate.transport !== 'udp' && tcpSeen < DNS_PREFETCH_PER_BUCKET) {
-      targetNames.add(candidate.name)
-      tcpSeen += 1
-    }
-    if (anySeen >= DNS_PREFETCH_PER_BUCKET && tcpSeen >= DNS_PREFETCH_PER_BUCKET) {
-      break
-    }
+  for (const candidate of ranked.slice(0, DNS_PREFETCH_LIMIT)) {
+    targetNames.add(candidate.name)
   }
   return targetNames
 }
