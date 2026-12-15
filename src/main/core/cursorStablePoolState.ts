@@ -11,7 +11,7 @@ export interface PoolMemberState {
 }
 
 /** 状态结构版本：不匹配的旧落盘整份丢弃，确保准入策略升级后重新建池。 */
-export const POOL_STATE_VERSION = 3 as const
+export const POOL_STATE_VERSION = 4 as const
 
 export interface PoolState {
   readonly version: typeof POOL_STATE_VERSION

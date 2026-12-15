@@ -327,6 +327,37 @@ describe('cursorStablePoolRuntime', () => {
     assert.equal(evidenceCalls, 0)
   })
 
+  it('defers building an empty pool when waitForDelays is set and no delay samples exist yet', async () => {
+    const logs: string[] = []
+    const catalog = catalogOf(
+      node('🇯🇵 日本 02', 'jp2.example.com', 'hysteria2'),
+      node('🇸🇬 新加坡 01', 'sg1.example.com', 'anytls')
+    )
+    const evidence = new Map<string, NodeEvidence>([
+      ['🇯🇵 日本 02', { tier: 'unknown', failureRate: 0.002, upperBound: 0.0036, attempts: 6000 }]
+    ])
+    const deps = {
+      loadDelays: async () => new Map<string, number>(),
+      loadEvidence: async () => evidence,
+      log: async (message: string) => {
+        logs.push(message)
+      }
+    }
+
+    assert.deepEqual(
+      await runtime.rankPoolCandidates(catalog, deps, evidence, { waitForDelays: true }),
+      [],
+      'waits for delay samples instead of letting a single solid UDP node claim seat 1'
+    )
+    assert.match(logs[0] ?? '', /waiting for initial delay samples/)
+
+    // 超过等待窗口（waitForDelays=false）后仍放行历史稳健节点兜底，永不饿死
+    assert.deepEqual(
+      await runtime.rankPoolCandidates(catalog, deps, evidence, { waitForDelays: false }),
+      ['🇯🇵 日本 02']
+    )
+  })
+
   it('readProtectedCursorPoolMembers protects nodes carrying active Cursor streams and fails safe on API errors', async () => {
     const active = await runtime.readProtectedCursorPoolMembers({
       loadGroup: async () => ({

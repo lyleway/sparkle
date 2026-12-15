@@ -61,7 +61,8 @@ export interface PoolPorts {
   loadEvidence?: () => Promise<ReadonlyMap<string, NodeEvidence>>
   rankCandidates: (
     catalog: PoolCatalog,
-    evidence?: ReadonlyMap<string, NodeEvidence>
+    evidence?: ReadonlyMap<string, NodeEvidence>,
+    options?: { readonly isEmptyPool?: boolean }
   ) => Promise<readonly string[]>
   /** 可选：按规范化主机名批量解析真实公网 IP 故障域（绕过 TUN fake-ip）。 */
   resolveDomains?: (servers: readonly string[]) => Promise<ReadonlyMap<string, readonly string[]>>
@@ -135,7 +136,9 @@ async function ensureRankedWithDomains(
   if (context.rankedCache) {
     return context.rankedCache
   }
-  const rankedNames = await context.ports.rankCandidates(context.catalog, context.evidence)
+  const rankedNames = await context.ports.rankCandidates(context.catalog, context.evidence, {
+    isEmptyPool: state.members.length === 0
+  })
   const baseRanked = rankedNames.flatMap((name) => {
     const entry = context.byName.get(name)
     return entry ? [entry.candidate] : []

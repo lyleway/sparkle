@@ -87,6 +87,8 @@ const FIRST_RUN_DELAY_MS = 2_000
 /** 首次全新安装既无台账又无延迟快照时，短间隔复试等待后台延迟样本落入，不空等 30 分钟。 */
 const BOOTSTRAP_RETRY_DELAY_MS = 15_000
 const MAX_BOOTSTRAP_RETRIES = 12
+/** 空池冷建前最多等待这么多轮（≈60 秒）延迟样本，防止无样本时仅靠个别历史台账节点抢占第 1 席。 */
+const BOOTSTRAP_DELAY_WAIT_RETRIES = 4
 
 const log = (message: string): Promise<void> => appendAppLog(`[CursorStablePool]: ${message}\n`)
 
@@ -196,12 +198,17 @@ function hasPositiveStabilityEvidence(ev: NodeEvidence | undefined): boolean {
 export async function rankPoolCandidates(
   catalog: PoolCatalog,
   deps: RankCandidateDeps,
-  preloadedEvidence?: ReadonlyMap<string, NodeEvidence>
+  preloadedEvidence?: ReadonlyMap<string, NodeEvidence>,
+  options?: { readonly waitForDelays?: boolean }
 ): Promise<string[]> {
   const [delays, evidence] = await Promise.all([
     deps.loadDelays(catalog.profileId),
     preloadedEvidence ? Promise.resolve(preloadedEvidence) : deps.loadEvidence()
   ])
+  if (delays.size === 0 && options?.waitForDelays) {
+    await deps.log('waiting for initial delay samples before building empty pool')
+    return []
+  }
   const eligible = catalog.entries
     .map((entry, index) => ({
       name: entry.candidate.name,
@@ -309,7 +316,11 @@ function createPorts(): PoolPorts {
     now: Date.now,
     loadCatalog,
     loadEvidence: () => refreshCursorNodeEvidence(),
-    rankCandidates: (catalog, evidence) => rankPoolCandidates(catalog, runtimeRankDeps, evidence),
+    rankCandidates: (catalog, evidence, options) =>
+      rankPoolCandidates(catalog, runtimeRankDeps, evidence, {
+        waitForDelays:
+          options?.isEmptyPool === true && bootstrapRetries < BOOTSTRAP_DELAY_WAIT_RETRIES
+      }),
     resolveDomains: (servers) => resolvePoolServerDomains(servers),
     readProtectedMembers: () => readProtectedCursorPoolMembers(),
     loadState: loadCursorStablePoolState,
