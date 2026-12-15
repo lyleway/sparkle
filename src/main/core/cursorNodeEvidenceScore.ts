@@ -50,7 +50,7 @@ export interface NodeEvidence {
   readonly upperBound: number
   /** 半衰期加权后的等效尝试次数。 */
   readonly attempts: number
-  /** 半衰期加权后的独立故障事件数（拨号/断连失败 + 强换次数），供避免薄样本单次偶发失败沉底埋没。 */
+  /** 保留窗内未衰减的独立故障事件整数次数（拨号/断连失败 + 强换次数），供整数门槛与防单次偶发失败沉底判定。 */
   readonly failureEvents?: number
   /** 滚动 72 小时内强换次数（任意在位时长）。 */
   readonly evictions72h?: number
@@ -97,8 +97,8 @@ function countRecentEvictions(
 }
 
 function classify(
-  rawFailed: number,
-  weightedEvictions: number,
+  rawDialEvents: number,
+  rawEvictionEvents: number,
   lower: number,
   upper: number,
   hasRecentFailure: boolean,
@@ -106,9 +106,9 @@ function classify(
   evictions72h: number
 ): EvidenceTier {
   const meetsBadEventCount =
-    weightedEvictions > 0
-      ? rawFailed + weightedEvictions >= MIN_EVICTION_EVENTS_FOR_BAD
-      : rawFailed >= MIN_FAILURES_FOR_BAD
+    rawEvictionEvents > 0
+      ? rawDialEvents + rawEvictionEvents >= MIN_EVICTION_EVENTS_FOR_BAD
+      : rawDialEvents >= MIN_FAILURES_FOR_BAD
   if (
     shortLivedEvictions24h >= SHORT_LIVED_EVICTION_THRESHOLD ||
     (hasRecentFailure && meetsBadEventCount && lower >= BAD_MIN_FAILURE_RATE)
@@ -126,6 +126,8 @@ export function scoreNodeEvidence(
   const routed = new Map<string, number>()
   const rawFailed = new Map<string, number>()
   const weightedEvictions = new Map<string, number>()
+  const rawDialEvents = new Map<string, number>()
+  const rawEvictionEvents = new Map<string, number>()
   const recentFailures = new Set<string>()
   for (const [day, nodes] of Object.entries(ledger.days)) {
     const ageDays = Math.max(0, (nowMs - Date.parse(`${day}T12:00:00Z`)) / DAY_MS)
@@ -134,6 +136,12 @@ export function scoreNodeEvidence(
       routed.set(node, (routed.get(node) ?? 0) + ok * weight)
       rawFailed.set(node, (rawFailed.get(node) ?? 0) + bad * weight)
       weightedEvictions.set(node, (weightedEvictions.get(node) ?? 0) + evict * weight)
+      if (bad > 0) {
+        rawDialEvents.set(node, (rawDialEvents.get(node) ?? 0) + bad)
+      }
+      if (evict > 0) {
+        rawEvictionEvents.set(node, (rawEvictionEvents.get(node) ?? 0) + evict)
+      }
       if ((bad > 0 || evict > 0) && ageDays <= BAD_RECENT_DAYS) {
         recentFailures.add(node)
       }
@@ -146,9 +154,11 @@ export function scoreNodeEvidence(
     const ok = routed.get(node) ?? 0
     const dialBad = rawFailed.get(node) ?? 0
     const evictWeight = weightedEvictions.get(node) ?? 0
+    const dialCount = rawDialEvents.get(node) ?? 0
+    const evictCount = rawEvictionEvents.get(node) ?? 0
     const effectiveBad = dialBad + evictWeight * EVICTION_FAILURE_WEIGHT
     const attempts = ok + effectiveBad
-    const failureEvents = dialBad + evictWeight
+    const failureEvents = dialCount + evictCount
     const shortLivedEvictions24h = countRecentEvictions(
       ledger.poolEvictions[node],
       nowMs,
@@ -168,8 +178,8 @@ export function scoreNodeEvidence(
     const [lower, upperBound] = wilsonInterval(effectiveBad, attempts)
     scores.set(node, {
       tier: classify(
-        dialBad,
-        evictWeight,
+        dialCount,
+        evictCount,
         lower,
         upperBound,
         recentFailures.has(node),

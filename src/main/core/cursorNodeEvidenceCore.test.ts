@@ -288,6 +288,22 @@ describe('the event window', () => {
     assert.deepEqual(ledger.poolEvictions['JP01'], [[NOON + 126_000 + 60 * 60_000, 0]])
     assert.deepEqual(ledger.days['2026-12-14'], { US02: [0, 0, 2], JP01: [0, 0, 1] })
   })
+
+  it('bootstraps activePoolPin from first pool route after restart without overwriting an already-pinned node during failover', () => {
+    const t0 = NOON
+    const ledger = ledgerOf(
+      startup(t0),
+      // cache.db 恢复了 稳定池·JP02（无 pinned 日志），首条稳定池路由立即建立起算点
+      route(t0 + 2_000, poolNodeNameOf('JP02')),
+      // 10 分钟后死亡，但此前 5 秒 fallback 已把过渡路由切给 TW02 —— 过渡路由不得覆盖 JP02 起算点
+      route(t0 + 10 * 60_000 - 5_000, poolNodeNameOf('TW02')),
+      eviction(t0 + 10 * 60_000, 'JP02'),
+      eviction(t0 + 10 * 60_000 + 1_000, 'JP02', 'TW02')
+    )
+
+    assert.deepEqual(ledger.poolEvictions['JP02'], [[t0 + 10 * 60_000, 1]])
+    assert.deepEqual(ledger.activePoolPin, { node: 'TW02', atMs: t0 + 10 * 60_000 + 1_000 })
+  })
 })
 
 describe('openEventWindow', () => {
@@ -482,6 +498,24 @@ describe('scoreNodeEvidence', () => {
       scoreNodeEvidence(shortLived, NOON + BAD_RECENT_DAYS * DAY + 1000).get('JP01')?.tier,
       'proven'
     )
+  })
+
+  it('keeps exact-threshold bad verdicts intact past UTC 12:01 half-life decay until BAD_RECENT_DAYS expires', () => {
+    const ledger = emptyEvidenceLedger()
+    withTally(ledger, NOON, 'TwoEvict', 300, 0, 2)
+    withTally(ledger, NOON, 'ThreeDial', 25, 3, 0)
+
+    for (const offsetMs of [60_000, DAY, BAD_RECENT_DAYS * DAY]) {
+      const scored = scoreNodeEvidence(ledger, NOON + offsetMs)
+      assert.equal(scored.get('TwoEvict')?.tier, 'bad', `TwoEvict at +${offsetMs}ms`)
+      assert.equal(scored.get('TwoEvict')?.failureEvents, 2)
+      assert.equal(scored.get('ThreeDial')?.tier, 'bad', `ThreeDial at +${offsetMs}ms`)
+      assert.equal(scored.get('ThreeDial')?.failureEvents, 3)
+    }
+
+    const day4 = scoreNodeEvidence(ledger, NOON + (BAD_RECENT_DAYS + 1) * DAY)
+    assert.equal(day4.get('TwoEvict')?.tier, 'unknown')
+    assert.equal(day4.get('ThreeDial')?.tier, 'unknown')
   })
 })
 

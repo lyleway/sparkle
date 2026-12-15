@@ -208,9 +208,14 @@ export function recordCursorLogEvent(
   }
 
   if (event.kind === 'route') {
-    const leaf = originalNodeNameOf(event.leaf) ?? event.leaf
+    const poolLeaf = originalNodeNameOf(event.leaf)
+    const leaf = poolLeaf ?? event.leaf
     ledger.lastRoute[event.group] = { leaf, atMs: event.atMs }
     tallyOf(ledger, event.atMs, leaf)[0] += 1
+    // 重启后若 cache.db 直接保留了固定节点，不会再输出 pinned 日志；用首条稳定池路由补全起算时间，且绝不覆盖已有在位起算。
+    if (poolLeaf && !ledger.activePoolPin) {
+      ledger.activePoolPin = { node: poolLeaf, atMs: event.atMs }
+    }
     return
   }
 
