@@ -1,3 +1,8 @@
+// [INPUT] @renderer/hooks/use-app-config::useAppConfig (POS: 应用配置读写) ·
+//         @renderer/utils/delay-test (POS: 并发测速参数规范化) ·
+//         ../base/base-setting-item · ../base/base-controls
+// [OUTPUT] ProxySettingDrawer: 代理页右侧设置抽屉组件
+// [POS] 代理页显示与测速参数设置抽屉：管理布局、排序、列数、测速地址范围、并发数与延迟超时时间（默认 5000ms）。
 import { Drawer, Input, InputGroup, ListBox, Select, Switch } from '@heroui-v3/react'
 import React, { useState, useEffect, useRef } from 'react'
 import SettingItem from '../base/base-setting-item'

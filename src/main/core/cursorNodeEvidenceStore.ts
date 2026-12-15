@@ -1,10 +1,10 @@
-// [INPUT] dataDir()/cursor-node-evidence.json · logDir()/core-*.log (mihomo 核心日志) · logDir()/app-*.log (Sparkle 稳定池强换日志) ·
+// [INPUT] dataDir()/cursor-node-evidence.json · logDir()/core-*.log (mihomo 核心日志) · logDir()/app-*.log (Sparkle 稳定池钉住与强换日志) ·
 //         dirname(dataDir())/Cursor*/logs/*/window*/exthost/anysphere.cursor-agent-host/Cursor Agent Host.*.log (Cursor 客户端传输断连日志) ·
 //         utils/dirs::dataDir/logDir ·
 //         cursorNodeEvidenceParse::parseCursorLogLine/parseCursorClientLogLine/parseCursorAppLogLine/CursorLogEvent (POS: 节点稳定度台账的日志解析) ·
 //         cursorNodeEvidenceCore (POS: 节点稳定度台账的纯逻辑)
 // [OUTPUT] refreshCursorNodeEvidence · getCachedCursorNodeEvidence
-// [POS] 节点稳定度台账的 IO：增量读取 mihomo 核心日志、Cursor 客户端 `Cursor Agent Host.*.log` 与 Sparkle `app-*.log` 中的稳定池强制换出记录，
+// [POS] 节点稳定度台账的 IO：增量读取 mihomo 核心日志、Cursor 客户端 `Cursor Agent Host.*.log` 与 Sparkle `app-*.log` 中的稳定池钉住起算与强制换出记录，
 // 合并按时间排序后并入台账并落盘，给出每个节点的稳定度证据。
 // 首次运行会回填现存核心日志与近 21 天活跃 Cursor 客户端日志，之后每次只读各文件新增的完整行。
 // 台账内存为准、写穿到磁盘，重启后接着上次的读取位置继续；文件缺失、损坏或不可读都按「没有证据」处理，永不抛出。

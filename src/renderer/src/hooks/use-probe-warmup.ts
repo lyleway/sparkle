@@ -1,3 +1,6 @@
+// [INPUT] @renderer/utils/ipc::getProbeWarmupActive (POS: 主进程预热窗口状态拉取) · electron ipcRenderer
+// [OUTPUT] useProbeWarmup: 订阅内核冷启动测速预热窗口状态的 React Hook
+// [POS] 内核启动测速预热标志订阅层：桥接主进程 `probeWarmupChanged` 事件与初始拉取，供页头 `ProbeWarmupChip` 展示。
 import { useSyncExternalStore } from 'react'
 import { getProbeWarmupActive } from '@renderer/utils/ipc'
 

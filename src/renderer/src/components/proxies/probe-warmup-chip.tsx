@@ -1,3 +1,6 @@
+// [INPUT] @renderer/hooks/use-probe-warmup::useProbeWarmup (POS: 内核启动测速预热标志订阅)
+// [OUTPUT] ProbeWarmupChip: 页头冷启动测速预热轻提示组件
+// [POS] 代理页页头提示：在后台冷启动批量排序期间展示轻提示，不遮盖各节点卡片的真实状态。
 import { Chip, Spinner, Tooltip } from '@heroui/react'
 import React from 'react'
 import { useProbeWarmup } from '@renderer/hooks/use-probe-warmup'
