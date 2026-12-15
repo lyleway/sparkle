@@ -9,6 +9,7 @@
 //         cursorProxyGroup::AUTO_SELECT_GROUP_NAME (POS: Sparkle 分组名常量与判定谓词) ·
 //         defaultAutoSwitchProxy::AUTO_SELECT_DELAY_PROBE_URL (POS: 自动选择与地区组默认配置) ·
 //         sparkleFastProviderCore::FAST_NODE_PROVIDER_ID (POS: sparkle-fast provider 文件生成) ·
+//         nodeThroughputMemory::forgetHealthyThroughputNode/rememberHealthyThroughputNode (POS: 跨组健康吞吐缓存) ·
 //         utils/log::appendAppLog (POS: 应用日志与内核日志)
 // [OUTPUT] admitPinCandidate · settlePinAdmission · reviewPinnedNode · observePinnedNode · resetQualityGuard · PIN_LOSS_GRACE_POLLS · PinAdmission
 // [POS] `自动选择` 节点质量闸门的编排层：钉住前的准入（跳过「能连通但下载极慢」的节点）、
@@ -29,6 +30,7 @@ import {
 } from './mihomoApi'
 import { collectNodeDelays } from './sparkleFastLatencyOrderCore'
 import { FAST_NODE_PROVIDER_ID } from './sparkleFastProviderCore'
+import { forgetHealthyThroughputNode, rememberHealthyThroughputNode } from './nodeThroughputMemory'
 import { rebuildAndReloadSparkleFastProvider, verifyNodeGeminiRegion } from './sparkleGeminiProbe'
 import { loadSunkNodeNames, markNodesSunk } from './sparkleNodeQualityCache'
 import {
@@ -163,8 +165,13 @@ export async function admitPinCandidate(
 
     const rejectedNodes = outcome.rejected.map((item) => item.node)
     // 先落盘再继续：地区复核被拒、竞态重试都会让同一批候选再来一轮，不能重复测量
+    for (const rejected of rejectedNodes) {
+      forgetHealthyThroughputNode(rejected)
+    }
     await markNodesSunk(rejectedNodes)
-    admittedAtMs.set(outcome.node, Date.now())
+    const admittedNow = Date.now()
+    admittedAtMs.set(outcome.node, admittedNow)
+    rememberHealthyThroughputNode(outcome.node, admittedNow)
     await log(
       outcome.node === candidate
         ? `admitted ${outcome.node} (${outcome.detail})`
@@ -277,9 +284,15 @@ async function replaceDegradedPin(
     ) {
       return
     }
-    await markNodesSunk([incumbent, ...outcome.rejected.map((item) => item.node)])
+    const sunkNodes = [incumbent, ...outcome.rejected.map((item) => item.node)]
+    for (const bad of sunkNodes) {
+      forgetHealthyThroughputNode(bad)
+    }
+    await markNodesSunk(sunkNodes)
     await mihomoChangeProxy(AUTO_SELECT_GROUP_NAME, outcome.node)
-    review = startReview(outcome.node, Date.now())
+    const replacedAt = Date.now()
+    rememberHealthyThroughputNode(outcome.node, replacedAt)
+    review = startReview(outcome.node, replacedAt)
     await log(`replaced degraded ${incumbent} with ${outcome.node} (${outcome.detail})`)
     await closeConnectionsQuietly(incumbent)
     await rebuildAndReloadSparkleFastProvider()
@@ -305,6 +318,9 @@ export async function reviewPinnedNode(group: StickyPinGroupSnapshot): Promise<v
   }
 
   const health = classifyIncumbent(reading)
+  if (reading.kind === 'measured' && reading.kbps >= ADMISSION_KBPS) {
+    rememberHealthyThroughputNode(state.node, Date.now())
+  }
   const outcome = advanceReview(state, health, Date.now())
   review = outcome.state
   if (outcome.degraded) {

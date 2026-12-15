@@ -113,6 +113,24 @@ describe('resolveGroupPolicy', () => {
       false
     )
   })
+
+  it('enables on-demand quality guard on regional-auto and probe-dedicated groups only', () => {
+    const cases: [name: string, type: string, guarded: boolean][] = [
+      [AUTO_SELECT_GROUP_NAME, 'fallback', false],
+      [CURSOR_DEDICATED_GROUP_NAME, 'fallback', false],
+      ['Sparkle-台湾', 'url-test', true],
+      ['Sparkle-香港', 'url-test', true],
+      [GEMINI_DEDICATED_GROUP_NAME, 'fallback', true],
+      [MAIL_DEDICATED_GROUP_NAME, 'fallback', true],
+      [GROK_DEDICATED_GROUP_NAME, 'select', true],
+      [AGY_DEDICATED_GROUP_NAME, 'select', true],
+      ['🚀 节点选择', 'select', false],
+      ['订阅自动', 'url-test', false]
+    ]
+    for (const [name, type, guarded] of cases) {
+      assert.equal(resolveGroupPolicy({ name, type }).qualityGuard, guarded, name)
+    }
+  })
 })
 
 describe('isUrlTestGroupType', () => {

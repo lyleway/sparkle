@@ -6,6 +6,7 @@
 //         mihomoApi::mihomoChangeProxy/mihomoGroupDetail/mihomoProviderLeafDelay/mihomoUnfixedProxy/subscribeMihomoAlerts (POS: mihomo 控制器访问层) ·
 //         mihomoProxyDelayCore::isMihomoApiResourceNotFoundError (POS: 节点延迟探测判定) ·
 //         sparkleGeminiExitRotation::createGeminiExitRotation (POS: gemini专用 降级轮换) ·
+//         sparkleManagedPins::clearSparkleManagedPin/getSparkleManagedPin (POS: Sparkle 带宽守护托管固定表) ·
 //         sparkleGeminiProviderCore::GEMINI_NODE_PROVIDER_ID (POS: gemini provider 与分组配置) ·
 //         tcpDialFailureCore::createTcpDialFailureWatch (POS: 内核「TCP 拨号失败」告警的纯解析与按组观察) ·
 //         utils/bestEffortLog::bestEffortLog · utils/errorMessage::describeError (POS: 失败路径上的异常文本化) ·
@@ -45,6 +46,7 @@ import {
 } from './mihomoApi'
 import { isMihomoApiResourceNotFoundError } from './mihomoProxyDelayCore'
 import { createGeminiExitRotation } from './sparkleGeminiExitRotation'
+import { clearSparkleManagedPin, getSparkleManagedPin } from './sparkleManagedPins'
 import { GEMINI_NODE_PROVIDER_ID } from './sparkleGeminiProviderCore'
 import { createTcpDialFailureWatch } from './tcpDialFailureCore'
 
@@ -76,6 +78,8 @@ const rotation = createGeminiExitRotation({
   unpinNode: async () => {
     await mihomoUnfixedProxy(GEMINI_DEDICATED_GROUP_NAME)
   },
+  externalOwnPin: () => getSparkleManagedPin(GEMINI_DEDICATED_GROUP_NAME),
+  clearExternalOwnPin: () => clearSparkleManagedPin(GEMINI_DEDICATED_GROUP_NAME),
   failures,
   now: () => Date.now(),
   schedule: (task, delayMs) => {

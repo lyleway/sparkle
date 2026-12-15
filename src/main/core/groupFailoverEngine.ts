@@ -26,6 +26,10 @@ export interface GroupFailoverDeps {
   /** 把组固定到指定节点；被守卫拒绝时返回 false。 */
   pinNode: (group: string, node: string) => Promise<boolean>
   unpinNode: (group: string) => Promise<void>
+  /** 其它 Sparkle 自动机制（如带宽守护）在该组上设的托管固定；识别后允许故障转移接管。 */
+  externalOwnPin?: (group: string) => string | undefined
+  /** 故障转移接管该组后通知清除外部托管固定归属。 */
+  clearExternalOwnPin?: (group: string) => void
   log: (line: string) => Promise<void>
   now: () => number
   /** 延时执行并返回取消函数。 */
@@ -79,7 +83,7 @@ export function createGroupFailoverEngine(deps: GroupFailoverDeps): GroupFailove
       }
       const nowMs = deps.now()
       const decision = planFailover(snapshot, {
-        ownPin: pins.ownerOf(group),
+        ownPin: pins.ownerOf(group) ?? deps.externalOwnPin?.(group),
         quarantined: activeQuarantine(nowMs),
         nowMs
       })
@@ -91,6 +95,7 @@ export function createGroupFailoverEngine(deps: GroupFailoverDeps): GroupFailove
       if (!(await deps.pinNode(group, decision.target))) {
         return
       }
+      deps.clearExternalOwnPin?.(group)
       quarantinedUntil.set(decision.badLeaf, nowMs + FAILOVER_HOLD_MS)
       pins.hold(group, decision.target)
       await writeLog(

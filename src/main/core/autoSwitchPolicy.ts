@@ -35,15 +35,17 @@ export interface GroupPolicy {
   failover: boolean
   /** 是否把自动选路组追加为该组的可选成员。 */
   acceptsAutoSwitchRefs: boolean
+  /** 组处于活跃使用状态时，是否纳入通用按需带宽质量守护（自动选择与 Cursor 稳定池各自持有专属带宽闸门）。 */
+  qualityGuard: boolean
 }
 
 const GROUP_POLICY: Readonly<Record<GroupRole, GroupPolicy>> = {
-  'auto-select': { failover: false, acceptsAutoSwitchRefs: false },
-  'regional-auto': { failover: true, acceptsAutoSwitchRefs: false },
-  'cursor-dedicated': { failover: false, acceptsAutoSwitchRefs: false },
-  'probe-dedicated': { failover: false, acceptsAutoSwitchRefs: false },
-  'subscription-select': { failover: false, acceptsAutoSwitchRefs: true },
-  'subscription-managed': { failover: false, acceptsAutoSwitchRefs: false }
+  'auto-select': { failover: false, acceptsAutoSwitchRefs: false, qualityGuard: false },
+  'regional-auto': { failover: true, acceptsAutoSwitchRefs: false, qualityGuard: true },
+  'cursor-dedicated': { failover: false, acceptsAutoSwitchRefs: false, qualityGuard: false },
+  'probe-dedicated': { failover: false, acceptsAutoSwitchRefs: false, qualityGuard: true },
+  'subscription-select': { failover: false, acceptsAutoSwitchRefs: true, qualityGuard: false },
+  'subscription-managed': { failover: false, acceptsAutoSwitchRefs: false, qualityGuard: false }
 }
 
 /** 兼容配置写法（url-test / select）与控制器写法（URLTest / Selector）。 */

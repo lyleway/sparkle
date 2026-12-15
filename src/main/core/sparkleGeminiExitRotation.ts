@@ -46,6 +46,10 @@ export interface GeminiExitRotationDeps {
   /** 把组固定到指定节点；失败抛出。 */
   pinNode: (node: string) => Promise<void>
   unpinNode: () => Promise<void>
+  /** 其它 Sparkle 自动机制（如带宽守护）设的托管固定；识别后允许降级轮换接管。 */
+  externalOwnPin?: () => string | undefined
+  /** 降级轮换接管后清除外部托管固定归属。 */
+  clearExternalOwnPin?: () => void
   /** 本组上拨号失败的旁证：真实流量是否正在当前出口上大面积失败。 */
   failures: Pick<TcpDialFailureWatch, 'recentFailures'>
   now: () => number
@@ -132,7 +136,8 @@ export function createGeminiExitRotation(deps: GeminiExitRotationDeps): GeminiEx
     if (!isExitDegraded(deps.failures, nowMs, sinceOf(current, nowMs))) {
       return 'not-degraded'
     }
-    if (group.fixed && group.fixed !== pins.ownerOf(GEMINI_DEDICATED_GROUP_NAME)) {
+    const ownedPin = pins.ownerOf(GEMINI_DEDICATED_GROUP_NAME) ?? deps.externalOwnPin?.()
+    if (group.fixed && group.fixed !== ownedPin) {
       await warnOnce(
         'user-pinned',
         `exit ${current} failing real traffic, but the group is pinned to ${group.fixed}; keep it`
@@ -170,6 +175,7 @@ export function createGeminiExitRotation(deps: GeminiExitRotationDeps): GeminiEx
     }
 
     const switchedAtMs = deps.now()
+    deps.clearExternalOwnPin?.()
     limiter.record(switchedAtMs)
     quarantine.add(current, switchedAtMs)
     pins.hold(GEMINI_DEDICATED_GROUP_NAME, walk.alive)

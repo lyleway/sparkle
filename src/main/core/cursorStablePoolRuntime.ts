@@ -9,7 +9,8 @@
 //         sparkleFastLatencyOrderCore::collectNodeDelays (POS: 历史折算与迟滞) ·
 //         sparkleFastProviderCore::FAST_NODE_PROVIDER_FILENAME/FAST_NODE_PROVIDER_ID/NodeDelayMap (POS: sparkle-fast provider 文件生成) ·
 //         sparkleThroughputProbe::measureNodeThroughput/GOOGLE_TARGET/CONTROL_TARGET/ThroughputTarget (POS: 单节点下载吞吐实测) ·
-//         sparkleNodeQualityCore::ThroughputReading (POS: 节点质量闸门纯决策层) ·
+//         sparkleNodeQualityCore::ADMISSION_KBPS/ThroughputReading (POS: 节点质量闸门纯决策层) ·
+//         nodeThroughputMemory::rememberHealthyThroughputNode (POS: 跨组健康吞吐缓存) ·
 //         subscriptionQuotaCore::filterHealthySubscriptionEntries/formatExcludedSubscriptions/resolveSubscriptionOwners (POS: 订阅余量与到期健康判定) ·
 //         overrideProfile::overrideProfile (POS: 覆写层) · provider::extractProxies (POS: provider 文件热刷新) ·
 //         mihomoApi::mihomoProxies/mihomoProxyProviders/mihomoProviderLeafDelay (POS: mihomo 控制器访问层) ·
@@ -65,7 +66,8 @@ import {
   FAST_NODE_PROVIDER_ID,
   type NodeDelayMap
 } from './sparkleFastProviderCore'
-import type { ThroughputReading } from './sparkleNodeQualityCore'
+import { ADMISSION_KBPS, type ThroughputReading } from './sparkleNodeQualityCore'
+import { rememberHealthyThroughputNode } from './nodeThroughputMemory'
 import {
   CONTROL_TARGET,
   GOOGLE_TARGET,
@@ -259,6 +261,9 @@ export async function probeCursorThroughput(
 
 async function probeCursorThroughputWithLog(node: string): Promise<CursorThroughputOutcome> {
   const outcome = await probeCursorThroughput(node)
+  if (outcome.kind === 'measured' && outcome.kbps >= ADMISSION_KBPS) {
+    rememberHealthyThroughputNode(node)
+  }
   if (outcome.kind === 'measured' && outcome.kbps < CURSOR_POOL_MIN_THROUGHPUT_KBPS) {
     await log(
       `skipped ${node} (throughput ${Math.round(outcome.kbps)} KB/s < ${CURSOR_POOL_MIN_THROUGHPUT_KBPS} KB/s)`

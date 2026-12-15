@@ -6,6 +6,7 @@
 //         sparkleMailProbe/sparkleMailCurrentNodeProbe (POS: 邮件 provider 全量探测/当前节点按需复测) ·
 //         regionalUrlTestWarmup (POS: 地区组按需预热) · utils/bestEffortLog · utils/errorMessage::describeError ·
 //         autoSelectStickyPin::startAutoSelectStickyPin (POS: `自动选择` 粘性固定) ·
+//         activeGroupQualityGuard::startActiveGroupQualityGuard (POS: 地区组与专用组按需带宽质量守护) ·
 //         cursorStablePoolRuntime::startCursorStablePoolLoop (POS: Cursor 稳定池维护的运行时接线) ·
 //         cursorStablePoolPinRuntime::startCursorStablePoolPin (POS: Cursor 稳定池粘性固定接线) ·
 //         cursorStablePoolHealthRuntime::startCursorStablePoolHealthGuard (POS: Cursor 稳定池实时数据面自愈与连续时长零写盘运行时) ·
@@ -193,6 +194,11 @@ async function runPostReadyServices(): Promise<void> {
   await guarded('[GroupFailover]: start failed', async () => {
     const { startGroupFailover } = await import('./groupFailover')
     startGroupFailover()
+  })
+
+  await guarded('[ActiveGroupQuality]: start failed', async () => {
+    const { startActiveGroupQualityGuard } = await import('./activeGroupQualityGuard')
+    startActiveGroupQualityGuard()
   })
 
   await guarded('[ProfileUpdater]: init failed', async () => {
