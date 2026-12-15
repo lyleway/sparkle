@@ -1,9 +1,9 @@
 // [INPUT] cursorRuleInjection::CURSOR_RULE_HOST_MARKERS (POS: Cursor 路由规则注入)
-// [OUTPUT] RouteEvent · FailureEvent · StartupEvent · ClientDisconnectEvent · PoolEvictionEvent · CursorLogEvent · parseCursorLogLine · parseCursorClientLogLine · parseCursorAppLogLine
+// [OUTPUT] RouteEvent · FailureEvent · StartupEvent · ClientDisconnectEvent · PoolPinEvent · PoolEvictionEvent · CursorLogEvent · parseCursorLogLine · parseCursorClientLogLine · parseCursorAppLogLine
 // [POS] 节点稳定度台账的日志解析：把三类日志解析成事件——
 // ① mihomo 核心日志里的 Cursor 成功路由(info)、拨号失败(warning)与内核启动行(info，剔除重启后 60 秒宽限窗失败)；
 // ② Cursor 客户端 `Cursor Agent Host.*.log` 里的真实传输断连（`[AGENT_ERROR_DIAGNOSTICS]` 中 `countAsTransportError=true` 且 `socket_reset` / `stallAborted:true`，排除 `ResourceExhausted` 等配额错误）；
-// ③ Sparkle `app-*.log` 里的 `[CursorStablePool]` 强制换出事件（探针确认死亡、冷却放弃或数据面自愈切换），补齐探针掉线但拨号未大量报错的盲区。纯函数，不碰 IO。
+// ③ Sparkle `app-*.log` 里的 `[CursorStablePool]` 钉住起算与强制换出事件（探针确认死亡、冷却放弃或数据面自愈切换），用于统一并入 Wilson 评分并核算真实在位存活时长。纯函数，不碰 IO。
 
 import { CURSOR_RULE_HOST_MARKERS } from './cursorRuleInjection'
 
@@ -33,11 +33,19 @@ export interface ClientDisconnectEvent {
   readonly atMs: number
 }
 
-/** 稳定池强制换出事件（探针确认死亡、冷却放弃或数据面自愈切走）：捕捉频繁探针掉线但拨号日志未报错的节点。 */
+/** 稳定池新钉住起算事件：记录节点开始实际在位服务的时间，供后续强换核算真实存活时长。 */
+export interface PoolPinEvent {
+  readonly kind: 'pool-pin'
+  readonly atMs: number
+  readonly node: string
+}
+
+/** 稳定池强制换出事件（探针确认死亡、冷却放弃或数据面自愈切走），若同步切到新出口则附带 `nextNode`。 */
 export interface PoolEvictionEvent {
   readonly kind: 'pool-eviction'
   readonly atMs: number
   readonly node: string
+  readonly nextNode?: string
 }
 
 export type CursorLogEvent =
@@ -45,6 +53,7 @@ export type CursorLogEvent =
   | FailureEvent
   | StartupEvent
   | ClientDisconnectEvent
+  | PoolPinEvent
   | PoolEvictionEvent
 
 /** 目标可能是 CNAME 展开后的 `api2.cursor.sh.cdn.cloudflare.net`，所以标记后允许再跟 `.`。 */
@@ -141,11 +150,12 @@ export function parseCursorClientLogLine(line: string): ClientDisconnectEvent | 
 const APP_POOL_LINE =
   /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z)\s+\[CursorStablePool\]:\s+(.*)$/
 const CONFIRMED_DEAD_EVICTION = /^pin lost on (.+?), confirmed dead;/
-const COOLDOWN_LEFT_EVICTION = /^pinned .+? \(left (.+?)\)$/
-const DEGRADED_SWITCH_EVICTION = /^degraded switch (.+?) -> /
+const COOLDOWN_LEFT_EVICTION = /^pinned (.+?) \(left (.+)\)$/
+const DEGRADED_SWITCH_EVICTION = /^degraded switch (.+?) -> (.+) \([^()]+, count=\d+\)$/
+const PLAIN_PIN = /^pinned (.+)$/
 
-/** 解析 Sparkle `app-*.log` 中的稳定池强制换出事件，纯只读重放不额外写盘。 */
-export function parseCursorAppLogLine(line: string): PoolEvictionEvent | undefined {
+/** 解析 Sparkle `app-*.log` 中的稳定池钉住起算与强制换出事件，纯只读重放不额外写盘。 */
+export function parseCursorAppLogLine(line: string): PoolPinEvent | PoolEvictionEvent | undefined {
   if (!line.includes('[CursorStablePool]: ')) {
     return undefined
   }
@@ -158,10 +168,26 @@ export function parseCursorAppLogLine(line: string): PoolEvictionEvent | undefin
     return undefined
   }
   const body = match[2]
-  const node =
-    CONFIRMED_DEAD_EVICTION.exec(body)?.[1] ??
-    COOLDOWN_LEFT_EVICTION.exec(body)?.[1] ??
-    DEGRADED_SWITCH_EVICTION.exec(body)?.[1]
-  const trimmed = node?.trim()
-  return trimmed ? { kind: 'pool-eviction', atMs, node: trimmed } : undefined
+  const confirmedDead = CONFIRMED_DEAD_EVICTION.exec(body)?.[1]?.trim()
+  if (confirmedDead) {
+    return { kind: 'pool-eviction', atMs, node: confirmedDead }
+  }
+  const cooldownLeft = COOLDOWN_LEFT_EVICTION.exec(body)
+  if (cooldownLeft) {
+    const nextNode = cooldownLeft[1].trim()
+    const evicted = cooldownLeft[2].trim()
+    return evicted
+      ? { kind: 'pool-eviction', atMs, node: evicted, ...(nextNode ? { nextNode } : {}) }
+      : undefined
+  }
+  const degraded = DEGRADED_SWITCH_EVICTION.exec(body)
+  if (degraded) {
+    const evicted = degraded[1].trim()
+    const nextNode = degraded[2].trim()
+    return evicted
+      ? { kind: 'pool-eviction', atMs, node: evicted, ...(nextNode ? { nextNode } : {}) }
+      : undefined
+  }
+  const plainPin = PLAIN_PIN.exec(body)?.[1]?.trim()
+  return plainPin ? { kind: 'pool-pin', atMs, node: plainPin } : undefined
 }

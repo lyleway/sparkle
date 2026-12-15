@@ -335,7 +335,8 @@ async function retireFrequentDeadIncumbent(
   }
   const hasCandidate = state.members.some(
     (member) =>
-      (evidence.get(member.name)?.evictions24h ?? 0) >= INCUMBENT_EVICTION_RETIRE_THRESHOLD
+      (evidence.get(member.name)?.shortLivedEvictions24h ?? 0) >=
+      INCUMBENT_EVICTION_RETIRE_THRESHOLD
   )
   if (!hasCandidate) {
     return state
@@ -363,7 +364,7 @@ async function retireFrequentDeadIncumbent(
   )
   if (step.kind !== 'admitted') {
     await ports.log(
-      `deferred retiring frequent-dead member ${target.name} (24h evictions: ${target.evictions24h}): no qualified replacement`
+      `deferred retiring frequent-dead member ${target.name} (24h short-lived evictions: ${target.shortLivedEvictions24h}): no qualified replacement`
     )
     return state
   }
@@ -377,7 +378,7 @@ async function retireFrequentDeadIncumbent(
     }
   }
   await ports.log(
-    `retired frequent-dead member ${target.name} (24h evictions: ${target.evictions24h}), replaced with ${step.node} (${step.detail})`
+    `retired frequent-dead member ${target.name} (24h short-lived evictions: ${target.shortLivedEvictions24h}), replaced with ${step.node} (${step.detail})`
   )
   return markEvictionReload(
     admitMember(evictMembers(state, [target.name], nowMs), step.node),

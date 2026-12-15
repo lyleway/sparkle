@@ -148,7 +148,12 @@ describe('parseCursorAppLogLine', () => {
   const ts = '2026-12-14T11:49:52.544Z'
   const expectedMs = Date.parse(ts)
 
-  it('parses confirmed dead, cooldown left, and degraded switch evictions from Sparkle app logs', () => {
+  it('parses pin starts, confirmed dead, cooldown left, and degraded switch evictions from Sparkle app logs', () => {
+    assert.deepEqual(parseCursorAppLogLine(`${ts} [CursorStablePool]: pinned 🇺🇸 美国 02`), {
+      kind: 'pool-pin',
+      atMs: expectedMs,
+      node: '🇺🇸 美国 02'
+    })
     assert.deepEqual(
       parseCursorAppLogLine(
         `${ts} [CursorStablePool]: pin lost on 🇺🇸 美国 02, confirmed dead; following the pool's fallback`
@@ -156,20 +161,31 @@ describe('parseCursorAppLogLine', () => {
       { kind: 'pool-eviction', atMs: expectedMs, node: '🇺🇸 美国 02' }
     )
     assert.deepEqual(
-      parseCursorAppLogLine(`${ts} [CursorStablePool]: pinned 🇯🇵 日本 01 (left 🇺🇸 美国 02)`),
-      { kind: 'pool-eviction', atMs: expectedMs, node: '🇺🇸 美国 02' }
+      parseCursorAppLogLine(
+        `${ts} [CursorStablePool]: pinned 🇯🇵 日本 I1 | AI、Netflix(JP) | 3x (left 🇺🇸 美国 02)`
+      ),
+      {
+        kind: 'pool-eviction',
+        atMs: expectedMs,
+        node: '🇺🇸 美国 02',
+        nextNode: '🇯🇵 日本 I1 | AI、Netflix(JP) | 3x'
+      }
     )
     assert.deepEqual(
       parseCursorAppLogLine(
-        `${ts} [CursorStablePool]: degraded switch 🇯🇵 日本 01 -> 🇺🇸 美国 02 (dial-failures, count=6)`
+        `${ts} [CursorStablePool]: degraded switch 🇯🇵 日本 01 -> 🇯🇵 日本 I1 | AI、Netflix(JP) | 3x (dial-failures, count=6)`
       ),
-      { kind: 'pool-eviction', atMs: expectedMs, node: '🇯🇵 日本 01' }
+      {
+        kind: 'pool-eviction',
+        atMs: expectedMs,
+        node: '🇯🇵 日本 01',
+        nextNode: '🇯🇵 日本 I1 | AI、Netflix(JP) | 3x'
+      }
     )
   })
 
   it('ignores non-eviction pool logs and unrelated app logs', () => {
     for (const line of [
-      `${ts} [CursorStablePool]: pinned 🇺🇸 美国 02`,
       `${ts} [CursorStablePool]: restored pin on 🇺🇸 美国 02 after a single probe blip`,
       `${ts} [CursorStablePool]: admitted 🇯🇵 日本 01 (api2.cursor.sh 261ms / 258ms, 179 KB/s)`,
       `${ts} [AutoSelectSticky]: confirmed dead 🇺🇸 美国 02`

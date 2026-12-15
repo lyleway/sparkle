@@ -468,17 +468,36 @@ describe('cursorNodeEvidenceStore', () => {
   })
 
   describe('Sparkle app-*.log pool evictions', () => {
-    it('reads [CursorStablePool] forced evictions from recent app logs and flags flaky nodes as bad', async () => {
+    it('reads [CursorStablePool] pin & eviction history from app logs: bans repeated short-lived (<45m) deaths while sparing long-lived veterans', async () => {
       const start = NOW - 600_000
-      writeLog('core-2026-12-14.log', traffic('美国 02', start, 3500, 0).lines, NOW / 1000)
+      writeLog(
+        'core-2026-12-14.log',
+        [
+          ...traffic('美国 02', start, 3500, 0).lines,
+          ...traffic('日本JP-HY2', start + 1000, 12_000, 0).lines
+        ],
+        NOW / 1000
+      )
+      const vetPin1 = new Date(NOW - 5 * 60 * 60_000).toISOString()
+      const vetEv1 = new Date(NOW - 3 * 60 * 60_000).toISOString()
+      const vetPin2 = new Date(NOW - 2 * 60 * 60_000).toISOString()
+      const vetEv2 = new Date(NOW - 60 * 60_000).toISOString()
+      const usPin1 = new Date(NOW - 45 * 60_000).toISOString()
       const ev1 = new Date(NOW - 30 * 60_000).toISOString()
       const ev1Dup = new Date(NOW - 30 * 60_000 + 1000).toISOString()
+      const usPin2 = new Date(NOW - 20 * 60_000).toISOString()
       const ev2 = new Date(NOW - 10 * 60_000).toISOString()
       writeLog(
         'app-2026-12-14.log',
         [
+          `${vetPin1} [CursorStablePool]: pinned 日本JP-HY2`,
+          `${vetEv1} [CursorStablePool]: pin lost on 日本JP-HY2, confirmed dead; following the pool's fallback`,
+          `${vetPin2} [CursorStablePool]: pinned 日本JP-HY2`,
+          `${vetEv2} [CursorStablePool]: pin lost on 日本JP-HY2, confirmed dead; following the pool's fallback`,
+          `${usPin1} [CursorStablePool]: pinned 美国 02`,
           `${ev1} [CursorStablePool]: pin lost on 美国 02, confirmed dead; following the pool's fallback`,
           `${ev1Dup} [CursorStablePool]: pinned 日本 01 (left 美国 02)`,
+          `${usPin2} [CursorStablePool]: pinned 美国 02`,
           `${ev2} [CursorStablePool]: pinned 日本 01 (left 美国 02)`
         ],
         NOW / 1000
@@ -486,7 +505,11 @@ describe('cursorNodeEvidenceStore', () => {
 
       const evidence = await refresh()
       assert.equal(evidence.get('美国 02')?.tier, 'bad')
+      assert.equal(evidence.get('美国 02')?.shortLivedEvictions24h, 2)
+      assert.equal(evidence.get('日本JP-HY2')?.tier, 'unknown')
+      assert.equal(evidence.get('日本JP-HY2')?.shortLivedEvictions24h, 0)
       assert.equal(persisted().poolEvictions['美国 02']?.length, 2)
+      assert.equal(persisted().poolEvictions['日本JP-HY2']?.length, 2)
     })
   })
 })

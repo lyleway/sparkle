@@ -42,8 +42,8 @@ const CURSOR_CLIENT_DIR_PREFIX = 'Cursor'
 const CURSOR_AGENT_HOST_LOG_PREFIX = 'Cursor Agent Host.'
 const CURSOR_CLIENT_SCAN_PREFIX = 'cursor-client:'
 const CLIENT_LOG_MAX_AGE_MS = 21 * 24 * 60 * 60_000
-/** 稳定池强换事件最多保留 72 小时，只扫描近 4 天内更新过的 app-*.log 即可完整覆盖。 */
-const APP_LOG_MAX_AGE_MS = 4 * 24 * 60 * 60_000
+/** 稳定池强换事件同时计入 21 天长期 Wilson 台账与 72 小时短命熔断，扫描近 21 天内更新过的 app-*.log 即可完整覆盖。 */
+const APP_LOG_MAX_AGE_MS = CLIENT_LOG_MAX_AGE_MS
 /** 单次读取的块大小：块内的行在同一个同步段里解析完，块越大事件循环被占得越久。 */
 const READ_CHUNK_BYTES = 1024 * 1024
 /** 文件开头取这么多字节做指纹：每行以高精度时间戳起头，这段足以把文件的任意两个开头区分开。 */
@@ -63,7 +63,8 @@ const EVENT_KIND_ORDER: Readonly<Record<CursorLogEvent['kind'], number>> = {
   route: 1,
   failure: 2,
   'client-disconnect': 3,
-  'pool-eviction': 4
+  'pool-pin': 4,
+  'pool-eviction': 5
 }
 
 /** 首次访问时从磁盘载入，之后以内存为准。 */
@@ -116,7 +117,7 @@ async function listCoreLogs(): Promise<LogSourceFile[]> {
   }
 }
 
-/** 扫描近 4 天内的 `app-*.log` 读取 `[CursorStablePool]` 强制换出记录，按修改时间升序。 */
+/** 扫描近 21 天内的 `app-*.log` 读取 `[CursorStablePool]` 钉住与强制换出记录，按修改时间升序。 */
 async function listAppLogs(nowMs: number): Promise<LogSourceFile[]> {
   try {
     const cutoffMs = nowMs - APP_LOG_MAX_AGE_MS

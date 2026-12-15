@@ -1,11 +1,11 @@
-// [INPUT] cursorNodeEvidenceCore::NodeEvidence (POS: 节点稳定度台账评分) ·
+// [INPUT] cursorNodeEvidenceCore::NodeEvidence/SHORT_LIVED_EVICTION_THRESHOLD (POS: 节点稳定度台账评分与短命熔断阈值) ·
 //         cursorStablePoolCore::applyResolvedDomains/PoolCandidate/PoolCatalogEntry/PoolLiveness (POS: Cursor 稳定池纯逻辑) ·
 //         cursorStablePoolState::PoolState (POS: Cursor 稳定池状态)
 // [OUTPUT] INCUMBENT_EVICTION_RETIRE_THRESHOLD · INCUMBENT_EVICTION_RELOAD_COOLDOWN_MS · DNS_PREFETCH_LIMIT · FrequentDeadTarget · isEvictionReloadCoolingDown · pickFrequentDeadIncumbent · collectDnsPrefetchNames · applyResolvedDomainsToMap
-// [POS] Cursor 稳定池在位频死安全淘汰与按需 DNS 预取的纯决策逻辑：判断 6 小时重载冷却、筛选满足 24h 频死阈值且不受活跃流保护、
+// [POS] Cursor 稳定池在位短命频死安全淘汰与按需 DNS 预取的纯决策逻辑：判断 6 小时重载冷却、筛选满足 24h 短命死亡（存活 < 45 分钟即挂）阈值且不受活跃流保护、
 //       且移除后仍保留至少 1 个存活成员的在位节点（单轮最多 1 席），并收集/合并需预解析真实 IP 故障域的少量入围节点。
 
-import type { NodeEvidence } from './cursorNodeEvidenceCore'
+import { SHORT_LIVED_EVICTION_THRESHOLD, type NodeEvidence } from './cursorNodeEvidenceCore'
 import {
   applyResolvedDomains,
   type PoolCandidate,
@@ -14,8 +14,8 @@ import {
 } from './cursorStablePoolCore'
 import type { PoolState } from './cursorStablePoolState'
 
-/** 滚动 24 小时内被稳定池强制换出达到该次数时，允许在安全闸门保护下淘汰该在位成员。 */
-export const INCUMBENT_EVICTION_RETIRE_THRESHOLD = 3
+/** 滚动 24 小时内短命死亡（真实在位 < 45 分钟即挂）达到该次数时，允许在安全闸门保护下淘汰该在位成员（与选拔短期 bad 熔断共用同一阈值）。 */
+export const INCUMBENT_EVICTION_RETIRE_THRESHOLD = SHORT_LIVED_EVICTION_THRESHOLD
 
 /** 频死在位淘汰触发整配置重载的最短间隔（6 小时），避免频繁重载切断 provider 组连接。 */
 export const INCUMBENT_EVICTION_RELOAD_COOLDOWN_MS = 6 * 60 * 60 * 1000
@@ -25,7 +25,7 @@ export const DNS_PREFETCH_LIMIT = 24
 
 export interface FrequentDeadTarget {
   readonly name: string
-  readonly evictions24h: number
+  readonly shortLivedEvictions24h: number
 }
 
 /** 是否仍在 6 小时频死重载冷却期内（使用绝对差值防御系统时钟倒拨）。 */
@@ -36,7 +36,7 @@ export function isEvictionReloadCoolingDown(state: PoolState, nowMs: number): bo
   )
 }
 
-/** 筛出达到 24 小时频死阈值、未受活跃 Cursor 流保护、且移除后至少还有 1 个存活成员的最高优先级淘汰目标。 */
+/** 筛出达到 24 小时短命死亡阈值、未受活跃 Cursor 流保护、且移除后至少还有 1 个存活成员的最高优先级淘汰目标。 */
 export function pickFrequentDeadIncumbent(
   state: PoolState,
   liveness: PoolLiveness,
@@ -50,10 +50,10 @@ export function pickFrequentDeadIncumbent(
     .map((member, index) => ({
       name: member.name,
       index,
-      evictions24h: evidence.get(member.name)?.evictions24h ?? 0
+      shortLivedEvictions24h: evidence.get(member.name)?.shortLivedEvictions24h ?? 0
     }))
     .filter((item) => {
-      if (item.evictions24h < INCUMBENT_EVICTION_RETIRE_THRESHOLD) {
+      if (item.shortLivedEvictions24h < INCUMBENT_EVICTION_RETIRE_THRESHOLD) {
         return false
       }
       if (protectedMembers.has(item.name)) {
@@ -63,9 +63,9 @@ export function pickFrequentDeadIncumbent(
         (member) => member.name !== item.name && liveness.observed.get(member.name) === true
       )
     })
-    .sort((a, b) => b.evictions24h - a.evictions24h || b.index - a.index)
+    .sort((a, b) => b.shortLivedEvictions24h - a.shortLivedEvictions24h || b.index - a.index)
   const top = eligible[0]
-  return top ? { name: top.name, evictions24h: top.evictions24h } : undefined
+  return top ? { name: top.name, shortLivedEvictions24h: top.shortLivedEvictions24h } : undefined
 }
 
 /** 收集本轮需要解析真实公网 IP 的节点名（当前池成员 + 排名前 N 候选）。 */

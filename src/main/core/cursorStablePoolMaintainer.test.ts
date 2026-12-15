@@ -313,12 +313,12 @@ describe('maintainCursorStablePool: members that stop working', () => {
 })
 
 describe('maintainCursorStablePool: real-IP domain deduplication, protocol-agnostic ranking and safe 24h retirement', () => {
-  const evOf = (evictions24h: number): NodeEvidence => ({
-    tier: evictions24h >= 2 ? 'bad' : 'unknown',
+  const evOf = (shortLivedEvictions24h: number): NodeEvidence => ({
+    tier: shortLivedEvictions24h >= 2 ? 'bad' : 'unknown',
     failureRate: 0,
     upperBound: 0.01,
     attempts: 100,
-    evictions24h
+    shortLivedEvictions24h
   })
 
   it('deduplicates different subdomains resolving to the same real IP /24 (bypassing fake-ip)', async () => {
