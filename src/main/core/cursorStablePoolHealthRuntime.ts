@@ -28,6 +28,7 @@ import { CURSOR_DEDICATED_GROUP_NAME, CURSOR_DELAY_TEST_URL } from './cursorProx
 import { originalNodeNameOf, POOL_HEALTH_CHECK } from './cursorStablePoolCore'
 import {
   createCursorPoolHealthTracker,
+  CURSOR_HEALTH_WINDOW_MS,
   type CursorHealthVerdict
 } from './cursorStablePoolHealthCore'
 import {
@@ -50,6 +51,8 @@ const DISCOVERY_INTERVAL_MS = 5 * 60_000
 const TAIL_POLL_INTERVAL_MS = 15_000
 /** 单次增量读取上限（256 KiB），避免异常大块日志阻塞事件循环。 */
 const MAX_TAIL_READ_BYTES = 256 * 1024
+/** 实时追尾容忍的时钟轻微超前上限（60 秒），超过则视为异常时间戳丢弃。 */
+const FUTURE_EVENT_TOLERANCE_MS = 60_000
 
 type ClientLogParser = (line: string) => ClientDisconnectEvent | undefined
 
@@ -212,33 +215,33 @@ async function readAppendedDisconnects(
   parse: ClientLogParser
 ): Promise<{
   nextOffset: number
-  hit: boolean
+  eventTimes: number[]
 }> {
   const start = size - offset > MAX_TAIL_READ_BYTES ? size - MAX_TAIL_READ_BYTES : offset
   const length = size - start
   const handle = await open(filePath, 'r').catch(() => undefined)
   if (!handle) {
-    return { nextOffset: offset, hit: false }
+    return { nextOffset: offset, eventTimes: [] }
   }
   try {
     const buffer = Buffer.allocUnsafe(length)
     const { bytesRead } = await handle.read(buffer, 0, length, start)
     if (bytesRead <= 0) {
-      return { nextOffset: offset, hit: false }
+      return { nextOffset: offset, eventTimes: [] }
     }
     const lastNewline = buffer.lastIndexOf(0x0a, bytesRead - 1)
     if (lastNewline < 0) {
-      return { nextOffset: start, hit: false }
+      return { nextOffset: start, eventTimes: [] }
     }
     const text = buffer.toString('utf8', 0, lastNewline)
-    let hit = false
+    const eventTimes: number[] = []
     for (const line of text.split('\n')) {
-      if (parse(line)) {
-        hit = true
-        break
+      const event = parse(line)
+      if (event) {
+        eventTimes.push(event.atMs)
       }
     }
-    return { nextOffset: start + lastNewline + 1, hit }
+    return { nextOffset: start + lastNewline + 1, eventTimes }
   } finally {
     await handle.close().catch(() => undefined)
   }
@@ -259,34 +262,42 @@ async function pollActiveClientLogs(): Promise<void> {
       await discoverActiveClientLogs(nowMs)
       lastDiscoveryAtMs = nowMs
     }
-    let sawDisconnect = false
+    const freshEventTimes: number[] = []
+    const freshnessFloorMs = nowMs - CURSOR_HEALTH_WINDOW_MS
+    const freshnessCeilingMs = nowMs + FUTURE_EVENT_TOLERANCE_MS
     for (const [filePath, entry] of trackedFiles) {
       const info = await stat(filePath).catch(() => undefined)
       if (!info) {
         trackedFiles.delete(filePath)
         continue
       }
-      // 日志轮转或截断后长度变小：从 0 补读新内容，不能直接跳到新末尾漏掉轮转后的断连
+      // 日志轮转或截断后长度变小：从 0 补读新内容，配合事件真实 `atMs` 新鲜度过滤避免误触发历史旧断连
       const readOffset = info.size < entry.offset ? 0 : entry.offset
       if (info.size === readOffset) {
         entry.offset = readOffset
         continue
       }
-      const { nextOffset, hit } = await readAppendedDisconnects(
+      const { nextOffset, eventTimes } = await readAppendedDisconnects(
         filePath,
         readOffset,
         info.size,
         entry.parse
       )
       entry.offset = nextOffset
-      if (hit) {
-        sawDisconnect = true
+      for (const atMs of eventTimes) {
+        if (atMs >= freshnessFloorMs && atMs <= freshnessCeilingMs) {
+          freshEventTimes.push(atMs)
+        }
       }
     }
-    if (sawDisconnect) {
-      const verdict = tracker.recordClientDisconnect(Date.now())
-      if (verdict) {
-        await handleDegraded(verdict)
+    if (freshEventTimes.length > 0) {
+      freshEventTimes.sort((a, b) => a - b)
+      for (const atMs of freshEventTimes) {
+        const verdict = tracker.recordClientDisconnect(atMs)
+        if (verdict) {
+          await handleDegraded(verdict)
+          break
+        }
       }
     }
   } catch {

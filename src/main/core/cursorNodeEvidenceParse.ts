@@ -2,8 +2,8 @@
 // [OUTPUT] RouteEvent · FailureEvent · StartupEvent · ClientDisconnectEvent · PoolPinEvent · PoolEvictionEvent · CursorLogEvent · parseCursorLogLine · parseCursorClientLogLine · parseCursorMoltenLogLine · parseCursorAppLogLine
 // [POS] 节点稳定度台账的日志解析：把四类日志解析成事件——
 // ① mihomo 核心日志里的 Cursor 成功路由(info)、拨号失败(warning)与内核启动行(info，剔除重启后 60 秒宽限窗失败)；
-// ② Cursor 客户端 `Cursor Agent Host.*.log` 里的真实传输断连（`[AGENT_ERROR_DIAGNOSTICS]` 中 `countAsTransportError=true` 或关闭自动重试时的 `decision=THROW RetriableError`，且 `socket_reset` / `stallAborted:true`，排除用户取消、配额、本机断网/DNS 与服务端单流 H2 RST）；
-// ③ Cursor 3.34+ Molten 引擎 `molten/logs/molten.log` 中的代理传输超时断连（`agent.turn.outcome` 且 `outcome=error` + `error_code=unavailable` + `transport_error=timeout`）；
+// ② Cursor 客户端 `Cursor Agent Host.*.log` 里的真实传输断连（`[AGENT_ERROR_DIAGNOSTICS]` 中 `countAsTransportError=true` 或关闭自动重试时的 `decision=THROW RetriableError`，且 `socket_reset` / `stallAborted:true`，排除非 stall 的 `connectCode="Canceled"`（99.6% 为服务端 H2 CANCEL 0x8 流回收）、用户取消、配额、本机断网/DNS 与服务端单流 H2 RST）；
+// ③ Cursor 3.34+ Molten 引擎 `molten/logs/molten.log*` 中的代理传输断连（`agent.turn.outcome` 且 `outcome=error` + `transport_error=timeout|reset`，严格排除 `http2`、`unreach`、`dns`、`resource_exhausted`）；
 // ④ Sparkle `app-*.log` 里的 `[CursorStablePool]` 钉住起算与强制换出事件（探针确认死亡、冷却放弃或数据面自愈切换），用于统一并入 Wilson 评分并核算真实在位存活时长。纯函数，不碰 IO。
 
 import { CURSOR_RULE_HOST_MARKERS } from './cursorRuleInjection'
@@ -137,8 +137,9 @@ const MOLTEN_TIMESTAMP = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+
 /**
  * 解析 `Cursor Agent Host.*.log` 中的真实传输断连事件。
  * - 同时覆盖开启自动重试（`countAsTransportError=true`）与关闭自动重试（`decision=THROW RetriableError`）两条诊断路径；
- * - 严格限定 `socket_reset` 或 `stallAborted:true` / `transportFailureKind="stall"`，排除 `ResourceExhausted` 配额错、
- *   用户主动取消（`"abortOrigin":"owner"`）、本机断网/DNS 与服务端单流 H2 RST，避免把非代理故障算到代理节点头上。
+ * - 严格限定 `socket_reset` 或 `stallAborted:true` / `transportFailureKind="stall"`；
+ * - 非 stall 的 `"connectCode":"Canceled"` 在全量日志中 99.6% 为服务端单流 H2 `CANCEL (0x8)` 正常流回收（如 111–112 分钟 age_cap），必须排除防误踢健康节点；
+ * - 同步排除 `ResourceExhausted` 配额错、用户主动取消（`"abortOrigin":"owner"`）、本机断网/DNS 与服务端单流 H2 RST。
  */
 export function parseCursorClientLogLine(line: string): ClientDisconnectEvent | undefined {
   if (
@@ -148,11 +149,13 @@ export function parseCursorClientLogLine(line: string): ClientDisconnectEvent | 
   ) {
     return undefined
   }
-  if (
-    !line.includes('"transportFailureKind":"socket_reset"') &&
-    !line.includes('"stallAborted":true') &&
-    !line.includes('"transportFailureKind":"stall"')
-  ) {
+  const isStall =
+    line.includes('"stallAborted":true') || line.includes('"transportFailureKind":"stall"')
+  const isSocketReset = line.includes('"transportFailureKind":"socket_reset"')
+  if (!isStall && !isSocketReset) {
+    return undefined
+  }
+  if (!isStall && line.includes('"connectCode":"Canceled"')) {
     return undefined
   }
   if (
@@ -171,16 +174,17 @@ export function parseCursorClientLogLine(line: string): ClientDisconnectEvent | 
 }
 
 /**
- * 解析 Cursor 3.34+ Molten 引擎 `molten/logs/molten.log` 中的代理传输超时断连事件。
- * 严格限定 `agent.turn.outcome` + `outcome=error` + `error_code=unavailable` + `transport_error=timeout`，
- * 排除 `http2` 远端单流 RST、`unreach` 本机无路由与 `resource_exhausted` 配额错。
+ * 解析 Cursor 3.34+ Molten 引擎 `molten/logs/molten.log*` 中的真实代理传输断连事件。
+ * 对齐 Cursor3 `engine.cjs` 分类器白名单：仅认 `transport_error="timeout"`（ETIMEDOUT / PING timed out / H2 peer not answering）
+ * 与 `transport_error="reset"`（ECONNRESET / ECONNABORTED / EPIPE / socket hang up / Premature close），
+ * 严格排除 `http2` 远端单流 RST、`unreach` 本机无路由、`dns` 本机解析与 `resource_exhausted` 配额错。
  */
 export function parseCursorMoltenLogLine(line: string): ClientDisconnectEvent | undefined {
   if (
     !line.includes('agent.turn.outcome') ||
     !line.includes('"outcome":"error"') ||
-    !line.includes('"error_code":"unavailable"') ||
-    !line.includes('"transport_error":"timeout"')
+    line.includes('"error_code":"resource_exhausted"') ||
+    (!line.includes('"transport_error":"timeout"') && !line.includes('"transport_error":"reset"'))
   ) {
     return undefined
   }

@@ -466,26 +466,33 @@ describe('cursorNodeEvidenceStore', () => {
       assert.ok(Math.abs((second.get('台湾 02')?.failureRate ?? 0) - 2 / 4) < 1e-6)
     })
 
-    it('scans Cursor3 Molten logs and attributes post-switch timeouts back to the dying node', async () => {
+    it('scans Cursor3 Molten timeout/reset logs and drops post-switch disconnects within the 60s settle window', async () => {
       const start = NOW - 300_000
       writeLog(
         'core-2026-12-14.log',
-        [routeLine(start, '稳定池·日本 02'), routeLine(start + 10_000, '稳定池·新加坡SG-HY2')],
+        [
+          routeLine(start, '稳定池·日本 02'),
+          routeLine(start + 10_000, '稳定池·新加坡SG-HY2'),
+          routeLine(start + 80_000, '稳定池·新加坡SG-HY2')
+        ],
         1000
       )
       const moltenDir = path.join(root, 'Cursor3-data', 'molten', 'logs')
       mkdirSync(moltenDir, { recursive: true })
       const moltenLog = path.join(moltenDir, 'molten.log')
-      const timeoutLine = `${new Date(start + 21_000).toISOString()} [engine] info [composer] agent.turn.outcome {"outcome":"error","error_code":"unavailable","transport_error":"timeout"}`
-      const h2Line = `${new Date(start + 90_000).toISOString()} [engine] info [composer] agent.turn.outcome {"outcome":"error","error_code":"internal","transport_error":"http2"}`
-      writeFileSync(moltenLog, `${timeoutLine}\n${h2Line}\n`, 'utf8')
+      // 切叶后 11s 到达的滞后超时落在 60s 站稳期 → 静默丢弃不误伤新节点
+      const postSwitchTimeout = `${new Date(start + 21_000).toISOString()} [engine] info [composer] agent.turn.outcome {"outcome":"error","error_code":"unavailable","transport_error":"timeout"}`
+      // 站稳 60s 后发生的真实 reset 断连 → 记到新节点头上；同窗口的 http2 单流 RST 被排除
+      const settledReset = `${new Date(start + 85_000).toISOString()} [engine] info [composer] agent.turn.outcome {"outcome":"error","error_code":"aborted","transport_error":"reset"}`
+      const h2Line = `${new Date(start + 125_000).toISOString()} [engine] info [composer] agent.turn.outcome {"outcome":"error","error_code":"internal","transport_error":"http2"}`
+      writeFileSync(moltenLog, `${postSwitchTimeout}\n${settledReset}\n${h2Line}\n`, 'utf8')
       utimesSync(moltenLog, NOW / 1000, NOW / 1000)
 
       const evidence = await refresh()
-      assert.equal(evidence.get('日本 02')?.attempts, 2)
-      assert.ok(Math.abs((evidence.get('日本 02')?.failureRate ?? 0) - 0.5) < 1e-6)
-      assert.equal(evidence.get('新加坡SG-HY2')?.attempts, 1)
-      assert.equal(evidence.get('新加坡SG-HY2')?.failureRate, 0)
+      assert.equal(evidence.get('日本 02')?.attempts, 1)
+      assert.equal(evidence.get('日本 02')?.failureRate, 0)
+      assert.equal(evidence.get('新加坡SG-HY2')?.attempts, 3)
+      assert.ok(Math.abs((evidence.get('新加坡SG-HY2')?.failureRate ?? 0) - 1 / 3) < 1e-6)
     })
   })
 

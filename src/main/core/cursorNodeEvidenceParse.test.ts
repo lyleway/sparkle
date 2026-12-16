@@ -121,7 +121,7 @@ describe('parseCursorClientLogLine', () => {
 
   it('parses socket_reset and stallAborted transport disconnects from Cursor Agent Host logs (both auto-retry on and off)', () => {
     const resetLine = `${localTs} [warning] [AGENT_ERROR_DIAGNOSTICS] requestId=abc decision=RETRY (countAsServerError=false, countAsTransportError=true) {"transportFailureKind":"socket_reset","stallAborted":false}`
-    const stallLine = `${localTs} [warning] [AGENT_ERROR_DIAGNOSTICS] requestId=def decision=RETRY (countAsServerError=false, countAsTransportError=true) {"transportFailureKind":"stall","stallAborted":true}`
+    const stallLine = `${localTs} [warning] [AGENT_ERROR_DIAGNOSTICS] requestId=def decision=RETRY (countAsServerError=false, countAsTransportError=true) {"transportFailureKind":"stall","stallAborted":true,"connectCode":"Canceled"}`
     const manualOffLine = `${localTs} [warning] [AGENT_ERROR_DIAGNOSTICS] requestId=ghi decision=THROW RetriableError {"decision":"THROW RetriableError","willRetry":false,"abortOrigin":"none","transportFailureKind":"socket_reset","stallAborted":false,"connectCode":"Unavailable"}`
 
     assert.deepEqual(parseCursorClientLogLine(resetLine), {
@@ -138,8 +138,10 @@ describe('parseCursorClientLogLine', () => {
     })
   })
 
-  it('ignores ResourceExhausted, owner aborts, local network/DNS errors, and server H2 stream resets', () => {
+  it('ignores non-stall Canceled (H2 CANCEL 0x8), ResourceExhausted, owner aborts, local network/DNS errors, and server H2 stream resets', () => {
     for (const line of [
+      `${localTs} [warning] [AGENT_ERROR_DIAGNOSTICS] decision=RETRY (countAsServerError=false, countAsTransportError=true) {"transportFailureKind":"socket_reset","stallAborted":false,"connectCode":"Canceled"}`,
+      `${localTs} [warning] [AGENT_ERROR_DIAGNOSTICS] decision=THROW RetriableError {"abortOrigin":"none","transportFailureKind":"socket_reset","stallAborted":false,"connectCode":"Canceled"}`,
       `${localTs} [warning] [AGENT_ERROR_DIAGNOSTICS] decision=RETRY (countAsServerError=false, countAsTransportError=true) {"transportFailureKind":"other","stallAborted":false,"connectCode":"ResourceExhausted"}`,
       `${localTs} [warning] [AGENT_ERROR_DIAGNOSTICS] decision=THROW (countAsServerError=true, countAsTransportError=false) {"transportFailureKind":"socket_reset","stallAborted":false}`,
       `${localTs} [warning] [AGENT_ERROR_DIAGNOSTICS] decision=THROW RetriableError {"abortOrigin":"owner","transportFailureKind":"socket_reset","stallAborted":false}`,
@@ -162,18 +164,26 @@ describe('parseCursorMoltenLogLine', () => {
   const ts = '2026-12-16T08:16:20.705Z'
   const expectedMs = Date.parse(ts)
 
-  it('parses unavailable+timeout agent.turn.outcome lines from Molten logs', () => {
-    const line = `${ts} [engine] info [composer] agent.turn.outcome {"outcome":"error","error_type":"non_retriable","error_code":"unavailable","transport_error":"timeout"}`
-    assert.deepEqual(parseCursorMoltenLogLine(line), {
-      kind: 'client-disconnect',
-      atMs: expectedMs
-    })
+  it('parses timeout and reset agent.turn.outcome lines from Molten logs', () => {
+    const timeoutLine = `${ts} [engine] info [composer] agent.turn.outcome {"outcome":"error","error_type":"non_retriable","error_code":"unavailable","transport_error":"timeout"}`
+    const resetLine = `${ts} [engine] info [composer] agent.turn.outcome {"outcome":"error","error_type":"non_retriable","error_code":"aborted","transport_error":"reset","transport_code":"ECONNRESET"}`
+    const prematureLine = `${ts} [engine] info [composer] agent.turn.outcome {"outcome":"error","error_type":"non_retriable","error_code":"unknown","transport_error":"reset","transport_code":"ERR_STREAM_PREMATURE_CLOSE"}`
+
+    for (const line of [timeoutLine, resetLine, prematureLine]) {
+      assert.deepEqual(
+        parseCursorMoltenLogLine(line),
+        { kind: 'client-disconnect', atMs: expectedMs },
+        line
+      )
+    }
   })
 
-  it('ignores server H2 resets, local unreach, quota errors, and successful Molten outcomes', () => {
+  it('ignores server H2 resets, local unreach/dns, refused, quota errors, and successful Molten outcomes', () => {
     for (const line of [
       `${ts} [engine] info [composer] agent.turn.outcome {"outcome":"error","error_code":"internal","transport_error":"http2"}`,
       `${ts} [engine] info [composer] agent.turn.outcome {"outcome":"error","error_code":"internal","transport_error":"unreach"}`,
+      `${ts} [engine] info [composer] agent.turn.outcome {"outcome":"error","error_code":"unavailable","transport_error":"dns"}`,
+      `${ts} [engine] info [composer] agent.turn.outcome {"outcome":"error","error_code":"unavailable","transport_error":"refused"}`,
       `${ts} [engine] info [composer] agent.turn.outcome {"outcome":"error","error_code":"resource_exhausted"}`,
       `${ts} [engine] info [composer] agent.turn.outcome {"outcome":"error","error_code":"unknown"}`,
       `${ts} [engine] info [composer] agent.turn.outcome {"outcome":"success"}`,

@@ -1,12 +1,19 @@
 // [INPUT] 无外部模块依赖（纯数据结构与反序列化校验）
-// [OUTPUT] EVIDENCE_LEDGER_VERSION · NodeTally · DialBurstState · PoolEvictionRecord · ActivePoolPin · PendingConfirmedDead · LastPoolSwitch · ScanPosition · EvidenceLedger · emptyEvidenceLedger · parseEvidenceLedger
-// [POS] 节点稳定度台账的数据结构、空台账构造与落盘反序列化校验（v10），供 cursorNodeEvidenceCore 与 cursorNodeEvidenceScore 共用。
+// [OUTPUT] EVIDENCE_LEDGER_VERSION · NodeTally · DialBurstState · PoolEvictionRecord · GroupLastRoute · ActivePoolPin · PendingConfirmedDead · ScanPosition · EvidenceLedger · emptyEvidenceLedger · parseEvidenceLedger
+// [POS] 节点稳定度台账的数据结构、空台账构造与落盘反序列化校验（v11），供 cursorNodeEvidenceCore 与 cursorNodeEvidenceScore 共用。
 
-export const EVIDENCE_LEDGER_VERSION = 10
+export const EVIDENCE_LEDGER_VERSION = 11
 
 export type NodeTally = [routed: number, failed: number, evictions: number]
 export type DialBurstState = [bucket: number, count: number]
 export type PoolEvictionRecord = [atMs: number, shortLived: 0 | 1]
+
+/** 单分组最近一次成功路由记录；发生切叶时顺带记录 `switchedAtMs`，用于在 60 秒站稳期内静默丢弃滞后到达的旧流超时。 */
+export interface GroupLastRoute {
+  readonly leaf: string
+  readonly atMs: number
+  readonly switchedAtMs?: number
+}
 
 export interface ActivePoolPin {
   readonly node: string
@@ -18,13 +25,6 @@ export interface PendingConfirmedDead {
   readonly node: string
   readonly atMs: number
   readonly previousPinAtMs?: number
-}
-
-/** 最近一次出口切换记录：用于在 60 秒宽限窗内把滞后到达的旧流超时归回原出口。 */
-export interface LastPoolSwitch {
-  readonly fromNode: string
-  readonly toNode: string
-  readonly atMs: number
 }
 
 /** 一份日志已经读到哪里，以及读它时文件开头长什么样。 */
@@ -39,8 +39,8 @@ export interface EvidenceLedger {
   readonly version: typeof EVIDENCE_LEDGER_VERSION
   /** UTC 日期 → 订阅原名 → [成功路由数, 拨号/断连失败数, 稳定池强换次数]。 */
   days: Record<string, Record<string, NodeTally>>
-  /** 分组名 → 它最近一次成功路由的节点与时间，失败归属就看它。 */
-  lastRoute: Record<string, { leaf: string; atMs: number }>
+  /** 分组名 → 它最近一次成功路由的节点、时间与最近切叶时间，失败与客户端断连归属各分组独立隔离。 */
+  lastRoute: Record<string, GroupLastRoute>
   /** 连接 → 最近一次记账的失败时间，用来合并同一连接的重复失败行。 */
   recentFailures: Record<string, number>
   /** 订阅原名 → 当前 30 秒突发窗 `[窗号, 已记账拨号失败数]`，避免并发多端口把单次闪断放大几十倍。 */
@@ -49,8 +49,6 @@ export interface EvidenceLedger {
   activePoolPin?: ActivePoolPin
   /** 刚入账的 `confirmed dead` 强换暂存：用于跨增量扫描窗口识别 30 秒内同节点回钉的本机断网误报并回滚。 */
   pendingConfirmedDead?: PendingConfirmedDead
-  /** 最近一次出口切换：切走后 60 秒内到达的客户端断连归属回 `fromNode`，避免旧流 30s PING 超时误伤接盘新节点。 */
-  lastPoolSwitch?: LastPoolSwitch
   /** 订阅原名 → 近 72 小时稳定池强换记录 `[毫秒时间戳, 是否短命(0|1)]`（5 分钟去重，供滚动 24h 短命熔断与 72h proven 判定）。 */
   poolEvictions: Record<string, PoolEvictionRecord[]>
   /** 最近一次内核启动时间戳（毫秒）：之后 60 秒内的失败属于重启冲击，不记到节点头上。 */
@@ -106,15 +104,11 @@ const isPendingConfirmedDead = (value: unknown): boolean =>
     isCount(value.atMs) &&
     (value.previousPinAtMs === undefined || isCount(value.previousPinAtMs)))
 
-const isLastPoolSwitch = (value: unknown): boolean =>
-  value === undefined ||
-  (isRecord(value) &&
-    typeof value.fromNode === 'string' &&
-    typeof value.toNode === 'string' &&
-    isCount(value.atMs))
-
 const isRoute = (value: unknown): boolean =>
-  isRecord(value) && typeof value.leaf === 'string' && isCount(value.atMs)
+  isRecord(value) &&
+  typeof value.leaf === 'string' &&
+  isCount(value.atMs) &&
+  (value.switchedAtMs === undefined || isCount(value.switchedAtMs))
 
 const isScanPosition = (value: unknown): value is ScanPosition =>
   isRecord(value) && isCount(value.offset) && typeof value.head === 'string'
@@ -131,7 +125,6 @@ export function parseEvidenceLedger(value: unknown): EvidenceLedger | undefined 
     dialBurst,
     activePoolPin,
     pendingConfirmedDead,
-    lastPoolSwitch,
     poolEvictions,
     lastStartupAtMs,
     watermarkMs,
@@ -148,7 +141,6 @@ export function parseEvidenceLedger(value: unknown): EvidenceLedger | undefined 
     Object.values(dialBurst).every(isPair) &&
     isActivePoolPin(activePoolPin) &&
     isPendingConfirmedDead(pendingConfirmedDead) &&
-    isLastPoolSwitch(lastPoolSwitch) &&
     isRecord(poolEvictions) &&
     Object.values(poolEvictions).every(isEvictionRecordList) &&
     isCount(lastStartupAtMs) &&

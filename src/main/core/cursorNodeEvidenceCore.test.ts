@@ -175,16 +175,26 @@ describe('recordCursorLogEvent', () => {
     assert.deepEqual(ledger.days['2026-12-14'], { '🇹🇼 台湾 02': [2, 2, 0] })
   })
 
-  it('attributes client-disconnect to the most recently active Cursor exit across groups without blinding bypassed routes', () => {
+  it('prefers active 🎯 Cursor 专用 over background 🤖 OpenAI cursor.com polls, and falls back only when 🎯 Cursor 专用 is inactive', () => {
     const disconnect = (atMs: number): CursorLogEvent => ({ kind: 'client-disconnect', atMs })
-    const ledger = ledgerOf(
+    const activeDedicated = ledgerOf(
       route(NOON, '日本JP-HY2', '🎯 Cursor 专用'),
+      // 外围进程/浏览器经 🤖 OpenAI 访问 cursor.com 时间略晚，但专组仍在 120s 活跃窗内 → 必须归属专组
       route(NOON + 5_000, '🇹🇼 台湾 02', '🤖 OpenAI'),
-      // 最新承载 Cursor 流量的是 🤖 OpenAI[台湾 02]，断连必须记到 台湾 02 而非偏袒专组
       disconnect(NOON + 6_000)
     )
+    assert.deepEqual(activeDedicated.days['2026-12-14'], {
+      '日本JP-HY2': [1, 1, 0],
+      '🇹🇼 台湾 02': [1, 0, 0]
+    })
 
-    assert.deepEqual(ledger.days['2026-12-14'], {
+    // 关闭专组（专组超 120s 无路由）时回退至活跃的 🤖 OpenAI
+    const fallbackOnly = ledgerOf(
+      route(NOON, '日本JP-HY2', '🎯 Cursor 专用'),
+      route(NOON + 180_000, '🇹🇼 台湾 02', '🤖 OpenAI'),
+      disconnect(NOON + 181_000)
+    )
+    assert.deepEqual(fallbackOnly.days['2026-12-14'], {
       '日本JP-HY2': [1, 0, 0],
       '🇹🇼 台湾 02': [1, 1, 0]
     })
@@ -618,7 +628,8 @@ describe('parseEvidenceLedger', () => {
       { ...valid, version: 7 },
       { ...valid, version: 8 },
       { ...valid, version: 9 },
-      { ...valid, version: 11 },
+      { ...valid, version: 10 },
+      { ...valid, version: 12 },
       { ...valid, days: [] },
       { ...valid, days: { '2026-12-14': { A: [1, 0] } } },
       { ...valid, days: { '2026-12-14': { A: [1, -1, 0] } } },
@@ -626,11 +637,10 @@ describe('parseEvidenceLedger', () => {
       { ...valid, activePoolPin: { node: 1, atMs: 0 } },
       { ...valid, pendingConfirmedDead: { node: 1, atMs: 0 } },
       { ...valid, pendingConfirmedDead: { node: 'A', atMs: 1000, previousPinAtMs: -1 } },
-      { ...valid, lastPoolSwitch: { fromNode: 1, toNode: 'B', atMs: 0 } },
-      { ...valid, lastPoolSwitch: { fromNode: 'A', toNode: 'B', atMs: -1 } },
       { ...valid, poolEvictions: { A: 'bad' } },
       { ...valid, poolEvictions: { A: [[1000, 2]] } },
       { ...valid, lastRoute: { g: { leaf: 1, atMs: 0 } } },
+      { ...valid, lastRoute: { g: { leaf: 'A', atMs: 1000, switchedAtMs: -1 } } },
       { ...valid, recentFailures: { c: 'x' } },
       { ...valid, lastStartupAtMs: -1 },
       { ...valid, lastStartupAtMs: 'x' },
@@ -700,14 +710,17 @@ describe('parseEvidenceLedger', () => {
     assert.equal(degraded.days['2026-12-14'].A[2], 1)
   })
 
-  it('attributes delayed client-disconnects within 60s after failover back to the old node instead of blaming the rescuer', () => {
+  it('silently drops client-disconnects during the 60s post-switch settle window per group without cross-group interference', () => {
     const disconnect = (atMs: number): CursorLogEvent => ({ kind: 'client-disconnect', atMs })
     const ledger = emptyEvidenceLedger()
     recordCursorLogEvent(ledger, route(NOON, poolNodeNameOf('🇯🇵 日本 02')), ANYTIME)
-    // fallback 切到 新加坡SG-HY2，8 秒后稳定池钉住新节点，再过 3 秒旧节点的在途长流 30s PING 超时落盘
+    // fallback 切到 新加坡SG-HY2（即便早于 pool-eviction 8 秒）立即进入专组 60s 站稳期
     recordCursorLogEvent(ledger, route(NOON + 10_000, poolNodeNameOf('新加坡SG-HY2')), ANYTIME)
+    // 同时另一个分组 🤖 OpenAI 也发生切换，不得干扰专组站稳期
+    recordCursorLogEvent(ledger, route(NOON + 11_000, 'NodeX', '🤖 OpenAI'), ANYTIME)
+    recordCursorLogEvent(ledger, route(NOON + 12_000, 'NodeY', '🤖 OpenAI'), ANYTIME)
     recordCursorLogEvent(ledger, eviction(NOON + 18_000, '🇯🇵 日本 02', '新加坡SG-HY2'), ANYTIME)
-    // 跨扫描持久化后仍保留 60s 切出宽限
+    // 跨扫描持久化后仍保留 60s 站稳期：21s 到达的滞后断连静默丢弃（既不冤枉新节点也不盲猜旧节点）
     const reloaded = parseEvidenceLedger(JSON.parse(JSON.stringify(ledger)))
     assert.ok(reloaded)
     recordCursorLogEvent(reloaded, disconnect(NOON + 21_000), ANYTIME)
@@ -716,11 +729,14 @@ describe('parseEvidenceLedger', () => {
     recordCursorLogEvent(reloaded, disconnect(NOON + 76_000), ANYTIME)
 
     assert.deepEqual(reloaded.days['2026-12-14'], {
-      '🇯🇵 日本 02': [1, 1, 1],
-      '新加坡SG-HY2': [2, 1, 0]
+      '🇯🇵 日本 02': [1, 0, 1],
+      '新加坡SG-HY2': [2, 1, 0],
+      NodeX: [1, 0, 0],
+      NodeY: [1, 0, 0]
     })
 
     pruneEvidenceLedger(reloaded, NOON + 80_000)
-    assert.equal(reloaded.lastPoolSwitch, undefined)
+    assert.equal(reloaded.lastRoute[GROUP]?.switchedAtMs, undefined)
+    assert.equal(reloaded.lastRoute['🤖 OpenAI']?.switchedAtMs, undefined)
   })
 })
