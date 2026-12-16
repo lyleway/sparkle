@@ -1,7 +1,11 @@
 import assert from 'node:assert/strict'
 import { afterEach, before, beforeEach, describe, it, mock } from 'node:test'
 import { setImmediate as nextMacrotask } from 'node:timers/promises'
-import { CURSOR_DEDICATED_GROUP_NAME, CURSOR_DELAY_TEST_URL } from './cursorProxyGroup'
+import {
+  CURSOR_DEDICATED_GROUP_NAME,
+  CURSOR_DEDICATED_GROUP_NAMES,
+  CURSOR_DELAY_TEST_URL
+} from './cursorProxyGroup'
 import { POOL_HEALTH_CHECK, poolNodeNameOf } from './cursorStablePoolCore'
 import type * as PinRuntime from './cursorStablePoolPinRuntime'
 
@@ -17,7 +21,7 @@ interface Group {
 }
 
 const world = {
-  group: { type: 'Fallback', now: A, fixed: '', all: [A, B] } as Group,
+  groups: {} as Record<string, Group>,
   alive: new Set<string>(),
   probed: new Set<string>(),
   detailError: undefined as Error | undefined,
@@ -27,7 +31,12 @@ const world = {
 }
 
 function resetWorld(): void {
-  world.group = { type: 'Fallback', now: A, fixed: '', all: [A, B] }
+  world.groups = Object.fromEntries(
+    CURSOR_DEDICATED_GROUP_NAMES.map((name) => [
+      name,
+      { type: 'Fallback', now: A, fixed: '', all: [A, B] } as Group
+    ])
+  )
   world.alive = new Set([A, B])
   world.probed = new Set([A, B])
   world.detailError = undefined
@@ -40,6 +49,7 @@ function installMocks(): void {
   mock.module('./cursorStablePoolHealthRuntime', {
     exports: {
       observeCursorActiveNode: (): void => undefined,
+      quarantineCursorNode: (): void => undefined,
       resetCursorHealthTracker: (): void => undefined
     }
   })
@@ -58,13 +68,14 @@ function installMocks(): void {
           throw world.detailError
         }
         world.calls.push(`detail:${name}`)
-        return { ...world.group, all: [...world.group.all] }
+        const g = world.groups[name]
+        return { ...g, all: [...g.all] }
       },
       mihomoProxies: async (): Promise<{
         proxies: Record<string, { alive: boolean; history: Array<{ time: string; delay: number }> }>
       }> => ({
         proxies: Object.fromEntries(
-          world.group.all.map((name) => [
+          [A, B].map((name) => [
             name,
             {
               alive: world.alive.has(name),
@@ -81,13 +92,13 @@ function installMocks(): void {
         options?: { source?: string }
       ): Promise<boolean> => {
         world.calls.push(`change:${group}:${node}:${options?.source ?? 'auto'}`)
-        world.group.fixed = node
-        world.group.now = node
+        world.groups[group].fixed = node
+        world.groups[group].now = node
         return true
       },
       mihomoUnfixedProxy: async (group: string): Promise<void> => {
         world.calls.push(`unfix:${group}`)
-        world.group.fixed = ''
+        world.groups[group].fixed = ''
       },
       mihomoProxyDelay: async (
         node: string,
@@ -130,8 +141,10 @@ describe('cursorStablePoolPinRuntime', () => {
     assert.ok(!world.calls.some((call) => call.startsWith('change:')))
     await tick()
 
-    assert.ok(world.calls.includes(`change:${CURSOR_DEDICATED_GROUP_NAME}:${A}:stable-pool-pin`))
-    assert.deepEqual(world.logs, ['[CursorStablePool]: pinned 日本 02\n'])
+    for (const groupName of CURSOR_DEDICATED_GROUP_NAMES) {
+      assert.ok(world.calls.includes(`change:${groupName}:${A}:stable-pool-pin`))
+      assert.ok(world.logs.includes(`[CursorStablePool]: [${groupName}] pinned 日本 02\n`))
+    }
   })
 
   it('starts one timer no matter how often it is called', async () => {
@@ -140,7 +153,7 @@ describe('cursorStablePoolPinRuntime', () => {
 
     await tick()
 
-    assert.equal(world.detailCalls, 1)
+    assert.equal(world.detailCalls, CURSOR_DEDICATED_GROUP_NAMES.length)
   })
 
   it('stays silent while the pool group does not exist, then pins once it appears', async () => {
@@ -148,7 +161,7 @@ describe('cursorStablePoolPinRuntime', () => {
     runtime.startCursorStablePoolPin()
     await tick(3)
     assert.deepEqual(world.logs, [])
-    assert.equal(world.detailCalls, 3, 'it keeps polling')
+    assert.equal(world.detailCalls, 3 * CURSOR_DEDICATED_GROUP_NAMES.length, 'it keeps polling')
 
     world.detailError = undefined
     await tick(2)
@@ -170,14 +183,14 @@ describe('cursorStablePoolPinRuntime', () => {
     await tick(2)
     world.calls = []
 
-    world.group.fixed = ''
-    world.group.now = B
+    world.groups[CURSOR_DEDICATED_GROUP_NAME].fixed = ''
+    world.groups[CURSOR_DEDICATED_GROUP_NAME].now = B
     await tick()
 
-    assert.deepEqual(world.calls.slice(0, 2), [
-      `detail:${CURSOR_DEDICATED_GROUP_NAME}`,
-      `delay:${A}:${CURSOR_DELAY_TEST_URL}:${POOL_HEALTH_CHECK.timeout}`
-    ])
+    assert.ok(world.calls.includes(`detail:${CURSOR_DEDICATED_GROUP_NAME}`))
+    assert.ok(
+      world.calls.includes(`delay:${A}:${CURSOR_DELAY_TEST_URL}:${POOL_HEALTH_CHECK.timeout}`)
+    )
     assert.ok(world.calls.includes(`change:${CURSOR_DEDICATED_GROUP_NAME}:${A}:stable-pool-pin`))
   })
 
@@ -186,7 +199,7 @@ describe('cursorStablePoolPinRuntime', () => {
     await tick(2)
     world.calls = []
 
-    world.group.fixed = ''
+    world.groups[CURSOR_DEDICATED_GROUP_NAME].fixed = ''
     runtime.notifyStablePoolUnfixed('自动选择')
     await tick()
     assert.ok(
@@ -194,10 +207,10 @@ describe('cursorStablePoolPinRuntime', () => {
       'another group says nothing about this pin, so the lost pin is retested'
     )
 
-    world.group.fixed = A
+    world.groups[CURSOR_DEDICATED_GROUP_NAME].fixed = A
     await tick()
     world.calls = []
-    world.group.fixed = ''
+    world.groups[CURSOR_DEDICATED_GROUP_NAME].fixed = ''
     runtime.notifyStablePoolUnfixed(CURSOR_DEDICATED_GROUP_NAME)
     await tick()
 
@@ -217,7 +230,7 @@ describe('cursorStablePoolPinRuntime', () => {
   })
 
   it('releases an orphan pin immediately when pollStablePoolPinNow is triggered', async () => {
-    world.group.fixed = poolNodeNameOf('已移除节点')
+    world.groups[CURSOR_DEDICATED_GROUP_NAME].fixed = poolNodeNameOf('已移除节点')
 
     await runtime.pollStablePoolPinNow()
 
@@ -225,7 +238,7 @@ describe('cursorStablePoolPinRuntime', () => {
   })
 
   it('releases an orphan pin through the controller API', async () => {
-    world.group.fixed = poolNodeNameOf('已移除节点')
+    world.groups[CURSOR_DEDICATED_GROUP_NAME].fixed = poolNodeNameOf('已移除节点')
     runtime.startCursorStablePoolPin()
 
     await tick()

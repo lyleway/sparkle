@@ -5,12 +5,13 @@
 // [POS] Cursor 路由规则注入：私网直连保底 + 进程路径正则规则 → `🎯 Cursor 专用`（命中进程的非局域网连接统一走专用组）；清理未限定路径的 Cursor 规则。规则文本一律经 `ruleSyntax` 读取。
 
 import {
+  CURSOR_DEDICATED_GROUP_PROCESS_PATH_PATTERNS,
   CURSOR_DEDICATED_PROCESS_PATH_PATTERNS,
   CURSOR_DIRECT_FALLBACK_APP_PATH_PREFIXES,
   CURSOR_NODE_SELECT_APP_PATH_PREFIXES
 } from './cursorAppBundlePathsCore'
 import {
-  CURSOR_DEDICATED_GROUP_NAME,
+  CURSOR_DEDICATED_GROUP_NAMES,
   LEGACY_CURSOR_DEDICATED_GROUP_NAMES,
   resolveCursorStableSelectorGroup,
   resolveGeneralProxySelectGroup
@@ -62,8 +63,8 @@ function resolveExplicitPatterns(
     .filter((pattern) => !reserved.has(pattern))
 }
 
-const CURSOR_DEDICATED_GROUP_NAMES = new Set<string>([
-  CURSOR_DEDICATED_GROUP_NAME,
+const CURSOR_DEDICATED_GROUP_NAME_SET = new Set<string>([
+  ...CURSOR_DEDICATED_GROUP_NAMES,
   ...LEGACY_CURSOR_DEDICATED_GROUP_NAMES
 ])
 
@@ -124,7 +125,7 @@ export function stripUnscopedCursorDedicatedRules(profile: MihomoConfig): void {
 
   profile.rules = rules.filter((rule) => {
     const parsed = parseRule(rule)
-    if (!parsed || !CURSOR_DEDICATED_GROUP_NAMES.has(parsed.policy)) {
+    if (!parsed || !CURSOR_DEDICATED_GROUP_NAME_SET.has(parsed.policy)) {
       return true
     }
 
@@ -158,17 +159,25 @@ export function injectCursorDomainRules(
   directFallbackPathPrefixes: readonly string[] = CURSOR_DIRECT_FALLBACK_APP_PATH_PREFIXES,
   nodeSelectPathPrefixes: readonly string[] = CURSOR_NODE_SELECT_APP_PATH_PREFIXES
 ): void {
-  const groups = profile['proxy-groups'] as ControllerMixedGroup[] | undefined
-  const dedicatedGroup = resolveCursorStableSelectorGroup(groups ?? [])?.name
-  const nodeSelectGroup = resolveGeneralProxySelectGroup(groups ?? [])?.name
+  const groups = (profile['proxy-groups'] as ControllerMixedGroup[] | undefined) ?? []
+  const groupNames = new Set(groups.map((group) => group.name))
+  const dedicatedGroup = resolveCursorStableSelectorGroup(groups)?.name
+  const nodeSelectGroup = resolveGeneralProxySelectGroup(groups)?.name
 
   const rules = (profile.rules as string[] | undefined) ?? []
   const existing = new Set(rules.map((rule) => rule.trim()))
   const prefix: string[] = []
 
   const explicitDedicated = resolveExplicitPatterns(appPathPrefixes, new Set())
-  const dedicatedPatterns =
-    explicitDedicated.length > 0 ? explicitDedicated : [...CURSOR_DEDICATED_PROCESS_PATH_PATTERNS]
+  const defaultDedicatedSpecs = CURSOR_DEDICATED_GROUP_PROCESS_PATH_PATTERNS.filter((spec) =>
+    groupNames.has(spec.group)
+  )
+  const usePerClientSpecs = explicitDedicated.length === 0 && defaultDedicatedSpecs.length > 0
+  const dedicatedPatterns = usePerClientSpecs
+    ? defaultDedicatedSpecs.flatMap((spec) => spec.patterns)
+    : explicitDedicated.length > 0
+      ? explicitDedicated
+      : [...CURSOR_DEDICATED_PROCESS_PATH_PATTERNS]
   const nodeSelectPatterns = resolveExplicitPatterns(
     nodeSelectPathPrefixes,
     new Set(dedicatedPatterns)
@@ -177,7 +186,8 @@ export function injectCursorDomainRules(
     directFallbackPathPrefixes,
     new Set([...dedicatedPatterns, ...nodeSelectPatterns])
   )
-  const hasDedicatedWork = Boolean(dedicatedGroup && dedicatedPatterns.length > 0)
+  const hasDedicatedWork =
+    usePerClientSpecs || Boolean(dedicatedGroup && dedicatedPatterns.length > 0)
   const hasNodeSelectWork = Boolean(nodeSelectGroup && nodeSelectPatterns.length > 0)
   const hasDirectFallbackWork = fallbackPatterns.length > 0
   if (!hasDedicatedWork && !hasNodeSelectWork && !hasDirectFallbackWork) {
@@ -188,7 +198,11 @@ export function injectCursorDomainRules(
   for (const lanRule of CURSOR_LAN_DIRECT_RULES) {
     pushRuleIfMissing(prefix, existing, lanRule)
   }
-  if (hasDedicatedWork && dedicatedGroup) {
+  if (usePerClientSpecs) {
+    for (const spec of defaultDedicatedSpecs) {
+      injectPathScopedRules(prefix, existing, spec.group, spec.patterns)
+    }
+  } else if (hasDedicatedWork && dedicatedGroup) {
     injectPathScopedRules(prefix, existing, dedicatedGroup, dedicatedPatterns)
   }
   if (hasNodeSelectWork && nodeSelectGroup) {

@@ -70,7 +70,9 @@ describe('factory: runtime config pipeline', () => {
 
       assert.deepEqual(groupNames(config), [
         '自动选择',
-        '🎯 Cursor 专用',
+        '🎯 Cursor 主专用',
+        '🎯 Cursor Latest 专用',
+        '🎯 Cursor 3 专用',
         'gemini专用',
         '📧 邮件专用',
         '__sparkle_mail_probe__',
@@ -104,7 +106,7 @@ describe('factory: runtime config pipeline', () => {
         'stringify_runtime'
       ]
       assert.deepEqual(rig.steps().slice(0, -1), expected)
-      assert.equal(rig.steps().at(-1), 'done groups=10')
+      assert.equal(rig.steps().at(-1), 'done groups=12')
     })
 
     it('adds every built-in rule set around the subscription’s rules', async () => {
@@ -120,7 +122,9 @@ describe('factory: runtime config pipeline', () => {
         'DOMAIN-SUFFIX,gemini.google.com,gemini专用',
         'DOMAIN-SUFFIX,aistudio.google.com,gemini专用',
         'DOMAIN,imap.gmail.com,📧 邮件专用',
-        `PROCESS-PATH-REGEX,${CURSOR_APP_BUNDLE_PATH_PATTERN},🎯 Cursor 专用`,
+        'PROCESS-PATH-REGEX,/Applications/Cursor-Latest\\.app/,🎯 Cursor Latest 专用',
+        'PROCESS-PATH-REGEX,/Applications/Cursor3\\.app/,🎯 Cursor 3 专用',
+        `PROCESS-PATH-REGEX,${CURSOR_APP_BUNDLE_PATH_PATTERN},🎯 Cursor 主专用`,
         `DOMAIN-SUFFIX,example.com,${GROUP}`
       ]) {
         assert.ok(rules.includes(expected), expected)
@@ -354,7 +358,7 @@ describe('factory: runtime config pipeline', () => {
       state.appConfig = { cursorBidiOptimize: false }
       const plain = rulesOf(await rig.generate())
 
-      const bundleRule = `PROCESS-PATH-REGEX,${CURSOR_APP_BUNDLE_PATH_PATTERN},🎯 Cursor 专用`
+      const bundleRule = `PROCESS-PATH-REGEX,${CURSOR_APP_BUNDLE_PATH_PATTERN},🎯 Cursor 主专用`
       assert.ok(optimised.includes(bundleRule))
       assert.ok(!plain.includes(bundleRule))
     })

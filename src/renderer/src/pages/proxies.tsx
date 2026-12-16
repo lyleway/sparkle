@@ -41,7 +41,7 @@ import { useProxyGroupState } from '@renderer/hooks/use-proxy-group-state'
 import ProbeWarmupChip from '@renderer/components/proxies/probe-warmup-chip'
 import {
   AGY_DEDICATED_GROUP_NAME,
-  CURSOR_DEDICATED_GROUP_NAME,
+  CURSOR_DEDICATED_GROUP_NAMES,
   GROK_DEDICATED_GROUP_NAME
 } from '@sparkle-core/cursorProxyGroup'
 import { dedicatedGroupIdOf, type DedicatedGroupId } from '@sparkle-core/dedicatedGroups'
@@ -61,7 +61,9 @@ const Proxies: React.FC = () => {
   )
   const agyProbeSnapshot = useAgyProbeSnapshot()
   const grokProbeSnapshot = useGrokProbeSnapshot()
-  const cursorActiveKey = liveGroups.find((g) => g.name === CURSOR_DEDICATED_GROUP_NAME)?.now ?? ''
+  const cursorActiveKey = CURSOR_DEDICATED_GROUP_NAMES.map(
+    (name) => liveGroups.find((g) => g.name === name)?.now ?? ''
+  ).join('|')
   const cursorPoolStatus = useCursorPoolStatus(cursorActiveKey)
   const { appConfig } = useAppConfig()
   const {
@@ -285,10 +287,9 @@ const Proxies: React.FC = () => {
                 : undefined
             }
             cursorStatus={
-              grps[groupIndex].name === CURSOR_DEDICATED_GROUP_NAME &&
-              proxy.name === grps[groupIndex].now &&
-              cursorPoolStatus.activeNode === proxy.name
-                ? cursorPoolStatus
+              cursorPoolStatus[grps[groupIndex].name]?.activeNode === proxy.name &&
+              proxy.name === grps[groupIndex].now
+                ? cursorPoolStatus[grps[groupIndex].name]
                 : undefined
             }
           />

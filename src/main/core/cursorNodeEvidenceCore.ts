@@ -19,7 +19,11 @@ import type {
   PoolEvictionRecord
 } from './cursorNodeEvidenceSchema'
 import { EVICTION_RETENTION_MS, SHORT_LIVED_UPTIME_MS } from './cursorNodeEvidenceScore'
-import { CURSOR_DEDICATED_GROUP_NAME } from './cursorProxyGroup'
+import {
+  CURSOR_DEDICATED_GROUP_NAME,
+  CURSOR_DEDICATED_GROUP_NAMES,
+  isCursorDedicatedGroupName
+} from './cursorProxyGroup'
 import { originalNodeNameOf } from './cursorStablePoolCore'
 
 export {
@@ -179,16 +183,33 @@ function isInPostSwitchSettleGrace(route: GroupLastRoute, atMs: number): boolean
 }
 
 /**
- * 优先归属 120 秒内活跃的 `🎯 Cursor 专用`（隔离浏览器或外围轮询经 `🤖 OpenAI` 访问 `cursor.com` 导致的跨组串台）；
- * 仅当专组未启用/不活跃时，回退至其余分组中时间最新的活跃出口。若所选分组正处于切叶后 60 秒站稳期则返回 `undefined` 静默丢弃。
+ * 优先归属客户端明确所属的 Cursor 专用组；未带组名时优先任意 120 秒内活跃的 Cursor 专用组，
+ * 仅当专用组均不活跃时回退至其余分组中最新活跃出口。若所选分组正处于切叶后 60 秒站稳期则静默丢弃。
  */
 function resolveClientDisconnectLeaf(
   lastRoute: Readonly<Record<string, GroupLastRoute>>,
-  atMs: number
+  atMs: number,
+  group?: string
 ): string | undefined {
-  const dedicated = lastRoute[CURSOR_DEDICATED_GROUP_NAME]
-  let chosen: GroupLastRoute | undefined =
-    dedicated && isWithinAttributionWindow(dedicated, atMs) ? dedicated : undefined
+  let chosen: GroupLastRoute | undefined
+  if (group) {
+    const exact = lastRoute[group]
+    if (exact && isWithinAttributionWindow(exact, atMs)) {
+      chosen = exact
+    }
+  }
+  if (!chosen) {
+    for (const dedicatedName of CURSOR_DEDICATED_GROUP_NAMES) {
+      const candidate = lastRoute[dedicatedName]
+      if (
+        candidate &&
+        isWithinAttributionWindow(candidate, atMs) &&
+        (!chosen || candidate.atMs > chosen.atMs)
+      ) {
+        chosen = candidate
+      }
+    }
+  }
   if (!chosen) {
     for (const route of Object.values(lastRoute)) {
       if (isWithinAttributionWindow(route, atMs) && (!chosen || route.atMs > chosen.atMs)) {
@@ -240,17 +261,16 @@ export function recordCursorLogEvent(
   }
   ledger.watermarkMs = Math.max(ledger.watermarkMs, event.atMs)
 
-  if (
-    ledger.pendingConfirmedDead &&
-    event.atMs - ledger.pendingConfirmedDead.atMs > SAME_NODE_REPIN_FALSE_EVICTION_MS
-  ) {
-    ledger.pendingConfirmedDead = undefined
+  for (const [group, pending] of Object.entries(ledger.pendingConfirmedDeads)) {
+    if (event.atMs - pending.atMs > SAME_NODE_REPIN_FALSE_EVICTION_MS) {
+      delete ledger.pendingConfirmedDeads[group]
+    }
   }
 
   if (event.kind === 'startup') {
     ledger.lastStartupAtMs = Math.max(ledger.lastStartupAtMs, event.atMs)
-    ledger.activePoolPin = undefined
-    ledger.pendingConfirmedDead = undefined
+    ledger.activePoolPins = {}
+    ledger.pendingConfirmedDeads = {}
     return
   }
 
@@ -259,19 +279,24 @@ export function recordCursorLogEvent(
     const leaf = poolLeaf ?? event.leaf
     updateGroupLastRoute(ledger.lastRoute, event.group, leaf, event.atMs)
     tallyOf(ledger, event.atMs, leaf)[0] += 1
-    if (poolLeaf && ledger.pendingConfirmedDead && poolLeaf !== ledger.pendingConfirmedDead.node) {
-      ledger.pendingConfirmedDead = undefined
+    const pinGroup = isCursorDedicatedGroupName(event.group)
+      ? event.group
+      : CURSOR_DEDICATED_GROUP_NAME
+    const pending = ledger.pendingConfirmedDeads[pinGroup]
+    if (poolLeaf && pending && poolLeaf !== pending.node) {
+      delete ledger.pendingConfirmedDeads[pinGroup]
     }
     // 重启后若 cache.db 直接保留了固定节点，不会再输出 pinned 日志；用首条稳定池路由补全起算时间，且绝不覆盖已有在位起算。
-    if (poolLeaf && !ledger.activePoolPin) {
-      ledger.activePoolPin = { node: poolLeaf, atMs: event.atMs }
+    if (poolLeaf && !ledger.activePoolPins[pinGroup]) {
+      ledger.activePoolPins[pinGroup] = { node: poolLeaf, atMs: event.atMs }
     }
     return
   }
 
   if (event.kind === 'pool-pin') {
+    const pinGroup = event.group ?? CURSOR_DEDICATED_GROUP_NAME
     const leaf = originalNodeNameOf(event.node) ?? event.node
-    const pending = ledger.pendingConfirmedDead
+    const pending = ledger.pendingConfirmedDeads[pinGroup]
     if (
       pending &&
       pending.node === leaf &&
@@ -279,13 +304,13 @@ export function recordCursorLogEvent(
       event.atMs - pending.atMs <= SAME_NODE_REPIN_FALSE_EVICTION_MS
     ) {
       rollbackPoolEviction(ledger, pending)
-      ledger.activePoolPin = { node: leaf, atMs: pending.previousPinAtMs ?? event.atMs }
-      ledger.pendingConfirmedDead = undefined
+      ledger.activePoolPins[pinGroup] = { node: leaf, atMs: pending.previousPinAtMs ?? event.atMs }
+      delete ledger.pendingConfirmedDeads[pinGroup]
       return
     }
-    ledger.pendingConfirmedDead = undefined
-    if (ledger.activePoolPin?.node !== leaf) {
-      ledger.activePoolPin = { node: leaf, atMs: event.atMs }
+    delete ledger.pendingConfirmedDeads[pinGroup]
+    if (ledger.activePoolPins[pinGroup]?.node !== leaf) {
+      ledger.activePoolPins[pinGroup] = { node: leaf, atMs: event.atMs }
     }
     return
   }
@@ -296,13 +321,14 @@ export function recordCursorLogEvent(
     event.atMs - ledger.lastStartupAtMs <= STARTUP_GRACE_MS
 
   if (event.kind === 'pool-eviction') {
+    const pinGroup = event.group ?? CURSOR_DEDICATED_GROUP_NAME
     const leaf = originalNodeNameOf(event.node) ?? event.node
     const nextLeaf = event.nextNode
       ? (originalNodeNameOf(event.nextNode) ?? event.nextNode)
       : undefined
-    ledger.pendingConfirmedDead = undefined
+    delete ledger.pendingConfirmedDeads[pinGroup]
     if (!inStartupGrace) {
-      const pinned = ledger.activePoolPin
+      const pinned = ledger.activePoolPins[pinGroup]
       const shortLived: 0 | 1 =
         pinned?.node === leaf &&
         event.atMs >= pinned.atMs &&
@@ -312,7 +338,7 @@ export function recordCursorLogEvent(
       if (recordPoolEviction(ledger.poolEvictions, leaf, event.atMs, shortLived)) {
         tallyOf(ledger, event.atMs, leaf)[2] += 1
         if (event.confirmedDead && !nextLeaf) {
-          ledger.pendingConfirmedDead = {
+          ledger.pendingConfirmedDeads[pinGroup] = {
             node: leaf,
             atMs: event.atMs,
             ...(pinned?.node === leaf ? { previousPinAtMs: pinned.atMs } : {})
@@ -321,10 +347,10 @@ export function recordCursorLogEvent(
       }
     }
     if (nextLeaf) {
-      updateGroupLastRoute(ledger.lastRoute, CURSOR_DEDICATED_GROUP_NAME, nextLeaf, event.atMs)
-      ledger.activePoolPin = { node: nextLeaf, atMs: event.atMs }
-    } else if (ledger.activePoolPin?.node === leaf) {
-      ledger.activePoolPin = undefined
+      updateGroupLastRoute(ledger.lastRoute, pinGroup, nextLeaf, event.atMs)
+      ledger.activePoolPins[pinGroup] = { node: nextLeaf, atMs: event.atMs }
+    } else if (ledger.activePoolPins[pinGroup]?.node === leaf) {
+      delete ledger.activePoolPins[pinGroup]
     }
     return
   }
@@ -334,11 +360,11 @@ export function recordCursorLogEvent(
   }
 
   if (event.kind === 'client-disconnect') {
-    const leaf = resolveClientDisconnectLeaf(ledger.lastRoute, event.atMs)
-    if (
-      leaf &&
-      rememberConnectionFailure(ledger.recentFailures, CLIENT_DISCONNECT_KEY, event.atMs)
-    ) {
+    const leaf = resolveClientDisconnectLeaf(ledger.lastRoute, event.atMs, event.group)
+    const dedupeKey = event.group
+      ? `${CLIENT_DISCONNECT_KEY}:${event.group}`
+      : CLIENT_DISCONNECT_KEY
+    if (leaf && rememberConnectionFailure(ledger.recentFailures, dedupeKey, event.atMs)) {
       tallyOf(ledger, event.atMs, leaf)[1] += 1
     }
     return
@@ -377,11 +403,10 @@ export function pruneEvidenceLedger(ledger: EvidenceLedger, nowMs: number): void
       delete ledger.poolEvictions[node]
     }
   }
-  if (
-    ledger.pendingConfirmedDead &&
-    nowMs - ledger.pendingConfirmedDead.atMs > SAME_NODE_REPIN_FALSE_EVICTION_MS
-  ) {
-    ledger.pendingConfirmedDead = undefined
+  for (const [group, pending] of Object.entries(ledger.pendingConfirmedDeads)) {
+    if (nowMs - pending.atMs > SAME_NODE_REPIN_FALSE_EVICTION_MS) {
+      delete ledger.pendingConfirmedDeads[group]
+    }
   }
   for (const [group, route] of Object.entries(ledger.lastRoute)) {
     if (

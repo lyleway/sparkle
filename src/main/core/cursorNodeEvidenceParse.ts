@@ -32,6 +32,8 @@ export interface StartupEvent {
 export interface ClientDisconnectEvent {
   readonly kind: 'client-disconnect'
   readonly atMs: number
+  /** 由客户端应用数据目录解析出的所属 Cursor 专用组（可选，缺省回退活跃专用组）。 */
+  readonly group?: string
 }
 
 /** 稳定池新钉住起算事件：记录节点开始实际在位服务的时间，供后续强换核算真实存活时长。 */
@@ -39,6 +41,7 @@ export interface PoolPinEvent {
   readonly kind: 'pool-pin'
   readonly atMs: number
   readonly node: string
+  readonly group?: string
 }
 
 /** 稳定池强制换出事件（探针确认死亡、冷却放弃或数据面自愈切走），若同步切到新出口则附带 `nextNode`。 */
@@ -46,6 +49,7 @@ export interface PoolEvictionEvent {
   readonly kind: 'pool-eviction'
   readonly atMs: number
   readonly node: string
+  readonly group?: string
   readonly nextNode?: string
   /** 仅 `pin lost on X, confirmed dead;` 置为 true：若 30 秒内原样重新钉回同一节点且期间未切走，说明是本机断网/清路由误报，账本可撤销。 */
   readonly confirmedDead?: boolean
@@ -197,13 +201,13 @@ export function parseCursorMoltenLogLine(line: string): ClientDisconnectEvent | 
 }
 
 const APP_POOL_LINE =
-  /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z)\s+\[CursorStablePool\]:\s+(.*)$/
+  /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z)\s+\[CursorStablePool\]:\s+(?:\[([^\]]+)\]\s+)?(.*)$/
 const CONFIRMED_DEAD_EVICTION = /^pin lost on (.+?), confirmed dead;/
 const COOLDOWN_LEFT_EVICTION = /^pinned (.+?) \(left (.+)\)$/
 const DEGRADED_SWITCH_EVICTION = /^degraded switch (.+?) -> (.+) \([^()]+, count=\d+\)$/
 const PLAIN_PIN = /^pinned (.+)$/
 
-/** 解析 Sparkle `app-*.log` 中的稳定池钉住起算与强制换出事件，纯只读重放不额外写盘。 */
+/** 解析 Sparkle `app-*.log` 中的稳定池钉住起算与强制换出事件（兼容单组旧行与 `[<group>]` 多组行），纯只读重放不额外写盘。 */
 export function parseCursorAppLogLine(line: string): PoolPinEvent | PoolEvictionEvent | undefined {
   if (!line.includes('[CursorStablePool]: ')) {
     return undefined
@@ -216,17 +220,25 @@ export function parseCursorAppLogLine(line: string): PoolPinEvent | PoolEviction
   if (Number.isNaN(atMs)) {
     return undefined
   }
-  const body = match[2]
+  const group = match[2]?.trim()
+  const groupField = group ? { group } : {}
+  const body = match[3]
   const confirmedDead = CONFIRMED_DEAD_EVICTION.exec(body)?.[1]?.trim()
   if (confirmedDead) {
-    return { kind: 'pool-eviction', atMs, node: confirmedDead, confirmedDead: true }
+    return { kind: 'pool-eviction', atMs, node: confirmedDead, confirmedDead: true, ...groupField }
   }
   const cooldownLeft = COOLDOWN_LEFT_EVICTION.exec(body)
   if (cooldownLeft) {
     const nextNode = cooldownLeft[1].trim()
     const evicted = cooldownLeft[2].trim()
     return evicted
-      ? { kind: 'pool-eviction', atMs, node: evicted, ...(nextNode ? { nextNode } : {}) }
+      ? {
+          kind: 'pool-eviction',
+          atMs,
+          node: evicted,
+          ...groupField,
+          ...(nextNode ? { nextNode } : {})
+        }
       : undefined
   }
   const degraded = DEGRADED_SWITCH_EVICTION.exec(body)
@@ -234,9 +246,15 @@ export function parseCursorAppLogLine(line: string): PoolPinEvent | PoolEviction
     const evicted = degraded[1].trim()
     const nextNode = degraded[2].trim()
     return evicted
-      ? { kind: 'pool-eviction', atMs, node: evicted, ...(nextNode ? { nextNode } : {}) }
+      ? {
+          kind: 'pool-eviction',
+          atMs,
+          node: evicted,
+          ...groupField,
+          ...(nextNode ? { nextNode } : {})
+        }
       : undefined
   }
   const plainPin = PLAIN_PIN.exec(body)?.[1]?.trim()
-  return plainPin ? { kind: 'pool-pin', atMs, node: plainPin } : undefined
+  return plainPin ? { kind: 'pool-pin', atMs, node: plainPin, ...groupField } : undefined
 }

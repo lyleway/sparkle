@@ -2,11 +2,20 @@
 
 export const LEGACY_CURSOR_DEDICATED_GROUP_NAME = '🎯 Cursor-专用' as const
 export const PREVIOUS_CURSOR_DEDICATED_GROUP_NAME = '🎯 Cursor 3.1.15 专用' as const
+export const SINGLE_CURSOR_DEDICATED_GROUP_NAME = '🎯 Cursor 专用' as const
 export const LEGACY_CURSOR_DEDICATED_GROUP_NAMES = [
   LEGACY_CURSOR_DEDICATED_GROUP_NAME,
-  PREVIOUS_CURSOR_DEDICATED_GROUP_NAME
+  PREVIOUS_CURSOR_DEDICATED_GROUP_NAME,
+  SINGLE_CURSOR_DEDICATED_GROUP_NAME
 ] as const
-export const CURSOR_DEDICATED_GROUP_NAME = '🎯 Cursor 专用' as const
+export const CURSOR_DEDICATED_GROUP_NAME = '🎯 Cursor 主专用' as const
+export const CURSOR_LATEST_DEDICATED_GROUP_NAME = '🎯 Cursor Latest 专用' as const
+export const CURSOR_3_DEDICATED_GROUP_NAME = '🎯 Cursor 3 专用' as const
+export const CURSOR_DEDICATED_GROUP_NAMES = [
+  CURSOR_DEDICATED_GROUP_NAME,
+  CURSOR_LATEST_DEDICATED_GROUP_NAME,
+  CURSOR_3_DEDICATED_GROUP_NAME
+] as const
 export const GENERAL_PROXY_GROUP_NAME = '🚀 节点选择' as const
 export const CURSOR_DELAY_TEST_URL = 'https://api2.cursor.sh' as const
 export const DEFAULT_GENERAL_DELAY_TEST_URL = 'https://www.gstatic.com/generate_204' as const
@@ -42,7 +51,7 @@ function isGrokDedicatedGroupName(groupName: string): boolean {
 
 export function isCursorDedicatedGroupName(groupName: string): boolean {
   return (
-    groupName === CURSOR_DEDICATED_GROUP_NAME ||
+    (CURSOR_DEDICATED_GROUP_NAMES as readonly string[]).includes(groupName) ||
     LEGACY_CURSOR_DEDICATED_GROUP_NAMES.some((legacyName) => legacyName === groupName)
   )
 }

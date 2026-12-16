@@ -20,12 +20,37 @@ export const LEGACY_CURSOR_DEDICATED_GROUP_NAME = '🎯 Cursor-专用' as const
 
 export const PREVIOUS_CURSOR_DEDICATED_GROUP_NAME = '🎯 Cursor 3.1.15 专用' as const
 
+export const SINGLE_CURSOR_DEDICATED_GROUP_NAME = '🎯 Cursor 专用' as const
+
 export const LEGACY_CURSOR_DEDICATED_GROUP_NAMES = [
   LEGACY_CURSOR_DEDICATED_GROUP_NAME,
-  PREVIOUS_CURSOR_DEDICATED_GROUP_NAME
+  PREVIOUS_CURSOR_DEDICATED_GROUP_NAME,
+  SINGLE_CURSOR_DEDICATED_GROUP_NAME
 ] as const
 
-export const CURSOR_DEDICATED_GROUP_NAME = '🎯 Cursor 专用' as const
+export const CURSOR_DEDICATED_GROUP_NAME = '🎯 Cursor 主专用' as const
+export const CURSOR_LATEST_DEDICATED_GROUP_NAME = '🎯 Cursor Latest 专用' as const
+export const CURSOR_3_DEDICATED_GROUP_NAME = '🎯 Cursor 3 专用' as const
+
+/** 三个独立故障域的 Cursor 专用组（按共享稳定池循环错位顺序：主 Top1 / Latest Top2 / Cursor3 Top3）。 */
+export const CURSOR_DEDICATED_GROUP_NAMES = [
+  CURSOR_DEDICATED_GROUP_NAME,
+  CURSOR_LATEST_DEDICATED_GROUP_NAME,
+  CURSOR_3_DEDICATED_GROUP_NAME
+] as const
+
+export type CursorDedicatedGroupName = (typeof CURSOR_DEDICATED_GROUP_NAMES)[number]
+
+/** 根据 Cursor 客户端应用数据目录名归属对应的独立专用组。 */
+export function resolveCursorDedicatedGroupForDataDir(appDir: string): CursorDedicatedGroupName {
+  if (/cursor-latest/i.test(appDir)) {
+    return CURSOR_LATEST_DEDICATED_GROUP_NAME
+  }
+  if (/cursor3/i.test(appDir)) {
+    return CURSOR_3_DEDICATED_GROUP_NAME
+  }
+  return CURSOR_DEDICATED_GROUP_NAME
+}
 
 export const MAIL_DEDICATED_GROUP_NAME = DEDICATED_GROUPS.mail.name
 export const MAIL_PROBE_HIDDEN_GROUP_NAME = '__sparkle_mail_probe__' as const
@@ -114,7 +139,7 @@ export function isMailProbeHiddenGroupName(groupName: string): boolean {
 
 export function isCursorDedicatedGroupName(groupName: string): boolean {
   return (
-    groupName === CURSOR_DEDICATED_GROUP_NAME ||
+    (CURSOR_DEDICATED_GROUP_NAMES as readonly string[]).includes(groupName) ||
     LEGACY_CURSOR_DEDICATED_GROUP_NAMES.some((legacyName) => legacyName === groupName)
   )
 }

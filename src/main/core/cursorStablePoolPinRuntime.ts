@@ -1,19 +1,21 @@
 // [INPUT] cursorStablePoolPin::createStablePoolPin (POS: Cursor 稳定池出口的粘性固定控制器) ·
 //         cursorStablePoolCore::POOL_HEALTH_CHECK (POS: Cursor 稳定池的纯逻辑) ·
 //         cursorStablePoolHealthRuntime::observeCursorActiveNode/quarantineCursorNode/resetCursorHealthTracker (POS: Cursor 稳定池实时数据面自愈与连续时长追踪) ·
-//         cursorProxyGroup::CURSOR_DEDICATED_GROUP_NAME/CURSOR_DELAY_TEST_URL (POS: Sparkle 分组命名的唯一出处) ·
+//         cursorProxyGroup::CURSOR_DEDICATED_GROUP_NAMES/CURSOR_DELAY_TEST_URL (POS: Sparkle 分组命名的唯一出处) ·
 //         mihomoApi::mihomoGroupDetail/mihomoProxies/mihomoChangeProxy/mihomoUnfixedProxy/mihomoProxyDelay (POS: mihomo 控制器访问层) ·
 //         proxyProbeHistoryCore::resolveProbeRecord (POS: 节点探测样本唯一取数口径) ·
 //         utils/log::appendAppLog (POS: 应用日志)
 // [OUTPUT] startCursorStablePoolPin · notifyStablePoolUnfixed · pollStablePoolPinNow
-// [POS] Cursor 稳定池粘性固定的运行时接线：3 秒一轮把控制器接到 mihomo，并在池组被主动取消固定时通知控制器忘掉记忆，
-// 以及在池成员变更重载后提供立即轮询入口，毫秒级清理可能从缓存恢复出的孤儿固定。
-// 钉住期间成员死亡后，内核自己清固定并改走下一个存活成员；轮询间隔决定新出口被钉住前，原节点恢复就把它回切的窗口，
-// 回环调用开销可以忽略，所以取与 `自动选择` 相同的 3 秒。
+// [POS] Cursor 稳定池三组独立粘性固定的运行时接线：每 3 秒单次拉取 `/proxies` 快照，按组独立推进 `🎯 Cursor 主专用` / `🎯 Cursor Latest 专用` / `🎯 Cursor 3 专用` 的粘性固定控制器，
+// 互不干扰；单组被主动取消固定时仅重置该组记忆。
 
 import { appendAppLog } from '../utils/log'
-import { CURSOR_DEDICATED_GROUP_NAME, CURSOR_DELAY_TEST_URL } from './cursorProxyGroup'
-import { createStablePoolPin } from './cursorStablePoolPin'
+import {
+  CURSOR_DEDICATED_GROUP_NAMES,
+  CURSOR_DELAY_TEST_URL,
+  type CursorDedicatedGroupName
+} from './cursorProxyGroup'
+import { createStablePoolPin, type StablePoolPin } from './cursorStablePoolPin'
 import { POOL_HEALTH_CHECK } from './cursorStablePoolCore'
 import {
   observeCursorActiveNode,
@@ -31,67 +33,83 @@ import { resolveProbeRecord } from './proxyProbeHistoryCore'
 
 const POLL_INTERVAL_MS = 3000
 
-const pin = createStablePoolPin({
-  loadGroup: () => mihomoGroupDetail(CURSOR_DEDICATED_GROUP_NAME),
-  isAlive: async (poolNode) => {
-    const proxy = (await mihomoProxies()).proxies[poolNode]
-    if (!proxy) {
-      return false
-    }
-    // 冷重载后内核在首次体检返回前默认把新节点标为 alive:true 且 history 为空；必须等有实测样本才认活
-    const record = resolveProbeRecord(proxy, CURSOR_DELAY_TEST_URL)
-    return record.alive === true && record.history.length > 0
-  },
-  probe: async (poolNode) => {
-    try {
-      const { delay } = await mihomoProxyDelay(poolNode, CURSOR_DELAY_TEST_URL, {
-        timeoutMs: POOL_HEALTH_CHECK.timeout
-      })
-      return typeof delay === 'number' && delay > 0
-    } catch {
-      return false
-    }
-  },
-  pin: async (poolNode) => {
-    await mihomoChangeProxy(CURSOR_DEDICATED_GROUP_NAME, poolNode, { source: 'stable-pool-pin' })
-  },
-  unpin: async () => {
-    await mihomoUnfixedProxy(CURSOR_DEDICATED_GROUP_NAME)
-  },
-  quarantine: (poolNode) => {
-    quarantineCursorNode(poolNode)
-  },
-  onActiveNode: (poolNode) => {
-    observeCursorActiveNode(poolNode)
-  },
-  now: Date.now,
-  log: (message) => appendAppLog(`[CursorStablePool]: ${message}\n`)
-})
+/** 每轮 3 秒轮询共享同一份 `/proxies` 快照，避免三组重复打控制器接口。 */
+let roundProxies: ControllerProxies['proxies'] | undefined
+
+function createGroupPin(group: CursorDedicatedGroupName): StablePoolPin {
+  return createStablePoolPin({
+    loadGroup: () => mihomoGroupDetail(group),
+    isAlive: async (poolNode) => {
+      const proxies = roundProxies ?? (await mihomoProxies()).proxies
+      const proxy = proxies[poolNode]
+      if (!proxy) {
+        return false
+      }
+      // 冷重载后内核在首次体检返回前默认把新节点标为 alive:true 且 history 为空；必须等有实测样本才认活
+      const record = resolveProbeRecord(proxy, CURSOR_DELAY_TEST_URL)
+      return record.alive === true && record.history.length > 0
+    },
+    probe: async (poolNode) => {
+      try {
+        const { delay } = await mihomoProxyDelay(poolNode, CURSOR_DELAY_TEST_URL, {
+          timeoutMs: POOL_HEALTH_CHECK.timeout
+        })
+        return typeof delay === 'number' && delay > 0
+      } catch {
+        return false
+      }
+    },
+    pin: async (poolNode) => {
+      await mihomoChangeProxy(group, poolNode, { source: 'stable-pool-pin' })
+    },
+    unpin: async () => {
+      await mihomoUnfixedProxy(group)
+    },
+    quarantine: (poolNode) => {
+      quarantineCursorNode(group, poolNode)
+    },
+    onActiveNode: (poolNode) => {
+      observeCursorActiveNode(group, poolNode)
+    },
+    now: Date.now,
+    log: (message) => appendAppLog(`[CursorStablePool]: [${group}] ${message}\n`)
+  })
+}
+
+const pins = new Map<CursorDedicatedGroupName, StablePoolPin>(
+  CURSOR_DEDICATED_GROUP_NAMES.map((group) => [group, createGroupPin(group)])
+)
 
 let timer: NodeJS.Timeout | undefined
 let polling = false
 
-function runPoll(): Promise<void> {
+async function runPoll(): Promise<void> {
   if (polling) {
-    return Promise.resolve()
+    return
   }
   polling = true
-  return pin
-    .pollOnce()
-    .catch(() => {
-      // 偶发控制器读超时只丢 pin 轮询记忆，不清零连续存活计时；若后续真换了节点或用户主动解钉会再重置。
-      pin.reset()
-    })
-    .finally(() => {
-      polling = false
-    })
+  try {
+    roundProxies = (await mihomoProxies().catch(() => undefined))?.proxies
+    await Promise.all(
+      [...pins.values()].map((pin) =>
+        pin.pollOnce().catch(() => {
+          // 偶发控制器读超时只丢该组 pin 轮询记忆，不清零连续存活计时；若后续真换了节点或用户主动解钉会再重置。
+          pin.reset()
+        })
+      )
+    )
+  } finally {
+    roundProxies = undefined
+    polling = false
+  }
 }
 
-/** 池组被主动取消固定：由 mihomoUnfixedProxy 在发请求之前调用，其它分组忽略。 */
+/** 池组被主动取消固定：由 mihomoUnfixedProxy 在发请求之前调用，仅重置对应 Cursor 组，其它分组忽略。 */
 export function notifyStablePoolUnfixed(group: string): void {
-  if (group === CURSOR_DEDICATED_GROUP_NAME) {
+  const pin = pins.get(group as CursorDedicatedGroupName)
+  if (pin) {
     pin.reset()
-    resetCursorHealthTracker()
+    resetCursorHealthTracker(group as CursorDedicatedGroupName)
   }
 }
 

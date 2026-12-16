@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
+import { CURSOR_DEDICATED_GROUP_NAME } from './cursorProxyGroup'
 import { withDisabledGroupPlaceholders } from './dedicatedGroupPlaceholderCore'
 import { DEDICATED_GROUPS, type DedicatedGroupId } from './dedicatedGroups'
 import { ALL_GROUPS_OFF, ALL_GROUPS_ON } from './dedicatedGroupsRig'
@@ -12,7 +13,7 @@ const group = (name: string): ControllerMixedGroup =>
 
 const NAME = {
   auto: '自动选择',
-  cursor: '🎯 Cursor 专用',
+  cursor: CURSOR_DEDICATED_GROUP_NAME,
   grok: DEDICATED_GROUPS.grok.name,
   gemini: DEDICATED_GROUPS.gemini.name,
   mail: DEDICATED_GROUPS.mail.name,

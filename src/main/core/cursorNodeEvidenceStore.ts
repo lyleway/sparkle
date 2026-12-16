@@ -34,8 +34,10 @@ import {
   parseCursorClientLogLine,
   parseCursorLogLine,
   parseCursorMoltenLogLine,
+  type ClientDisconnectEvent,
   type CursorLogEvent
 } from './cursorNodeEvidenceParse'
+import { resolveCursorDedicatedGroupForDataDir } from './cursorProxyGroup'
 
 const LEDGER_FILENAME = 'cursor-node-evidence.json'
 const CORE_LOG_NAME = /^core-.*\.log$/
@@ -161,6 +163,15 @@ async function listCursorClientLogs(nowMs: number): Promise<LogSourceFile[]> {
     if (!appDir.startsWith(CURSOR_CLIENT_DIR_PREFIX)) {
       continue
     }
+    const group = resolveCursorDedicatedGroupForDataDir(appDir)
+    const tagGroup =
+      (parser: (line: string) => ClientDisconnectEvent | undefined) =>
+      (line: string): ClientDisconnectEvent | undefined => {
+        const event = parser(line)
+        return event ? { ...event, group } : undefined
+      }
+    const parseClient = tagGroup(parseCursorClientLogLine)
+    const parseMolten = tagGroup(parseCursorMoltenLogLine)
     const logsRoot = path.join(appDataRoot, appDir, 'logs')
     const sessions = await readdir(logsRoot).catch(() => [])
     for (const session of sessions) {
@@ -187,7 +198,7 @@ async function listCursorClientLogs(nowMs: number): Promise<LogSourceFile[]> {
             filePath,
             size: info.size,
             mtimeMs: info.mtimeMs,
-            parse: parseCursorClientLogLine
+            parse: parseClient
           })
         }
       }
@@ -209,7 +220,7 @@ async function listCursorClientLogs(nowMs: number): Promise<LogSourceFile[]> {
         filePath,
         size: info.size,
         mtimeMs: info.mtimeMs,
-        parse: parseCursorMoltenLogLine
+        parse: parseMolten
       })
     }
   }

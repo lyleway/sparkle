@@ -6,6 +6,7 @@
 import {
   AUTO_SELECT_GROUP_NAME,
   CURSOR_DEDICATED_GROUP_NAME,
+  isCursorDedicatedGroupName,
   LEGACY_CURSOR_DEDICATED_GROUP_NAMES
 } from './cursorProxyGroup'
 import { rewriteRulePolicies } from './ruleSyntax'
@@ -69,7 +70,7 @@ export function migrateLegacyCursorDedicatedGroupReferences(profile: MihomoConfi
 /** Rewrite non-Cursor subscription rules that hijack general traffic into Cursor 专用. */
 export function rewriteBroadCursorDedicatedRules(profile: MihomoConfig): void {
   rewriteRulePolicies(profile, ({ head, policy }) =>
-    policy === CURSOR_DEDICATED_GROUP_NAME && !isCursorDedicatedTrafficRule(head)
+    isCursorDedicatedGroupName(policy) && !isCursorDedicatedTrafficRule(head)
       ? AUTO_SELECT_GROUP_NAME
       : undefined
   )

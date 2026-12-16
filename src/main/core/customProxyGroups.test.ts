@@ -4,6 +4,7 @@ import {
   AGY_DEDICATED_GROUP_NAME,
   CURSOR_DEDICATED_DIRECT_PROXY,
   CURSOR_DEDICATED_GROUP_NAME,
+  CURSOR_DEDICATED_GROUP_NAMES,
   GEMINI_DEDICATED_GROUP_NAME,
   GROK_DEDICATED_GROUP_NAME,
   LEGACY_CURSOR_DEDICATED_GROUP_NAME,
@@ -177,7 +178,7 @@ describe('customProxyGroups', () => {
     ensureCustomProxyGroups(profile, ['JP-01', '香港-A', 'SG-01'], ALL_GROUPS_OFF, 'test-profile')
 
     assert.deepEqual(groupNames(profile), [
-      CURSOR_DEDICATED_GROUP_NAME,
+      ...CURSOR_DEDICATED_GROUP_NAMES,
       HONG_KONG_FILTER_GROUP_NAME,
       MAIL_PROBE_HIDDEN_GROUP_NAME,
       '套餐'
@@ -283,7 +284,7 @@ describe('customProxyGroups', () => {
     ensureCustomProxyGroups(profile, ['JP-01', '香港-A', 'SG-01'], ALL_GROUPS_ON, 'test-profile')
 
     assert.deepEqual(groupNames(profile), [
-      CURSOR_DEDICATED_GROUP_NAME,
+      ...CURSOR_DEDICATED_GROUP_NAMES,
       HONG_KONG_FILTER_GROUP_NAME,
       GROK_DEDICATED_GROUP_NAME,
       GEMINI_DEDICATED_GROUP_NAME,
@@ -305,6 +306,6 @@ describe('customProxyGroups', () => {
     const migrated = ensureCustomProxyGroups(profile, [], ALL_GROUPS_ON)
 
     assert.equal(migrated, false)
-    assert.deepEqual(groupNames(profile), [CURSOR_DEDICATED_GROUP_NAME, '套餐'])
+    assert.deepEqual(groupNames(profile), [...CURSOR_DEDICATED_GROUP_NAMES, '套餐'])
   })
 })

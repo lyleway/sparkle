@@ -1,8 +1,8 @@
 // [INPUT] 无外部模块依赖（纯数据结构与反序列化校验）
 // [OUTPUT] EVIDENCE_LEDGER_VERSION · NodeTally · DialBurstState · PoolEvictionRecord · GroupLastRoute · ActivePoolPin · PendingConfirmedDead · ScanPosition · EvidenceLedger · emptyEvidenceLedger · parseEvidenceLedger
-// [POS] 节点稳定度台账的数据结构、空台账构造与落盘反序列化校验（v11），供 cursorNodeEvidenceCore 与 cursorNodeEvidenceScore 共用。
+// [POS] 节点稳定度台账的数据结构、空台账构造与落盘反序列化校验（v12：三组独立钉住起算与待确认死亡撤销），供 cursorNodeEvidenceCore 与 cursorNodeEvidenceScore 共用。
 
-export const EVIDENCE_LEDGER_VERSION = 11
+export const EVIDENCE_LEDGER_VERSION = 12
 
 export type NodeTally = [routed: number, failed: number, evictions: number]
 export type DialBurstState = [bucket: number, count: number]
@@ -45,10 +45,10 @@ export interface EvidenceLedger {
   recentFailures: Record<string, number>
   /** 订阅原名 → 当前 30 秒突发窗 `[窗号, 已记账拨号失败数]`，避免并发多端口把单次闪断放大几十倍。 */
   dialBurst: Record<string, DialBurstState>
-  /** 当前已知的稳定池钉住起算节点与时间（重启后清空，缺配对时不误判短命）。 */
-  activePoolPin?: ActivePoolPin
-  /** 刚入账的 `confirmed dead` 强换暂存：用于跨增量扫描窗口识别 30 秒内同节点回钉的本机断网误报并回滚。 */
-  pendingConfirmedDead?: PendingConfirmedDead
+  /** 分组名 → 当前已知的稳定池钉住起算节点与时间（重启后清空，缺配对时不误判短命）。 */
+  activePoolPins: Record<string, ActivePoolPin>
+  /** 分组名 → 刚入账的 `confirmed dead` 强换暂存：用于跨增量扫描窗口识别 30 秒内同节点回钉的本机断网误报并回滚。 */
+  pendingConfirmedDeads: Record<string, PendingConfirmedDead>
   /** 订阅原名 → 近 72 小时稳定池强换记录 `[毫秒时间戳, 是否短命(0|1)]`（5 分钟去重，供滚动 24h 短命熔断与 72h proven 判定）。 */
   poolEvictions: Record<string, PoolEvictionRecord[]>
   /** 最近一次内核启动时间戳（毫秒）：之后 60 秒内的失败属于重启冲击，不记到节点头上。 */
@@ -66,6 +66,8 @@ export function emptyEvidenceLedger(): EvidenceLedger {
     lastRoute: {},
     recentFailures: {},
     dialBurst: {},
+    activePoolPins: {},
+    pendingConfirmedDeads: {},
     poolEvictions: {},
     lastStartupAtMs: 0,
     watermarkMs: 0,
@@ -95,14 +97,13 @@ const isEvictionRecordList = (value: unknown): value is PoolEvictionRecord[] =>
   Array.isArray(value) && value.every(isEvictionRecord)
 
 const isActivePoolPin = (value: unknown): boolean =>
-  value === undefined || (isRecord(value) && typeof value.node === 'string' && isCount(value.atMs))
+  isRecord(value) && typeof value.node === 'string' && isCount(value.atMs)
 
 const isPendingConfirmedDead = (value: unknown): boolean =>
-  value === undefined ||
-  (isRecord(value) &&
-    typeof value.node === 'string' &&
-    isCount(value.atMs) &&
-    (value.previousPinAtMs === undefined || isCount(value.previousPinAtMs)))
+  isRecord(value) &&
+  typeof value.node === 'string' &&
+  isCount(value.atMs) &&
+  (value.previousPinAtMs === undefined || isCount(value.previousPinAtMs))
 
 const isRoute = (value: unknown): boolean =>
   isRecord(value) &&
@@ -123,8 +124,8 @@ export function parseEvidenceLedger(value: unknown): EvidenceLedger | undefined 
     lastRoute,
     recentFailures,
     dialBurst,
-    activePoolPin,
-    pendingConfirmedDead,
+    activePoolPins,
+    pendingConfirmedDeads,
     poolEvictions,
     lastStartupAtMs,
     watermarkMs,
@@ -139,8 +140,10 @@ export function parseEvidenceLedger(value: unknown): EvidenceLedger | undefined 
     Object.values(recentFailures).every(isCount) &&
     isRecord(dialBurst) &&
     Object.values(dialBurst).every(isPair) &&
-    isActivePoolPin(activePoolPin) &&
-    isPendingConfirmedDead(pendingConfirmedDead) &&
+    isRecord(activePoolPins) &&
+    Object.values(activePoolPins).every(isActivePoolPin) &&
+    isRecord(pendingConfirmedDeads) &&
+    Object.values(pendingConfirmedDeads).every(isPendingConfirmedDead) &&
     isRecord(poolEvictions) &&
     Object.values(poolEvictions).every(isEvictionRecordList) &&
     isCount(lastStartupAtMs) &&

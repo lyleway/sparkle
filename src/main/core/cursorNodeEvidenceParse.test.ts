@@ -243,4 +243,42 @@ describe('parseCursorAppLogLine', () => {
       assert.equal(parseCursorAppLogLine(line), undefined, line)
     }
   })
+
+  it('parses per-group [group] prefixed CursorStablePool pin and eviction lines', () => {
+    const ts = '2026-12-16T12:27:26.638Z'
+    const atMs = Date.parse(ts)
+    assert.deepEqual(
+      parseCursorAppLogLine(`${ts} [CursorStablePool]: [🎯 Cursor 3 专用] pinned JMS-s3`),
+      {
+        kind: 'pool-pin',
+        atMs,
+        group: '🎯 Cursor 3 专用',
+        node: 'JMS-s3'
+      }
+    )
+    assert.deepEqual(
+      parseCursorAppLogLine(
+        `${ts} [CursorStablePool]: [🎯 Cursor Latest 专用] degraded switch JMS-s3 -> 🇯🇵 日本 02 (dial-failures, count=6)`
+      ),
+      {
+        kind: 'pool-eviction',
+        atMs,
+        group: '🎯 Cursor Latest 专用',
+        node: 'JMS-s3',
+        nextNode: '🇯🇵 日本 02'
+      }
+    )
+    assert.deepEqual(
+      parseCursorAppLogLine(
+        `${ts} [CursorStablePool]: [🎯 Cursor 主专用] pin lost on 🇯🇵 日本 02, confirmed dead; following the pool's fallback`
+      ),
+      {
+        kind: 'pool-eviction',
+        atMs,
+        group: '🎯 Cursor 主专用',
+        node: '🇯🇵 日本 02',
+        confirmedDead: true
+      }
+    )
+  })
 })

@@ -17,9 +17,14 @@ import {
   type NodeEvidence
 } from './cursorNodeEvidenceCore'
 import type { CursorLogEvent } from './cursorNodeEvidenceParse'
+import {
+  CURSOR_3_DEDICATED_GROUP_NAME,
+  CURSOR_DEDICATED_GROUP_NAME,
+  CURSOR_LATEST_DEDICATED_GROUP_NAME
+} from './cursorProxyGroup'
 import { poolNodeNameOf } from './cursorStablePoolCore'
 
-const GROUP = '🎯 Cursor 专用'
+const GROUP: string = CURSOR_DEDICATED_GROUP_NAME
 const NOON = Date.parse('2026-12-14T12:00:00Z')
 const DAY = 24 * 60 * 60_000
 const ANYTIME: EventWindow = { floorMs: 0, ceilingMs: Number.POSITIVE_INFINITY }
@@ -159,7 +164,7 @@ describe('recordCursorLogEvent', () => {
   it('attributes Cursor client-disconnect events to the active Cursor exit, dedupes concurrent tabs within 30s, and respects startup grace', () => {
     const disconnect = (atMs: number): CursorLogEvent => ({ kind: 'client-disconnect', atMs })
     const ledger = ledgerOf(
-      route(NOON, '🇹🇼 台湾 02', '🎯 Cursor 专用'),
+      route(NOON, '🇹🇼 台湾 02', GROUP),
       // 3 个标签页在同一秒因同一次 HY2 卡死同时 socket_reset → 只记 1 次失败
       disconnect(NOON + 5_000),
       disconnect(NOON + 6_000),
@@ -168,29 +173,38 @@ describe('recordCursorLogEvent', () => {
       disconnect(NOON + 40_000),
       // 启动后 60 秒宽限窗内的客户端断连豁免不记账
       { kind: 'startup', atMs: NOON + 80_000 },
-      route(NOON + 81_000, '🇹🇼 台湾 02', '🎯 Cursor 专用'),
+      route(NOON + 81_000, '🇹🇼 台湾 02', GROUP),
       disconnect(NOON + 90_000)
     )
 
     assert.deepEqual(ledger.days['2026-12-14'], { '🇹🇼 台湾 02': [2, 2, 0] })
   })
 
-  it('prefers active 🎯 Cursor 专用 over background 🤖 OpenAI cursor.com polls, and falls back only when 🎯 Cursor 专用 is inactive', () => {
-    const disconnect = (atMs: number): CursorLogEvent => ({ kind: 'client-disconnect', atMs })
+  it('prefers active Cursor dedicated group over background 🤖 OpenAI cursor.com polls, and isolates per-client groups', () => {
+    const disconnect = (atMs: number, group?: string): CursorLogEvent => ({
+      kind: 'client-disconnect',
+      atMs,
+      ...(group ? { group } : {})
+    })
     const activeDedicated = ledgerOf(
-      route(NOON, '日本JP-HY2', '🎯 Cursor 专用'),
+      route(NOON, '日本JP-HY2', GROUP),
+      route(NOON + 1_000, '新加坡SG-HY2', CURSOR_LATEST_DEDICATED_GROUP_NAME),
+      route(NOON + 2_000, 'JMS-s3', CURSOR_3_DEDICATED_GROUP_NAME),
       // 外围进程/浏览器经 🤖 OpenAI 访问 cursor.com 时间略晚，但专组仍在 120s 活跃窗内 → 必须归属专组
       route(NOON + 5_000, '🇹🇼 台湾 02', '🤖 OpenAI'),
-      disconnect(NOON + 6_000)
+      disconnect(NOON + 6_000, GROUP),
+      disconnect(NOON + 6_500, CURSOR_3_DEDICATED_GROUP_NAME)
     )
     assert.deepEqual(activeDedicated.days['2026-12-14'], {
       '日本JP-HY2': [1, 1, 0],
+      '新加坡SG-HY2': [1, 0, 0],
+      'JMS-s3': [1, 1, 0],
       '🇹🇼 台湾 02': [1, 0, 0]
     })
 
     // 关闭专组（专组超 120s 无路由）时回退至活跃的 🤖 OpenAI
     const fallbackOnly = ledgerOf(
-      route(NOON, '日本JP-HY2', '🎯 Cursor 专用'),
+      route(NOON, '日本JP-HY2', GROUP),
       route(NOON + 180_000, '🇹🇼 台湾 02', '🤖 OpenAI'),
       disconnect(NOON + 181_000)
     )
@@ -312,7 +326,10 @@ describe('the event window', () => {
     )
 
     assert.deepEqual(ledger.poolEvictions['JP02'], [[t0 + 10 * 60_000, 1]])
-    assert.deepEqual(ledger.activePoolPin, { node: 'TW02', atMs: t0 + 10 * 60_000 + 1_000 })
+    assert.deepEqual(ledger.activePoolPins['🎯 Cursor 主专用'], {
+      node: 'TW02',
+      atMs: t0 + 10 * 60_000 + 1_000
+    })
   })
 })
 
@@ -629,14 +646,15 @@ describe('parseEvidenceLedger', () => {
       { ...valid, version: 8 },
       { ...valid, version: 9 },
       { ...valid, version: 10 },
-      { ...valid, version: 12 },
+      { ...valid, version: 11 },
+      { ...valid, version: 13 },
       { ...valid, days: [] },
       { ...valid, days: { '2026-12-14': { A: [1, 0] } } },
       { ...valid, days: { '2026-12-14': { A: [1, -1, 0] } } },
       { ...valid, dialBurst: { A: [1] } },
-      { ...valid, activePoolPin: { node: 1, atMs: 0 } },
-      { ...valid, pendingConfirmedDead: { node: 1, atMs: 0 } },
-      { ...valid, pendingConfirmedDead: { node: 'A', atMs: 1000, previousPinAtMs: -1 } },
+      { ...valid, activePoolPins: { g: { node: 1, atMs: 0 } } },
+      { ...valid, pendingConfirmedDeads: { g: { node: 1, atMs: 0 } } },
+      { ...valid, pendingConfirmedDeads: { g: { node: 'A', atMs: 1000, previousPinAtMs: -1 } } },
       { ...valid, poolEvictions: { A: 'bad' } },
       { ...valid, poolEvictions: { A: [[1000, 2]] } },
       { ...valid, lastRoute: { g: { leaf: 1, atMs: 0 } } },
@@ -674,8 +692,11 @@ describe('parseEvidenceLedger', () => {
 
     assert.equal(reloaded.days['2026-12-14']['🇯🇵 日本 02'][2], 0)
     assert.equal(reloaded.poolEvictions['🇯🇵 日本 02'], undefined)
-    assert.deepEqual(reloaded.activePoolPin, { node: '🇯🇵 日本 02', atMs: veteranSince })
-    assert.equal(reloaded.pendingConfirmedDead, undefined)
+    assert.deepEqual(reloaded.activePoolPins['🎯 Cursor 主专用'], {
+      node: '🇯🇵 日本 02',
+      atMs: veteranSince
+    })
+    assert.deepEqual(reloaded.pendingConfirmedDeads, {})
   })
 
   it('keeps confirmed-dead eviction when re-pinned after 30s or after failing over to another node', () => {

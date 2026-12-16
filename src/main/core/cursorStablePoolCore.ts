@@ -17,7 +17,7 @@
 // 不碰 IO 与时钟，落盘在 cursorStablePoolStore，探测与编排在 cursorStablePoolMaintainer。
 
 import { resolveGroupRole } from './autoSwitchPolicy'
-import { CURSOR_DEDICATED_GROUP_NAME, CURSOR_DELAY_TEST_URL } from './cursorProxyGroup'
+import { CURSOR_DEDICATED_GROUP_NAMES, CURSOR_DELAY_TEST_URL } from './cursorProxyGroup'
 import { normalizeServerHost } from './cursorStablePoolDnsCore'
 import { poolMemberNames, type PoolState } from './cursorStablePoolState'
 import type { ProxyGroupConfig } from './profileGroupNormalize'
@@ -255,22 +255,41 @@ function isVolatileCursorMember(name: string): boolean {
   return role === 'regional-auto' || role === 'auto-select'
 }
 
+function rotateMembers(names: readonly string[], offset: number): string[] {
+  if (names.length <= 1) {
+    return [...names]
+  }
+  const shift = ((offset % names.length) + names.length) % names.length
+  return [...names.slice(shift), ...names.slice(0, shift)]
+}
+
 /**
- * 把成员以带前缀的内联副本加进顶层 `proxies`，并将 `🎯 Cursor 专用` 原地升级为 `fallback` 池组
- * （移走易变自动组与 `DIRECT`——绝不让 `fallback` 在代理短暂全挂时跌落直连泄露国内 IP）。
- * 没有成员、没有 Cursor 专用组或该组已注入池副本时不动配置。返回新增的内联节点名（供未知成员清理放行）。
+ * 把成员以带前缀的内联副本加进顶层 `proxies`（三组共用同一份 3 个内联节点，零重复定义），
+ * 并将所有已注入的 Cursor 专用组原地升级为循环错位的 `fallback` 池组（主 Top1 / Latest Top2 / Cursor3 Top3，
+ * 移走易变自动组与 `DIRECT`——绝不让 `fallback` 在代理短暂全挂时跌落直连泄露国内 IP）。
+ * 没有成员、没有 Cursor 专用组或任一组已注入池副本时不动配置。返回新增的内联节点名（供未知成员清理放行）。
  */
 export function injectCursorStablePool(
   profile: MihomoConfig,
   members: readonly ProxyRecord[]
 ): string[] {
   const groups = profile['proxy-groups'] as ProxyGroupConfig[] | undefined
-  const cursorIndex = groups?.findIndex((group) => group.name === CURSOR_DEDICATED_GROUP_NAME) ?? -1
-  if (!groups || cursorIndex === -1 || members.length === 0) {
+  if (!groups || members.length === 0) {
     return []
   }
-  const cursorGroup = groups[cursorIndex]
-  if ((cursorGroup.proxies ?? []).some((name) => originalNodeNameOf(name) !== undefined)) {
+  const targets = CURSOR_DEDICATED_GROUP_NAMES.map((name, slotIndex) => ({
+    name,
+    slotIndex,
+    groupIndex: groups.findIndex((group) => group.name === name)
+  })).filter((entry) => entry.groupIndex !== -1)
+  if (targets.length === 0) {
+    return []
+  }
+  if (
+    targets.some(({ groupIndex }) =>
+      (groups[groupIndex].proxies ?? []).some((name) => originalNodeNameOf(name) !== undefined)
+    )
+  ) {
     return []
   }
 
@@ -283,17 +302,20 @@ export function injectCursorStablePool(
     ...((profile.proxies as ProxyRecord[] | undefined) ?? []),
     ...nodes
   ] as MihomoConfig['proxies']
-  const retainedLeaves = (cursorGroup.proxies ?? []).filter(
-    (name) => name !== 'DIRECT' && !isVolatileCursorMember(name)
-  )
-  const mergedGroup: FallbackGroupConfig = {
-    name: CURSOR_DEDICATED_GROUP_NAME,
-    type: 'fallback',
-    proxies: [...nodeNames, ...retainedLeaves],
-    url: CURSOR_DELAY_TEST_URL,
-    ...POOL_HEALTH_CHECK
+  for (const { name, slotIndex, groupIndex } of targets) {
+    const cursorGroup = groups[groupIndex]
+    const retainedLeaves = (cursorGroup.proxies ?? []).filter(
+      (leaf) => leaf !== 'DIRECT' && !isVolatileCursorMember(leaf)
+    )
+    const mergedGroup: FallbackGroupConfig = {
+      name,
+      type: 'fallback',
+      proxies: [...rotateMembers(nodeNames, slotIndex), ...retainedLeaves],
+      url: CURSOR_DELAY_TEST_URL,
+      ...POOL_HEALTH_CHECK
+    }
+    groups[groupIndex] = mergedGroup
   }
-  groups[cursorIndex] = mergedGroup
   return nodeNames
 }
 
@@ -326,12 +348,15 @@ export interface PoolLiveness {
   readonly observed: ReadonlyMap<string, boolean>
 }
 
-/** 从控制器的代理快照读出池成员的载入与存活状态；`🎯 Cursor 专用` 尚未载入任何池副本时返回 undefined。 */
+/** 从控制器的代理快照读出池成员的载入与存活状态；所有 Cursor 专用组均尚未载入任何池副本时返回 undefined。 */
 export function resolvePoolLiveness(
   proxies: Readonly<Record<string, ControllerProxyView | undefined>>
 ): PoolLiveness | undefined {
-  const group = proxies[CURSOR_DEDICATED_GROUP_NAME]
-  if (!group?.all || !group.all.some((name) => originalNodeNameOf(name) !== undefined)) {
+  const group = CURSOR_DEDICATED_GROUP_NAMES.map((name) => proxies[name]).find(
+    (candidate) =>
+      candidate?.all && candidate.all.some((name) => originalNodeNameOf(name) !== undefined)
+  )
+  if (!group?.all) {
     return undefined
   }
   const loaded = new Set<string>()

@@ -280,7 +280,7 @@ interface GrokProbeSample {
 
 type GrokProbeSnapshot = Record<string, GrokProbeSample>
 
-/** `🎯 Cursor 专用` 当前激活出口的纯内存运行状态（连续在位时长 + 缓存台账实绩）。 */
+/** 单个 Cursor 专用组当前激活出口的纯内存运行状态（连续在位时长 + 缓存台账实绩）。 */
 interface CursorPoolStatus {
   /** 当前激活成员名（池内带前缀名或原名）；未观测到时为空串。 */
   activeNode: string
@@ -297,3 +297,6 @@ interface CursorPoolStatus {
   /** 台账稳定度分档（无记录时省略）。 */
   tier?: 'proven' | 'unknown' | 'bad'
 }
+
+/** 各 Cursor 专用组名 → 当前激活出口运行状态。 */
+type CursorPoolStatusMap = Record<string, CursorPoolStatus>

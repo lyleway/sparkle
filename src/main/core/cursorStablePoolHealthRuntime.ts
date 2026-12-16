@@ -1,17 +1,17 @@
-// [INPUT] cursorStablePoolHealthCore::createCursorPoolHealthTracker/CursorActiveSnapshot/CursorHealthVerdict (POS: Cursor 稳定池实时数据面自愈与连续时长纯逻辑) ·
+// [INPUT] cursorStablePoolHealthCore::createCursorPoolHealthTracker/CursorPoolHealthTracker/CursorHealthVerdict (POS: Cursor 稳定池实时数据面自愈与连续时长纯逻辑) ·
 //         cursorNodeEvidenceParse::parseCursorClientLogLine/parseCursorMoltenLogLine (POS: 节点稳定度台账的日志解析) ·
 //         cursorNodeEvidenceStore::getCachedCursorNodeEvidence (POS: 节点稳定度台账内存只读缓存) ·
-//         cursorProxyGroup::CURSOR_DEDICATED_GROUP_NAME/CURSOR_DELAY_TEST_URL (POS: Sparkle 分组命名与探测目标) ·
+//         cursorProxyGroup::CURSOR_DEDICATED_GROUP_NAMES/CURSOR_DELAY_TEST_URL/resolveCursorDedicatedGroupForDataDir (POS: Sparkle 分组命名与探测目标) ·
 //         cursorStablePoolCore::POOL_HEALTH_CHECK/originalNodeNameOf (POS: Cursor 稳定池纯逻辑) ·
 //         tcpDialFailureCore::parseTcpDialFailureGroup (POS: 内核拨号失败告警纯解析) ·
 //         mihomoApi::mihomoChangeProxy/mihomoGroupDetail/mihomoProxyDelay/subscribeMihomoAlerts (POS: mihomo 控制器访问层) ·
 //         config::getAppConfig · utils/dirs::dataDir · utils/log::appendAppLog
 // [OUTPUT] observeCursorActiveNode · quarantineCursorNode · resetCursorHealthTracker · getCursorPoolStatus · startCursorStablePoolHealthGuard
-// [POS] Cursor 稳定池实时数据面自愈守卫的零写盘低开销运行时：
-//       1) 零磁盘 I/O 监听 mihomo 独立告警流（固定 warning 级、无限重连）中的 `[TCP] dial 🎯 Cursor 专用` 拨号失败；
-//       2) 低开销追尾近 2 小时内活跃的 `Cursor Agent Host.*.log` 与 `molten/logs/molten.log`（每 5 分钟发现活跃文件、每 15 秒仅 `stat`，文件未增长不打开不读取，截断回卷从头补读，首次发现直接跳到文件尾）；
-//       3) 数据面连续劣化时单点复测池内未隔离备选并无重载改钉（不关健康流、0 额外磁盘写）；
-//       4) 零磁盘读提供主进程内存快照 `getCursorPoolStatus` 供代理页展示连续运行时长与台账实绩。
+// [POS] Cursor 稳定池三组独立实时数据面自愈守卫的零写盘低开销运行时：
+//       1) 零磁盘 I/O 监听 mihomo 独立告警流（固定 warning 级、无限重连）中各 Cursor 专用组的拨号失败（过滤本机无路由/断网）；
+//       2) 低开销追尾近 2 小时内活跃的各端 `Cursor Agent Host.*.log` 与 `molten/logs/molten.log`，按应用数据目录严格归属到对应 Cursor 组；
+//       3) 仅对发生数据面劣化的单组单点复测池内未隔离备选并无重载改钉（零波及另两组健康流、0 额外磁盘写）；
+//       4) 零磁盘读提供主进程三组独立内存快照 `getCursorPoolStatus` 供代理页展示各组连续运行时长与台账实绩。
 
 import { open, readdir, stat } from 'fs/promises'
 import path from 'path'
@@ -24,12 +24,18 @@ import {
   type ClientDisconnectEvent
 } from './cursorNodeEvidenceParse'
 import { getCachedCursorNodeEvidence } from './cursorNodeEvidenceStore'
-import { CURSOR_DEDICATED_GROUP_NAME, CURSOR_DELAY_TEST_URL } from './cursorProxyGroup'
+import {
+  CURSOR_DEDICATED_GROUP_NAMES,
+  CURSOR_DELAY_TEST_URL,
+  resolveCursorDedicatedGroupForDataDir,
+  type CursorDedicatedGroupName
+} from './cursorProxyGroup'
 import { originalNodeNameOf, POOL_HEALTH_CHECK } from './cursorStablePoolCore'
 import {
   createCursorPoolHealthTracker,
   CURSOR_HEALTH_WINDOW_MS,
-  type CursorHealthVerdict
+  type CursorHealthVerdict,
+  type CursorPoolHealthTracker
 } from './cursorStablePoolHealthCore'
 import {
   mihomoChangeProxy,
@@ -42,6 +48,7 @@ import { parseTcpDialFailureGroup } from './tcpDialFailureCore'
 const CURSOR_CLIENT_DIR_PREFIX = 'Cursor'
 const CURSOR_AGENT_HOST_LOG_PREFIX = 'Cursor Agent Host.'
 const MOLTEN_ACTIVE_LOG_NAME = 'molten.log'
+const LOCAL_NETWORK_FAILURE = /network is unreachable|no route to host|network is down/i
 
 /** 仅追尾最近 2 小时内有写入的活跃 Cursor 客户端日志（通常 2–6 个文件），绝不反复扫几百个历史冷文件。 */
 const ACTIVE_CLIENT_LOG_WINDOW_MS = 2 * 60 * 60_000
@@ -58,72 +65,103 @@ type ClientLogParser = (line: string) => ClientDisconnectEvent | undefined
 
 interface TrackedClientLog {
   offset: number
+  readonly group: CursorDedicatedGroupName
   readonly parse: ClientLogParser
 }
 
-const tracker = createCursorPoolHealthTracker()
+const trackers = new Map<CursorDedicatedGroupName, CursorPoolHealthTracker>(
+  CURSOR_DEDICATED_GROUP_NAMES.map((group) => [group, createCursorPoolHealthTracker()])
+)
+const switchingGroups = new Set<CursorDedicatedGroupName>()
 const trackedFiles = new Map<string, TrackedClientLog>()
 
 let started = false
-let switching = false
 let tailing = false
 let lastDiscoveryAtMs = 0
 let tailTimer: NodeJS.Timeout | undefined
 
-const log = (message: string): Promise<void> => appendAppLog(`[CursorStablePool]: ${message}\n`)
+const logGroup = (group: CursorDedicatedGroupName, message: string): Promise<void> =>
+  appendAppLog(`[CursorStablePool]: [${group}] ${message}\n`)
 const displayName = (poolNode: string): string => originalNodeNameOf(poolNode) ?? poolNode
 
-export function observeCursorActiveNode(node: string, nowMs: number = Date.now()): void {
-  tracker.observeActive(node, nowMs)
+export function observeCursorActiveNode(
+  group: CursorDedicatedGroupName,
+  node: string,
+  nowMs: number = Date.now()
+): void {
+  trackers.get(group)?.observeActive(node, nowMs)
 }
 
-/** 仅在内存中把刚因探针死亡或冷却放弃而换下的池成员隔离 15 分钟（零写盘），防止数据面自愈立刻乒乓切回。 */
-export function quarantineCursorNode(node: string, nowMs: number = Date.now()): void {
-  tracker.quarantine(node, nowMs)
+/** 仅在内存中把刚因探针死亡或冷却放弃而换下的池成员在该组隔离 15 分钟（零写盘），防止数据面自愈立刻乒乓切回。 */
+export function quarantineCursorNode(
+  group: CursorDedicatedGroupName,
+  node: string,
+  nowMs: number = Date.now()
+): void {
+  trackers.get(group)?.quarantine(node, nowMs)
 }
 
-export function resetCursorHealthTracker(): void {
-  tracker.reset()
-}
-
-/** 代理页 IPC 零磁盘读入口：直接返回主进程内存中的连续运行时长与缓存台账实绩。 */
-export function getCursorPoolStatus(nowMs: number = Date.now()): CursorPoolStatus {
-  const snap = tracker.snapshot()
-  if (!snap.activeNode || snap.sinceMs <= 0) {
-    return { activeNode: '', originalName: '', sinceMs: 0 }
-  }
-  const ev = getCachedCursorNodeEvidence(nowMs).get(snap.originalName)
-  return {
-    activeNode: snap.activeNode,
-    originalName: snap.originalName,
-    sinceMs: snap.sinceMs,
-    ...(ev
-      ? {
-          attempts: Math.round(ev.attempts),
-          failures: Math.round(ev.attempts * ev.failureRate),
-          failureRate: ev.failureRate,
-          tier: ev.tier
-        }
-      : {})
-  }
-}
-
-async function handleDegraded(verdict: CursorHealthVerdict): Promise<void> {
-  if (switching) {
+export function resetCursorHealthTracker(group?: CursorDedicatedGroupName): void {
+  if (group) {
+    trackers.get(group)?.reset()
     return
   }
-  switching = true
+  for (const tracker of trackers.values()) {
+    tracker.reset()
+  }
+}
+
+/** 代理页 IPC 零磁盘读入口：直接返回主进程内存中各 Cursor 专用组的连续运行时长与缓存台账实绩。 */
+export function getCursorPoolStatus(nowMs: number = Date.now()): CursorPoolStatusMap {
+  const evidenceMap = getCachedCursorNodeEvidence(nowMs)
+  const result: CursorPoolStatusMap = {}
+  for (const [group, tracker] of trackers) {
+    const snap = tracker.snapshot()
+    if (!snap.activeNode || snap.sinceMs <= 0) {
+      result[group] = { activeNode: '', originalName: '', sinceMs: 0 }
+      continue
+    }
+    const ev = evidenceMap.get(snap.originalName)
+    result[group] = {
+      activeNode: snap.activeNode,
+      originalName: snap.originalName,
+      sinceMs: snap.sinceMs,
+      ...(ev
+        ? {
+            attempts: Math.round(ev.attempts),
+            failures: Math.round(ev.attempts * ev.failureRate),
+            failureRate: ev.failureRate,
+            tier: ev.tier
+          }
+        : {})
+    }
+  }
+  return result
+}
+
+async function handleDegraded(
+  group: CursorDedicatedGroupName,
+  verdict: CursorHealthVerdict
+): Promise<void> {
+  if (switchingGroups.has(group)) {
+    return
+  }
+  const tracker = trackers.get(group)
+  if (!tracker) {
+    return
+  }
+  switchingGroups.add(group)
   try {
     const { cursorBidiOptimize = true } = await getAppConfig()
     if (cursorBidiOptimize === false) {
       return
     }
-    const group = await mihomoGroupDetail(CURSOR_DEDICATED_GROUP_NAME)
-    if (group.now !== verdict.node) {
-      tracker.observeActive(group.now, Date.now())
+    const detail = await mihomoGroupDetail(group)
+    if (detail.now !== verdict.node) {
+      tracker.observeActive(detail.now, Date.now())
       return
     }
-    const candidates = tracker.pickReplacements(group.all, verdict.node, Date.now())
+    const candidates = tracker.pickReplacements(detail.all, verdict.node, Date.now())
     for (const candidate of candidates) {
       const ok = await mihomoProxyDelay(candidate, CURSOR_DELAY_TEST_URL, {
         timeoutMs: POOL_HEALTH_CHECK.timeout
@@ -133,11 +171,12 @@ async function handleDegraded(verdict: CursorHealthVerdict): Promise<void> {
       if (!ok) {
         continue
       }
-      await mihomoChangeProxy(CURSOR_DEDICATED_GROUP_NAME, candidate, {
+      await mihomoChangeProxy(group, candidate, {
         source: 'stable-pool-pin'
       })
       tracker.markSwitched(verdict.node, candidate, Date.now())
-      await log(
+      await logGroup(
+        group,
         `degraded switch ${displayName(verdict.node)} -> ${displayName(candidate)} (${verdict.reason}, count=${verdict.count})`
       )
       return
@@ -145,7 +184,7 @@ async function handleDegraded(verdict: CursorHealthVerdict): Promise<void> {
   } catch {
     // 控制器暂不可达或池组尚未建成时静默跳过，不打断其它服务
   } finally {
-    switching = false
+    switchingGroups.delete(group)
   }
 }
 
@@ -161,6 +200,7 @@ async function discoverActiveClientLogs(nowMs: number): Promise<void> {
     if (!appDir.startsWith(CURSOR_CLIENT_DIR_PREFIX)) {
       continue
     }
+    const group = resolveCursorDedicatedGroupForDataDir(appDir)
     const logsRoot = path.join(appDataRoot, appDir, 'logs')
     const sessions = (await readdir(logsRoot).catch(() => []))
       .filter((name) => /^\d{8}T\d{6}$/.test(name))
@@ -187,7 +227,11 @@ async function discoverActiveClientLogs(nowMs: number): Promise<void> {
           fresh.add(filePath)
           // 首次发现活跃文件直接对齐文件末尾：只盯后续新增的实时断连，不重读历史
           if (!trackedFiles.has(filePath)) {
-            trackedFiles.set(filePath, { offset: info.size, parse: parseCursorClientLogLine })
+            trackedFiles.set(filePath, {
+              offset: info.size,
+              group,
+              parse: parseCursorClientLogLine
+            })
           }
         }
       }
@@ -197,7 +241,11 @@ async function discoverActiveClientLogs(nowMs: number): Promise<void> {
     if (moltenInfo && moltenInfo.mtimeMs >= cutoffMs) {
       fresh.add(moltenPath)
       if (!trackedFiles.has(moltenPath)) {
-        trackedFiles.set(moltenPath, { offset: moltenInfo.size, parse: parseCursorMoltenLogLine })
+        trackedFiles.set(moltenPath, {
+          offset: moltenInfo.size,
+          group,
+          parse: parseCursorMoltenLogLine
+        })
       }
     }
   }
@@ -262,7 +310,7 @@ async function pollActiveClientLogs(): Promise<void> {
       await discoverActiveClientLogs(nowMs)
       lastDiscoveryAtMs = nowMs
     }
-    const freshEventTimes: number[] = []
+    const eventsByGroup = new Map<CursorDedicatedGroupName, number[]>()
     const freshnessFloorMs = nowMs - CURSOR_HEALTH_WINDOW_MS
     const freshnessCeilingMs = nowMs + FUTURE_EVENT_TOLERANCE_MS
     for (const [filePath, entry] of trackedFiles) {
@@ -286,16 +334,22 @@ async function pollActiveClientLogs(): Promise<void> {
       entry.offset = nextOffset
       for (const atMs of eventTimes) {
         if (atMs >= freshnessFloorMs && atMs <= freshnessCeilingMs) {
-          freshEventTimes.push(atMs)
+          const list = eventsByGroup.get(entry.group) ?? []
+          list.push(atMs)
+          eventsByGroup.set(entry.group, list)
         }
       }
     }
-    if (freshEventTimes.length > 0) {
-      freshEventTimes.sort((a, b) => a - b)
-      for (const atMs of freshEventTimes) {
+    for (const [group, times] of eventsByGroup) {
+      const tracker = trackers.get(group)
+      if (!tracker) {
+        continue
+      }
+      times.sort((a, b) => a - b)
+      for (const atMs of times) {
         const verdict = tracker.recordClientDisconnect(atMs)
         if (verdict) {
-          await handleDegraded(verdict)
+          await handleDegraded(group, verdict)
           break
         }
       }
@@ -314,12 +368,17 @@ export function startCursorStablePoolHealthGuard(): void {
   }
   started = true
   subscribeMihomoAlerts((entry) => {
-    if (parseTcpDialFailureGroup(entry) !== CURSOR_DEDICATED_GROUP_NAME) {
+    if (LOCAL_NETWORK_FAILURE.test(entry.payload)) {
+      return
+    }
+    const dialGroup = parseTcpDialFailureGroup(entry) as CursorDedicatedGroupName | undefined
+    const tracker = dialGroup ? trackers.get(dialGroup) : undefined
+    if (!dialGroup || !tracker) {
       return
     }
     const verdict = tracker.recordDialFailure(Date.now())
     if (verdict) {
-      void handleDegraded(verdict)
+      void handleDegraded(dialGroup, verdict)
     }
   })
   tailTimer = setInterval(() => {

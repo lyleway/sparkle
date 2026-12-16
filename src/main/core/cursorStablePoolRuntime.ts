@@ -28,7 +28,7 @@ import { appendAppLog } from '../utils/log'
 import { parseYaml } from '../utils/yaml'
 import { GOOD_MAX_FAILURE_RATE, rankByEvidence, type NodeEvidence } from './cursorNodeEvidenceCore'
 import { refreshCursorNodeEvidence } from './cursorNodeEvidenceStore'
-import { CURSOR_DEDICATED_GROUP_NAME, CURSOR_DELAY_TEST_URL } from './cursorProxyGroup'
+import { CURSOR_DEDICATED_GROUP_NAMES, CURSOR_DELAY_TEST_URL } from './cursorProxyGroup'
 import {
   originalNodeNameOf,
   POOL_HEALTH_CHECK,
@@ -261,21 +261,30 @@ const runtimeRankDeps: RankCandidateDeps = {
 
 /**
  * 读取当前受活跃 Cursor 连接保护的原始节点名集合：
- * - 任何正在承载 `🎯 Cursor 专用` 活跃连接的池成员一律受保护，严禁频死在位淘汰；
- * - 若连接接口短暂失败，保守保护当前出口（`now` / `fixed`）；若连分组详情都不可读则返回 undefined（整步跳过）。
+ * - 任何正在承载任一 Cursor 专用组活跃连接的池成员一律受保护，严禁频死在位淘汰引发整配置重载连坐其它健康组；
+ * - 若连接接口短暂失败，保守保护所有可读分组的当前出口（`now` / `fixed`）；若连分组详情都不可读则返回 undefined（整步跳过）。
  */
 export async function readProtectedCursorPoolMembers(
   deps: {
+    loadGroups?: () => Promise<readonly ({ now?: string; fixed?: string } | undefined)[]>
     loadGroup?: () => Promise<{ now?: string; fixed?: string } | undefined>
     loadConnections?: () => Promise<ControllerConnections>
   } = {}
 ): Promise<ReadonlySet<string> | undefined> {
-  const group = await (
-    deps.loadGroup ?? (() => mihomoGroupDetail(CURSOR_DEDICATED_GROUP_NAME))
-  )().catch(() => undefined)
-  if (!group) {
+  const rawGroups = deps.loadGroups
+    ? await deps.loadGroups().catch(() => [])
+    : deps.loadGroup
+      ? [await deps.loadGroup().catch(() => undefined)]
+      : await Promise.all(
+          CURSOR_DEDICATED_GROUP_NAMES.map((name) => mihomoGroupDetail(name).catch(() => undefined))
+        )
+  const loadedGroups = rawGroups.filter(
+    (item): item is { now?: string; fixed?: string } => item !== undefined
+  )
+  if (loadedGroups.length === 0) {
     return undefined
   }
+  const cursorGroupSet = new Set<string>(CURSOR_DEDICATED_GROUP_NAMES)
   const protectedMembers = new Set<string>()
   const protect = (poolName: string | undefined): void => {
     if (!poolName) {
@@ -289,7 +298,7 @@ export async function readProtectedCursorPoolMembers(
   try {
     const { connections } = await (deps.loadConnections ?? mihomoGetConnections)()
     for (const conn of connections ?? []) {
-      if (!conn.chains?.includes(CURSOR_DEDICATED_GROUP_NAME)) {
+      if (!conn.chains?.some((hop) => cursorGroupSet.has(hop))) {
         continue
       }
       for (const hop of conn.chains) {
@@ -298,8 +307,10 @@ export async function readProtectedCursorPoolMembers(
     }
     return protectedMembers
   } catch {
-    protect(group.now)
-    protect(group.fixed)
+    for (const group of loadedGroups) {
+      protect(group.now)
+      protect(group.fixed)
+    }
     return protectedMembers
   }
 }

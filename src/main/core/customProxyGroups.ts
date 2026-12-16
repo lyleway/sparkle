@@ -9,7 +9,7 @@
 // [POS] Sparkle 自有分组注入：`🎯 Cursor 专用`、`Sparkle-香港`、`grok 专用`、`gemini专用`、`📧 邮件专用`、隐藏探测组与 `🎯 agy 专用` 放在订阅分组之前（grok / gemini / 邮件 / agy 四个专用组按 `DedicatedGroupSwitches` 开关注入，关闭即不注入；隐藏探测组为探测通道，常驻）；订阅自带分组原样保留，并迁移指向旧 Cursor 组名的引用与规则。
 
 import {
-  CURSOR_DEDICATED_GROUP_NAME,
+  CURSOR_DEDICATED_GROUP_NAMES,
   CURSOR_DEDICATED_DIRECT_PROXY,
   LEGACY_CURSOR_DEDICATED_GROUP_NAMES,
   AGY_DEDICATED_GROUP_NAME,
@@ -37,7 +37,7 @@ import { rewriteRulePolicies } from './ruleSyntax'
 export const HONG_KONG_FILTER_GROUP_NAME = 'Sparkle-香港' as const
 
 const SPARKLE_INJECTED_GROUP_NAMES = new Set<string>([
-  CURSOR_DEDICATED_GROUP_NAME,
+  ...CURSOR_DEDICATED_GROUP_NAMES,
   ...LEGACY_CURSOR_DEDICATED_GROUP_NAMES,
   HONG_KONG_FILTER_GROUP_NAME,
   GROK_DEDICATED_GROUP_NAME,
@@ -119,13 +119,13 @@ function dropRedundantHongKongWrapperGroups(
   return kept
 }
 
-function buildCursorGroupConfig(): ProxyGroupConfig {
-  // 建池前为 select（后续由地区组 / 自动选择补齐），稳定池就位后由 injectCursorStablePool 原地升级为 fallback。
-  return {
-    name: CURSOR_DEDICATED_GROUP_NAME,
+function buildCursorGroupConfigs(): ProxyGroupConfig[] {
+  // 建池前为 select（后续由地区组 / 自动选择补齐），稳定池就位后由 injectCursorStablePool 原地升级为循环错位的 fallback。
+  return CURSOR_DEDICATED_GROUP_NAMES.map((name) => ({
+    name,
     type: 'select',
     proxies: [CURSOR_DEDICATED_DIRECT_PROXY]
-  }
+  }))
 }
 
 function buildHongKongGroupConfig(
@@ -202,7 +202,7 @@ export function ensureCustomProxyGroups(
     (group) => !SPARKLE_INJECTED_GROUP_NAMES.has(group.name)
   )
 
-  const injected: ProxyGroupConfig[] = [buildCursorGroupConfig()]
+  const injected: ProxyGroupConfig[] = [...buildCursorGroupConfigs()]
   const hkGroup = buildHongKongGroupConfig(leafProxyNames, profileId)
   const grokGroup = switches.grok ? buildGrokGroupConfig(leafProxyNames, profileId) : null
   const geminiGroup = switches.gemini ? buildGeminiGroupConfig(leafProxyNames, profileId) : null

@@ -152,7 +152,9 @@ describe('factory: 专用组开关', () => {
 
     assert.deepEqual(groupNames(config), [
       AUTO_SELECT,
-      '🎯 Cursor 专用',
+      '🎯 Cursor 主专用',
+      '🎯 Cursor Latest 专用',
+      '🎯 Cursor 3 专用',
       '__sparkle_mail_probe__',
       'Sparkle-台湾',
       'Sparkle-日本',

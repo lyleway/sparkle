@@ -10,7 +10,7 @@
 import { resolveGroupPolicy } from './autoSwitchPolicy'
 import {
   AUTO_SELECT_GROUP_NAME,
-  CURSOR_DEDICATED_GROUP_NAME,
+  CURSOR_DEDICATED_GROUP_NAMES,
   DEFAULT_GENERAL_DELAY_TEST_URL,
   isSparkleAutoSelectSubGroup,
   isSparkleRegionalAutoSelectGroup,
@@ -287,8 +287,9 @@ export function ensureSelectGroupsDefaultToAutoSwitch(
  */
 export function appendRegionalAutoGroupsToCursorDedicated(profile: MihomoConfig): void {
   const groups = (profile['proxy-groups'] as ProxyGroupConfig[] | undefined) ?? []
-  const cursorGroup = groups.find((group) => group.name === CURSOR_DEDICATED_GROUP_NAME)
-  if (!cursorGroup) {
+  const cursorGroupSet = new Set<string>(CURSOR_DEDICATED_GROUP_NAMES)
+  const cursorGroups = groups.filter((group) => cursorGroupSet.has(group.name))
+  if (cursorGroups.length === 0) {
     return
   }
 
@@ -297,18 +298,20 @@ export function appendRegionalAutoGroupsToCursorDedicated(profile: MihomoConfig)
     .filter((group) => isSparkleRegionalAutoSelectGroup(group.name))
     .map((group) => group.name)
   const hasAutoSelect = groups.some((group) => group.name === AUTO_SELECT_GROUP_NAME)
-
-  const existing = cursorGroup.proxies ?? []
   const regionalSet = new Set(regionalRefs)
-  const baseMembers = prependCursorDedicatedDirectOption(existing).filter(
-    (name) => name !== AUTO_SELECT_GROUP_NAME && !regionalSet.has(name)
-  )
 
-  cursorGroup.proxies = [
-    ...baseMembers,
-    ...regionalRefs,
-    ...(hasAutoSelect ? [AUTO_SELECT_GROUP_NAME] : [])
-  ]
+  for (const cursorGroup of cursorGroups) {
+    const existing = cursorGroup.proxies ?? []
+    const baseMembers = prependCursorDedicatedDirectOption(existing).filter(
+      (name) => name !== AUTO_SELECT_GROUP_NAME && !regionalSet.has(name)
+    )
+
+    cursorGroup.proxies = [
+      ...baseMembers,
+      ...regionalRefs,
+      ...(hasAutoSelect ? [AUTO_SELECT_GROUP_NAME] : [])
+    ]
+  }
 }
 
 function buildUrlTestGroupDefaults(): {
