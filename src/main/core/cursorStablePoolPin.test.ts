@@ -7,6 +7,7 @@ import {
 } from './autoSelectStickyPinCore'
 import { poolNodeNameOf } from './cursorStablePoolCore'
 import { createStablePoolPin, type StablePoolPin } from './cursorStablePoolPin'
+import { createCursorPoolHealthTracker } from './cursorStablePoolHealthCore'
 
 const A = poolNodeNameOf('日本 02')
 const B = poolNodeNameOf('台湾 01')
@@ -22,6 +23,7 @@ class World {
   readonly calls: string[] = []
   readonly logs: string[] = []
   readonly quarantined: string[] = []
+  readonly activeReports: string[] = []
   /** 依次在每次 loadGroup 返回前执行：模拟等待期间有人改了内核。 */
   loadHooks: Array<() => void> = []
   /** 卡住探测：模拟独立探测还在途中。 */
@@ -64,6 +66,7 @@ class World {
     this.calls.length = 0
     this.logs.length = 0
     this.quarantined.length = 0
+    this.activeReports.length = 0
   }
 }
 
@@ -91,6 +94,9 @@ function createRig(world: World): StablePoolPin {
     },
     quarantine: (node) => {
       world.quarantined.push(node)
+    },
+    onActiveNode: (node) => {
+      world.activeReports.push(node)
     },
     now: () => world.clock,
     log: async (message) => {
@@ -317,5 +323,49 @@ describe('cursorStablePoolPin', () => {
     })
 
     await assert.rejects(pin.pollOnce(), /controller down/)
+  })
+
+  it('preserves continuous active uptime across a single probe blip and only resets once a new exit is pinned', async () => {
+    const world = new World()
+    const tracker = createCursorPoolHealthTracker()
+    const pin = createStablePoolPin({
+      loadGroup: async () => world.snapshot(),
+      isAlive: async (node) => world.alive.has(node),
+      probe: async (node) => world.alive.has(node),
+      pin: async (node) => {
+        world.fixed = node
+        world.settle()
+      },
+      unpin: async () => {
+        world.fixed = ''
+        world.settle()
+      },
+      onActiveNode: (node) => {
+        tracker.observeActive(node, world.clock)
+      },
+      now: () => world.clock,
+      log: async (message) => {
+        world.logs.push(message)
+      }
+    })
+
+    await poll(pin, world, 2)
+    const originalSinceMs = tracker.snapshot().sinceMs
+    assert.equal(tracker.snapshot().activeNode, A)
+    assert.ok(originalSinceMs > 0)
+
+    // 3.5 小时后并发体检单次抖动：内核临时切到 B，但单点复测秒级救回 A，连续时长必须分毫不差
+    world.clock += 3.5 * 60 * 60_000
+    world.blip(A)
+    await poll(pin, world, 2)
+    assert.equal(tracker.snapshot().activeNode, A)
+    assert.equal(tracker.snapshot().sinceMs, originalSinceMs)
+
+    // 真正死亡并换到 B 钉住后，连续计时才切到 B 重新起算
+    world.clock += 60_000
+    world.kill(A)
+    await poll(pin, world, 3)
+    assert.equal(tracker.snapshot().activeNode, B)
+    assert.ok(tracker.snapshot().sinceMs > originalSinceMs)
   })
 })

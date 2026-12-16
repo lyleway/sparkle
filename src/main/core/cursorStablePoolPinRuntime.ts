@@ -32,11 +32,7 @@ import { resolveProbeRecord } from './proxyProbeHistoryCore'
 const POLL_INTERVAL_MS = 3000
 
 const pin = createStablePoolPin({
-  loadGroup: async () => {
-    const group = await mihomoGroupDetail(CURSOR_DEDICATED_GROUP_NAME)
-    observeCursorActiveNode(group.now)
-    return group
-  },
+  loadGroup: () => mihomoGroupDetail(CURSOR_DEDICATED_GROUP_NAME),
   isAlive: async (poolNode) => {
     const proxy = (await mihomoProxies()).proxies[poolNode]
     if (!proxy) {
@@ -65,6 +61,9 @@ const pin = createStablePoolPin({
   quarantine: (poolNode) => {
     quarantineCursorNode(poolNode)
   },
+  onActiveNode: (poolNode) => {
+    observeCursorActiveNode(poolNode)
+  },
   now: Date.now,
   log: (message) => appendAppLog(`[CursorStablePool]: ${message}\n`)
 })
@@ -80,8 +79,8 @@ function runPoll(): Promise<void> {
   return pin
     .pollOnce()
     .catch(() => {
+      // 偶发控制器读超时只丢 pin 轮询记忆，不清零连续存活计时；若后续真换了节点或用户主动解钉会再重置。
       pin.reset()
-      resetCursorHealthTracker()
     })
     .finally(() => {
       polling = false

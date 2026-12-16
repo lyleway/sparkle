@@ -26,6 +26,8 @@ export interface StablePoolPinDeps {
   unpin: () => Promise<void>
   /** 可选：通知数据面自愈守卫把刚被放弃的旧出口在内存中短暂隔离，防止立刻乒乓切回。 */
   quarantine?: (poolNode: string) => void
+  /** 可选：仅在出口进入已确认态（已固定、单点复测救回或新节点钉住，或冷启动尚未建立固定）时上报当前活跃出口，避免单次体检误报过渡态清零连续存活计时。 */
+  onActiveNode?: (poolNode: string) => void
   now: () => number
   log: (message: string) => Promise<void>
 }
@@ -65,6 +67,7 @@ export function createStablePoolPin(deps: StablePoolPinDeps): StablePoolPin {
     await deps.pin(node)
     memory = recordRestoredStickyPin(node, deps.now())
     lastPinned = node
+    deps.onActiveNode?.(node)
     await deps.log(`restored pin on ${displayName(node)} after a single probe blip`)
   }
 
@@ -90,6 +93,7 @@ export function createStablePoolPin(deps: StablePoolPinDeps): StablePoolPin {
     }
     const left = leftNode ? ` (left ${displayName(leftNode)})` : ''
     lastPinned = node
+    deps.onActiveNode?.(node)
     await deps.log(`pinned ${displayName(node)}${left}`)
   }
 
@@ -110,6 +114,10 @@ export function createStablePoolPin(deps: StablePoolPinDeps): StablePoolPin {
       await restoreLostPin(action.node, startGeneration)
     } else if (action.kind === 'pin') {
       await pinStableMember(action.node, startGeneration)
+    } else if (group.fixed && group.all.includes(group.fixed)) {
+      deps.onActiveNode?.(group.fixed)
+    } else if (group.now && !lastPinned) {
+      deps.onActiveNode?.(group.now)
     }
   }
 
