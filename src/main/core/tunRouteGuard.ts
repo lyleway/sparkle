@@ -45,9 +45,11 @@ const defaultGuard = createTunRouteGuard({
     const { restartCore } = await import('./manager')
     await restartCore()
   },
-  subscribeAlerts: subscribeMihomoAlerts,
-  sleep: delay,
-  now: Date.now,
+  // 延迟经闭包解析模块绑定：manager.ts 静态引入 stopTunRouteGuard 会把本模块并入 index.js 入口，
+  // 若在顶层按值捕获 subscribeMihomoAlerts，会在 mihomoStreams 初始化前拿到 undefined。
+  subscribeAlerts: (listener) => subscribeMihomoAlerts(listener),
+  sleep: (ms) => delay(ms),
+  now: () => Date.now(),
   log: (line) => appendAppLog(line).catch(() => undefined)
 })
 
