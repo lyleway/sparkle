@@ -3,7 +3,8 @@ import { describe, it } from 'node:test'
 import {
   parseCursorAppLogLine,
   parseCursorClientLogLine,
-  parseCursorLogLine
+  parseCursorLogLine,
+  parseCursorMoltenLogLine
 } from './cursorNodeEvidenceParse'
 
 const TIME = '2026-12-07T06:55:35.555640000+08:00'
@@ -118,9 +119,10 @@ describe('parseCursorClientLogLine', () => {
   const localTs = '2026-12-14 17:10:54.892'
   const expectedMs = Date.parse('2026-12-14T17:10:54.892')
 
-  it('parses socket_reset and stallAborted transport disconnects from Cursor Agent Host logs', () => {
+  it('parses socket_reset and stallAborted transport disconnects from Cursor Agent Host logs (both auto-retry on and off)', () => {
     const resetLine = `${localTs} [warning] [AGENT_ERROR_DIAGNOSTICS] requestId=abc decision=RETRY (countAsServerError=false, countAsTransportError=true) {"transportFailureKind":"socket_reset","stallAborted":false}`
     const stallLine = `${localTs} [warning] [AGENT_ERROR_DIAGNOSTICS] requestId=def decision=RETRY (countAsServerError=false, countAsTransportError=true) {"transportFailureKind":"stall","stallAborted":true}`
+    const manualOffLine = `${localTs} [warning] [AGENT_ERROR_DIAGNOSTICS] requestId=ghi decision=THROW RetriableError {"decision":"THROW RetriableError","willRetry":false,"abortOrigin":"none","transportFailureKind":"socket_reset","stallAborted":false,"connectCode":"Unavailable"}`
 
     assert.deepEqual(parseCursorClientLogLine(resetLine), {
       kind: 'client-disconnect',
@@ -130,19 +132,54 @@ describe('parseCursorClientLogLine', () => {
       kind: 'client-disconnect',
       atMs: expectedMs
     })
+    assert.deepEqual(parseCursorClientLogLine(manualOffLine), {
+      kind: 'client-disconnect',
+      atMs: expectedMs
+    })
   })
 
-  it('ignores ResourceExhausted (transportFailureKind=other) and non-transport diagnostics', () => {
+  it('ignores ResourceExhausted, owner aborts, local network/DNS errors, and server H2 stream resets', () => {
     for (const line of [
       `${localTs} [warning] [AGENT_ERROR_DIAGNOSTICS] decision=RETRY (countAsServerError=false, countAsTransportError=true) {"transportFailureKind":"other","stallAborted":false,"connectCode":"ResourceExhausted"}`,
       `${localTs} [warning] [AGENT_ERROR_DIAGNOSTICS] decision=THROW (countAsServerError=true, countAsTransportError=false) {"transportFailureKind":"socket_reset","stallAborted":false}`,
+      `${localTs} [warning] [AGENT_ERROR_DIAGNOSTICS] decision=THROW RetriableError {"abortOrigin":"owner","transportFailureKind":"socket_reset","stallAborted":false}`,
       `${localTs} [info] unrelated line mentioning socket_reset`,
       '2026-12-15 20:58:04.968 [warning] [AGENT_ERROR_DIAGNOSTICS] countAsTransportError=true {"transportFailureKind":"socket_reset","connectCause":{"code":"EHOSTUNREACH","name":"Error"}}',
       '2026-12-15 20:58:04.968 [warning] [AGENT_ERROR_DIAGNOSTICS] countAsTransportError=true {"transportFailureKind":"socket_reset","connectCause":{"code":"ENETUNREACH","name":"Error"}}',
       '2026-12-15 20:58:04.968 [warning] [AGENT_ERROR_DIAGNOSTICS] countAsTransportError=true {"transportFailureKind":"socket_reset","connectCause":{"code":"ENETDOWN","name":"Error"}}',
+      '2026-12-15 20:58:04.968 [warning] [AGENT_ERROR_DIAGNOSTICS] countAsTransportError=true {"transportFailureKind":"socket_reset","connectCause":{"code":"ENOTFOUND","name":"Error"}}',
+      '2026-12-15 20:58:04.968 [warning] [AGENT_ERROR_DIAGNOSTICS] decision=THROW RetriableError {"transportFailureKind":"socket_reset","connectCause":{"code":"EAI_AGAIN","name":"Error"}}',
+      '2026-12-16 10:34:24.214 [warning] [AGENT_ERROR_DIAGNOSTICS] decision=THROW RetriableError {"transportFailureKind":"socket_reset","connectCause":{"code":"ERR_HTTP2_STREAM_ERROR","name":"Error"}}',
+      '2026-12-16 10:34:24.214 [warning] [AGENT_ERROR_DIAGNOSTICS] countAsTransportError=true {"transportFailureKind":"socket_reset","errorMessage":"NGHTTP2_INTERNAL_ERROR"}',
       'not-a-timestamp [warning] [AGENT_ERROR_DIAGNOSTICS] countAsTransportError=true {"transportFailureKind":"socket_reset"}'
     ]) {
       assert.equal(parseCursorClientLogLine(line), undefined, line)
+    }
+  })
+})
+
+describe('parseCursorMoltenLogLine', () => {
+  const ts = '2026-12-16T08:16:20.705Z'
+  const expectedMs = Date.parse(ts)
+
+  it('parses unavailable+timeout agent.turn.outcome lines from Molten logs', () => {
+    const line = `${ts} [engine] info [composer] agent.turn.outcome {"outcome":"error","error_type":"non_retriable","error_code":"unavailable","transport_error":"timeout"}`
+    assert.deepEqual(parseCursorMoltenLogLine(line), {
+      kind: 'client-disconnect',
+      atMs: expectedMs
+    })
+  })
+
+  it('ignores server H2 resets, local unreach, quota errors, and successful Molten outcomes', () => {
+    for (const line of [
+      `${ts} [engine] info [composer] agent.turn.outcome {"outcome":"error","error_code":"internal","transport_error":"http2"}`,
+      `${ts} [engine] info [composer] agent.turn.outcome {"outcome":"error","error_code":"internal","transport_error":"unreach"}`,
+      `${ts} [engine] info [composer] agent.turn.outcome {"outcome":"error","error_code":"resource_exhausted"}`,
+      `${ts} [engine] info [composer] agent.turn.outcome {"outcome":"error","error_code":"unknown"}`,
+      `${ts} [engine] info [composer] agent.turn.outcome {"outcome":"success"}`,
+      `not-a-timestamp [engine] info [composer] agent.turn.outcome {"outcome":"error","error_code":"unavailable","transport_error":"timeout"}`
+    ]) {
+      assert.equal(parseCursorMoltenLogLine(line), undefined, line)
     }
   })
 })

@@ -465,6 +465,28 @@ describe('cursorNodeEvidenceStore', () => {
       assert.equal(second.get('台湾 02')?.attempts, 4)
       assert.ok(Math.abs((second.get('台湾 02')?.failureRate ?? 0) - 2 / 4) < 1e-6)
     })
+
+    it('scans Cursor3 Molten logs and attributes post-switch timeouts back to the dying node', async () => {
+      const start = NOW - 300_000
+      writeLog(
+        'core-2026-12-14.log',
+        [routeLine(start, '稳定池·日本 02'), routeLine(start + 10_000, '稳定池·新加坡SG-HY2')],
+        1000
+      )
+      const moltenDir = path.join(root, 'Cursor3-data', 'molten', 'logs')
+      mkdirSync(moltenDir, { recursive: true })
+      const moltenLog = path.join(moltenDir, 'molten.log')
+      const timeoutLine = `${new Date(start + 21_000).toISOString()} [engine] info [composer] agent.turn.outcome {"outcome":"error","error_code":"unavailable","transport_error":"timeout"}`
+      const h2Line = `${new Date(start + 90_000).toISOString()} [engine] info [composer] agent.turn.outcome {"outcome":"error","error_code":"internal","transport_error":"http2"}`
+      writeFileSync(moltenLog, `${timeoutLine}\n${h2Line}\n`, 'utf8')
+      utimesSync(moltenLog, NOW / 1000, NOW / 1000)
+
+      const evidence = await refresh()
+      assert.equal(evidence.get('日本 02')?.attempts, 2)
+      assert.ok(Math.abs((evidence.get('日本 02')?.failureRate ?? 0) - 0.5) < 1e-6)
+      assert.equal(evidence.get('新加坡SG-HY2')?.attempts, 1)
+      assert.equal(evidence.get('新加坡SG-HY2')?.failureRate, 0)
+    })
   })
 
   describe('Sparkle app-*.log pool evictions', () => {

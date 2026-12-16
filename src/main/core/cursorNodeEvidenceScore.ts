@@ -1,10 +1,10 @@
-// [INPUT] cursorNodeEvidenceCore::EvidenceLedger/PoolEvictionRecord (POS: 节点稳定度台账的状态与事件入账)
+// [INPUT] cursorNodeEvidenceSchema::EvidenceLedger/PoolEvictionRecord (POS: 节点稳定度台账的数据结构)
 // [OUTPUT] EvidenceTier · NodeEvidence · BAD_RECENT_DAYS · EVICTION_FAILURE_WEIGHT · MIN_EVICTION_EVENTS_FOR_BAD · SHORT_LIVED_UPTIME_MS · SHORT_LIVED_EVICTION_WINDOW_MS · SHORT_LIVED_EVICTION_THRESHOLD · EVICTION_RETENTION_MS · GOOD_MAX_FAILURE_RATE · SINGLE_FAILURE_BUCKET2_MAX_RATE · scoreNodeEvidence · rankByEvidence
 // [POS] 节点稳定度台账的双尺度评分与排序纯逻辑：
 //       1) 长期口碑：把强换按等效失败权重并入半衰期 7 天加权 95% Wilson 区间连续排序（有分母、无悬崖、消除暴露偏差，且单次故障不硬判 bad、薄样本单次偶发失败不沉底埋没）；
 //       2) 短期漂移：按滚动 24 小时真实在位短命死亡（存活 < 45 分钟即挂）≥ 2 次触发短期 bad 熔断与在位安全淘汰，突破老节点历史大样本惯性。不碰 IO 与时钟。
 
-import type { EvidenceLedger, PoolEvictionRecord } from './cursorNodeEvidenceCore'
+import type { EvidenceLedger, PoolEvictionRecord } from './cursorNodeEvidenceSchema'
 
 const DAY_MS = 24 * 60 * 60_000
 const HALF_LIFE_DAYS = 7

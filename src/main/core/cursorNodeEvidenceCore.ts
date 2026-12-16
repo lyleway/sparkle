@@ -1,15 +1,37 @@
 // [INPUT] cursorNodeEvidenceParse::CursorLogEvent (POS: 节点稳定度台账的日志解析) ·
+//         cursorNodeEvidenceSchema (POS: 节点稳定度台账的数据结构与反序列化校验) ·
 //         cursorNodeEvidenceScore::EVICTION_RETENTION_MS/SHORT_LIVED_UPTIME_MS/scoreNodeEvidence/rankByEvidence (POS: 节点稳定度台账的双尺度评分与排序纯逻辑) ·
 //         cursorStablePoolCore::originalNodeNameOf (POS: Cursor 稳定池的纯逻辑)
-// [OUTPUT] EvidenceLedger · NodeTally · DialBurstState · ActivePoolPin · PendingConfirmedDead · PoolEvictionRecord · ScanPosition · EventWindow · EvidenceTier · NodeEvidence ·
-//          BAD_RECENT_DAYS · DIAL_BURST_CAP_PER_WINDOW · EVICTION_FAILURE_WEIGHT · MIN_EVICTION_EVENTS_FOR_BAD · SAME_NODE_REPIN_FALSE_EVICTION_MS · SHORT_LIVED_UPTIME_MS · SHORT_LIVED_EVICTION_WINDOW_MS · SHORT_LIVED_EVICTION_THRESHOLD · GOOD_MAX_FAILURE_RATE · SINGLE_FAILURE_BUCKET2_MAX_RATE ·
+// [OUTPUT] EvidenceLedger · NodeTally · DialBurstState · ActivePoolPin · PendingConfirmedDead · LastPoolSwitch · PoolEvictionRecord · ScanPosition · EventWindow · EvidenceTier · NodeEvidence ·
+//          BAD_RECENT_DAYS · DIAL_BURST_CAP_PER_WINDOW · EVICTION_FAILURE_WEIGHT · MIN_EVICTION_EVENTS_FOR_BAD · POST_SWITCH_ATTRIBUTION_GRACE_MS · SAME_NODE_REPIN_FALSE_EVICTION_MS · SHORT_LIVED_UPTIME_MS · SHORT_LIVED_EVICTION_WINDOW_MS · SHORT_LIVED_EVICTION_THRESHOLD · GOOD_MAX_FAILURE_RATE · SINGLE_FAILURE_BUCKET2_MAX_RATE ·
 //          emptyEvidenceLedger · openEventWindow · recordCursorLogEvent · pruneEvidenceLedger · scoreNodeEvidence · rankByEvidence · parseEvidenceLedger
-// [POS] 节点稳定度台账的状态与事件入账纯逻辑（v9）：把路由、拨号失败（30 秒单窗限额防并发端口放大误杀）、客户端断连与稳定池钉住/强换事件写入按日/滚动窗台账，
-//       强换同步计入按日三元组与近 72 小时短命标记（按真实在位时长 < 45 分钟核算），并自动撤销 30 秒内同节点立刻回钉的本机断网误报；提供裁剪、水位线与反序列化校验，评分与排序由 cursorNodeEvidenceScore 承担并由此统一对外导出。
+// [POS] 节点稳定度台账的状态与事件入账纯逻辑（v10）：把路由、拨号失败（30 秒单窗限额防并发端口放大误杀）、客户端断连（切节点后 60 秒宽限归回旧节点防滞后超时错怪接盘新节点）与稳定池钉住/强换事件写入按日/滚动窗台账，
+//       强换同步计入按日三元组与近 72 小时短命标记（按真实在位时长 < 45 分钟核算），并自动撤销 30 秒内同节点立刻回钉的本机断网误报；提供裁剪与水位线，数据结构/校验由 cursorNodeEvidenceSchema、评分排序由 cursorNodeEvidenceScore 承担并由此统一对外导出。
 
 import type { CursorLogEvent } from './cursorNodeEvidenceParse'
+import type {
+  DialBurstState,
+  EvidenceLedger,
+  LastPoolSwitch,
+  NodeTally,
+  PendingConfirmedDead,
+  PoolEvictionRecord
+} from './cursorNodeEvidenceSchema'
 import { EVICTION_RETENTION_MS, SHORT_LIVED_UPTIME_MS } from './cursorNodeEvidenceScore'
 import { originalNodeNameOf } from './cursorStablePoolCore'
+
+export {
+  emptyEvidenceLedger,
+  parseEvidenceLedger,
+  type ActivePoolPin,
+  type DialBurstState,
+  type EvidenceLedger,
+  type LastPoolSwitch,
+  type NodeTally,
+  type PendingConfirmedDead,
+  type PoolEvictionRecord,
+  type ScanPosition
+} from './cursorNodeEvidenceSchema'
 
 export {
   BAD_RECENT_DAYS,
@@ -39,75 +61,15 @@ export const DIAL_BURST_CAP_PER_WINDOW = 3
 const EVICTION_DEDUPE_MS = 5 * 60_000
 /** `pin lost on X, confirmed dead` 后 30 秒内未切走而立刻重新 `pinned X`，属于本机断网/清路由误报，撤销该次强换记账。 */
 export const SAME_NODE_REPIN_FALSE_EVICTION_MS = 30_000
+/** 切换出口后 60 秒内到达的客户端断连仍属于旧出口在途长流的滞后超时（如 30s PING timeout），归属回旧出口而非错怪新接盘节点。 */
+export const POST_SWITCH_ATTRIBUTION_GRACE_MS = 60_000
 /** 客户端侧断连（多会话同刻因同一次卡死一起 socket_reset）共用一个 30 秒去重键，一次卡死只记 1 次失败。 */
 const CLIENT_DISCONNECT_KEY = '__cursor_client_disconnect__'
-
-export type NodeTally = [routed: number, failed: number, evictions: number]
-export type DialBurstState = [bucket: number, count: number]
-export type PoolEvictionRecord = [atMs: number, shortLived: 0 | 1]
-
-export interface ActivePoolPin {
-  readonly node: string
-  readonly atMs: number
-}
-
-/** 刚记账的 `confirmed dead` 强换，在 {@link SAME_NODE_REPIN_FALSE_EVICTION_MS} 内若同节点直接回钉且期间无切走，则撤销误报。 */
-export interface PendingConfirmedDead {
-  readonly node: string
-  readonly atMs: number
-  readonly previousPinAtMs?: number
-}
-
-/** 一份日志已经读到哪里，以及读它时文件开头长什么样。 */
-export interface ScanPosition {
-  /** 已消费的字节数，只落在换行之后。 */
-  offset: number
-  /** 文件开头的指纹：日志被从头部裁剪后开头必然不同，此时 offset 指向的已是别的内容，不能再信。 */
-  head: string
-}
-
-export interface EvidenceLedger {
-  readonly version: 9
-  /** UTC 日期 → 订阅原名 → [成功路由数, 拨号/断连失败数, 稳定池强换次数]。 */
-  days: Record<string, Record<string, NodeTally>>
-  /** 分组名 → 它最近一次成功路由的节点与时间，失败归属就看它。 */
-  lastRoute: Record<string, { leaf: string; atMs: number }>
-  /** 连接 → 最近一次记账的失败时间，用来合并同一连接的重复失败行。 */
-  recentFailures: Record<string, number>
-  /** 订阅原名 → 当前 30 秒突发窗 `[窗号, 已记账拨号失败数]`，避免并发多端口把单次闪断放大几十倍。 */
-  dialBurst: Record<string, DialBurstState>
-  /** 当前已知的稳定池钉住起算节点与时间（重启后清空，缺配对时不误判短命）。 */
-  activePoolPin?: ActivePoolPin
-  /** 刚入账的 `confirmed dead` 强换暂存：用于跨增量扫描窗口识别 30 秒内同节点回钉的本机断网误报并回滚。 */
-  pendingConfirmedDead?: PendingConfirmedDead
-  /** 订阅原名 → 近 72 小时稳定池强换记录 `[毫秒时间戳, 是否短命(0|1)]`（5 分钟去重，供滚动 24h 短命熔断与 72h proven 判定）。 */
-  poolEvictions: Record<string, PoolEvictionRecord[]>
-  /** 最近一次内核启动时间戳（毫秒）：之后 {@link STARTUP_GRACE_MS} 内的失败属于重启冲击，不记到节点头上。 */
-  lastStartupAtMs: number
-  /** 已入账事件的最晚时间戳（毫秒）：不晚于它的事件都记过账，重读日志时据此跳过。 */
-  watermarkMs: number
-  /** 日志文件名 → 读取位置。 */
-  scanned: Record<string, ScanPosition>
-}
 
 /** 一轮扫描接受的事件时间区间 `(floorMs, ceilingMs]`。 */
 export interface EventWindow {
   readonly floorMs: number
   readonly ceilingMs: number
-}
-
-export function emptyEvidenceLedger(): EvidenceLedger {
-  return {
-    version: 9,
-    days: {},
-    lastRoute: {},
-    recentFailures: {},
-    dialBurst: {},
-    poolEvictions: {},
-    lastStartupAtMs: 0,
-    watermarkMs: 0,
-    scanned: {}
-  }
 }
 
 /**
@@ -203,6 +165,7 @@ function rollbackPoolEviction(ledger: EvidenceLedger, pending: PendingConfirmedD
 
 function resolveClientDisconnectLeaf(
   lastRoute: Readonly<Record<string, { leaf: string; atMs: number }>>,
+  lastPoolSwitch: LastPoolSwitch | undefined,
   atMs: number
 ): string | undefined {
   let bestLeaf: string | undefined
@@ -214,7 +177,38 @@ function resolveClientDisconnectLeaf(
       bestLeaf = route.leaf
     }
   }
+  if (
+    bestLeaf &&
+    lastPoolSwitch &&
+    lastPoolSwitch.toNode === bestLeaf &&
+    atMs >= lastPoolSwitch.atMs &&
+    atMs - lastPoolSwitch.atMs <= POST_SWITCH_ATTRIBUTION_GRACE_MS
+  ) {
+    return lastPoolSwitch.fromNode
+  }
   return bestLeaf
+}
+
+function recordSwitch(
+  ledger: EvidenceLedger,
+  fromNode: string,
+  toNode: string,
+  atMs: number
+): void {
+  if (!fromNode || !toNode || fromNode === toNode) {
+    return
+  }
+  const existing = ledger.lastPoolSwitch
+  if (
+    existing &&
+    existing.fromNode === fromNode &&
+    existing.toNode === toNode &&
+    atMs >= existing.atMs &&
+    atMs - existing.atMs <= POST_SWITCH_ATTRIBUTION_GRACE_MS
+  ) {
+    return
+  }
+  ledger.lastPoolSwitch = { fromNode, toNode, atMs }
 }
 
 /**
@@ -242,12 +236,17 @@ export function recordCursorLogEvent(
     ledger.lastStartupAtMs = Math.max(ledger.lastStartupAtMs, event.atMs)
     ledger.activePoolPin = undefined
     ledger.pendingConfirmedDead = undefined
+    ledger.lastPoolSwitch = undefined
     return
   }
 
   if (event.kind === 'route') {
     const poolLeaf = originalNodeNameOf(event.leaf)
     const leaf = poolLeaf ?? event.leaf
+    const previous = ledger.lastRoute[event.group]
+    if (previous && previous.leaf !== leaf) {
+      recordSwitch(ledger, previous.leaf, leaf, event.atMs)
+    }
     ledger.lastRoute[event.group] = { leaf, atMs: event.atMs }
     tallyOf(ledger, event.atMs, leaf)[0] += 1
     if (poolLeaf && ledger.pendingConfirmedDead && poolLeaf !== ledger.pendingConfirmedDead.node) {
@@ -312,6 +311,7 @@ export function recordCursorLogEvent(
       }
     }
     if (nextLeaf) {
+      recordSwitch(ledger, leaf, nextLeaf, event.atMs)
       ledger.activePoolPin = { node: nextLeaf, atMs: event.atMs }
     } else if (ledger.activePoolPin?.node === leaf) {
       ledger.activePoolPin = undefined
@@ -324,7 +324,7 @@ export function recordCursorLogEvent(
   }
 
   if (event.kind === 'client-disconnect') {
-    const leaf = resolveClientDisconnectLeaf(ledger.lastRoute, event.atMs)
+    const leaf = resolveClientDisconnectLeaf(ledger.lastRoute, ledger.lastPoolSwitch, event.atMs)
     if (
       leaf &&
       rememberConnectionFailure(ledger.recentFailures, CLIENT_DISCONNECT_KEY, event.atMs)
@@ -373,84 +373,16 @@ export function pruneEvidenceLedger(ledger: EvidenceLedger, nowMs: number): void
   ) {
     ledger.pendingConfirmedDead = undefined
   }
+  if (
+    ledger.lastPoolSwitch &&
+    nowMs - ledger.lastPoolSwitch.atMs > POST_SWITCH_ATTRIBUTION_GRACE_MS
+  ) {
+    ledger.lastPoolSwitch = undefined
+  }
   const minBucket = Math.floor((nowMs - FAILURE_DEDUPE_MS * 2) / FAILURE_DEDUPE_MS)
   for (const [node, state] of Object.entries(ledger.dialBurst)) {
     if (state[0] < minBucket) {
       delete ledger.dialBurst[node]
     }
   }
-}
-
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-  typeof value === 'object' && value !== null && !Array.isArray(value)
-
-const isCount = (value: unknown): value is number =>
-  typeof value === 'number' && Number.isFinite(value) && value >= 0
-
-const isTally = (value: unknown): value is NodeTally =>
-  Array.isArray(value) && value.length === 3 && value.every(isCount)
-
-const isPair = (value: unknown): value is DialBurstState =>
-  Array.isArray(value) && value.length === 2 && value.every(isCount)
-
-const isEvictionRecord = (value: unknown): value is PoolEvictionRecord =>
-  Array.isArray(value) &&
-  value.length === 2 &&
-  isCount(value[0]) &&
-  (value[1] === 0 || value[1] === 1)
-
-const isEvictionRecordList = (value: unknown): value is PoolEvictionRecord[] =>
-  Array.isArray(value) && value.every(isEvictionRecord)
-
-const isActivePoolPin = (value: unknown): boolean =>
-  value === undefined || (isRecord(value) && typeof value.node === 'string' && isCount(value.atMs))
-
-const isPendingConfirmedDead = (value: unknown): boolean =>
-  value === undefined ||
-  (isRecord(value) &&
-    typeof value.node === 'string' &&
-    isCount(value.atMs) &&
-    (value.previousPinAtMs === undefined || isCount(value.previousPinAtMs)))
-
-const isRoute = (value: unknown): boolean =>
-  isRecord(value) && typeof value.leaf === 'string' && isCount(value.atMs)
-
-const isScanPosition = (value: unknown): value is ScanPosition =>
-  isRecord(value) && isCount(value.offset) && typeof value.head === 'string'
-
-/** 落盘内容可能被截断或来自别的版本：任何一处对不上就整份当作没有，由日志重新回填。 */
-export function parseEvidenceLedger(value: unknown): EvidenceLedger | undefined {
-  if (!isRecord(value) || value.version !== 9) {
-    return undefined
-  }
-  const {
-    days,
-    lastRoute,
-    recentFailures,
-    dialBurst,
-    activePoolPin,
-    pendingConfirmedDead,
-    poolEvictions,
-    lastStartupAtMs,
-    watermarkMs,
-    scanned
-  } = value
-  const valid =
-    isRecord(days) &&
-    Object.values(days).every((nodes) => isRecord(nodes) && Object.values(nodes).every(isTally)) &&
-    isRecord(lastRoute) &&
-    Object.values(lastRoute).every(isRoute) &&
-    isRecord(recentFailures) &&
-    Object.values(recentFailures).every(isCount) &&
-    isRecord(dialBurst) &&
-    Object.values(dialBurst).every(isPair) &&
-    isActivePoolPin(activePoolPin) &&
-    isPendingConfirmedDead(pendingConfirmedDead) &&
-    isRecord(poolEvictions) &&
-    Object.values(poolEvictions).every(isEvictionRecordList) &&
-    isCount(lastStartupAtMs) &&
-    isCount(watermarkMs) &&
-    isRecord(scanned) &&
-    Object.values(scanned).every(isScanPosition)
-  return valid ? (value as unknown as EvidenceLedger) : undefined
 }

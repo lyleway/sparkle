@@ -1,15 +1,15 @@
 // [INPUT] cursorStablePoolHealthCore::createCursorPoolHealthTracker/CursorActiveSnapshot/CursorHealthVerdict (POS: Cursor 稳定池实时数据面自愈与连续时长纯逻辑) ·
-//         cursorNodeEvidenceParse::parseCursorClientLogLine (POS: 节点稳定度台账的日志解析) ·
+//         cursorNodeEvidenceParse::parseCursorClientLogLine/parseCursorMoltenLogLine (POS: 节点稳定度台账的日志解析) ·
 //         cursorNodeEvidenceStore::getCachedCursorNodeEvidence (POS: 节点稳定度台账内存只读缓存) ·
 //         cursorProxyGroup::CURSOR_DEDICATED_GROUP_NAME/CURSOR_DELAY_TEST_URL (POS: Sparkle 分组命名与探测目标) ·
 //         cursorStablePoolCore::POOL_HEALTH_CHECK/originalNodeNameOf (POS: Cursor 稳定池纯逻辑) ·
 //         tcpDialFailureCore::parseTcpDialFailureGroup (POS: 内核拨号失败告警纯解析) ·
-//         mihomoApi::mihomoChangeProxy/mihomoGroupDetail/mihomoProxyDelay/subscribeMihomoLogs (POS: mihomo 控制器访问层) ·
+//         mihomoApi::mihomoChangeProxy/mihomoGroupDetail/mihomoProxyDelay/subscribeMihomoAlerts (POS: mihomo 控制器访问层) ·
 //         config::getAppConfig · utils/dirs::dataDir · utils/log::appendAppLog
 // [OUTPUT] observeCursorActiveNode · quarantineCursorNode · resetCursorHealthTracker · getCursorPoolStatus · startCursorStablePoolHealthGuard
 // [POS] Cursor 稳定池实时数据面自愈守卫的零写盘低开销运行时：
-//       1) 零磁盘 I/O 监听 mihomo 内存日志流中的 `[TCP] dial 🎯 Cursor 专用` 拨号失败；
-//       2) 低开销追尾近 2 小时内活跃的 `Cursor Agent Host.*.log`（每 5 分钟发现活跃文件、每 15 秒仅 `stat`，文件未增长不打开不读取，首次发现直接跳到文件尾）；
+//       1) 零磁盘 I/O 监听 mihomo 独立告警流（固定 warning 级、无限重连）中的 `[TCP] dial 🎯 Cursor 专用` 拨号失败；
+//       2) 低开销追尾近 2 小时内活跃的 `Cursor Agent Host.*.log` 与 `molten/logs/molten.log`（每 5 分钟发现活跃文件、每 15 秒仅 `stat`，文件未增长不打开不读取，截断回卷从头补读，首次发现直接跳到文件尾）；
 //       3) 数据面连续劣化时单点复测池内未隔离备选并无重载改钉（不关健康流、0 额外磁盘写）；
 //       4) 零磁盘读提供主进程内存快照 `getCursorPoolStatus` 供代理页展示连续运行时长与台账实绩。
 
@@ -18,7 +18,11 @@ import path from 'path'
 import { getAppConfig } from '../config'
 import { dataDir } from '../utils/dirs'
 import { appendAppLog } from '../utils/log'
-import { parseCursorClientLogLine } from './cursorNodeEvidenceParse'
+import {
+  parseCursorClientLogLine,
+  parseCursorMoltenLogLine,
+  type ClientDisconnectEvent
+} from './cursorNodeEvidenceParse'
 import { getCachedCursorNodeEvidence } from './cursorNodeEvidenceStore'
 import { CURSOR_DEDICATED_GROUP_NAME, CURSOR_DELAY_TEST_URL } from './cursorProxyGroup'
 import { originalNodeNameOf, POOL_HEALTH_CHECK } from './cursorStablePoolCore'
@@ -30,12 +34,13 @@ import {
   mihomoChangeProxy,
   mihomoGroupDetail,
   mihomoProxyDelay,
-  subscribeMihomoLogs
+  subscribeMihomoAlerts
 } from './mihomoApi'
 import { parseTcpDialFailureGroup } from './tcpDialFailureCore'
 
 const CURSOR_CLIENT_DIR_PREFIX = 'Cursor'
 const CURSOR_AGENT_HOST_LOG_PREFIX = 'Cursor Agent Host.'
+const MOLTEN_ACTIVE_LOG_NAME = 'molten.log'
 
 /** 仅追尾最近 2 小时内有写入的活跃 Cursor 客户端日志（通常 2–6 个文件），绝不反复扫几百个历史冷文件。 */
 const ACTIVE_CLIENT_LOG_WINDOW_MS = 2 * 60 * 60_000
@@ -46,8 +51,15 @@ const TAIL_POLL_INTERVAL_MS = 15_000
 /** 单次增量读取上限（256 KiB），避免异常大块日志阻塞事件循环。 */
 const MAX_TAIL_READ_BYTES = 256 * 1024
 
+type ClientLogParser = (line: string) => ClientDisconnectEvent | undefined
+
+interface TrackedClientLog {
+  offset: number
+  readonly parse: ClientLogParser
+}
+
 const tracker = createCursorPoolHealthTracker()
-const trackedFiles = new Map<string, number>()
+const trackedFiles = new Map<string, TrackedClientLog>()
 
 let started = false
 let switching = false
@@ -172,9 +184,17 @@ async function discoverActiveClientLogs(nowMs: number): Promise<void> {
           fresh.add(filePath)
           // 首次发现活跃文件直接对齐文件末尾：只盯后续新增的实时断连，不重读历史
           if (!trackedFiles.has(filePath)) {
-            trackedFiles.set(filePath, info.size)
+            trackedFiles.set(filePath, { offset: info.size, parse: parseCursorClientLogLine })
           }
         }
+      }
+    }
+    const moltenPath = path.join(appDataRoot, appDir, 'molten', 'logs', MOLTEN_ACTIVE_LOG_NAME)
+    const moltenInfo = await stat(moltenPath).catch(() => undefined)
+    if (moltenInfo && moltenInfo.mtimeMs >= cutoffMs) {
+      fresh.add(moltenPath)
+      if (!trackedFiles.has(moltenPath)) {
+        trackedFiles.set(moltenPath, { offset: moltenInfo.size, parse: parseCursorMoltenLogLine })
       }
     }
   }
@@ -188,7 +208,8 @@ async function discoverActiveClientLogs(nowMs: number): Promise<void> {
 async function readAppendedDisconnects(
   filePath: string,
   offset: number,
-  size: number
+  size: number,
+  parse: ClientLogParser
 ): Promise<{
   nextOffset: number
   hit: boolean
@@ -212,7 +233,7 @@ async function readAppendedDisconnects(
     const text = buffer.toString('utf8', 0, lastNewline)
     let hit = false
     for (const line of text.split('\n')) {
-      if (parseCursorClientLogLine(line)) {
+      if (parse(line)) {
         hit = true
         break
       }
@@ -239,21 +260,25 @@ async function pollActiveClientLogs(): Promise<void> {
       lastDiscoveryAtMs = nowMs
     }
     let sawDisconnect = false
-    for (const [filePath, offset] of trackedFiles) {
+    for (const [filePath, entry] of trackedFiles) {
       const info = await stat(filePath).catch(() => undefined)
       if (!info) {
         trackedFiles.delete(filePath)
         continue
       }
-      if (info.size === offset) {
+      // 日志轮转或截断后长度变小：从 0 补读新内容，不能直接跳到新末尾漏掉轮转后的断连
+      const readOffset = info.size < entry.offset ? 0 : entry.offset
+      if (info.size === readOffset) {
+        entry.offset = readOffset
         continue
       }
-      if (info.size < offset) {
-        trackedFiles.set(filePath, info.size)
-        continue
-      }
-      const { nextOffset, hit } = await readAppendedDisconnects(filePath, offset, info.size)
-      trackedFiles.set(filePath, nextOffset)
+      const { nextOffset, hit } = await readAppendedDisconnects(
+        filePath,
+        readOffset,
+        info.size,
+        entry.parse
+      )
+      entry.offset = nextOffset
       if (hit) {
         sawDisconnect = true
       }
@@ -271,13 +296,13 @@ async function pollActiveClientLogs(): Promise<void> {
   }
 }
 
-/** 幂等启动实时数据面自愈守卫：订阅内存拨号日志流 + 低开销活跃客户端日志增量追尾。 */
+/** 幂等启动实时数据面自愈守卫：订阅独立告警拨号流 + 低开销活跃客户端日志增量追尾。 */
 export function startCursorStablePoolHealthGuard(): void {
   if (started) {
     return
   }
   started = true
-  subscribeMihomoLogs((entry) => {
+  subscribeMihomoAlerts((entry) => {
     if (parseTcpDialFailureGroup(entry) !== CURSOR_DEDICATED_GROUP_NAME) {
       return
     }

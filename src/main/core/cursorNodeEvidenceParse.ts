@@ -1,9 +1,10 @@
 // [INPUT] cursorRuleInjection::CURSOR_RULE_HOST_MARKERS (POS: Cursor 路由规则注入)
-// [OUTPUT] RouteEvent · FailureEvent · StartupEvent · ClientDisconnectEvent · PoolPinEvent · PoolEvictionEvent · CursorLogEvent · parseCursorLogLine · parseCursorClientLogLine · parseCursorAppLogLine
-// [POS] 节点稳定度台账的日志解析：把三类日志解析成事件——
+// [OUTPUT] RouteEvent · FailureEvent · StartupEvent · ClientDisconnectEvent · PoolPinEvent · PoolEvictionEvent · CursorLogEvent · parseCursorLogLine · parseCursorClientLogLine · parseCursorMoltenLogLine · parseCursorAppLogLine
+// [POS] 节点稳定度台账的日志解析：把四类日志解析成事件——
 // ① mihomo 核心日志里的 Cursor 成功路由(info)、拨号失败(warning)与内核启动行(info，剔除重启后 60 秒宽限窗失败)；
-// ② Cursor 客户端 `Cursor Agent Host.*.log` 里的真实传输断连（`[AGENT_ERROR_DIAGNOSTICS]` 中 `countAsTransportError=true` 且 `socket_reset` / `stallAborted:true`，排除 `ResourceExhausted` 等配额错误）；
-// ③ Sparkle `app-*.log` 里的 `[CursorStablePool]` 钉住起算与强制换出事件（探针确认死亡、冷却放弃或数据面自愈切换），用于统一并入 Wilson 评分并核算真实在位存活时长。纯函数，不碰 IO。
+// ② Cursor 客户端 `Cursor Agent Host.*.log` 里的真实传输断连（`[AGENT_ERROR_DIAGNOSTICS]` 中 `countAsTransportError=true` 或关闭自动重试时的 `decision=THROW RetriableError`，且 `socket_reset` / `stallAborted:true`，排除用户取消、配额、本机断网/DNS 与服务端单流 H2 RST）；
+// ③ Cursor 3.34+ Molten 引擎 `molten/logs/molten.log` 中的代理传输超时断连（`agent.turn.outcome` 且 `outcome=error` + `error_code=unavailable` + `transport_error=timeout`）；
+// ④ Sparkle `app-*.log` 里的 `[CursorStablePool]` 钉住起算与强制换出事件（探针确认死亡、冷却放弃或数据面自愈切换），用于统一并入 Wilson 评分并核算真实在位存活时长。纯函数，不碰 IO。
 
 import { CURSOR_RULE_HOST_MARKERS } from './cursorRuleInjection'
 
@@ -64,8 +65,11 @@ const CURSOR_HOST = new RegExp(
 )
 
 const LOCAL_NETWORK_FAILURE = /network is unreachable|no route to host|network is down/i
-/** Cursor 客户端日志里的本机无路由/网卡断开错误（如 macOS `configd` 崩溃清路由）：非代理节点故障，不计入节点台账。 */
-const LOCAL_CLIENT_NETWORK_FAILURE = /"code":"(?:EHOSTUNREACH|ENETUNREACH|ENETDOWN)"/i
+/** Cursor 客户端日志里的本机无路由/网卡断开/本机 DNS 失败（如 macOS `configd` 崩溃清路由）：非代理节点故障，不计入节点台账。 */
+const LOCAL_CLIENT_NETWORK_FAILURE =
+  /"code":"(?:EHOSTUNREACH|ENETUNREACH|ENETDOWN|ENOTFOUND|EAI_AGAIN)"/i
+/** 远端 TLS 对端（Cloudflare / Cursor 服务端）在存活 H2 会话上发出的单流 RST_STREAM：非代理节点故障，避免误切或误导上层归因。 */
+const SERVER_STREAM_RESET_FAILURE = /ERR_HTTP2_STREAM_ERROR|NGHTTP2_INTERNAL_ERROR/i
 
 /** 内核启动 / 配置初始加载标记：启动后 60 秒宽限窗内的拨号失败属于重启或装包冲击，不记到节点头上。 */
 const STARTUP_LINE =
@@ -127,13 +131,21 @@ export function parseCursorLogLine(line: string): CursorLogEvent | undefined {
 /** Cursor 客户端日志行头本地时间戳：`2026-12-14 17:10:54.892 [warning] …` */
 const CLIENT_TIMESTAMP = /^(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}:\d{2}(?:\.\d+)?)\s/
 
+/** Cursor 3.34+ Molten 引擎日志行头 UTC ISO 时间戳：`2026-12-16T08:16:20.705Z [engine] …` */
+const MOLTEN_TIMESTAMP = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2}))\s/
+
 /**
  * 解析 `Cursor Agent Host.*.log` 中的真实传输断连事件。
- * 实测 `countAsTransportError=true` 且 `transportFailureKind="other"` 全是 `ResourceExhausted`（配额/限流），
- * 必须严格限定 `socket_reset` 或 `stallAborted:true` / `transportFailureKind="stall"`，避免把配额报错算到代理节点头上。
+ * - 同时覆盖开启自动重试（`countAsTransportError=true`）与关闭自动重试（`decision=THROW RetriableError`）两条诊断路径；
+ * - 严格限定 `socket_reset` 或 `stallAborted:true` / `transportFailureKind="stall"`，排除 `ResourceExhausted` 配额错、
+ *   用户主动取消（`"abortOrigin":"owner"`）、本机断网/DNS 与服务端单流 H2 RST，避免把非代理故障算到代理节点头上。
  */
 export function parseCursorClientLogLine(line: string): ClientDisconnectEvent | undefined {
-  if (!line.includes('[AGENT_ERROR_DIAGNOSTICS]') || !line.includes('countAsTransportError=true')) {
+  if (
+    !line.includes('[AGENT_ERROR_DIAGNOSTICS]') ||
+    (!line.includes('countAsTransportError=true') &&
+      !line.includes('decision=THROW RetriableError'))
+  ) {
     return undefined
   }
   if (
@@ -143,7 +155,11 @@ export function parseCursorClientLogLine(line: string): ClientDisconnectEvent | 
   ) {
     return undefined
   }
-  if (LOCAL_CLIENT_NETWORK_FAILURE.test(line)) {
+  if (
+    line.includes('"abortOrigin":"owner"') ||
+    LOCAL_CLIENT_NETWORK_FAILURE.test(line) ||
+    SERVER_STREAM_RESET_FAILURE.test(line)
+  ) {
     return undefined
   }
   const match = CLIENT_TIMESTAMP.exec(line)
@@ -151,6 +167,28 @@ export function parseCursorClientLogLine(line: string): ClientDisconnectEvent | 
     return undefined
   }
   const atMs = Date.parse(`${match[1]}T${match[2]}`)
+  return Number.isNaN(atMs) ? undefined : { kind: 'client-disconnect', atMs }
+}
+
+/**
+ * 解析 Cursor 3.34+ Molten 引擎 `molten/logs/molten.log` 中的代理传输超时断连事件。
+ * 严格限定 `agent.turn.outcome` + `outcome=error` + `error_code=unavailable` + `transport_error=timeout`，
+ * 排除 `http2` 远端单流 RST、`unreach` 本机无路由与 `resource_exhausted` 配额错。
+ */
+export function parseCursorMoltenLogLine(line: string): ClientDisconnectEvent | undefined {
+  if (
+    !line.includes('agent.turn.outcome') ||
+    !line.includes('"outcome":"error"') ||
+    !line.includes('"error_code":"unavailable"') ||
+    !line.includes('"transport_error":"timeout"')
+  ) {
+    return undefined
+  }
+  const match = MOLTEN_TIMESTAMP.exec(line)
+  if (!match) {
+    return undefined
+  }
+  const atMs = Date.parse(match[1])
   return Number.isNaN(atMs) ? undefined : { kind: 'client-disconnect', atMs }
 }
 

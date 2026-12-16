@@ -617,7 +617,8 @@ describe('parseEvidenceLedger', () => {
       { ...valid, version: 6 },
       { ...valid, version: 7 },
       { ...valid, version: 8 },
-      { ...valid, version: 10 },
+      { ...valid, version: 9 },
+      { ...valid, version: 11 },
       { ...valid, days: [] },
       { ...valid, days: { '2026-12-14': { A: [1, 0] } } },
       { ...valid, days: { '2026-12-14': { A: [1, -1, 0] } } },
@@ -625,6 +626,8 @@ describe('parseEvidenceLedger', () => {
       { ...valid, activePoolPin: { node: 1, atMs: 0 } },
       { ...valid, pendingConfirmedDead: { node: 1, atMs: 0 } },
       { ...valid, pendingConfirmedDead: { node: 'A', atMs: 1000, previousPinAtMs: -1 } },
+      { ...valid, lastPoolSwitch: { fromNode: 1, toNode: 'B', atMs: 0 } },
+      { ...valid, lastPoolSwitch: { fromNode: 'A', toNode: 'B', atMs: -1 } },
       { ...valid, poolEvictions: { A: 'bad' } },
       { ...valid, poolEvictions: { A: [[1000, 2]] } },
       { ...valid, lastRoute: { g: { leaf: 1, atMs: 0 } } },
@@ -695,5 +698,29 @@ describe('parseEvidenceLedger', () => {
     )
     recordCursorLogEvent(degraded, pin(NOON + 10_000, 'A'), ANYTIME)
     assert.equal(degraded.days['2026-12-14'].A[2], 1)
+  })
+
+  it('attributes delayed client-disconnects within 60s after failover back to the old node instead of blaming the rescuer', () => {
+    const disconnect = (atMs: number): CursorLogEvent => ({ kind: 'client-disconnect', atMs })
+    const ledger = emptyEvidenceLedger()
+    recordCursorLogEvent(ledger, route(NOON, poolNodeNameOf('🇯🇵 日本 02')), ANYTIME)
+    // fallback 切到 新加坡SG-HY2，8 秒后稳定池钉住新节点，再过 3 秒旧节点的在途长流 30s PING 超时落盘
+    recordCursorLogEvent(ledger, route(NOON + 10_000, poolNodeNameOf('新加坡SG-HY2')), ANYTIME)
+    recordCursorLogEvent(ledger, eviction(NOON + 18_000, '🇯🇵 日本 02', '新加坡SG-HY2'), ANYTIME)
+    // 跨扫描持久化后仍保留 60s 切出宽限
+    const reloaded = parseEvidenceLedger(JSON.parse(JSON.stringify(ledger)))
+    assert.ok(reloaded)
+    recordCursorLogEvent(reloaded, disconnect(NOON + 21_000), ANYTIME)
+    // 超过 60s 后再出现断连才算到新节点头上
+    recordCursorLogEvent(reloaded, route(NOON + 75_000, poolNodeNameOf('新加坡SG-HY2')), ANYTIME)
+    recordCursorLogEvent(reloaded, disconnect(NOON + 76_000), ANYTIME)
+
+    assert.deepEqual(reloaded.days['2026-12-14'], {
+      '🇯🇵 日本 02': [1, 1, 1],
+      '新加坡SG-HY2': [2, 1, 0]
+    })
+
+    pruneEvidenceLedger(reloaded, NOON + 80_000)
+    assert.equal(reloaded.lastPoolSwitch, undefined)
   })
 })

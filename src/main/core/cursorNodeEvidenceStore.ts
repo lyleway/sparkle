@@ -1,10 +1,11 @@
 // [INPUT] dataDir()/cursor-node-evidence.json · logDir()/core-*.log (mihomo 核心日志) · logDir()/app-*.log (Sparkle 稳定池钉住与强换日志) ·
 //         dirname(dataDir())/Cursor*/logs/*/window*/exthost/anysphere.cursor-agent-host/Cursor Agent Host.*.log (Cursor 客户端传输断连日志) ·
+//         dirname(dataDir())/Cursor*/molten/logs/molten.log* (Cursor 3.34+ Molten 引擎传输超时日志) ·
 //         utils/dirs::dataDir/logDir ·
-//         cursorNodeEvidenceParse::parseCursorLogLine/parseCursorClientLogLine/parseCursorAppLogLine/CursorLogEvent (POS: 节点稳定度台账的日志解析) ·
+//         cursorNodeEvidenceParse::parseCursorLogLine/parseCursorClientLogLine/parseCursorMoltenLogLine/parseCursorAppLogLine/CursorLogEvent (POS: 节点稳定度台账的日志解析) ·
 //         cursorNodeEvidenceCore (POS: 节点稳定度台账的纯逻辑)
 // [OUTPUT] refreshCursorNodeEvidence · getCachedCursorNodeEvidence
-// [POS] 节点稳定度台账的 IO：增量读取 mihomo 核心日志、Cursor 客户端 `Cursor Agent Host.*.log` 与 Sparkle `app-*.log` 中的稳定池钉住起算与强制换出记录，
+// [POS] 节点稳定度台账的 IO：增量读取 mihomo 核心日志、Cursor 客户端 `Cursor Agent Host.*.log`、`molten/logs/molten.log*` 与 Sparkle `app-*.log` 中的稳定池钉住起算与强制换出记录，
 // 合并按时间排序后并入台账并落盘，给出每个节点的稳定度证据。
 // 首次运行会回填现存核心日志与近 21 天活跃 Cursor 客户端日志，之后每次只读各文件新增的完整行。
 // 台账内存为准、写穿到磁盘，重启后接着上次的读取位置继续；文件缺失、损坏或不可读都按「没有证据」处理，永不抛出。
@@ -32,12 +33,14 @@ import {
   parseCursorAppLogLine,
   parseCursorClientLogLine,
   parseCursorLogLine,
+  parseCursorMoltenLogLine,
   type CursorLogEvent
 } from './cursorNodeEvidenceParse'
 
 const LEDGER_FILENAME = 'cursor-node-evidence.json'
 const CORE_LOG_NAME = /^core-.*\.log$/
 const APP_LOG_NAME = /^app-.*\.log$/
+const MOLTEN_LOG_NAME = /^molten\.log(?:\.\d+)?$/
 const CURSOR_CLIENT_DIR_PREFIX = 'Cursor'
 const CURSOR_AGENT_HOST_LOG_PREFIX = 'Cursor Agent Host.'
 const CURSOR_CLIENT_SCAN_PREFIX = 'cursor-client:'
@@ -146,7 +149,9 @@ async function listAppLogs(nowMs: number): Promise<LogSourceFile[]> {
   }
 }
 
-// 扫描与 Sparkle 同级的应用数据目录下的 Cursor* 实例，只遍历固定的 logs/<session>/window*/exthost/anysphere.cursor-agent-host/ 路径。
+// 扫描与 Sparkle 同级的应用数据目录下的 Cursor* 实例：
+// 1) logs/<session>/window*/exthost/anysphere.cursor-agent-host/Cursor Agent Host.*.log
+// 2) molten/logs/molten.log*（Cursor 3.34+ Molten 引擎）
 async function listCursorClientLogs(nowMs: number): Promise<LogSourceFile[]> {
   const appDataRoot = path.dirname(dataDir())
   const cutoffMs = nowMs - CLIENT_LOG_MAX_AGE_MS
@@ -186,6 +191,26 @@ async function listCursorClientLogs(nowMs: number): Promise<LogSourceFile[]> {
           })
         }
       }
+    }
+    const moltenDir = path.join(appDataRoot, appDir, 'molten', 'logs')
+    const moltenFiles = await readdir(moltenDir).catch(() => [])
+    for (const name of moltenFiles) {
+      if (!MOLTEN_LOG_NAME.test(name)) {
+        continue
+      }
+      const filePath = path.join(moltenDir, name)
+      const info = await stat(filePath).catch(() => undefined)
+      if (!info || info.mtimeMs < cutoffMs) {
+        continue
+      }
+      const rel = path.relative(appDataRoot, filePath)
+      found.push({
+        key: `${CURSOR_CLIENT_SCAN_PREFIX}${rel}`,
+        filePath,
+        size: info.size,
+        mtimeMs: info.mtimeMs,
+        parse: parseCursorMoltenLogLine
+      })
     }
   }
   return found.sort((a, b) => a.mtimeMs - b.mtimeMs)
