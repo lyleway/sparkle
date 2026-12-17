@@ -602,4 +602,161 @@ describe('maintainCursorStablePool: real-IP domain deduplication, protocol-agnos
     assert.equal(evicted.hasPendingDeadCheck, false)
     assert.deepEqual(membersOf(world), ['主节点', '替补', '备胎2', '备胎3'])
   })
+
+  it('retires bad, 72h-chronic (>3), and degraded 24h (ev24>=3, short>=1, ub>0.5%) incumbents while sparing low-ub veterans, thin novices, and rejecting Bucket 3 replacements', async () => {
+    const catalog = catalogOf(
+      entry('日本 02', 'jp02.example.com', 'hysteria2'),
+      entry('新加坡 I3', 'sgi3.example.com', 'trojan'),
+      entry('韩国KR-HY2', 'krhy2.example.com', 'hysteria2'),
+      entry('新加坡SG-HY2', 'sghy2.example.com', 'hysteria2'),
+      entry('日本 I1', 'jpi1.example.com', 'trojan'),
+      entry('日本JP-HY2', 'jphy2.example.com', 'hysteria2'),
+      entry('台湾 02', 'tw02.example.com', 'hysteria2'),
+      entry('美国 02', 'us02.example.com', 'hysteria2'),
+      entry('日本 I2', 'jpi2.example.com', 'trojan')
+    )
+    const aliveAll = (names: readonly string[]) =>
+      livenessOf(Object.fromEntries(names.map((name) => [name, true])))
+
+    // 1) SG-HY2 (ev24=3, short=1, ub=0.58%) 被淘汰并替换为 Bucket 2 优质候选 日本 I2；
+    //    同为 ev24=3, short=1 但 ub=0.10% 的高流量劳模 日本 02 与仅 1 次强换的薄样本新节点 日本 I1 均不被误淘汰
+    const degradedEv: NodeEvidence = {
+      tier: 'unknown',
+      failureRate: 0.0034,
+      upperBound: 0.0058,
+      attempts: 3786,
+      failureEvents: 4,
+      evictions24h: 3,
+      shortLivedEvictions24h: 1,
+      evictions72h: 3
+    }
+    const veteranEv: NodeEvidence = {
+      tier: 'unknown',
+      failureRate: 0.0007,
+      upperBound: 0.001,
+      attempts: 32393,
+      failureEvents: 6,
+      evictions24h: 3,
+      shortLivedEvictions24h: 1,
+      evictions72h: 3
+    }
+    const thinNoviceEv: NodeEvidence = {
+      tier: 'unknown',
+      failureRate: 0.0262,
+      upperBound: 0.0503,
+      attempts: 318,
+      failureEvents: 1,
+      evictions24h: 0,
+      shortLivedEvictions24h: 0,
+      evictions72h: 1
+    }
+    const bucket3CandidateEv: NodeEvidence = {
+      tier: 'unknown',
+      failureRate: 0.0031,
+      upperBound: 0.0058,
+      attempts: 2954,
+      failureEvents: 3,
+      evictions24h: 0,
+      shortLivedEvictions24h: 0,
+      evictions72h: 2
+    }
+
+    // 1a) 若池外只有 Bucket 3 劣化候选（美国 02），宁可推迟淘汰、保留原池零重载，杜绝拿烂换烂
+    const onlyDegradedRepl = worldOf({
+      catalog,
+      ranked: ['美国 02'],
+      stored: poolOf(['日本 02', '新加坡 I3', '韩国KR-HY2', '新加坡SG-HY2']),
+      livenessProbe: aliveAll(['日本 02', '新加坡 I3', '韩国KR-HY2', '新加坡SG-HY2']),
+      evidence: new Map([
+        ['日本 02', veteranEv],
+        ['新加坡SG-HY2', degradedEv],
+        ['美国 02', bucket3CandidateEv]
+      ]),
+      protectedMembers: new Set()
+    })
+    assert.equal((await run(onlyDegradedRepl)).changed, false)
+    assert.deepEqual(onlyDegradedRepl.applied, [])
+
+    // 1b) 存在 Bucket 2 优质候选 日本 I2 时，跳过 Bucket 3 美国 02，精准淘汰 新加坡SG-HY2 并换入 日本 I2
+    const retireDegraded = worldOf({
+      catalog,
+      ranked: ['美国 02', '日本 I2'],
+      stored: poolOf(['日本 02', '新加坡 I3', '韩国KR-HY2', '新加坡SG-HY2']),
+      livenessProbe: aliveAll(['日本 02', '新加坡 I3', '韩国KR-HY2', '新加坡SG-HY2']),
+      evidence: new Map([
+        ['日本 02', veteranEv],
+        ['新加坡SG-HY2', degradedEv],
+        ['美国 02', bucket3CandidateEv]
+      ]),
+      protectedMembers: new Set()
+    })
+    assert.equal((await run(retireDegraded)).changed, true)
+    assert.deepEqual(membersOf(retireDegraded), ['日本 02', '新加坡 I3', '韩国KR-HY2', '日本 I2'])
+
+    // 2) 高流量劳模 日本 02（ev24=3, short=1, ub=0.10%）与薄样本新节点 日本 I1（ev72=1）绝不被误淘汰
+    const keepHealthy = worldOf({
+      catalog,
+      ranked: ['日本 I2'],
+      stored: poolOf(['日本 02', '新加坡 I3', '韩国KR-HY2', '日本 I1']),
+      livenessProbe: aliveAll(['日本 02', '新加坡 I3', '韩国KR-HY2', '日本 I1']),
+      evidence: new Map([
+        ['日本 02', veteranEv],
+        ['日本 I1', thinNoviceEv]
+      ]),
+      protectedMembers: new Set()
+    })
+    assert.equal((await run(keepHealthy)).changed, false)
+    assert.deepEqual(keepHealthy.applied, [])
+
+    // 3) 72h 慢性频死老节点（日本JP-HY2: ev72=6, ev24=1, short=0）与跨天统计 bad 节点（台湾 02: tier=bad, ev24=0）均可安全淘汰
+    const chronic72h = worldOf({
+      catalog,
+      ranked: ['日本 I2'],
+      stored: poolOf(['日本 02', '新加坡 I3', '韩国KR-HY2', '日本JP-HY2']),
+      livenessProbe: aliveAll(['日本 02', '新加坡 I3', '韩国KR-HY2', '日本JP-HY2']),
+      evidence: new Map([
+        [
+          '日本JP-HY2',
+          {
+            tier: 'unknown',
+            failureRate: 0.0012,
+            upperBound: 0.0017,
+            attempts: 20126,
+            failureEvents: 8,
+            evictions24h: 1,
+            shortLivedEvictions24h: 0,
+            evictions72h: 6
+          }
+        ]
+      ]),
+      protectedMembers: new Set()
+    })
+    assert.equal((await run(chronic72h)).changed, true)
+    assert.deepEqual(membersOf(chronic72h), ['日本 02', '新加坡 I3', '韩国KR-HY2', '日本 I2'])
+
+    const crossDayBad = worldOf({
+      catalog,
+      ranked: ['日本 I2'],
+      stored: poolOf(['日本 02', '新加坡 I3', '韩国KR-HY2', '台湾 02']),
+      livenessProbe: aliveAll(['日本 02', '新加坡 I3', '韩国KR-HY2', '台湾 02']),
+      evidence: new Map([
+        [
+          '台湾 02',
+          {
+            tier: 'bad',
+            failureRate: 0.0113,
+            upperBound: 0.0166,
+            attempts: 2233,
+            failureEvents: 6,
+            evictions24h: 0,
+            shortLivedEvictions24h: 0,
+            evictions72h: 2
+          }
+        ]
+      ]),
+      protectedMembers: new Set()
+    })
+    assert.equal((await run(crossDayBad)).changed, true)
+    assert.deepEqual(membersOf(crossDayBad), ['日本 02', '新加坡 I3', '韩国KR-HY2', '日本 I2'])
+  })
 })
