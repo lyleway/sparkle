@@ -426,7 +426,7 @@ describe('injectCursorStablePool', () => {
       type: 'fallback',
       proxies: [...names, '手动备用'],
       url: CURSOR_DELAY_TEST_URL,
-      interval: 15,
+      interval: 30,
       timeout: 5000,
       lazy: false
     })

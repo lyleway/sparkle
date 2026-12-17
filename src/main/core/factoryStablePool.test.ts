@@ -70,7 +70,9 @@ describe('factory: Cursor stable pool', () => {
     assert.deepEqual(latest?.proxies, [tw, us, jp])
     assert.deepEqual(cursor3?.proxies, [us, jp, tw])
     assert.equal(primary?.lazy, false, 'probing must continue while Cursor is idle')
-    assert.equal(primary?.interval, POOL_HEALTH_CHECK.interval)
+    assert.equal(primary?.interval, 30)
+    assert.equal(latest?.interval, 37)
+    assert.equal(cursor3?.interval, 43)
     assert.equal(primary?.timeout, POOL_HEALTH_CHECK.timeout)
     assert.equal(
       groupNames(config).filter((name) => name.includes('Cursor')).length,

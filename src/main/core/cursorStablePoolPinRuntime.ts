@@ -33,14 +33,19 @@ import { resolveProbeRecord } from './proxyProbeHistoryCore'
 
 const POLL_INTERVAL_MS = 3000
 
-/** 每轮 3 秒轮询共享同一份 `/proxies` 快照，避免三组重复打控制器接口。 */
-let roundProxies: ControllerProxies['proxies'] | undefined
+/** 仅在本轮有组未钉住并进入 `isAlive()` 时按需拉取一次 `/proxies` 且同轮共享；稳态全员已钉住时 0 次拉取。 */
+let roundProxiesPromise: Promise<ControllerProxies['proxies']> | undefined
+
+function loadRoundProxies(): Promise<ControllerProxies['proxies']> {
+  roundProxiesPromise ??= mihomoProxies().then((res) => res.proxies)
+  return roundProxiesPromise
+}
 
 function createGroupPin(group: CursorDedicatedGroupName): StablePoolPin {
   return createStablePoolPin({
     loadGroup: () => mihomoGroupDetail(group),
     isAlive: async (poolNode) => {
-      const proxies = roundProxies ?? (await mihomoProxies()).proxies
+      const proxies = await loadRoundProxies()
       const proxy = proxies[poolNode]
       if (!proxy) {
         return false
@@ -89,7 +94,6 @@ async function runPoll(): Promise<void> {
   }
   polling = true
   try {
-    roundProxies = (await mihomoProxies().catch(() => undefined))?.proxies
     await Promise.all(
       [...pins.values()].map((pin) =>
         pin.pollOnce().catch(() => {
@@ -99,7 +103,7 @@ async function runPoll(): Promise<void> {
       )
     )
   } finally {
-    roundProxies = undefined
+    roundProxiesPromise = undefined
     polling = false
   }
 }

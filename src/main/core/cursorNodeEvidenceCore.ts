@@ -11,6 +11,7 @@
 
 import type { CursorLogEvent } from './cursorNodeEvidenceParse'
 import type {
+  ActivePoolPin,
   DialBurstState,
   EvidenceLedger,
   GroupLastRoute,
@@ -22,7 +23,8 @@ import { EVICTION_RETENTION_MS, SHORT_LIVED_UPTIME_MS } from './cursorNodeEviden
 import {
   CURSOR_DEDICATED_GROUP_NAME,
   CURSOR_DEDICATED_GROUP_NAMES,
-  isCursorDedicatedGroupName
+  isCursorDedicatedGroupName,
+  SINGLE_CURSOR_DEDICATED_GROUP_NAME
 } from './cursorProxyGroup'
 import { originalNodeNameOf } from './cursorStablePoolCore'
 
@@ -183,31 +185,53 @@ function isInPostSwitchSettleGrace(route: GroupLastRoute, atMs: number): boolean
 }
 
 /**
- * 优先归属客户端明确所属的 Cursor 专用组；未带组名时优先任意 120 秒内活跃的 Cursor 专用组，
- * 仅当专用组均不活跃时回退至其余分组中最新活跃出口。若所选分组正处于切叶后 60 秒站稳期则静默丢弃。
+ * 归属客户端真实传输断连到对应的出口节点：
+ * - 显式携带客户端所属组 `group` 时严格限定在本组（120 秒内优先 `lastRoute[group]`，超 120 秒长流直接归属本组在位钉住节点 `activePoolPins[group]`，仅当本组尚无任何记录时回退旧单组 `🎯 Cursor 专用`），绝不跨组冤枉兄弟 Cursor 组或 `🤖 OpenAI`；
+ * - 未带组名时优先任意 120 秒内活跃的 Cursor 专用组，均不活跃时回退其余分组中最新活跃出口；
+ * - 命中分组正处于切叶后 60 秒站稳期时静默丢弃。
  */
 function resolveClientDisconnectLeaf(
   lastRoute: Readonly<Record<string, GroupLastRoute>>,
+  activePoolPins: Readonly<Record<string, ActivePoolPin>>,
   atMs: number,
   group?: string
 ): string | undefined {
-  let chosen: GroupLastRoute | undefined
   if (group) {
     const exact = lastRoute[group]
-    if (exact && isWithinAttributionWindow(exact, atMs)) {
-      chosen = exact
-    }
-  }
-  if (!chosen) {
-    for (const dedicatedName of CURSOR_DEDICATED_GROUP_NAMES) {
-      const candidate = lastRoute[dedicatedName]
-      if (
-        candidate &&
-        isWithinAttributionWindow(candidate, atMs) &&
-        (!chosen || candidate.atMs > chosen.atMs)
-      ) {
-        chosen = candidate
+    if (exact) {
+      if (isInPostSwitchSettleGrace(exact, atMs)) {
+        return undefined
       }
+      if (isWithinAttributionWindow(exact, atMs)) {
+        return exact.leaf
+      }
+    }
+    const pinned = activePoolPins[group]
+    if (pinned && atMs >= pinned.atMs) {
+      return pinned.node
+    }
+    if (!exact && !pinned) {
+      const legacy = lastRoute[SINGLE_CURSOR_DEDICATED_GROUP_NAME]
+      if (
+        legacy &&
+        isWithinAttributionWindow(legacy, atMs) &&
+        !isInPostSwitchSettleGrace(legacy, atMs)
+      ) {
+        return legacy.leaf
+      }
+    }
+    return undefined
+  }
+
+  let chosen: GroupLastRoute | undefined
+  for (const dedicatedName of CURSOR_DEDICATED_GROUP_NAMES) {
+    const candidate = lastRoute[dedicatedName]
+    if (
+      candidate &&
+      isWithinAttributionWindow(candidate, atMs) &&
+      (!chosen || candidate.atMs > chosen.atMs)
+    ) {
+      chosen = candidate
     }
   }
   if (!chosen) {
@@ -360,7 +384,12 @@ export function recordCursorLogEvent(
   }
 
   if (event.kind === 'client-disconnect') {
-    const leaf = resolveClientDisconnectLeaf(ledger.lastRoute, event.atMs, event.group)
+    const leaf = resolveClientDisconnectLeaf(
+      ledger.lastRoute,
+      ledger.activePoolPins,
+      event.atMs,
+      event.group
+    )
     const dedupeKey = event.group
       ? `${CLIENT_DISCONNECT_KEY}:${event.group}`
       : CLIENT_DISCONNECT_KEY

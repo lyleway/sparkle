@@ -26,6 +26,7 @@ const world = {
   probed: new Set<string>(),
   detailError: undefined as Error | undefined,
   detailCalls: 0,
+  proxiesCalls: 0,
   calls: [] as string[],
   logs: [] as string[]
 }
@@ -41,6 +42,7 @@ function resetWorld(): void {
   world.probed = new Set([A, B])
   world.detailError = undefined
   world.detailCalls = 0
+  world.proxiesCalls = 0
   world.calls = []
   world.logs = []
 }
@@ -73,19 +75,22 @@ function installMocks(): void {
       },
       mihomoProxies: async (): Promise<{
         proxies: Record<string, { alive: boolean; history: Array<{ time: string; delay: number }> }>
-      }> => ({
-        proxies: Object.fromEntries(
-          [A, B].map((name) => [
-            name,
-            {
-              alive: world.alive.has(name),
-              history: world.probed.has(name)
-                ? [{ time: '2026-12-14T00:00:00Z', delay: world.alive.has(name) ? 80 : 0 }]
-                : []
-            }
-          ])
-        )
-      }),
+      }> => {
+        world.proxiesCalls += 1
+        return {
+          proxies: Object.fromEntries(
+            [A, B].map((name) => [
+              name,
+              {
+                alive: world.alive.has(name),
+                history: world.probed.has(name)
+                  ? [{ time: '2026-12-14T00:00:00Z', delay: world.alive.has(name) ? 80 : 0 }]
+                  : []
+              }
+            ])
+          )
+        }
+      },
       mihomoChangeProxy: async (
         group: string,
         node: string,
@@ -244,5 +249,18 @@ describe('cursorStablePoolPinRuntime', () => {
     await tick()
 
     assert.ok(world.calls.includes(`unfix:${CURSOR_DEDICATED_GROUP_NAME}`))
+  })
+
+  it('fetches /proxies at most once when pinning all 3 groups and zero times once pinned in steady state', async () => {
+    runtime.startCursorStablePoolPin()
+
+    await tick()
+    assert.equal(world.proxiesCalls, 0, 'first tick only observes unstable candidate')
+
+    await tick()
+    assert.equal(world.proxiesCalls, 1, 'all 3 groups share a single /proxies fetch when pinning')
+
+    await tick(3)
+    assert.equal(world.proxiesCalls, 1, 'steady-state pinned ticks never call /proxies')
   })
 })

@@ -92,13 +92,15 @@ export function observeCursorActiveNode(
   trackers.get(group)?.observeActive(node, nowMs)
 }
 
-/** 仅在内存中把刚因探针死亡或冷却放弃而换下的池成员在该组隔离 15 分钟（零写盘），防止数据面自愈立刻乒乓切回。 */
+/** 物理节点在任一组判死或冷却放弃时，同步广播到全部 3 个 Cursor 专用组隔离 15 分钟（零写盘），防止兄弟组切入刚挂掉的坏节点。 */
 export function quarantineCursorNode(
-  group: CursorDedicatedGroupName,
+  _group: CursorDedicatedGroupName,
   node: string,
   nowMs: number = Date.now()
 ): void {
-  trackers.get(group)?.quarantine(node, nowMs)
+  for (const tracker of trackers.values()) {
+    tracker.quarantine(node, nowMs)
+  }
 }
 
 export function resetCursorHealthTracker(group?: CursorDedicatedGroupName): void {
@@ -174,7 +176,13 @@ async function handleDegraded(
       await mihomoChangeProxy(group, candidate, {
         source: 'stable-pool-pin'
       })
-      tracker.markSwitched(verdict.node, candidate, Date.now())
+      const switchedAtMs = Date.now()
+      tracker.markSwitched(verdict.node, candidate, switchedAtMs)
+      for (const [otherGroup, otherTracker] of trackers) {
+        if (otherGroup !== group) {
+          otherTracker.quarantine(verdict.node, switchedAtMs)
+        }
+      }
       await logGroup(
         group,
         `degraded switch ${displayName(verdict.node)} -> ${displayName(candidate)} (${verdict.reason}, count=${verdict.count})`

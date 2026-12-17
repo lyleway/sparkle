@@ -202,7 +202,7 @@ describe('recordCursorLogEvent', () => {
       '🇹🇼 台湾 02': [1, 0, 0]
     })
 
-    // 关闭专组（专组超 120s 无路由）时回退至活跃的 🤖 OpenAI
+    // 关闭专组（专组超 120s 无路由）时，未带组名的断连回退至活跃的 🤖 OpenAI
     const fallbackOnly = ledgerOf(
       route(NOON, '日本JP-HY2', GROUP),
       route(NOON + 180_000, '🇹🇼 台湾 02', '🤖 OpenAI'),
@@ -211,6 +211,17 @@ describe('recordCursorLogEvent', () => {
     assert.deepEqual(fallbackOnly.days['2026-12-14'], {
       '日本JP-HY2': [1, 0, 0],
       '🇹🇼 台湾 02': [1, 1, 0]
+    })
+
+    // 带显式组名的长流断连（本组超 120s 无新 TCP 建连，但有在位钉住节点）必须归属本组节点，绝不跨组冤枉兄弟组
+    const longStreamIsolated = ledgerOf(
+      route(NOON, poolNodeNameOf('JMS-s3'), CURSOR_3_DEDICATED_GROUP_NAME),
+      route(NOON + 15 * 60_000, poolNodeNameOf('🇯🇵 日本 02'), GROUP),
+      disconnect(NOON + 15 * 60_000 + 5_000, CURSOR_3_DEDICATED_GROUP_NAME)
+    )
+    assert.deepEqual(longStreamIsolated.days['2026-12-14'], {
+      'JMS-s3': [1, 1, 0],
+      '🇯🇵 日本 02': [1, 0, 0]
     })
   })
 })

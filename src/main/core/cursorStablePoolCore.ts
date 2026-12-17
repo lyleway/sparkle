@@ -57,9 +57,12 @@ const POOL_NODE_PREFIX = '稳定池·'
 
 /**
  * lazy:false 持续探测：默认的 lazy 在没有流量时停止探测，冷启动或长时间空闲后的第一次拨号仍会落在已死的节点上。
- * 按周期 15 秒 + 超时 5 秒推算，假死节点最坏约 20 秒被判死（低于 Cursor 30 秒静默超时；原 10 秒间隔沙箱实测 16 秒内换走）。
+ * 三组共用同一份 3 个内联节点，采用互质错峰周期（30s / 37s / 43s）打散同刻 3× 并发惊群，
+ * 同时配合 3 秒实时拨号失败守卫保持秒级故障兜底。
  */
-export const POOL_HEALTH_CHECK = { interval: 15, timeout: 5000, lazy: false } as const
+export const POOL_HEALTH_CHECK = { interval: 30, timeout: 5000, lazy: false } as const
+
+export const POOL_STAGGERED_HEALTH_INTERVALS = [30, 37, 43] as const
 
 const IPV4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.\d{1,3}$/
 
@@ -312,7 +315,8 @@ export function injectCursorStablePool(
       type: 'fallback',
       proxies: [...rotateMembers(nodeNames, slotIndex), ...retainedLeaves],
       url: CURSOR_DELAY_TEST_URL,
-      ...POOL_HEALTH_CHECK
+      ...POOL_HEALTH_CHECK,
+      interval: POOL_STAGGERED_HEALTH_INTERVALS[slotIndex] ?? POOL_HEALTH_CHECK.interval
     }
     groups[groupIndex] = mergedGroup
   }
