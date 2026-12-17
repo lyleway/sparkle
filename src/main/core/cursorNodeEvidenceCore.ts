@@ -1,20 +1,26 @@
 // [INPUT] cursorNodeEvidenceParse::CursorLogEvent (POS: 节点稳定度台账的日志解析) ·
+//         cursorNodeEvidenceRoute::ATTRIBUTION_WINDOW_MS/POST_SWITCH_SETTLE_GRACE_MS/resolveClientDisconnectLeaf/updateGroupLastRoute/pruneExpiredRouteGrace (POS: 分组路由追踪与客户端断连归属纯逻辑) ·
 //         cursorNodeEvidenceSchema (POS: 节点稳定度台账的数据结构与反序列化校验) ·
 //         cursorNodeEvidenceScore::EVICTION_RETENTION_MS/SHORT_LIVED_UPTIME_MS/scoreNodeEvidence/rankByEvidence (POS: 节点稳定度台账的双尺度评分与排序纯逻辑) ·
-//         cursorProxyGroup::CURSOR_DEDICATED_GROUP_NAME (POS: Sparkle 分组命名唯一出处) ·
+//         cursorProxyGroup::CURSOR_DEDICATED_GROUP_NAME/CURSOR_DEDICATED_GROUP_NAMES/isCursorDedicatedGroupName/SINGLE_CURSOR_DEDICATED_GROUP_NAME (POS: Sparkle 分组命名唯一出处) ·
 //         cursorStablePoolCore::originalNodeNameOf (POS: Cursor 稳定池的纯逻辑)
-// [OUTPUT] EvidenceLedger · NodeTally · DialBurstState · GroupLastRoute · ActivePoolPin · PendingConfirmedDead · PoolEvictionRecord · ScanPosition · EventWindow · EvidenceTier · NodeEvidence ·
-//          BAD_RECENT_DAYS · DIAL_BURST_CAP_PER_WINDOW · EVICTION_FAILURE_WEIGHT · MIN_EVICTION_EVENTS_FOR_BAD · POST_SWITCH_SETTLE_GRACE_MS · SAME_NODE_REPIN_FALSE_EVICTION_MS · SHORT_LIVED_UPTIME_MS · SHORT_LIVED_EVICTION_WINDOW_MS · SHORT_LIVED_EVICTION_THRESHOLD · DAILY_EVICTION_THRESHOLD · SOLID_MAX_EVICTIONS_72H · GOOD_MAX_FAILURE_RATE · SINGLE_FAILURE_BUCKET2_MAX_RATE ·
+// [OUTPUT] EvidenceLedger · NodeTally · DialBurstState · GroupLastRoute · ActivePoolPin · PendingConfirmedDead · PendingProbeEviction · PoolEvictionRecord · ScanPosition · EventWindow · EvidenceTier · NodeEvidence ·
+//          BAD_RECENT_DAYS · DIAL_BURST_CAP_PER_WINDOW · EVICTION_FAILURE_WEIGHT · MIN_EVICTION_EVENTS_FOR_BAD · POST_SWITCH_SETTLE_GRACE_MS · EVICTION_CORROBORATION_WINDOW_MS · SAME_NODE_REPIN_FALSE_EVICTION_MS · SHORT_LIVED_UPTIME_MS · SHORT_LIVED_EVICTION_WINDOW_MS · SHORT_LIVED_EVICTION_THRESHOLD · DAILY_EVICTION_THRESHOLD · SOLID_MAX_EVICTIONS_72H · GOOD_MAX_FAILURE_RATE · SINGLE_FAILURE_BUCKET2_MAX_RATE ·
 //          emptyEvidenceLedger · openEventWindow · recordCursorLogEvent · pruneEvidenceLedger · scoreNodeEvidence · rankByEvidence · parseEvidenceLedger
-// [POS] 节点稳定度台账的状态与事件入账纯逻辑（v12）：把路由、拨号失败（30 秒单窗限额防并发端口放大误杀）、客户端断连（按三组 Cursor 专用组严格归属防跨组串台，且切叶后 60 秒站稳期内静默丢弃防双向误伤）与稳定池钉住/强换事件写入按日/滚动窗台账，
-//       强换同步计入按日三元组与近 72 小时短命标记（按真实在位时长 < 45 分钟核算），并自动撤销 30 秒内同组同节点立刻回钉的本机断网误报；提供裁剪与水位线，数据结构/校验由 cursorNodeEvidenceSchema、评分排序由 cursorNodeEvidenceScore 承担并由此统一对外导出。
+// [POS] 节点稳定度台账的状态与事件入账纯逻辑（v13）：把路由、拨号失败（30 秒单窗限额防并发端口放大误杀）、客户端断连（委托 cursorNodeEvidenceRoute 按组隔离并守卫 60 秒切叶站稳期）与稳定池钉住/强换事件写入按日/滚动窗台账；
+//       长寿（≥45 分钟）且前后 60 秒无真实业务故障佐证的纯探针强换先按 1x 轻权记账并挂 60 秒后验佐证窗，窗口内若本组出现真实断连或该节点拨号失败自动补升为 10x 重罚（绝不冤枉新节点），短命强换与 degraded switch 无条件计 10x；自动撤销 30 秒内同组同节点立刻回钉的本机断网误报；统一转出 schema 与 score 入口。
 
 import type { CursorLogEvent } from './cursorNodeEvidenceParse'
+import {
+  ATTRIBUTION_WINDOW_MS,
+  POST_SWITCH_SETTLE_GRACE_MS,
+  pruneExpiredRouteGrace,
+  resolveClientDisconnectLeaf,
+  updateGroupLastRoute
+} from './cursorNodeEvidenceRoute'
 import type {
-  ActivePoolPin,
   DialBurstState,
   EvidenceLedger,
-  GroupLastRoute,
   NodeTally,
   PendingConfirmedDead,
   PoolEvictionRecord
@@ -28,6 +34,8 @@ import {
 } from './cursorProxyGroup'
 import { originalNodeNameOf } from './cursorStablePoolCore'
 
+export { POST_SWITCH_SETTLE_GRACE_MS } from './cursorNodeEvidenceRoute'
+
 export {
   emptyEvidenceLedger,
   parseEvidenceLedger,
@@ -37,6 +45,7 @@ export {
   type GroupLastRoute,
   type NodeTally,
   type PendingConfirmedDead,
+  type PendingProbeEviction,
   type PoolEvictionRecord,
   type ScanPosition
 } from './cursorNodeEvidenceSchema'
@@ -59,7 +68,6 @@ export {
 } from './cursorNodeEvidenceScore'
 
 const DAY_MS = 24 * 60 * 60_000
-const ATTRIBUTION_WINDOW_MS = 120_000
 const FAILURE_DEDUPE_MS = 30_000
 const STARTUP_GRACE_MS = 60_000
 const RETENTION_DAYS = 21
@@ -71,8 +79,8 @@ export const DIAL_BURST_CAP_PER_WINDOW = 1
 const EVICTION_DEDUPE_MS = 5 * 60_000
 /** `pin lost on X, confirmed dead` 后 30 秒内未切走而立刻重新 `pinned X`，属于本机断网/清路由误报，撤销该次强换记账。 */
 export const SAME_NODE_REPIN_FALSE_EVICTION_MS = 30_000
-/** 切换出口后 60 秒站稳期（与 `CURSOR_HEALTH_SETTLE_MS` 对齐）：此窗口内到达的客户端断连既不冤枉接盘新节点，也不盲猜甩锅旧节点，静默丢弃。 */
-export const POST_SWITCH_SETTLE_GRACE_MS = 60_000
+/** 长寿纯探针强换的前后真实业务佐证窗口（±60 秒，与切叶站稳期对齐）：窗口内有真实断连或拨号失败即从 1x 升级为 10x 重罚。 */
+export const EVICTION_CORROBORATION_WINDOW_MS = POST_SWITCH_SETTLE_GRACE_MS
 /** 客户端侧断连（多会话同刻因同一次卡死一起 socket_reset）共用一个 30 秒去重键，一次卡死只记 1 次失败。 */
 const CLIENT_DISCONNECT_KEY = '__cursor_client_disconnect__'
 
@@ -154,7 +162,11 @@ function recordPoolEviction(
   return true
 }
 
-function rollbackPoolEviction(ledger: EvidenceLedger, pending: PendingConfirmedDead): void {
+function rollbackPoolEviction(
+  ledger: EvidenceLedger,
+  pinGroup: string,
+  pending: PendingConfirmedDead
+): void {
   const list = ledger.poolEvictions[pending.node]
   if (list) {
     for (let i = list.length - 1; i >= 0; i -= 1) {
@@ -167,117 +179,79 @@ function rollbackPoolEviction(ledger: EvidenceLedger, pending: PendingConfirmedD
       delete ledger.poolEvictions[pending.node]
     }
   }
+  const probe = ledger.pendingProbeEvictions[pinGroup]
+  const wasUnescalatedLight =
+    probe !== undefined &&
+    probe.node === pending.node &&
+    probe.atMs === pending.atMs &&
+    !probe.escalated
+  if (probe && probe.node === pending.node && probe.atMs === pending.atMs) {
+    delete ledger.pendingProbeEvictions[pinGroup]
+  }
   const tally = ledger.days[dayKey(pending.atMs)]?.[pending.node]
-  if (tally && tally[2] > 0) {
+  if (!tally) {
+    return
+  }
+  if (wasUnescalatedLight) {
+    if (tally[1] > 0) {
+      tally[1] -= 1
+    }
+  } else if (tally[2] > 0) {
     tally[2] -= 1
   }
 }
 
-function isWithinAttributionWindow(route: GroupLastRoute, atMs: number): boolean {
-  const age = atMs - route.atMs
-  return age >= 0 && age <= ATTRIBUTION_WINDOW_MS
-}
-
-function isInPostSwitchSettleGrace(route: GroupLastRoute, atMs: number): boolean {
+function hasRecentNodeFailure(ledger: EvidenceLedger, node: string, atMs: number): boolean {
+  const lastFailAt = ledger.lastNodeFailureAtMs[node]
   return (
-    route.switchedAtMs !== undefined &&
-    atMs >= route.switchedAtMs &&
-    atMs - route.switchedAtMs <= POST_SWITCH_SETTLE_GRACE_MS
+    lastFailAt !== undefined &&
+    atMs >= lastFailAt &&
+    atMs - lastFailAt <= EVICTION_CORROBORATION_WINDOW_MS
   )
 }
 
-function isInPinSettleGrace(pin: ActivePoolPin, atMs: number): boolean {
-  return atMs >= pin.atMs && atMs - pin.atMs <= POST_SWITCH_SETTLE_GRACE_MS
+function escalatePendingProbeEviction(
+  ledger: EvidenceLedger,
+  group: string,
+  atMs: number,
+  node?: string
+): boolean {
+  const pending = ledger.pendingProbeEvictions[group]
+  if (!pending || pending.escalated) {
+    return false
+  }
+  if (atMs < pending.atMs || atMs - pending.atMs > EVICTION_CORROBORATION_WINDOW_MS) {
+    return false
+  }
+  if (node && pending.node !== node) {
+    return false
+  }
+  const tally = tallyOf(ledger, pending.atMs, pending.node)
+  if (tally[1] > 0) {
+    tally[1] -= 1
+  }
+  tally[2] += 1
+  pending.escalated = true
+  return true
 }
 
-/**
- * 归属客户端真实传输断连到对应的出口节点：
- * - 显式携带客户端所属组 `group` 时严格限定在本组（120 秒内优先 `lastRoute[group]`，超 120 秒长流或无路由时回退本组在位钉住节点 `activePoolPins[group]`，仅当本组尚无任何记录时回退旧单组 `🎯 Cursor 专用`），绝不跨组冤枉兄弟 Cursor 组或 `🤖 OpenAI`；
- * - 未带组名时优先任意 120 秒内活跃的 Cursor 专用组，均不活跃时回退其余分组中最新活跃出口；
- * - 命中分组的 `lastRoute` 切叶或 `activePoolPins` 新钉正处于 60 秒站稳期时一律静默丢弃，防旧流滞后超时冤枉新接盘节点。
- */
-function resolveClientDisconnectLeaf(
-  lastRoute: Readonly<Record<string, GroupLastRoute>>,
-  activePoolPins: Readonly<Record<string, ActivePoolPin>>,
+function tryEscalateDisconnectEviction(
+  ledger: EvidenceLedger,
   atMs: number,
   group?: string
-): string | undefined {
+): boolean {
   if (group) {
-    const exact = lastRoute[group]
-    if (exact) {
-      if (isInPostSwitchSettleGrace(exact, atMs)) {
-        return undefined
-      }
-      if (isWithinAttributionWindow(exact, atMs)) {
-        return exact.leaf
-      }
-    }
-    const pinned = activePoolPins[group]
-    if (pinned && atMs >= pinned.atMs) {
-      return isInPinSettleGrace(pinned, atMs) ? undefined : pinned.node
-    }
-    if (!exact && !pinned) {
-      const legacy = lastRoute[SINGLE_CURSOR_DEDICATED_GROUP_NAME]
-      if (
-        legacy &&
-        isWithinAttributionWindow(legacy, atMs) &&
-        !isInPostSwitchSettleGrace(legacy, atMs)
-      ) {
-        return legacy.leaf
-      }
-    }
-    return undefined
+    return escalatePendingProbeEviction(ledger, group, atMs)
   }
-
-  let chosen: GroupLastRoute | undefined
-  for (const dedicatedName of CURSOR_DEDICATED_GROUP_NAMES) {
-    const candidate = lastRoute[dedicatedName]
-    if (
-      candidate &&
-      isWithinAttributionWindow(candidate, atMs) &&
-      (!chosen || candidate.atMs > chosen.atMs)
-    ) {
-      chosen = candidate
+  for (const candidateGroup of [
+    ...CURSOR_DEDICATED_GROUP_NAMES,
+    SINGLE_CURSOR_DEDICATED_GROUP_NAME
+  ]) {
+    if (escalatePendingProbeEviction(ledger, candidateGroup, atMs)) {
+      return true
     }
   }
-  if (!chosen) {
-    for (const route of Object.values(lastRoute)) {
-      if (isWithinAttributionWindow(route, atMs) && (!chosen || route.atMs > chosen.atMs)) {
-        chosen = route
-      }
-    }
-  }
-  if (!chosen || isInPostSwitchSettleGrace(chosen, atMs)) {
-    return undefined
-  }
-  return chosen.leaf
-}
-
-function updateGroupLastRoute(
-  lastRoute: Record<string, GroupLastRoute>,
-  group: string,
-  leaf: string,
-  atMs: number,
-  explicitSwitch = false
-): void {
-  const previous = lastRoute[group]
-  let switchedAtMs: number | undefined
-  if (previous && previous.leaf !== leaf) {
-    switchedAtMs = atMs
-  } else if (
-    previous?.switchedAtMs !== undefined &&
-    atMs >= previous.switchedAtMs &&
-    atMs - previous.switchedAtMs <= POST_SWITCH_SETTLE_GRACE_MS
-  ) {
-    switchedAtMs = previous.switchedAtMs
-  } else if (!previous && explicitSwitch) {
-    switchedAtMs = atMs
-  }
-  lastRoute[group] = {
-    leaf,
-    atMs,
-    ...(switchedAtMs !== undefined ? { switchedAtMs } : {})
-  }
+  return false
 }
 
 /**
@@ -299,11 +273,17 @@ export function recordCursorLogEvent(
       delete ledger.pendingConfirmedDeads[group]
     }
   }
+  for (const [group, pending] of Object.entries(ledger.pendingProbeEvictions)) {
+    if (event.atMs - pending.atMs > EVICTION_CORROBORATION_WINDOW_MS) {
+      delete ledger.pendingProbeEvictions[group]
+    }
+  }
 
   if (event.kind === 'startup') {
     ledger.lastStartupAtMs = Math.max(ledger.lastStartupAtMs, event.atMs)
     ledger.activePoolPins = {}
     ledger.pendingConfirmedDeads = {}
+    ledger.pendingProbeEvictions = {}
     return
   }
 
@@ -336,7 +316,7 @@ export function recordCursorLogEvent(
       event.atMs >= pending.atMs &&
       event.atMs - pending.atMs <= SAME_NODE_REPIN_FALSE_EVICTION_MS
     ) {
-      rollbackPoolEviction(ledger, pending)
+      rollbackPoolEviction(ledger, pinGroup, pending)
       ledger.activePoolPins[pinGroup] = { node: leaf, atMs: pending.previousPinAtMs ?? event.atMs }
       delete ledger.pendingConfirmedDeads[pinGroup]
       return
@@ -374,7 +354,17 @@ export function recordCursorLogEvent(
           ? 1
           : 0
       if (recordPoolEviction(ledger.poolEvictions, leaf, event.atMs, shortLived)) {
-        tallyOf(ledger, event.atMs, leaf)[2] += 1
+        const corroborated =
+          shortLived === 1 ||
+          Boolean(event.degraded) ||
+          hasRecentNodeFailure(ledger, leaf, event.atMs)
+        if (corroborated) {
+          tallyOf(ledger, event.atMs, leaf)[2] += 1
+          delete ledger.pendingProbeEvictions[pinGroup]
+        } else {
+          tallyOf(ledger, event.atMs, leaf)[1] += 1
+          ledger.pendingProbeEvictions[pinGroup] = { node: leaf, atMs: event.atMs }
+        }
         if (event.confirmedDead && !nextLeaf) {
           ledger.pendingConfirmedDeads[pinGroup] = {
             node: leaf,
@@ -398,6 +388,9 @@ export function recordCursorLogEvent(
   }
 
   if (event.kind === 'client-disconnect') {
+    if (tryEscalateDisconnectEviction(ledger, event.atMs, event.group)) {
+      return
+    }
     const leaf = resolveClientDisconnectLeaf(
       ledger.lastRoute,
       ledger.activePoolPins,
@@ -409,6 +402,7 @@ export function recordCursorLogEvent(
       : CLIENT_DISCONNECT_KEY
     if (leaf && rememberConnectionFailure(ledger.recentFailures, dedupeKey, event.atMs)) {
       tallyOf(ledger, event.atMs, leaf)[1] += 1
+      ledger.lastNodeFailureAtMs[leaf] = event.atMs
     }
     return
   }
@@ -426,6 +420,8 @@ export function recordCursorLogEvent(
     allowDialBurst(ledger.dialBurst, last.leaf, event.atMs)
   ) {
     tallyOf(ledger, event.atMs, last.leaf)[1] += 1
+    ledger.lastNodeFailureAtMs[last.leaf] = event.atMs
+    escalatePendingProbeEviction(ledger, event.group, event.atMs, last.leaf)
   }
 }
 
@@ -451,14 +447,17 @@ export function pruneEvidenceLedger(ledger: EvidenceLedger, nowMs: number): void
       delete ledger.pendingConfirmedDeads[group]
     }
   }
-  for (const [group, route] of Object.entries(ledger.lastRoute)) {
-    if (
-      route.switchedAtMs !== undefined &&
-      nowMs - route.switchedAtMs > POST_SWITCH_SETTLE_GRACE_MS
-    ) {
-      ledger.lastRoute[group] = { leaf: route.leaf, atMs: route.atMs }
+  for (const [group, pending] of Object.entries(ledger.pendingProbeEvictions)) {
+    if (nowMs - pending.atMs > EVICTION_CORROBORATION_WINDOW_MS) {
+      delete ledger.pendingProbeEvictions[group]
     }
   }
+  for (const [node, seenAt] of Object.entries(ledger.lastNodeFailureAtMs)) {
+    if (nowMs - seenAt > EVICTION_CORROBORATION_WINDOW_MS * 2) {
+      delete ledger.lastNodeFailureAtMs[node]
+    }
+  }
+  pruneExpiredRouteGrace(ledger.lastRoute, nowMs)
   const minBucket = Math.floor((nowMs - FAILURE_DEDUPE_MS * 2) / FAILURE_DEDUPE_MS)
   for (const [node, state] of Object.entries(ledger.dialBurst)) {
     if (state[0] < minBucket) {

@@ -55,6 +55,8 @@ export interface PoolEvictionEvent {
   readonly nextNode?: string
   /** 仅 `pin lost on X, confirmed dead;` 置为 true：若 30 秒内原样重新钉回同一节点且期间未切走，说明是本机断网/清路由误报，账本可撤销。 */
   readonly confirmedDead?: boolean
+  /** 仅 `degraded switch`（数据面真实拨号失败或客户端断连触发的切换）置为 true：无条件视为已佐证的真实业务故障强换。 */
+  readonly degraded?: boolean
 }
 
 export type CursorLogEvent =
@@ -277,6 +279,7 @@ export function parseCursorAppLogLine(line: string): PoolPinEvent | PoolEviction
           kind: 'pool-eviction',
           atMs,
           node: evicted,
+          degraded: true,
           ...groupField,
           ...(nextNode ? { nextNode } : {})
         }

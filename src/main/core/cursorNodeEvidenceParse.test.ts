@@ -230,6 +230,7 @@ describe('parseCursorAppLogLine', () => {
         kind: 'pool-eviction',
         atMs: expectedMs,
         node: '🇯🇵 日本 01',
+        degraded: true,
         nextNode: '🇯🇵 日本 I1 | AI、Netflix(JP) | 3x'
       }
     )
@@ -266,6 +267,7 @@ describe('parseCursorAppLogLine', () => {
         atMs,
         group: '🎯 Cursor Latest 专用',
         node: 'JMS-s3',
+        degraded: true,
         nextNode: '🇯🇵 日本 02'
       }
     )

@@ -57,9 +57,10 @@ export function createStablePoolPin(deps: StablePoolPinDeps): StablePoolPin {
 
   async function restoreLostPin(node: string, startGeneration: number): Promise<void> {
     if (!(await deps.probe(node))) {
-      if (startGeneration === generation) {
-        deps.quarantine?.(node)
+      if (startGeneration !== generation) {
+        return
       }
+      deps.quarantine?.(node)
       await deps.log(
         `pin lost on ${displayName(node)}, confirmed dead; following the pool's fallback`
       )

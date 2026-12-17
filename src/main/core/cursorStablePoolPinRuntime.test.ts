@@ -153,7 +153,7 @@ describe('cursorStablePoolPinRuntime', () => {
   before(installMocks)
   beforeEach(() => {
     resetWorld()
-    mock.timers.enable({ apis: ['setInterval', 'Date'], now: 1_700_000_000_000 })
+    mock.timers.enable({ apis: ['setInterval', 'setTimeout', 'Date'], now: 1_700_000_000_000 })
     delete require.cache[require.resolve('./cursorStablePoolPinRuntime')]
     runtime = require('./cursorStablePoolPinRuntime') as typeof PinRuntime
   })
@@ -323,5 +323,114 @@ describe('cursorStablePoolPinRuntime', () => {
     // 散开后稳态 3 组各占不同节点：后续轮询 0 次拉取 /proxies
     await tick(3)
     assert.equal(world.proxiesCalls, 1)
+  })
+
+  it('retries lost-pin probe once after 3s to filter transient blips without blocking sibling groups', async () => {
+    world.groups = {
+      [CURSOR_DEDICATED_GROUP_NAME]: { type: 'Fallback', now: A, fixed: A, all: [A, B, C] },
+      [CURSOR_LATEST_DEDICATED_GROUP_NAME]: { type: 'Fallback', now: B, fixed: B, all: [B, C, A] },
+      [CURSOR_3_DEDICATED_GROUP_NAME]: { type: 'Fallback', now: C, fixed: C, all: [C, A, B] }
+    }
+    world.alive = new Set([A, B, C])
+    world.probed = new Set([A, B, C])
+    runtime.startCursorStablePoolPin()
+    await tick()
+    world.calls = []
+    world.logs = []
+
+    // Latest 丢钉且第 1 次复测遇到短暂抖动失败（alive 暂缺 B）
+    world.groups[CURSOR_LATEST_DEDICATED_GROUP_NAME].fixed = ''
+    world.groups[CURSOR_LATEST_DEDICATED_GROUP_NAME].now = C
+    world.alive.delete(B)
+    await tick()
+
+    // 第 1 次复测已发出，尚未判死（正等待 3 秒补测）
+    assert.equal(
+      world.calls.filter((c) => c.startsWith(`delay:${B}:`)).length,
+      1,
+      'first probe attempt fired immediately'
+    )
+    assert.ok(
+      !world.logs.some((l) => l.includes('confirmed dead')),
+      'must not declare confirmed dead before second attempt'
+    )
+
+    // 在 3 秒等待期间，B 恢复存活；下一轮 3 秒 tick 到来时：
+    // 1) 主组与 Cursor 3 组不被 Latest 的复测等待阻塞，照常轮询；
+    // 2) Latest 第 2 次复测通过并成功恢复原钉，零误杀
+    world.alive.add(B)
+    world.calls = []
+    await tick()
+
+    assert.ok(
+      world.calls.includes(`detail:${CURSOR_DEDICATED_GROUP_NAME}`),
+      'sibling main group continues polling while Latest is reprobing'
+    )
+    assert.ok(
+      world.calls.includes(`detail:${CURSOR_3_DEDICATED_GROUP_NAME}`),
+      'sibling cursor3 group continues polling while Latest is reprobing'
+    )
+    assert.equal(
+      world.calls.filter((c) => c.startsWith(`delay:${B}:`)).length,
+      1,
+      'second probe attempt fired after 3s delay'
+    )
+    assert.ok(
+      world.calls.includes(`change:${CURSOR_LATEST_DEDICATED_GROUP_NAME}:${B}:stable-pool-pin`),
+      'pin restored after transient blip recovered on attempt 2'
+    )
+    assert.ok(
+      world.logs.includes(
+        `[CursorStablePool]: [${CURSOR_LATEST_DEDICATED_GROUP_NAME}] restored pin on 台湾 01 after a single probe blip\n`
+      )
+    )
+    assert.ok(!world.logs.some((l) => l.includes('confirmed dead')))
+  })
+
+  it('confirms dead only when both 3s-spaced probe attempts fail, and aborts pending retry on deliberate unfix', async () => {
+    world.groups = {
+      [CURSOR_DEDICATED_GROUP_NAME]: { type: 'Fallback', now: A, fixed: A, all: [A, B] },
+      [CURSOR_LATEST_DEDICATED_GROUP_NAME]: { type: 'Fallback', now: B, fixed: B, all: [B, A] },
+      [CURSOR_3_DEDICATED_GROUP_NAME]: { type: 'Fallback', now: B, fixed: B, all: [B, A] }
+    }
+    world.alive = new Set([A, B])
+    world.probed = new Set([A, B])
+    runtime.startCursorStablePoolPin()
+    await tick()
+    world.calls = []
+    world.logs = []
+
+    // 场景 1：两次复测全失败才 confirmed dead
+    world.groups[CURSOR_DEDICATED_GROUP_NAME].fixed = ''
+    world.groups[CURSOR_DEDICATED_GROUP_NAME].now = B
+    world.alive.delete(A)
+    await tick()
+    assert.ok(!world.logs.some((l) => l.includes('confirmed dead')))
+
+    await tick()
+    assert.equal(world.calls.filter((c) => c.startsWith(`delay:${A}:`)).length, 2)
+    assert.ok(
+      world.logs.includes(
+        `[CursorStablePool]: [${CURSOR_DEDICATED_GROUP_NAME}] pin lost on 日本 02, confirmed dead; following the pool's fallback\n`
+      )
+    )
+
+    // 场景 2：等待 3 秒期间主动解钉，直接中止第 2 次补测
+    world.calls = []
+    world.logs = []
+    world.groups[CURSOR_LATEST_DEDICATED_GROUP_NAME].fixed = ''
+    world.groups[CURSOR_LATEST_DEDICATED_GROUP_NAME].now = A
+    world.alive.delete(B)
+    await tick()
+    assert.equal(world.calls.filter((c) => c.startsWith(`delay:${B}:`)).length, 1)
+
+    runtime.notifyStablePoolUnfixed(CURSOR_LATEST_DEDICATED_GROUP_NAME)
+    await tick()
+    assert.equal(
+      world.calls.filter((c) => c.startsWith(`delay:${B}:`)).length,
+      1,
+      'aborted second attempt after deliberate unfix'
+    )
+    assert.ok(!world.logs.some((l) => l.includes('confirmed dead')))
   })
 })
