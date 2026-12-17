@@ -502,11 +502,11 @@ describe('scoreNodeEvidence', () => {
     recordCursorLogEvent(cross, eviction(Date.parse('2026-12-15T00:10:00Z'), 'Cross'), ANYTIME)
     assert.equal(scoreNodeEvidence(cross, crossMidnightNow).get('Cross')?.tier, 'bad')
 
-    // 3) 25,000 路由级劳模（日本JP-HY2 模型）：每次真实在位 >= 45 分钟（非短命），即使 24h 强换 4 次也不误杀为 bad，保留准稳健前列
+    // 3) 25,000 路由级劳模（日本 02 模型）：每次真实在位 >= 45 分钟（非短命），24h 偶发 3 次强换不误杀为 bad 且保留准稳健前列
     const veteran = withTally(emptyEvidenceLedger(), NOON, 'JP-HY2', 25_000, 6)
-    const base = NOON - 18 * 60 * 60_000
-    for (let i = 0; i < 4; i += 1) {
-      const start = base + i * 4 * 60 * 60_000
+    const base = NOON - 20 * 60 * 60_000
+    for (let i = 0; i < 3; i += 1) {
+      const start = base + i * 6 * 60 * 60_000
       recordCursorLogEvent(veteran, pin(start, 'JP-HY2'), ANYTIME)
       recordCursorLogEvent(
         veteran,
@@ -517,7 +517,30 @@ describe('scoreNodeEvidence', () => {
     const veteranEv = scoreNodeEvidence(veteran, NOON).get('JP-HY2')
     assert.equal(veteranEv?.tier, 'unknown')
     assert.equal(veteranEv?.shortLivedEvictions24h, 0)
+    assert.equal(veteranEv?.evictions24h, 3)
     assert.ok((veteranEv?.upperBound ?? 1) <= 0.005, `upperBound=${veteranEv?.upperBound}`)
+
+    // 3b) 25,000 路由级慢性频死老节点：即便每次存活 >= 45 分钟，24h 累计强换 >= 4 次仍触发短期 bad 熔断
+    const chronic = withTally(emptyEvidenceLedger(), NOON, 'JP-CHRONIC', 25_000, 0)
+    for (let i = 0; i < 4; i += 1) {
+      const start = base + i * 4 * 60 * 60_000
+      recordCursorLogEvent(chronic, pin(start, 'JP-CHRONIC'), ANYTIME)
+      recordCursorLogEvent(
+        chronic,
+        eviction(start + SHORT_LIVED_UPTIME_MS + 60_000, 'JP-CHRONIC'),
+        ANYTIME
+      )
+    }
+    const chronicEv = scoreNodeEvidence(chronic, NOON).get('JP-CHRONIC')
+    assert.equal(chronicEv?.tier, 'bad')
+    assert.equal(chronicEv?.shortLivedEvictions24h, 0)
+    assert.equal(chronicEv?.evictions24h, 4)
+    assert.equal(
+      scoreNodeEvidence(chronic, NOON + SHORT_LIVED_EVICTION_WINDOW_MS + 1000).get('JP-CHRONIC')
+        ?.tier,
+      'unknown',
+      '24h daily-eviction circuit breaker expires after 24h without new evictions'
+    )
 
     // 4) 薄样本仅发生 1 次强换（日本 I1 模型，含同次事故 1 次拨号失败）：不因单次偶发事故被一击禁赛为 bad，保留 unknown
     const novice = withTally(emptyEvidenceLedger(), NOON, 'JP-I1', 371, 1)
@@ -570,8 +593,31 @@ describe('rankByEvidence', () => {
   const evidence = new Map<string, NodeEvidence>([
     ['proven-best', { tier: 'proven', failureRate: 0.0001, upperBound: 0.0004, attempts: 30_000 }],
     ['proven-good', { tier: 'proven', failureRate: 0.0005, upperBound: 0.0016, attempts: 9000 }],
-    ['solid-large', { tier: 'unknown', failureRate: 0.0019, upperBound: 0.0025, attempts: 26_000 }],
-    ['solid-clean', { tier: 'unknown', failureRate: 0, upperBound: 0.0042, attempts: 900 }],
+    [
+      'solid-large',
+      {
+        tier: 'unknown',
+        failureRate: 0.0019,
+        upperBound: 0.0025,
+        attempts: 26_000,
+        evictions72h: 3
+      }
+    ],
+    [
+      'solid-clean',
+      { tier: 'unknown', failureRate: 0, upperBound: 0.0042, attempts: 900, evictions72h: 0 }
+    ],
+    [
+      'veteran-high-evict-72h',
+      {
+        tier: 'unknown',
+        failureRate: 0.0027,
+        upperBound: 0.0035,
+        attempts: 20_000,
+        evictions72h: 6,
+        shortLivedEvictions24h: 1
+      }
+    ],
     ['thin-clean', { tier: 'unknown', failureRate: 0, upperBound: 0.045, attempts: 80 }],
     [
       'thin-one-blip',
@@ -655,6 +701,7 @@ describe('rankByEvidence', () => {
           'tiny-clean',
           'noisy-low',
           'solid-large',
+          'veteran-high-evict-72h',
           'new2',
           'solid-clean',
           'proven-best'
@@ -672,6 +719,7 @@ describe('rankByEvidence', () => {
         'thin-one-long-evict',
         'tiny-clean',
         'new2',
+        'veteran-high-evict-72h',
         'thin-one-short-evict',
         'noisy-low',
         'noisy-one-evict-many-dials',

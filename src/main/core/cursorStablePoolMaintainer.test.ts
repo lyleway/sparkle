@@ -3,6 +3,7 @@ import { describe, it } from 'node:test'
 import type { NodeEvidence } from './cursorNodeEvidenceCore'
 import { CURSOR_STABLE_POOL_SIZE } from './cursorStablePoolCore'
 import {
+  INCUMBENT_DAILY_EVICTION_RETIRE_THRESHOLD,
   INCUMBENT_EVICTION_RELOAD_COOLDOWN_MS,
   INCUMBENT_EVICTION_RETIRE_THRESHOLD
 } from './cursorStablePoolMaintainer'
@@ -328,11 +329,19 @@ describe('maintainCursorStablePool: members that stop working', () => {
 })
 
 describe('maintainCursorStablePool: real-IP domain deduplication, protocol-agnostic ranking and safe 24h retirement', () => {
-  const evOf = (shortLivedEvictions24h: number): NodeEvidence => ({
-    tier: shortLivedEvictions24h >= 2 ? 'bad' : 'unknown',
+  const evOf = (
+    shortLivedEvictions24h: number,
+    evictions24h = shortLivedEvictions24h
+  ): NodeEvidence => ({
+    tier:
+      shortLivedEvictions24h >= INCUMBENT_EVICTION_RETIRE_THRESHOLD ||
+      evictions24h >= INCUMBENT_DAILY_EVICTION_RETIRE_THRESHOLD
+        ? 'bad'
+        : 'unknown',
     failureRate: 0,
     upperBound: 0.01,
     attempts: 100,
+    evictions24h,
     shortLivedEvictions24h
   })
 
@@ -431,6 +440,34 @@ describe('maintainCursorStablePool: real-IP domain deduplication, protocol-agnos
     assert.equal(afterCooldown.changed, true)
     assert.deepEqual(membersOf(world), ['台湾 02', '欧洲备', '新加坡 TCP', '韩国 TCP'])
     assert.equal(world.applied.length, 2)
+  })
+
+  it('also retires an idle chronic-failing incumbent with >=4 total 24h evictions even when none were short-lived', async () => {
+    const catalog = catalogOf(
+      entry('日本 02', 'jp02.example.com', 'hysteria2'),
+      entry('日本JP-HY2', 'jphy2.example.com', 'hysteria2'),
+      entry('新加坡SG-HY2', 'sghy2.example.com', 'hysteria2'),
+      entry('新加坡 I3', 'sgi3.example.com', 'trojan'),
+      entry('美国 02', 'us02.example.com', 'hysteria2')
+    )
+    const world = worldOf({
+      catalog,
+      ranked: ['美国 02'],
+      stored: poolOf(['日本 02', '日本JP-HY2', '新加坡 I3', '新加坡SG-HY2']),
+      livenessProbe: livenessOf({
+        '日本 02': true,
+        '日本JP-HY2': true,
+        '新加坡 I3': true,
+        '新加坡SG-HY2': true
+      }),
+      evidence: new Map([['日本JP-HY2', evOf(0, INCUMBENT_DAILY_EVICTION_RETIRE_THRESHOLD)]]),
+      protectedMembers: new Set(['日本 02', '新加坡 I3', '新加坡SG-HY2'])
+    })
+
+    const outcome = await run(world)
+    assert.equal(outcome.changed, true)
+    assert.deepEqual(membersOf(world), ['日本 02', '美国 02', '新加坡 I3', '新加坡SG-HY2'])
+    assert.ok('日本JP-HY2' in (world.stored?.retiredAtMs ?? {}))
   })
 
   it('never retires a protected active node, sole alive node, when recheck flips active, or when no replacement passes', async () => {

@@ -494,6 +494,42 @@ describe('cursorNodeEvidenceStore', () => {
       assert.equal(evidence.get('新加坡SG-HY2')?.attempts, 3)
       assert.ok(Math.abs((evidence.get('新加坡SG-HY2')?.failureRate ?? 0) - 1 / 3) < 1e-6)
     })
+
+    it('discovers and parses Cursor3 agent-host-daemon daemon.log referenced by molten.log for resumeAction disconnects', async () => {
+      const start = NOW - 300_000
+      const cursor3Route = (ms: number, leaf: string): string =>
+        `time="${stamp(ms)}" level=info msg="[TCP] 198.18.0.1:2000(Cursor Helper) --> api2.cursor.sh:443 match ProcessPathRegex(^/Applications/Cursor3\\\\.app/) using 🎯 Cursor 3 专用[${leaf}]"`
+      writeLog(
+        'core-2026-12-14.log',
+        [
+          cursor3Route(start, '稳定池·荷兰 JMS-s5'),
+          cursor3Route(start + 70_000, '稳定池·荷兰 JMS-s5')
+        ],
+        NOW / 1000
+      )
+      const daemonDir = path.join(root, 'external-cursor3-daemon')
+      mkdirSync(daemonDir, { recursive: true })
+      const daemonLog = path.join(daemonDir, 'daemon.log')
+      const daemonDisconnect = `${new Date(start + 80_000).toISOString()} WARN @anysphere/agent-client:turn-runner: [AGENT_ERROR_DIAGNOSTICS] requestId=r1 decision=THROW RetriableError {"decision":"THROW RetriableError","transportFailureKind":"socket_reset","stallAborted":false,"abortOrigin":"none","connectCode":"Unavailable"}`
+      const daemonCanceled = `${new Date(start + 130_000).toISOString()} WARN @anysphere/agent-client:turn-runner: [AGENT_ERROR_DIAGNOSTICS] requestId=r2 decision=THROW RetriableError {"decision":"THROW RetriableError","transportFailureKind":"socket_reset","stallAborted":false,"abortOrigin":"none","connectCode":"Canceled"}`
+      writeFileSync(daemonLog, `${daemonDisconnect}\n${daemonCanceled}\n`, 'utf8')
+      utimesSync(daemonLog, NOW / 1000, NOW / 1000)
+
+      const moltenDir = path.join(root, 'Cursor3-data', 'molten', 'logs')
+      mkdirSync(moltenDir, { recursive: true })
+      const moltenLog = path.join(moltenDir, 'molten.log')
+      writeFileSync(
+        moltenLog,
+        `${new Date(start).toISOString()} [engine] info spawned agent-host-daemon pid=99 log=${daemonLog}\n`,
+        'utf8'
+      )
+      utimesSync(moltenLog, NOW / 1000, NOW / 1000)
+
+      const evidence = await refresh()
+      // 2 条成功路由 + 1 条来自 daemon.log 的真实 Unavailable 断连（Canceled 已被排除）
+      assert.equal(evidence.get('荷兰 JMS-s5')?.attempts, 3)
+      assert.ok(Math.abs((evidence.get('荷兰 JMS-s5')?.failureRate ?? 0) - 1 / 3) < 1e-6)
+    })
   })
 
   describe('Sparkle app-*.log pool evictions', () => {

@@ -4,10 +4,10 @@
 //         cursorProxyGroup::CURSOR_DEDICATED_GROUP_NAME (POS: Sparkle 分组命名唯一出处) ·
 //         cursorStablePoolCore::originalNodeNameOf (POS: Cursor 稳定池的纯逻辑)
 // [OUTPUT] EvidenceLedger · NodeTally · DialBurstState · GroupLastRoute · ActivePoolPin · PendingConfirmedDead · PoolEvictionRecord · ScanPosition · EventWindow · EvidenceTier · NodeEvidence ·
-//          BAD_RECENT_DAYS · DIAL_BURST_CAP_PER_WINDOW · EVICTION_FAILURE_WEIGHT · MIN_EVICTION_EVENTS_FOR_BAD · POST_SWITCH_SETTLE_GRACE_MS · SAME_NODE_REPIN_FALSE_EVICTION_MS · SHORT_LIVED_UPTIME_MS · SHORT_LIVED_EVICTION_WINDOW_MS · SHORT_LIVED_EVICTION_THRESHOLD · GOOD_MAX_FAILURE_RATE · SINGLE_FAILURE_BUCKET2_MAX_RATE ·
+//          BAD_RECENT_DAYS · DIAL_BURST_CAP_PER_WINDOW · EVICTION_FAILURE_WEIGHT · MIN_EVICTION_EVENTS_FOR_BAD · POST_SWITCH_SETTLE_GRACE_MS · SAME_NODE_REPIN_FALSE_EVICTION_MS · SHORT_LIVED_UPTIME_MS · SHORT_LIVED_EVICTION_WINDOW_MS · SHORT_LIVED_EVICTION_THRESHOLD · DAILY_EVICTION_THRESHOLD · SOLID_MAX_EVICTIONS_72H · GOOD_MAX_FAILURE_RATE · SINGLE_FAILURE_BUCKET2_MAX_RATE ·
 //          emptyEvidenceLedger · openEventWindow · recordCursorLogEvent · pruneEvidenceLedger · scoreNodeEvidence · rankByEvidence · parseEvidenceLedger
-// [POS] 节点稳定度台账的状态与事件入账纯逻辑（v11）：把路由、拨号失败（30 秒单窗限额防并发端口放大误杀）、客户端断连（优先归属活跃的 `🎯 Cursor 专用` 防跨组串台，且切叶后 60 秒站稳期内静默丢弃防双向误伤）与稳定池钉住/强换事件写入按日/滚动窗台账，
-//       强换同步计入按日三元组与近 72 小时短命标记（按真实在位时长 < 45 分钟核算），并自动撤销 30 秒内同节点立刻回钉的本机断网误报；提供裁剪与水位线，数据结构/校验由 cursorNodeEvidenceSchema、评分排序由 cursorNodeEvidenceScore 承担并由此统一对外导出。
+// [POS] 节点稳定度台账的状态与事件入账纯逻辑（v12）：把路由、拨号失败（30 秒单窗限额防并发端口放大误杀）、客户端断连（按三组 Cursor 专用组严格归属防跨组串台，且切叶后 60 秒站稳期内静默丢弃防双向误伤）与稳定池钉住/强换事件写入按日/滚动窗台账，
+//       强换同步计入按日三元组与近 72 小时短命标记（按真实在位时长 < 45 分钟核算），并自动撤销 30 秒内同组同节点立刻回钉的本机断网误报；提供裁剪与水位线，数据结构/校验由 cursorNodeEvidenceSchema、评分排序由 cursorNodeEvidenceScore 承担并由此统一对外导出。
 
 import type { CursorLogEvent } from './cursorNodeEvidenceParse'
 import type {
@@ -43,6 +43,7 @@ export {
 
 export {
   BAD_RECENT_DAYS,
+  DAILY_EVICTION_THRESHOLD,
   EVICTION_FAILURE_WEIGHT,
   GOOD_MAX_FAILURE_RATE,
   MIN_EVICTION_EVENTS_FOR_BAD,
@@ -52,6 +53,7 @@ export {
   SHORT_LIVED_EVICTION_WINDOW_MS,
   SHORT_LIVED_UPTIME_MS,
   SINGLE_FAILURE_BUCKET2_MAX_RATE,
+  SOLID_MAX_EVICTIONS_72H,
   type EvidenceTier,
   type NodeEvidence
 } from './cursorNodeEvidenceScore'

@@ -1,5 +1,5 @@
 // [INPUT] cursorStablePoolHealthCore::createCursorPoolHealthTracker/CursorPoolHealthTracker/CursorHealthVerdict (POS: Cursor 稳定池实时数据面自愈与连续时长纯逻辑) ·
-//         cursorNodeEvidenceParse::parseCursorClientLogLine/parseCursorMoltenLogLine (POS: 节点稳定度台账的日志解析) ·
+//         cursorNodeEvidenceParse::extractMoltenDaemonLogPaths/parseCursorClientLogLine/parseCursorMoltenLogLine (POS: 节点稳定度台账的日志解析) ·
 //         cursorNodeEvidenceStore::getCachedCursorNodeEvidence (POS: 节点稳定度台账内存只读缓存) ·
 //         cursorProxyGroup::CURSOR_DEDICATED_GROUP_NAMES/CURSOR_DELAY_TEST_URL/resolveCursorDedicatedGroupForDataDir (POS: Sparkle 分组命名与探测目标) ·
 //         cursorStablePoolCore::POOL_HEALTH_CHECK/originalNodeNameOf (POS: Cursor 稳定池纯逻辑) ·
@@ -9,16 +9,17 @@
 // [OUTPUT] observeCursorActiveNode · getCursorActiveSinceMs · quarantineCursorNode · isCursorNodeQuarantined · resetCursorHealthTracker · getCursorPoolStatus · startCursorStablePoolHealthGuard
 // [POS] Cursor 稳定池三组独立实时数据面自愈守卫的零写盘低开销运行时：
 //       1) 零磁盘 I/O 监听 mihomo 独立告警流（固定 warning 级、无限重连）中各 Cursor 专用组的拨号失败（过滤本机无路由/断网）；
-//       2) 低开销追尾近 2 小时内活跃的各端 `Cursor Agent Host.*.log` 与 `molten/logs/molten.log`，按应用数据目录严格归属到对应 Cursor 组；
+//       2) 低开销追尾近 2 小时内活跃的各端 `Cursor Agent Host.*.log`、`molten/logs/molten.log` 及其派生的 `agent-host-daemon/daemon.log`，按应用数据目录严格归属到对应 Cursor 组；
 //       3) 仅对发生数据面劣化的单组单点复测池内未隔离备选并无重载改钉（零波及另两组健康流、0 额外磁盘写）；
 //       4) 零磁盘读提供主进程三组独立内存快照 `getCursorPoolStatus` 供代理页展示各组连续运行时长与台账实绩。
 
-import { open, readdir, stat } from 'fs/promises'
+import { open, readdir, readFile, stat } from 'fs/promises'
 import path from 'path'
 import { getAppConfig } from '../config'
 import { dataDir } from '../utils/dirs'
 import { appendAppLog } from '../utils/log'
 import {
+  extractMoltenDaemonLogPaths,
   parseCursorClientLogLine,
   parseCursorMoltenLogLine,
   type ClientDisconnectEvent
@@ -285,6 +286,23 @@ async function discoverActiveClientLogs(nowMs: number): Promise<void> {
           group,
           parse: parseCursorMoltenLogLine
         })
+      }
+      if (moltenInfo.size <= 8 * 1024 * 1024) {
+        const text = await readFile(moltenPath, 'utf8').catch(() => '')
+        for (const daemonPath of extractMoltenDaemonLogPaths(text)) {
+          const daemonInfo = await stat(daemonPath).catch(() => undefined)
+          if (!daemonInfo || daemonInfo.mtimeMs < cutoffMs) {
+            continue
+          }
+          fresh.add(daemonPath)
+          if (!trackedFiles.has(daemonPath)) {
+            trackedFiles.set(daemonPath, {
+              offset: daemonInfo.size,
+              group,
+              parse: parseCursorClientLogLine
+            })
+          }
+        }
       }
     }
   }

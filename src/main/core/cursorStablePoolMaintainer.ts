@@ -2,7 +2,7 @@
 //         cursorStablePoolCore::CURSOR_STABLE_POOL_SIZE/CURSOR_POOL_MAX_ADMISSION_DELAY_MS/planPoolAdmissions/PoolCatalogEntry/PoolCandidate/PoolLiveness/PoolWalkOutcome (POS: Cursor 稳定池的纯逻辑) ·
 //         cursorStablePoolRetireCore (POS: 在位频死安全淘汰与按需 DNS 预取纯决策) ·
 //         cursorStablePoolState (POS: Cursor 稳定池的持久状态与纯转移)
-// [OUTPUT] INCUMBENT_EVICTION_RETIRE_THRESHOLD · INCUMBENT_EVICTION_RELOAD_COOLDOWN_MS · PoolCatalog · PoolLivenessProbe · PoolPorts · PoolRuntimeMemory · MaintenanceOutcome · INITIAL_POOL_MEMORY · maintainCursorStablePool
+// [OUTPUT] INCUMBENT_EVICTION_RETIRE_THRESHOLD · INCUMBENT_DAILY_EVICTION_RETIRE_THRESHOLD · INCUMBENT_EVICTION_RELOAD_COOLDOWN_MS · PoolCatalog · PoolLivenessProbe · PoolPorts · PoolRuntimeMemory · MaintenanceOutcome · INITIAL_POOL_MEMORY · maintainCursorStablePool
 // [POS] Cursor 稳定池的维护编排：刷新稳定度台账 → 对账订阅与成员 → 记存活 → 真实 IP 故障域去重 + 全协议公平按稳定度→延迟补位 →
 //       带三道安全闸门（活跃连接双复核保护 + 6 小时重载限频 + 先验替补再淘汰）的 24h 频死在位淘汰；成员集合变化时落盘并让内核采用新配置。
 // 探测、订阅读取、DNS 解析、控制器与时钟全部由端口注入，本模块不碰 IO，行为可以脱离 mihomo 直接测试。
@@ -20,9 +20,11 @@ import {
 import {
   applyResolvedDomainsToMap,
   collectDnsPrefetchNames,
+  INCUMBENT_DAILY_EVICTION_RETIRE_THRESHOLD,
   INCUMBENT_EVICTION_RELOAD_COOLDOWN_MS,
   INCUMBENT_EVICTION_RETIRE_THRESHOLD,
   isEvictionReloadCoolingDown,
+  isFrequentDeadEvidence,
   pickFrequentDeadIncumbent
 } from './cursorStablePoolRetireCore'
 import {
@@ -39,7 +41,11 @@ import {
   type PoolState
 } from './cursorStablePoolState'
 
-export { INCUMBENT_EVICTION_RELOAD_COOLDOWN_MS, INCUMBENT_EVICTION_RETIRE_THRESHOLD }
+export {
+  INCUMBENT_DAILY_EVICTION_RETIRE_THRESHOLD,
+  INCUMBENT_EVICTION_RELOAD_COOLDOWN_MS,
+  INCUMBENT_EVICTION_RETIRE_THRESHOLD
+}
 
 const FILL_RETRY_COOLDOWN_MS = 2 * 60 * 60 * 1000
 const FILL_EMPTY_RETRY_COOLDOWN_MS = 10 * 60 * 1000
@@ -336,10 +342,8 @@ async function retireFrequentDeadIncumbent(
   if (!evidence || evidence.size === 0 || !liveness || isEvictionReloadCoolingDown(state, nowMs)) {
     return state
   }
-  const hasCandidate = state.members.some(
-    (member) =>
-      (evidence.get(member.name)?.shortLivedEvictions24h ?? 0) >=
-      INCUMBENT_EVICTION_RETIRE_THRESHOLD
+  const hasCandidate = state.members.some((member) =>
+    isFrequentDeadEvidence(evidence.get(member.name))
   )
   if (!hasCandidate) {
     return state
@@ -367,7 +371,7 @@ async function retireFrequentDeadIncumbent(
   )
   if (step.kind !== 'admitted') {
     await ports.log(
-      `deferred retiring frequent-dead member ${target.name} (24h short-lived evictions: ${target.shortLivedEvictions24h}): no qualified replacement`
+      `deferred retiring frequent-dead member ${target.name} (24h evictions: short=${target.shortLivedEvictions24h}, total=${target.evictions24h}): no qualified replacement`
     )
     return state
   }
@@ -381,7 +385,7 @@ async function retireFrequentDeadIncumbent(
     }
   }
   await ports.log(
-    `retired frequent-dead member ${target.name} (24h short-lived evictions: ${target.shortLivedEvictions24h}), replaced with ${step.node} (${step.detail})`
+    `retired frequent-dead member ${target.name} (24h evictions: short=${target.shortLivedEvictions24h}, total=${target.evictions24h}), replaced with ${step.node} (${step.detail})`
   )
   return markEvictionReload(
     admitMember(evictMembers(state, [target.name], nowMs), step.node),

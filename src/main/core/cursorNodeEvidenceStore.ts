@@ -1,11 +1,11 @@
 // [INPUT] dataDir()/cursor-node-evidence.json · logDir()/core-*.log (mihomo 核心日志) · logDir()/app-*.log (Sparkle 稳定池钉住与强换日志) ·
 //         dirname(dataDir())/Cursor*/logs/*/window*/exthost/anysphere.cursor-agent-host/Cursor Agent Host.*.log (Cursor 客户端传输断连日志) ·
-//         dirname(dataDir())/Cursor*/molten/logs/molten.log* (Cursor 3.34+ Molten 引擎传输超时日志) ·
+//         dirname(dataDir())/Cursor*/molten/logs/molten.log* 与其引用的 `agent-host-daemon/daemon.log` (Cursor 3.34+ Molten 引擎与恢复续聊传输断连日志) ·
 //         utils/dirs::dataDir/logDir ·
-//         cursorNodeEvidenceParse::parseCursorLogLine/parseCursorClientLogLine/parseCursorMoltenLogLine/parseCursorAppLogLine/CursorLogEvent (POS: 节点稳定度台账的日志解析) ·
+//         cursorNodeEvidenceParse::extractMoltenDaemonLogPaths/parseCursorLogLine/parseCursorClientLogLine/parseCursorMoltenLogLine/parseCursorAppLogLine/CursorLogEvent (POS: 节点稳定度台账的日志解析) ·
 //         cursorNodeEvidenceCore (POS: 节点稳定度台账的纯逻辑)
 // [OUTPUT] refreshCursorNodeEvidence · getCachedCursorNodeEvidence
-// [POS] 节点稳定度台账的 IO：增量读取 mihomo 核心日志、Cursor 客户端 `Cursor Agent Host.*.log`、`molten/logs/molten.log*` 与 Sparkle `app-*.log` 中的稳定池钉住起算与强制换出记录，
+// [POS] 节点稳定度台账的 IO：增量读取 mihomo 核心日志、Cursor 客户端 `Cursor Agent Host.*.log`、`molten/logs/molten.log*`、其派生的 `agent-host-daemon/daemon.log` 与 Sparkle `app-*.log` 中的稳定池钉住起算与强制换出记录，
 // 合并按时间排序后并入台账并落盘，给出每个节点的稳定度证据。
 // 首次运行会回填现存核心日志与近 21 天活跃 Cursor 客户端日志，之后每次只读各文件新增的完整行。
 // 台账内存为准、写穿到磁盘，重启后接着上次的读取位置继续；文件缺失、损坏或不可读都按「没有证据」处理，永不抛出。
@@ -30,6 +30,7 @@ import {
   type ScanPosition
 } from './cursorNodeEvidenceCore'
 import {
+  extractMoltenDaemonLogPaths,
   parseCursorAppLogLine,
   parseCursorClientLogLine,
   parseCursorLogLine,
@@ -205,6 +206,7 @@ async function listCursorClientLogs(nowMs: number): Promise<LogSourceFile[]> {
     }
     const moltenDir = path.join(appDataRoot, appDir, 'molten', 'logs')
     const moltenFiles = await readdir(moltenDir).catch(() => [])
+    const daemonPaths = new Set<string>()
     for (const name of moltenFiles) {
       if (!MOLTEN_LOG_NAME.test(name)) {
         continue
@@ -221,6 +223,25 @@ async function listCursorClientLogs(nowMs: number): Promise<LogSourceFile[]> {
         size: info.size,
         mtimeMs: info.mtimeMs,
         parse: parseMolten
+      })
+      if (info.size <= 8 * 1024 * 1024) {
+        const text = await readFile(filePath, 'utf8').catch(() => '')
+        for (const daemonPath of extractMoltenDaemonLogPaths(text)) {
+          daemonPaths.add(daemonPath)
+        }
+      }
+    }
+    for (const daemonPath of daemonPaths) {
+      const info = await stat(daemonPath).catch(() => undefined)
+      if (!info || info.mtimeMs < cutoffMs) {
+        continue
+      }
+      found.push({
+        key: `${CURSOR_CLIENT_SCAN_PREFIX}daemon:${appDir}:${daemonPath}`,
+        filePath: daemonPath,
+        size: info.size,
+        mtimeMs: info.mtimeMs,
+        parse: parseClient
       })
     }
   }

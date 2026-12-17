@@ -1,9 +1,9 @@
 // [INPUT] cursorRuleInjection::CURSOR_RULE_HOST_MARKERS (POS: Cursor 路由规则注入)
-// [OUTPUT] RouteEvent · FailureEvent · StartupEvent · ClientDisconnectEvent · PoolPinEvent · PoolEvictionEvent · CursorLogEvent · parseCursorLogLine · parseCursorClientLogLine · parseCursorMoltenLogLine · parseCursorAppLogLine
+// [OUTPUT] RouteEvent · FailureEvent · StartupEvent · ClientDisconnectEvent · PoolPinEvent · PoolEvictionEvent · CursorLogEvent · parseCursorLogLine · parseCursorClientLogLine · parseCursorMoltenLogLine · extractMoltenDaemonLogPaths · parseCursorAppLogLine
 // [POS] 节点稳定度台账的日志解析：把四类日志解析成事件——
 // ① mihomo 核心日志里的 Cursor 成功路由(info)、拨号失败(warning)与内核启动行(info，剔除重启后 60 秒宽限窗失败)；
-// ② Cursor 客户端 `Cursor Agent Host.*.log` 里的真实传输断连（`[AGENT_ERROR_DIAGNOSTICS]` 中 `countAsTransportError=true` 或关闭自动重试时的 `decision=THROW RetriableError`，且 `socket_reset` / `stallAborted:true`，排除非 stall 的 `connectCode="Canceled"`（99.6% 为服务端 H2 CANCEL 0x8 流回收）、用户取消、配额、本机断网/DNS 与服务端单流 H2 RST）；
-// ③ Cursor 3.34+ Molten 引擎 `molten/logs/molten.log*` 中的代理传输断连（`agent.turn.outcome` 且 `outcome=error` + `transport_error=timeout|reset`，严格排除 `http2`、`unreach`、`dns`、`resource_exhausted`）；
+// ② Cursor 客户端 `Cursor Agent Host.*.log` 与 Cursor 3.34+ `agent-host-daemon/daemon.log` 里的真实传输断连（`[AGENT_ERROR_DIAGNOSTICS]` 中 `countAsTransportError=true` 或关闭自动重试时的 `decision=THROW RetriableError`，且 `socket_reset` / `stallAborted:true`，兼容本地与 UTC ISO 行头时间戳，排除非 stall 的 `connectCode="Canceled"`（99.6% 为服务端 H2 CANCEL 0x8 流回收）、用户取消、配额、本机断网/DNS 与服务端单流 H2 RST）；
+// ③ Cursor 3.34+ Molten 引擎 `molten/logs/molten.log*` 中的代理传输断连（`agent.turn.outcome` 且 `outcome=error` + `transport_error=timeout|reset`，严格排除 `http2`、`unreach`、`dns`、`resource_exhausted`）及其 `spawned agent-host-daemon` 日志路径提取；
 // ④ Sparkle `app-*.log` 里的 `[CursorStablePool]` 钉住起算与强制换出事件（探针确认死亡、冷却放弃或数据面自愈切换），用于统一并入 Wilson 评分并核算真实在位存活时长。纯函数，不碰 IO。
 
 import { CURSOR_RULE_HOST_MARKERS } from './cursorRuleInjection'
@@ -135,12 +135,28 @@ export function parseCursorLogLine(line: string): CursorLogEvent | undefined {
 /** Cursor 客户端日志行头本地时间戳：`2026-12-14 17:10:54.892 [warning] …` */
 const CLIENT_TIMESTAMP = /^(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}:\d{2}(?:\.\d+)?)\s/
 
-/** Cursor 3.34+ Molten 引擎日志行头 UTC ISO 时间戳：`2026-12-16T08:16:20.705Z [engine] …` */
+/** Cursor 3.34+ Molten / `agent-host-daemon` 日志行头 UTC ISO 时间戳：`2026-12-16T08:16:20.705Z …` */
 const MOLTEN_TIMESTAMP = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2}))\s/
+const MOLTEN_DAEMON_LOG_PATH = /spawned agent-host-daemon\b[^\n]*\blog=([^\s]+)/g
+
+function parseClientTimestampMs(line: string): number | undefined {
+  const local = CLIENT_TIMESTAMP.exec(line)
+  if (local) {
+    const atMs = Date.parse(`${local[1]}T${local[2]}`)
+    return Number.isNaN(atMs) ? undefined : atMs
+  }
+  const iso = MOLTEN_TIMESTAMP.exec(line)
+  if (!iso) {
+    return undefined
+  }
+  const atMs = Date.parse(iso[1])
+  return Number.isNaN(atMs) ? undefined : atMs
+}
 
 /**
- * 解析 `Cursor Agent Host.*.log` 中的真实传输断连事件。
+ * 解析 `Cursor Agent Host.*.log` 与 Cursor 3.34+ `agent-host-daemon/daemon.log` 中的真实传输断连事件。
  * - 同时覆盖开启自动重试（`countAsTransportError=true`）与关闭自动重试（`decision=THROW RetriableError`）两条诊断路径；
+ * - 兼容扩展宿主本地时间戳与 `agent-host-daemon` UTC ISO 行头时间戳；
  * - 严格限定 `socket_reset` 或 `stallAborted:true` / `transportFailureKind="stall"`；
  * - 非 stall 的 `"connectCode":"Canceled"` 在全量日志中 99.6% 为服务端单流 H2 `CANCEL (0x8)` 正常流回收（如 111–112 分钟 age_cap），必须排除防误踢健康节点；
  * - 同步排除 `ResourceExhausted` 配额错、用户主动取消（`"abortOrigin":"owner"`）、本机断网/DNS 与服务端单流 H2 RST。
@@ -169,12 +185,20 @@ export function parseCursorClientLogLine(line: string): ClientDisconnectEvent | 
   ) {
     return undefined
   }
-  const match = CLIENT_TIMESTAMP.exec(line)
-  if (!match) {
-    return undefined
+  const atMs = parseClientTimestampMs(line)
+  return atMs === undefined ? undefined : { kind: 'client-disconnect', atMs }
+}
+
+/** 从 `molten.log*` 中提取 Cursor 3.34+ `agent-host-daemon` 的日志绝对路径（去重，仅收绝对路径）。 */
+export function extractMoltenDaemonLogPaths(text: string): string[] {
+  const found = new Set<string>()
+  for (const match of text.matchAll(MOLTEN_DAEMON_LOG_PATH)) {
+    const rawPath = match[1]?.trim()
+    if (rawPath && (rawPath.startsWith('/') || /^[a-zA-Z]:[\\/]/.test(rawPath))) {
+      found.add(rawPath)
+    }
   }
-  const atMs = Date.parse(`${match[1]}T${match[2]}`)
-  return Number.isNaN(atMs) ? undefined : { kind: 'client-disconnect', atMs }
+  return [...found]
 }
 
 /**

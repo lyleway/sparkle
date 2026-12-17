@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import {
+  extractMoltenDaemonLogPaths,
   parseCursorAppLogLine,
   parseCursorClientLogLine,
   parseCursorLogLine,
@@ -291,5 +292,32 @@ describe('parseCursorAppLogLine', () => {
         node: '新加坡 02'
       }
     )
+  })
+})
+
+describe('Cursor3 agent-host-daemon log support', () => {
+  it('parses UTC ISO timestamped [AGENT_ERROR_DIAGNOSTICS] disconnects from daemon.log and excludes Canceled', () => {
+    const isoTs = '2026-12-17T04:33:33.263Z'
+    const pingTimeout = `${isoTs} WARN @anysphere/agent-client:turn-runner: [AGENT_ERROR_DIAGNOSTICS] requestId=905aad35 decision=THROW RetriableError {"decision":"THROW RetriableError","transportFailureKind":"socket_reset","stallAborted":false,"abortOrigin":"none","connectCode":"Unavailable"}`
+    assert.deepEqual(parseCursorClientLogLine(pingTimeout), {
+      kind: 'client-disconnect',
+      atMs: Date.parse(isoTs)
+    })
+
+    const canceled = `${isoTs} WARN @anysphere/agent-client:turn-runner: [AGENT_ERROR_DIAGNOSTICS] requestId=bbe5c9aa decision=THROW RetriableError {"decision":"THROW RetriableError","transportFailureKind":"socket_reset","stallAborted":false,"abortOrigin":"none","connectCode":"Canceled"}`
+    assert.equal(parseCursorClientLogLine(canceled), undefined)
+  })
+
+  it('extracts deduplicated absolute agent-host-daemon log paths from molten.log text', () => {
+    const text = [
+      '2026-12-17T01:00:00.000Z [engine] info spawned agent-host-daemon pid=123 log=/Users/demo/.cursor3/.grok/agent-host-daemon/daemon.log',
+      '2026-12-17T02:00:00.000Z [engine] info spawned agent-host-daemon pid=456 log=/Users/demo/.cursor3/.grok/agent-host-daemon/daemon.log',
+      '2026-12-17T02:05:00.000Z [engine] info spawned agent-host-daemon pid=789 log=relative/daemon.log',
+      '2026-12-17T03:00:00.000Z [engine] info spawned agent-host-daemon pid=999 log=/tmp/other-daemon.log'
+    ].join('\n')
+    assert.deepEqual(extractMoltenDaemonLogPaths(text), [
+      '/Users/demo/.cursor3/.grok/agent-host-daemon/daemon.log',
+      '/tmp/other-daemon.log'
+    ])
   })
 })
