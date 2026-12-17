@@ -30,6 +30,7 @@ const world = {
   alive: new Set<string>(),
   probed: new Set<string>(),
   quarantined: new Set<string>(),
+  activeSince: new Map<string, { node: string; sinceMs: number }>(),
   detailError: undefined as Error | undefined,
   detailCalls: 0,
   proxiesCalls: 0,
@@ -47,6 +48,7 @@ function resetWorld(): void {
   world.alive = new Set([A, B])
   world.probed = new Set([A, B])
   world.quarantined = new Set()
+  world.activeSince = new Map()
   world.detailError = undefined
   world.detailCalls = 0
   world.proxiesCalls = 0
@@ -57,10 +59,22 @@ function resetWorld(): void {
 function installMocks(): void {
   mock.module('./cursorStablePoolHealthRuntime', {
     exports: {
-      observeCursorActiveNode: (): void => undefined,
+      observeCursorActiveNode: (group: string, node: string, nowMs = Date.now()): void => {
+        const prev = world.activeSince.get(group)
+        if (!prev || prev.node !== node) {
+          world.activeSince.set(group, { node, sinceMs: nowMs })
+        }
+      },
+      getCursorActiveSinceMs: (group: string, node: string): number => {
+        const cur = world.activeSince.get(group)
+        return cur && cur.node === node ? cur.sinceMs : 0
+      },
       quarantineCursorNode: (): void => undefined,
       isCursorNodeQuarantined: (node: string): boolean => world.quarantined.has(node),
-      resetCursorHealthTracker: (): void => undefined
+      resetCursorHealthTracker: (group?: string): void => {
+        if (group) world.activeSince.delete(group)
+        else world.activeSince.clear()
+      }
     }
   })
   mock.module('../utils/log', {

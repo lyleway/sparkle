@@ -1,5 +1,5 @@
 // [INPUT] 无本地依赖
-// [OUTPUT] POOL_STATE_VERSION · PoolMemberState · PoolState · LivenessUpdate · DEAD_STRIKES_TO_EVICT · RETIRE_TTL_MS · emptyPoolState · parsePoolState · poolMemberNames · pruneRetired · recordLiveness · evictMembers · removeMembers · admitMember · markEvictionReload
+// [OUTPUT] POOL_STATE_VERSION · PoolMemberState · PoolState · LivenessUpdate · DEAD_STRIKES_TO_EVICT · RETIRE_TTL_MS · emptyPoolState · parsePoolState · poolMemberNames · pruneRetired · recordLiveness · evictMembers · removeMembers · admitMember · preserveMemberSlots · markEvictionReload
 // [POS] Cursor 稳定池的持久状态与纯转移：成员（按入池先后，即 fallback 优先级）、连续死亡计数、被淘汰节点的冷却记录。
 // 不碰 IO 与时钟（时间由调用方传入），落盘在 cursorStablePoolStore，编排在 cursorStablePoolMaintainer。
 
@@ -190,6 +190,44 @@ export function admitMember(state: PoolState, name: string): PoolState {
     return state
   }
   return { ...state, members: [...state.members, { name, deadStrikes: 0 }] }
+}
+
+/**
+ * 淘汰并补位后就地回填腾出的槽位，防止存活老成员整体左移导致各 Cursor 组的主位/热备位错位。
+ * 例：原 `[A, B, C, D]` 淘汰 `A` 并补入 `E` → 保持 `B/C/D` 留在槽位 1/2/3，`E` 填入空槽 0 → `[E, B, C, D]`。
+ */
+export function preserveMemberSlots(
+  previousMembers: readonly PoolMemberState[],
+  nextState: PoolState
+): PoolState {
+  if (previousMembers.length === 0 || nextState.members.length === 0) {
+    return nextState
+  }
+  const nextByName = new Map(nextState.members.map((member) => [member.name, member]))
+  const prevNames = new Set(previousMembers.map((member) => member.name))
+  const newcomers = nextState.members.filter((member) => !prevNames.has(member.name))
+  if (newcomers.length === 0) {
+    return nextState
+  }
+  let newcomerCursor = 0
+  const reordered: PoolMemberState[] = []
+  for (const prev of previousMembers) {
+    const surviving = nextByName.get(prev.name)
+    if (surviving) {
+      reordered.push(surviving)
+    } else if (newcomerCursor < newcomers.length) {
+      reordered.push(newcomers[newcomerCursor])
+      newcomerCursor += 1
+    }
+  }
+  while (newcomerCursor < newcomers.length) {
+    reordered.push(newcomers[newcomerCursor])
+    newcomerCursor += 1
+  }
+  const unchanged =
+    reordered.length === nextState.members.length &&
+    reordered.every((member, index) => member === nextState.members[index])
+  return unchanged ? nextState : { ...nextState, members: reordered }
 }
 
 /** 记录一次因 24 小时频死在位淘汰触发整配置重载的时刻（供跨重启冷却限频）。 */

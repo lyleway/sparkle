@@ -224,7 +224,7 @@ describe('maintainCursorStablePool: members that stop working', () => {
     const outcome = await run(world)
 
     assert.equal(outcome.changed, true)
-    assert.deepEqual(membersOf(world), ['台湾-a', '韩国-d', '新加坡-e', '日本-f'])
+    assert.deepEqual(membersOf(world), ['台湾-a', '日本-f', '韩国-d', '新加坡-e'])
     assert.ok('台湾-c' in (world.stored?.retiredAtMs ?? {}), 'the evicted node cools down')
     assert.deepEqual(world.applied, [PROFILE])
   })
@@ -279,7 +279,7 @@ describe('maintainCursorStablePool: members that stop working', () => {
 
     await run(world)
 
-    assert.deepEqual(membersOf(world), ['台湾-a', '韩国-d', '新加坡-e', '台湾-c'])
+    assert.deepEqual(membersOf(world), ['台湾-a', '台湾-c', '韩国-d', '新加坡-e'])
     assert.deepEqual(world.stored?.retiredAtMs, {})
   })
 
@@ -429,7 +429,7 @@ describe('maintainCursorStablePool: real-IP domain deduplication, protocol-agnos
     world.nowMs = START + INCUMBENT_EVICTION_RELOAD_COOLDOWN_MS
     const afterCooldown = await run(world)
     assert.equal(afterCooldown.changed, true)
-    assert.deepEqual(membersOf(world), ['台湾 02', '欧洲备', '韩国 TCP', '新加坡 TCP'])
+    assert.deepEqual(membersOf(world), ['台湾 02', '欧洲备', '新加坡 TCP', '韩国 TCP'])
     assert.equal(world.applied.length, 2)
   })
 
@@ -559,10 +559,10 @@ describe('maintainCursorStablePool: real-IP domain deduplication, protocol-agnos
       assert.equal(pending.hasPendingDeadCheck, true)
     }
 
-    // 连续第 DEAD_STRIKES_TO_EVICT 轮仍死 → 确认淘汰并立即补入替补
+    // 连续第 DEAD_STRIKES_TO_EVICT 轮仍死 → 确认淘汰并就地补入替补
     const evicted = await run(world)
     assert.equal(evicted.changed, true)
     assert.equal(evicted.hasPendingDeadCheck, false)
-    assert.deepEqual(membersOf(world), ['主节点', '备胎2', '备胎3', '替补'])
+    assert.deepEqual(membersOf(world), ['主节点', '替补', '备胎2', '备胎3'])
   })
 })

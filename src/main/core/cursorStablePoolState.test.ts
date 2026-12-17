@@ -9,6 +9,7 @@ import {
   parsePoolState,
   POOL_STATE_VERSION,
   poolMemberNames,
+  preserveMemberSlots,
   pruneRetired,
   recordLiveness,
   removeMembers,
@@ -198,5 +199,21 @@ describe('membership transitions', () => {
 
     assert.equal(evictMembers(state, [], NOW), state)
     assert.equal(removeMembers(state, []), state)
+  })
+
+  it('fills vacated slots in place without shifting surviving incumbents left', () => {
+    const prev = poolOf(['A', 'B', 'C', 'D'])
+    const replaced = preserveMemberSlots(
+      prev.members,
+      admitMember(evictMembers(prev, ['A'], NOW), 'E')
+    )
+    assert.deepEqual(poolMemberNames(replaced), ['E', 'B', 'C', 'D'])
+
+    // 仅扩池（3 席 -> 4 席）时老成员原位不动，新成员落在队尾
+    const grown = preserveMemberSlots(
+      poolOf(['A', 'B', 'C']).members,
+      admitMember(poolOf(['A', 'B', 'C']), 'D')
+    )
+    assert.deepEqual(poolMemberNames(grown), ['A', 'B', 'C', 'D'])
   })
 })

@@ -609,6 +609,18 @@ describe('rankByEvidence', () => {
       }
     ],
     [
+      'noisy-one-evict-many-dials',
+      {
+        tier: 'unknown',
+        failureRate: 15 / 2015,
+        upperBound: 0.0122,
+        attempts: 2015,
+        failureEvents: 6,
+        evictions72h: 1,
+        shortLivedEvictions24h: 0
+      }
+    ],
+    [
       'thin-one-evict',
       {
         tier: 'unknown',
@@ -637,6 +649,7 @@ describe('rankByEvidence', () => {
           'thin-one-blip',
           'thin-one-long-evict',
           'thin-one-short-evict',
+          'noisy-one-evict-many-dials',
           'thin-one-evict',
           'proven-good',
           'tiny-clean',
@@ -661,6 +674,7 @@ describe('rankByEvidence', () => {
         'new2',
         'thin-one-short-evict',
         'noisy-low',
+        'noisy-one-evict-many-dials',
         'thin-one-evict',
         'noisy-high'
       ]

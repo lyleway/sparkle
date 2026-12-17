@@ -32,6 +32,7 @@ import {
   evictMembers,
   markEvictionReload,
   poolMemberNames,
+  preserveMemberSlots,
   pruneRetired,
   recordLiveness,
   removeMembers,
@@ -445,6 +446,7 @@ export async function maintainCursorStablePool(
   if (sameMembers(initial, state)) {
     state = await retireFrequentDeadIncumbent(context, state, liveness)
   }
+  state = preserveMemberSlots(initial.members, state)
 
   const changed = !sameMembers(initial, state)
   if (state !== initial) {

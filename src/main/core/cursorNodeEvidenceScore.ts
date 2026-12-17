@@ -222,7 +222,10 @@ function stabilityBucket(ev: NodeEvidence | undefined): number {
   const isSingleDialBlip =
     evictions72h === 0 && failureEvents <= 1 && ev.failureRate <= SINGLE_FAILURE_BUCKET2_MAX_RATE
   const isSingleLongLivedEviction =
-    evictions72h === 1 && shortLived24h === 0 && ev.failureRate <= SINGLE_FAILURE_BUCKET2_MAX_RATE
+    evictions72h === 1 &&
+    shortLived24h === 0 &&
+    failureEvents <= 2 &&
+    ev.failureRate <= SINGLE_FAILURE_BUCKET2_MAX_RATE
   if (ev.failureRate === 0 || isSingleDialBlip || isSingleLongLivedEviction) {
     return 2
   }

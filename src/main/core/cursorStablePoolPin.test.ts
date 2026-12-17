@@ -368,4 +368,24 @@ describe('cursorStablePoolPin', () => {
     assert.equal(tracker.snapshot().activeNode, B)
     assert.ok(tracker.snapshot().sinceMs > originalSinceMs)
   })
+
+  it('syncs internal pinned memory on adoptPin so an immediate drop verifies the adopted node rather than the stale shared node', async () => {
+    const world = new World()
+    const pin = createRig(world)
+    await poll(pin, world, 2)
+    assert.equal(world.fixed, A)
+
+    // 外部防撞散开把本组从 A 平滑改钉到 B，同步 adoptPin(B)
+    world.fixed = B
+    world.settle()
+    pin.adoptPin(B)
+    world.calls.length = 0
+
+    // 紧接着 B 丢固定：应单点复测 B，绝不能误把旧冲突节点 A 救回来
+    world.blip(B)
+    await poll(pin, world)
+    assert.ok(world.calls.includes(`probe:${B}`))
+    assert.ok(!world.calls.includes(`probe:${A}`))
+    assert.equal(world.fixed, B)
+  })
 })

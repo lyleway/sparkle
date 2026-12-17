@@ -36,6 +36,11 @@ export interface StablePoolPin {
   /** 轮询一次；内核读写失败时抛出，由调用方决定是否 {@link StablePoolPin.reset}。 */
   pollOnce: () => Promise<void>
   /**
+   * 同步外部已完成的合法改钉（如三组跨组防撞散开），立即对齐内部 `pinned` 与 `lastPinned`，
+   * 避免新目标在下一轮 3 秒轮询前丢钉时误把旧冲突节点当成刚丢的固定救回。
+   */
+  adoptPin: (poolNode: string) => void
+  /**
    * 丢掉记忆，下一轮从头观察：固定被用户或其它流程主动解除（免得被当成探测失败而把旧节点恢复回去）、
    * 控制器不可达或内核重启之后都要调用。正在进行的一轮会放弃它的后续写入。
    */
@@ -121,11 +126,26 @@ export function createStablePoolPin(deps: StablePoolPinDeps): StablePoolPin {
     }
   }
 
+  function adoptPin(poolNode: string): void {
+    if (!poolNode) {
+      return
+    }
+    generation += 1
+    memory = {
+      pinned: poolNode,
+      lastRestoredNode: '',
+      lastRestoredAtMs: 0,
+      candidate: '',
+      stablePolls: 0
+    }
+    lastPinned = poolNode
+  }
+
   function reset(): void {
     generation += 1
     memory = INITIAL_STICKY_PIN_MEMORY
     lastPinned = ''
   }
 
-  return { pollOnce, reset }
+  return { pollOnce, adoptPin, reset }
 }

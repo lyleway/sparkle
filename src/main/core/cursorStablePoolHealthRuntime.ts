@@ -6,7 +6,7 @@
 //         tcpDialFailureCore::parseTcpDialFailureGroup (POS: 内核拨号失败告警纯解析) ·
 //         mihomoApi::mihomoChangeProxy/mihomoGroupDetail/mihomoProxyDelay/subscribeMihomoAlerts (POS: mihomo 控制器访问层) ·
 //         config::getAppConfig · utils/dirs::dataDir · utils/log::appendAppLog
-// [OUTPUT] observeCursorActiveNode · quarantineCursorNode · isCursorNodeQuarantined · resetCursorHealthTracker · getCursorPoolStatus · startCursorStablePoolHealthGuard
+// [OUTPUT] observeCursorActiveNode · getCursorActiveSinceMs · quarantineCursorNode · isCursorNodeQuarantined · resetCursorHealthTracker · getCursorPoolStatus · startCursorStablePoolHealthGuard
 // [POS] Cursor 稳定池三组独立实时数据面自愈守卫的零写盘低开销运行时：
 //       1) 零磁盘 I/O 监听 mihomo 独立告警流（固定 warning 级、无限重连）中各 Cursor 专用组的拨号失败（过滤本机无路由/断网）；
 //       2) 低开销追尾近 2 小时内活跃的各端 `Cursor Agent Host.*.log` 与 `molten/logs/molten.log`，按应用数据目录严格归属到对应 Cursor 组；
@@ -90,6 +90,15 @@ export function observeCursorActiveNode(
   nowMs: number = Date.now()
 ): void {
   trackers.get(group)?.observeActive(node, nowMs)
+}
+
+/** 读取指定组在指定节点上的连续在位起点时间戳（纯内存 O(1) 读；不匹配或未知返回 0），供跨组碰撞裁决保留老住户。 */
+export function getCursorActiveSinceMs(group: CursorDedicatedGroupName, node: string): number {
+  if (!node) {
+    return 0
+  }
+  const snap = trackers.get(group)?.snapshot()
+  return snap && snap.activeNode === node && snap.sinceMs > 0 ? snap.sinceMs : 0
 }
 
 /** 物理节点在任一组判死或冷却放弃时，同步广播到全部 3 个 Cursor 专用组隔离 15 分钟（零写盘），防止兄弟组切入刚挂掉的坏节点。 */

@@ -81,6 +81,20 @@ describe('cursorStablePoolCollisionCore', () => {
     )
   })
 
+  it('keeps the oldest incumbent by sinceMs even when the colliding newcomer lists the node at all[0]', () => {
+    const snapshots: GroupPinSnapshot[] = [
+      { group: CURSOR_DEDICATED_GROUP_NAME, fixed: D, all: [B, D, C, A], sinceMs: 1_000 },
+      // Latest 刚因故障切到 C，尽管 all[0] === C，但 Cursor 3 早就在 C 上稳定在位（sinceMs 更早）
+      { group: CURSOR_LATEST_DEDICATED_GROUP_NAME, fixed: C, all: [C, A, D, B], sinceMs: 9_000 },
+      { group: CURSOR_3_DEDICATED_GROUP_NAME, fixed: C, all: [D, A, B, C], sinceMs: 2_000 }
+    ]
+
+    assert.deepEqual(
+      planCursorPoolPinDedup(snapshots, () => true),
+      [{ group: CURSOR_LATEST_DEDICATED_GROUP_NAME, from: C, to: A }]
+    )
+  })
+
   it('skips quarantined, dead, and non-pool nodes and avoids /proxies fetches when no free candidate remains', () => {
     const snapshots: GroupPinSnapshot[] = [
       { group: CURSOR_DEDICATED_GROUP_NAME, fixed: A, all: [A, B, '手动备用'] },

@@ -1,7 +1,7 @@
 // [INPUT] cursorStablePoolPin::createStablePoolPin (POS: Cursor 稳定池出口的粘性固定控制器) ·
 //         cursorStablePoolCollisionCore::hasPotentialUnoccupiedTarget/planCursorPoolPinDedup/GroupPinSnapshot (POS: 三组跨组防撞与碰撞自动散开纯逻辑) ·
 //         cursorStablePoolCore::POOL_HEALTH_CHECK/originalNodeNameOf (POS: Cursor 稳定池的纯逻辑) ·
-//         cursorStablePoolHealthRuntime::observeCursorActiveNode/quarantineCursorNode/isCursorNodeQuarantined/resetCursorHealthTracker (POS: Cursor 稳定池实时数据面自愈与连续时长追踪) ·
+//         cursorStablePoolHealthRuntime::observeCursorActiveNode/getCursorActiveSinceMs/quarantineCursorNode/isCursorNodeQuarantined/resetCursorHealthTracker (POS: Cursor 稳定池实时数据面自愈与连续时长追踪) ·
 //         cursorProxyGroup::CURSOR_DEDICATED_GROUP_NAMES/CURSOR_DELAY_TEST_URL (POS: Sparkle 分组命名的唯一出处) ·
 //         mihomoApi::mihomoGroupDetail/mihomoProxies/mihomoChangeProxy/mihomoUnfixedProxy/mihomoProxyDelay (POS: mihomo 控制器访问层) ·
 //         proxyProbeHistoryCore::resolveProbeRecord (POS: 节点探测样本唯一取数口径) ·
@@ -25,6 +25,7 @@ import {
 import { createStablePoolPin, type StablePoolPin } from './cursorStablePoolPin'
 import { originalNodeNameOf, POOL_HEALTH_CHECK } from './cursorStablePoolCore'
 import {
+  getCursorActiveSinceMs,
   isCursorNodeQuarantined,
   observeCursorActiveNode,
   quarantineCursorNode,
@@ -115,7 +116,10 @@ function createGroupPin(group: CursorDedicatedGroupName): StablePoolPin {
 async function rebalanceSharedPins(): Promise<void> {
   const ordered = CURSOR_DEDICATED_GROUP_NAMES.flatMap((group) => {
     const snap = roundSnapshots.get(group)
-    return snap ? [snap] : []
+    if (!snap) {
+      return []
+    }
+    return [{ ...snap, sinceMs: getCursorActiveSinceMs(group, snap.fixed) }]
   })
   const nowMs = Date.now()
   if (
@@ -144,6 +148,7 @@ async function rebalanceSharedPins(): Promise<void> {
       if (!switched) {
         continue
       }
+      pins.get(move.group)?.adoptPin(move.to)
       observeCursorActiveNode(move.group, move.to, Date.now())
       await appendAppLog(
         `[CursorStablePool]: [${move.group}] rebalanced ${displayName(move.from)} -> ${displayName(move.to)} (avoid shared node)\n`
