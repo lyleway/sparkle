@@ -1,33 +1,27 @@
 // [INPUT] cursorStablePoolCore::originalNodeNameOf (POS: Cursor 稳定池的纯逻辑)
-// [OUTPUT] CURSOR_HEALTH_SETTLE_MS · CURSOR_HEALTH_WINDOW_MS · CURSOR_HEALTH_CLIENT_DISCONNECT_THRESHOLD · CURSOR_HEALTH_DIAL_FAILURE_THRESHOLD · CURSOR_HEALTH_CLIENT_DEDUPE_MS · CURSOR_HEALTH_QUARANTINE_MS · CursorDegradedReason · CursorHealthVerdict · CursorActiveSnapshot · CursorPoolHealthTracker · createCursorPoolHealthTracker · formatContinuousDuration
-// [POS] Cursor 稳定池实时数据面自愈与连续运行时长纯逻辑（零 IO、零时钟、全内存）：
-//       1) 跟踪 `🎯 Cursor 专用` 当前激活出口的连续在位起点（换节点或内核重置即归零）；
-//       2) 在站稳期（60s）后累计 2 分钟窗口内的实时拨号失败与去重客户端传输断连，任一达阈值即判定当前出口数据面劣化，
-//          挑出未在 15 分钟冷却期内的池内备选供运行时单点复测并无重载切换，填补「体检绿灯但长流静默死锁」缺口。
+// [OUTPUT] CURSOR_HEALTH_SETTLE_MS · CURSOR_HEALTH_WINDOW_MS · CURSOR_HEALTH_DIAL_FAILURE_THRESHOLD · CURSOR_HEALTH_QUARANTINE_MS · CursorDegradedReason · CursorHealthVerdict · CursorActiveSnapshot · CursorPoolHealthTracker · createCursorPoolHealthTracker · formatContinuousDuration
+// [POS] Cursor 稳定池三组独立实时数据面自愈与连续运行时长纯逻辑（零 IO、零时钟、全内存）：
+//       1) 跟踪各 Cursor 专用组当前激活出口的连续在位起点（换节点或内核重置即归零）；
+//       2) 在站稳期（60s）后累计 2 分钟窗口内的内核拨号失败，达阈值即判定当前出口数据面劣化，
+//          结合离线台账劣化名单与 15 分钟隔离期优先挑选健康且未被兄弟组占用的池内备选供无重载改钉（永不死锁）。
 
 import { originalNodeNameOf } from './cursorStablePoolCore'
 
-/** 新出口上岗后的站稳期：旧出口在途连接拖到超时才记下的失败或断连不应算到新出口头上。 */
+/** 新出口上岗后的站稳期：旧出口在途连接拖到超时才记下的拨号失败不应算到新出口头上。 */
 export const CURSOR_HEALTH_SETTLE_MS = 60_000
 
-/** 实时劣化观察窗口（2 分钟）：既能覆盖连续两次 30 秒静默卡死，又不会把零星偶发错误攒成误切。 */
+/** 实时劣化观察窗口（2 分钟）：既能及时捕获持续拨号失败，又不会把零星偶发错误攒成误切。 */
 export const CURSOR_HEALTH_WINDOW_MS = 120_000
 
-/** 客户端传输断连（多标签页同刻断连按 30 秒全局去重）在窗口内达到此次数即判数据面劣化。 */
-export const CURSOR_HEALTH_CLIENT_DISCONNECT_THRESHOLD = 2
-
-/** `[TCP] dial 🎯 Cursor 专用` 拨号失败在窗口内达到此次数即判数据面劣化。 */
+/** `[TCP] dial <Cursor 专用组>` 拨号失败在窗口内达到此次数即判数据面劣化。 */
 export const CURSOR_HEALTH_DIAL_FAILURE_THRESHOLD = 6
 
-/** 客户端多会话因同一次卡死同时 `socket_reset`，30 秒内只计 1 次独立断连。 */
-export const CURSOR_HEALTH_CLIENT_DEDUPE_MS = 30_000
-
-/** 被数据面守卫换下的出口隔离 15 分钟，防止在两三个席位之间乒乓震荡。 */
+/** 被数据面守卫换下或探针判死的出口隔离 15 分钟，防止在席位之间乒乓震荡。 */
 export const CURSOR_HEALTH_QUARANTINE_MS = 15 * 60_000
 
 const MAX_FAILURE_TIMESTAMPS = 32
 
-export type CursorDegradedReason = 'client-disconnects' | 'dial-failures'
+export type CursorDegradedReason = 'dial-failures'
 
 export interface CursorHealthVerdict {
   readonly degraded: true
@@ -37,7 +31,7 @@ export interface CursorHealthVerdict {
 }
 
 export interface CursorActiveSnapshot {
-  /** `🎯 Cursor 专用` 当前激活成员名（池内带前缀名或原名）；未观测到时为空串。 */
+  /** 当前组激活成员名（池内带前缀名或原名）；未观测到时为空串。 */
   readonly activeNode: string
   /** 当前成员对应的订阅原名；未观测到时为空串。 */
   readonly originalName: string
@@ -50,16 +44,20 @@ export interface CursorPoolHealthTracker {
   observeActive: (node: string, nowMs: number) => void
   /** 获取当前连续在位快照（纯内存读）。 */
   snapshot: () => CursorActiveSnapshot
-  /** 记录一次 `[TCP] dial 🎯 Cursor 专用` 拨号失败；达阈值时返回劣化结论。 */
+  /** 记录一次内核拨号失败；达阈值时返回劣化结论。 */
   recordDialFailure: (nowMs: number) => CursorHealthVerdict | undefined
-  /** 记录一次 Cursor 客户端真实传输断连（30 秒去重）；达阈值时返回劣化结论。 */
-  recordClientDisconnect: (nowMs: number) => CursorHealthVerdict | undefined
-  /** 挑选池内替代候选：优先未隔离且未被兄弟组占用的席位，其次未隔离被占，再其次冷却中按最早到期兜底（避免全员冷却时死锁）。 */
+  /**
+   * 挑选池内替代候选（永不死锁）：
+   * 1) 健康 + 未隔离 + 空闲；2) 健康 + 未隔离 + 兄弟占用；
+   * 3) 台账劣化 + 未隔离 + 空闲；4) 台账劣化 + 未隔离 + 兄弟占用；
+   * 5) 冷却中空闲（健康优先、再按最早到期）；6) 冷却中兄弟占用（健康优先、再按最早到期）。
+   */
   pickReplacements: (
     allMembers: readonly string[],
     failedNode: string,
     nowMs: number,
-    occupiedBySiblings?: ReadonlySet<string>
+    occupiedBySiblings?: ReadonlySet<string>,
+    degradedOriginalNames?: ReadonlySet<string>
   ) => string[]
   /** 判断某节点当前是否处于 15 分钟隔离期内（顺带清理过期或时钟回拨条目）。 */
   isQuarantined: (node: string, nowMs: number) => boolean
@@ -85,14 +83,10 @@ export function createCursorPoolHealthTracker(): CursorPoolHealthTracker {
   let activeNode = ''
   let sinceMs = 0
   let dialFailures: number[] = []
-  let clientDisconnects: number[] = []
-  let lastClientDisconnectMs = Number.NEGATIVE_INFINITY
   const quarantinedUntil = new Map<string, number>()
 
   function clearEvents(): void {
     dialFailures = []
-    clientDisconnects = []
-    lastClientDisconnectMs = Number.NEGATIVE_INFINITY
   }
 
   function isSettled(nowMs: number): boolean {
@@ -135,27 +129,6 @@ export function createCursorPoolHealthTracker(): CursorPoolHealthTracker {
     return undefined
   }
 
-  function recordClientDisconnect(nowMs: number): CursorHealthVerdict | undefined {
-    if (!isSettled(nowMs)) {
-      return undefined
-    }
-    if (nowMs - lastClientDisconnectMs < CURSOR_HEALTH_CLIENT_DEDUPE_MS) {
-      return undefined
-    }
-    lastClientDisconnectMs = nowMs
-    clientDisconnects.push(nowMs)
-    pruneWindow(clientDisconnects, nowMs)
-    if (clientDisconnects.length >= CURSOR_HEALTH_CLIENT_DISCONNECT_THRESHOLD) {
-      return {
-        degraded: true,
-        node: activeNode,
-        reason: 'client-disconnects',
-        count: clientDisconnects.length
-      }
-    }
-    return undefined
-  }
-
   function isQuarantined(node: string, nowMs: number): boolean {
     const until = quarantinedUntil.get(node)
     if (until === undefined) {
@@ -172,7 +145,8 @@ export function createCursorPoolHealthTracker(): CursorPoolHealthTracker {
     allMembers: readonly string[],
     failedNode: string,
     nowMs: number,
-    occupiedBySiblings?: ReadonlySet<string>
+    occupiedBySiblings?: ReadonlySet<string>,
+    degradedOriginalNames?: ReadonlySet<string>
   ): string[] {
     for (const [node, until] of quarantinedUntil) {
       // 时钟回拨（until 远超一个隔离期）或已到期一律清除
@@ -180,27 +154,41 @@ export function createCursorPoolHealthTracker(): CursorPoolHealthTracker {
         quarantinedUntil.delete(node)
       }
     }
-    const freshFree: string[] = []
-    const freshOccupied: string[] = []
-    const coolingFree: { node: string; until: number }[] = []
-    const coolingOccupied: { node: string; until: number }[] = []
+    const healthyFreshFree: string[] = []
+    const healthyFreshOccupied: string[] = []
+    const degradedFreshFree: string[] = []
+    const degradedFreshOccupied: string[] = []
+    const coolingFree: { node: string; until: number; degraded: boolean }[] = []
+    const coolingOccupied: { node: string; until: number; degraded: boolean }[] = []
     for (const member of allMembers) {
-      if (member === failedNode || originalNodeNameOf(member) === undefined) {
+      const originalName = originalNodeNameOf(member)
+      if (member === failedNode || originalName === undefined) {
         continue
       }
       const occupied = occupiedBySiblings?.has(member) === true
+      const degraded = degradedOriginalNames?.has(originalName) === true
       const until = quarantinedUntil.get(member)
       if (until === undefined || until <= nowMs) {
-        ;(occupied ? freshOccupied : freshFree).push(member)
+        if (degraded) {
+          ;(occupied ? degradedFreshOccupied : degradedFreshFree).push(member)
+        } else {
+          ;(occupied ? healthyFreshOccupied : healthyFreshFree).push(member)
+        }
       } else {
-        ;(occupied ? coolingOccupied : coolingFree).push({ node: member, until })
+        ;(occupied ? coolingOccupied : coolingFree).push({ node: member, until, degraded })
       }
     }
-    coolingFree.sort((a, b) => a.until - b.until)
-    coolingOccupied.sort((a, b) => a.until - b.until)
+    const sortCooling = (
+      a: { until: number; degraded: boolean },
+      b: { until: number; degraded: boolean }
+    ): number => Number(a.degraded) - Number(b.degraded) || a.until - b.until
+    coolingFree.sort(sortCooling)
+    coolingOccupied.sort(sortCooling)
     return [
-      ...freshFree,
-      ...freshOccupied,
+      ...healthyFreshFree,
+      ...healthyFreshOccupied,
+      ...degradedFreshFree,
+      ...degradedFreshOccupied,
       ...coolingFree.map((item) => item.node),
       ...coolingOccupied.map((item) => item.node)
     ]
@@ -229,7 +217,6 @@ export function createCursorPoolHealthTracker(): CursorPoolHealthTracker {
     observeActive,
     snapshot,
     recordDialFailure,
-    recordClientDisconnect,
     pickReplacements,
     isQuarantined,
     quarantine,

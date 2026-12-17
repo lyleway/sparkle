@@ -3,8 +3,6 @@ import { describe, it } from 'node:test'
 import { poolNodeNameOf } from './cursorStablePoolCore'
 import {
   createCursorPoolHealthTracker,
-  CURSOR_HEALTH_CLIENT_DEDUPE_MS,
-  CURSOR_HEALTH_CLIENT_DISCONNECT_THRESHOLD,
   CURSOR_HEALTH_DIAL_FAILURE_THRESHOLD,
   CURSOR_HEALTH_QUARANTINE_MS,
   CURSOR_HEALTH_SETTLE_MS,
@@ -48,31 +46,31 @@ describe('createCursorPoolHealthTracker', () => {
     for (let i = 0; i < CURSOR_HEALTH_DIAL_FAILURE_THRESHOLD + 2; i += 1) {
       assert.equal(tracker.recordDialFailure(START + CURSOR_HEALTH_SETTLE_MS - 1), undefined)
     }
-    assert.equal(tracker.recordClientDisconnect(START + 10_000), undefined)
-    assert.equal(tracker.recordClientDisconnect(START + 50_000), undefined)
   })
 
-  it('triggers degraded verdict after repeated deduped client disconnects within the window', () => {
+  it('demotes evidence-degraded seats below healthy occupied seats while still keeping them as non-deadlocking fallbacks', () => {
+    const D = poolNodeNameOf('新加坡 I3')
     const tracker = createCursorPoolHealthTracker()
-    tracker.observeActive(A, START)
-    const settled = START + CURSOR_HEALTH_SETTLE_MS
+    const all = [A, B, C, D]
+    const siblings = new Set([B, C])
+    const degraded = new Set(['新加坡 I3'])
 
-    // 30 秒内多个标签页同刻断连只计 1 次，不误切
-    assert.equal(tracker.recordClientDisconnect(settled), undefined)
-    assert.equal(tracker.recordClientDisconnect(settled + 5_000), undefined)
-    assert.equal(
-      tracker.recordClientDisconnect(settled + CURSOR_HEALTH_CLIENT_DEDUPE_MS - 1),
-      undefined
-    )
+    // 新加坡 I3 空闲且未隔离，但台账已标劣化：必须跳过它，优先选健康但被兄弟占用的 B/C，最后才用 D 兜底
+    assert.deepEqual(tracker.pickReplacements(all, A, START + 60_000, siblings, degraded), [
+      B,
+      C,
+      D
+    ])
 
-    // 跨过 30 秒去重窗且仍在 2 分钟内发生第 2 次独立断连 → 触发降级
-    const verdict = tracker.recordClientDisconnect(settled + CURSOR_HEALTH_CLIENT_DEDUPE_MS)
-    assert.deepEqual(verdict, {
-      degraded: true,
-      node: A,
-      reason: 'client-disconnects',
-      count: CURSOR_HEALTH_CLIENT_DISCONNECT_THRESHOLD
-    })
+    // 即使 B/C 也已进入 15 分钟冷却，仍优先未隔离的 D，而在全员冷却时健康节点 B 排在更早到期但劣化的 D 之前
+    tracker.quarantine(D, START + 10_000)
+    tracker.quarantine(B, START + 20_000)
+    tracker.quarantine(C, START + 30_000)
+    assert.deepEqual(tracker.pickReplacements(all, A, START + 60_000, new Set(), degraded), [
+      B,
+      C,
+      D
+    ])
   })
 
   it('expires old failures outside the sliding window and triggers on burst dial failures', () => {

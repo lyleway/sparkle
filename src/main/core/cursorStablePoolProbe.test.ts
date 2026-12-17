@@ -1,0 +1,97 @@
+import assert from 'node:assert/strict'
+import { before, beforeEach, describe, it, mock } from 'node:test'
+import type * as ProbeModule from './cursorStablePoolProbe'
+import { ADMISSION_KBPS, type ThroughputReading } from './sparkleNodeQualityCore'
+import type { ThroughputTarget } from './sparkleThroughputProbe'
+import { ServiceAPIError } from '../service/serviceErrors'
+
+const world = {
+  readings: new Map<string, ThroughputReading>(),
+  remembered: [] as string[],
+  logs: [] as string[]
+}
+
+describe('cursorStablePoolProbe', () => {
+  let probe: typeof ProbeModule
+
+  before(() => {
+    mock.module('../utils/log', {
+      exports: {
+        appendAppLog: async (line: string): Promise<void> => {
+          world.logs.push(line)
+        }
+      }
+    })
+    mock.module('./nodeThroughputMemory', {
+      exports: {
+        rememberHealthyThroughputNode: (node: string): void => {
+          world.remembered.push(node)
+        }
+      }
+    })
+    mock.module('./sparkleThroughputProbe', {
+      exports: {
+        GOOGLE_TARGET: { host: 'dl.google.com', path: '/g', bytes: 131_072 },
+        CONTROL_TARGET: { host: 'cdn.jsdelivr.net', path: '/c', bytes: 131_072 },
+        measureNodeThroughput: async (
+          _name: string,
+          target: ThroughputTarget
+        ): Promise<ThroughputReading> => world.readings.get(target.host) ?? { kind: 'failed' }
+      }
+    })
+
+    delete require.cache[require.resolve('./cursorStablePoolProbe')]
+    probe = require('./cursorStablePoolProbe') as typeof ProbeModule
+  })
+
+  beforeEach(() => {
+    world.readings.clear()
+    world.remembered = []
+    world.logs = []
+  })
+
+  it('remembers healthy throughput nodes and logs low-speed or zero-data failures', async () => {
+    world.readings.set('dl.google.com', { kind: 'measured', kbps: ADMISSION_KBPS + 120 })
+    assert.deepEqual(await probe.probeCursorThroughputWithLog('日本 02'), {
+      kind: 'measured',
+      kbps: ADMISSION_KBPS + 120
+    })
+    assert.deepEqual(world.remembered, ['日本 02'])
+    assert.equal(world.logs.length, 0)
+
+    // 低速节点写入跳过日志且不记入健康缓存
+    world.readings.set('dl.google.com', { kind: 'measured', kbps: 40 })
+    assert.deepEqual(await probe.probeCursorThroughputWithLog('慢节点'), {
+      kind: 'measured',
+      kbps: 40
+    })
+    assert.deepEqual(world.remembered, ['日本 02'])
+    assert.match(world.logs[0] ?? '', /skipped 慢节点 \(throughput 40 KB\/s/)
+
+    // 主目标与对照目标均无数据 → 记 failed 日志
+    world.logs = []
+    world.readings.set('dl.google.com', { kind: 'failed' })
+    world.readings.set('cdn.jsdelivr.net', { kind: 'failed' })
+    assert.deepEqual(await probe.probeCursorThroughputWithLog('零数据节点'), { kind: 'failed' })
+    assert.match(world.logs[0] ?? '', /skipped 零数据节点 \(throughput probe returned no data\)/)
+
+    // 对照目标通道不可用 → 透传 unavailable 且不误记跳过
+    world.logs = []
+    world.readings.set('dl.google.com', { kind: 'failed' })
+    world.readings.set('cdn.jsdelivr.net', { kind: 'unavailable' })
+    assert.equal((await probe.probeCursorThroughputWithLog('通道不可用')).kind, 'unavailable')
+    assert.equal(world.logs.length, 0)
+  })
+
+  it('classifies auth/conflict service errors as unavailable and generic failures as failed', () => {
+    assert.equal(
+      probe.classifyCursorProbeError(new ServiceAPIError('Forbidden', { status: 403 })),
+      'unavailable'
+    )
+    assert.equal(
+      probe.classifyCursorProbeError(new ServiceAPIError('Conflict', { status: 409 })),
+      'unavailable'
+    )
+    assert.equal(probe.classifyCursorProbeError(new Error('unexpected TLS EOF')), 'failed')
+  })
+})
