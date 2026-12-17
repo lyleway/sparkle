@@ -871,4 +871,73 @@ describe('parseEvidenceLedger', () => {
     assert.equal(reloaded.lastRoute[GROUP]?.switchedAtMs, undefined)
     assert.equal(reloaded.lastRoute['🤖 OpenAI']?.switchedAtMs, undefined)
   })
+
+  it('syncs lastRoute on pool-pin rebalance and enforces 60s settle grace on cold-switch evictions and activePoolPins fallback', () => {
+    const disconnect = (atMs: number, group: string): CursorLogEvent => ({
+      kind: 'client-disconnect',
+      atMs,
+      group
+    })
+
+    // 1. rebalanced A -> B 立即同步 lastRoute 并启用 60s 站稳期：+18s 静默丢弃，+69s 无新路由时准确归属新节点 B 而非残留旧节点 A
+    const rebalancedLedger = ledgerOf(
+      {
+        kind: 'pool-eviction',
+        atMs: NOON,
+        group: CURSOR_LATEST_DEDICATED_GROUP_NAME,
+        node: '日本JP-HY2',
+        nextNode: '新加坡SG-HY2'
+      },
+      {
+        kind: 'pool-pin',
+        atMs: NOON + 50,
+        group: CURSOR_LATEST_DEDICATED_GROUP_NAME,
+        node: '🇸🇬 新加坡 I3',
+        switched: true
+      },
+      disconnect(NOON + 18_000, CURSOR_LATEST_DEDICATED_GROUP_NAME),
+      disconnect(NOON + 69_000, CURSOR_LATEST_DEDICATED_GROUP_NAME)
+    )
+    assert.deepEqual(rebalancedLedger.days['2026-12-14'], {
+      '日本JP-HY2': [0, 0, 1],
+      '🇸🇬 新加坡 I3': [0, 1, 0]
+    })
+
+    // 2. 尚无 lastRoute 前值时的 pool-eviction（pinned B (left A)）仍启用 60s 站稳期，18s 后到达的旧长流超时不得冤枉新接盘节点 B
+    const coldSwitchLedger = ledgerOf(
+      {
+        kind: 'pool-eviction',
+        atMs: NOON,
+        group: CURSOR_3_DEDICATED_GROUP_NAME,
+        node: 'OldNode',
+        nextNode: '新加坡SG-HY2'
+      },
+      disconnect(NOON + 18_000, CURSOR_3_DEDICATED_GROUP_NAME),
+      disconnect(NOON + 65_000, CURSOR_3_DEDICATED_GROUP_NAME)
+    )
+    assert.deepEqual(coldSwitchLedger.days['2026-12-14'], {
+      OldNode: [0, 0, 1],
+      '新加坡SG-HY2': [0, 1, 0]
+    })
+
+    // 3. 仅有 activePoolPins（无 lastRoute）时同样受 60s 站稳期保护，超 60s 后正常归属长流断连
+    const pinOnlyLedger = emptyEvidenceLedger()
+    pinOnlyLedger.activePoolPins[CURSOR_3_DEDICATED_GROUP_NAME] = {
+      node: '新加坡SG-HY2',
+      atMs: NOON
+    }
+    recordCursorLogEvent(
+      pinOnlyLedger,
+      disconnect(NOON + 18_000, CURSOR_3_DEDICATED_GROUP_NAME),
+      ANYTIME
+    )
+    recordCursorLogEvent(
+      pinOnlyLedger,
+      disconnect(NOON + 65_000, CURSOR_3_DEDICATED_GROUP_NAME),
+      ANYTIME
+    )
+    assert.deepEqual(pinOnlyLedger.days['2026-12-14'], {
+      '新加坡SG-HY2': [0, 1, 0]
+    })
+  })
 })

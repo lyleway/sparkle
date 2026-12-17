@@ -42,6 +42,8 @@ export interface PoolPinEvent {
   readonly atMs: number
   readonly node: string
   readonly group?: string
+  /** 显式切叶改钉（如三组防撞 `rebalanced A -> B`）：即便 `lastRoute` 尚无前值也要启动 60 秒站稳期。 */
+  readonly switched?: boolean
 }
 
 /** 稳定池强制换出事件（探针确认死亡、冷却放弃或数据面自愈切走），若同步切到新出口则附带 `nextNode`。 */
@@ -280,9 +282,19 @@ export function parseCursorAppLogLine(line: string): PoolPinEvent | PoolEviction
         }
       : undefined
   }
-  const rebalanced = REBALANCED_PIN.exec(body)?.[2]?.trim()
+  const rebalanced = REBALANCED_PIN.exec(body)
   if (rebalanced) {
-    return { kind: 'pool-pin', atMs, node: rebalanced, ...groupField }
+    const fromNode = rebalanced[1]?.trim()
+    const toNode = rebalanced[2]?.trim()
+    return toNode
+      ? {
+          kind: 'pool-pin',
+          atMs,
+          node: toNode,
+          ...(fromNode && fromNode !== toNode ? { switched: true } : {}),
+          ...groupField
+        }
+      : undefined
   }
   const plainPin = PLAIN_PIN.exec(body)?.[1]?.trim()
   return plainPin ? { kind: 'pool-pin', atMs, node: plainPin, ...groupField } : undefined

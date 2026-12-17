@@ -289,7 +289,8 @@ describe('parseCursorAppLogLine', () => {
         kind: 'pool-pin',
         atMs,
         group: '🎯 Cursor 主专用',
-        node: '新加坡 02'
+        node: '新加坡 02',
+        switched: true
       }
     )
   })

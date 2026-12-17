@@ -186,11 +186,15 @@ function isInPostSwitchSettleGrace(route: GroupLastRoute, atMs: number): boolean
   )
 }
 
+function isInPinSettleGrace(pin: ActivePoolPin, atMs: number): boolean {
+  return atMs >= pin.atMs && atMs - pin.atMs <= POST_SWITCH_SETTLE_GRACE_MS
+}
+
 /**
  * 归属客户端真实传输断连到对应的出口节点：
- * - 显式携带客户端所属组 `group` 时严格限定在本组（120 秒内优先 `lastRoute[group]`，超 120 秒长流直接归属本组在位钉住节点 `activePoolPins[group]`，仅当本组尚无任何记录时回退旧单组 `🎯 Cursor 专用`），绝不跨组冤枉兄弟 Cursor 组或 `🤖 OpenAI`；
+ * - 显式携带客户端所属组 `group` 时严格限定在本组（120 秒内优先 `lastRoute[group]`，超 120 秒长流或无路由时回退本组在位钉住节点 `activePoolPins[group]`，仅当本组尚无任何记录时回退旧单组 `🎯 Cursor 专用`），绝不跨组冤枉兄弟 Cursor 组或 `🤖 OpenAI`；
  * - 未带组名时优先任意 120 秒内活跃的 Cursor 专用组，均不活跃时回退其余分组中最新活跃出口；
- * - 命中分组正处于切叶后 60 秒站稳期时静默丢弃。
+ * - 命中分组的 `lastRoute` 切叶或 `activePoolPins` 新钉正处于 60 秒站稳期时一律静默丢弃，防旧流滞后超时冤枉新接盘节点。
  */
 function resolveClientDisconnectLeaf(
   lastRoute: Readonly<Record<string, GroupLastRoute>>,
@@ -210,7 +214,7 @@ function resolveClientDisconnectLeaf(
     }
     const pinned = activePoolPins[group]
     if (pinned && atMs >= pinned.atMs) {
-      return pinned.node
+      return isInPinSettleGrace(pinned, atMs) ? undefined : pinned.node
     }
     if (!exact && !pinned) {
       const legacy = lastRoute[SINGLE_CURSOR_DEDICATED_GROUP_NAME]
@@ -253,7 +257,8 @@ function updateGroupLastRoute(
   lastRoute: Record<string, GroupLastRoute>,
   group: string,
   leaf: string,
-  atMs: number
+  atMs: number,
+  explicitSwitch = false
 ): void {
   const previous = lastRoute[group]
   let switchedAtMs: number | undefined
@@ -265,6 +270,8 @@ function updateGroupLastRoute(
     atMs - previous.switchedAtMs <= POST_SWITCH_SETTLE_GRACE_MS
   ) {
     switchedAtMs = previous.switchedAtMs
+  } else if (!previous && explicitSwitch) {
+    switchedAtMs = atMs
   }
   lastRoute[group] = {
     leaf,
@@ -335,8 +342,13 @@ export function recordCursorLogEvent(
       return
     }
     delete ledger.pendingConfirmedDeads[pinGroup]
-    if (ledger.activePoolPins[pinGroup]?.node !== leaf) {
+    const prevPin = ledger.activePoolPins[pinGroup]
+    if (prevPin?.node !== leaf) {
+      const explicitSwitch = Boolean(event.switched) || prevPin !== undefined
       ledger.activePoolPins[pinGroup] = { node: leaf, atMs: event.atMs }
+      updateGroupLastRoute(ledger.lastRoute, pinGroup, leaf, event.atMs, explicitSwitch)
+    } else if (ledger.lastRoute[pinGroup]?.leaf !== leaf) {
+      updateGroupLastRoute(ledger.lastRoute, pinGroup, leaf, event.atMs, Boolean(event.switched))
     }
     return
   }
@@ -373,7 +385,7 @@ export function recordCursorLogEvent(
       }
     }
     if (nextLeaf) {
-      updateGroupLastRoute(ledger.lastRoute, pinGroup, nextLeaf, event.atMs)
+      updateGroupLastRoute(ledger.lastRoute, pinGroup, nextLeaf, event.atMs, leaf !== nextLeaf)
       ledger.activePoolPins[pinGroup] = { node: nextLeaf, atMs: event.atMs }
     } else if (ledger.activePoolPins[pinGroup]?.node === leaf) {
       delete ledger.activePoolPins[pinGroup]
