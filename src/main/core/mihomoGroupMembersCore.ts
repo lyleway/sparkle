@@ -32,16 +32,10 @@ function buildFallbackProxyDetail(name: string): ControllerProxiesDetail {
   return {
     name,
     type: 'Unknown',
-    alive: true,
+    alive: false,
     history: [],
     extra: {},
     id: name,
-    tfo: false,
-    udp: true,
-    xudp: false,
-    mptcp: false,
-    smux: false,
-    uot: false,
     'dialer-proxy': '',
     interface: '',
     'routing-mark': 0

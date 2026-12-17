@@ -51,10 +51,7 @@ function latestSampleAt(record: ProbeRecordLike): number {
  * - 有分地址记录但没有该地址：该地址尚未测过，返回空历史，不拿其它地址的样本冒充。
  * - 同一目标有多份记录（http / https 两种写法）：样本按时间合并，存活标记取最新样本所在记录的。
  */
-export function resolveProbeRecord(
-  source: ProbeSource,
-  probeUrl: string | undefined
-): ProbeRecord {
+export function resolveProbeRecord(source: ProbeSource, probeUrl: string | undefined): ProbeRecord {
   const entries = Object.entries(source.extra ?? {})
   if (!probeUrl || entries.length === 0) {
     return { alive: source.alive, history: source.history ?? [] }
@@ -91,7 +88,11 @@ function mergeHistories(
 ): ControllerProxiesHistory[] {
   const byTime = new Map<string, ControllerProxiesHistory>()
   for (const entry of [...(left ?? []), ...(right ?? [])]) {
-    byTime.set(entry.time, entry)
+    const existing = byTime.get(entry.time)
+    // 同时间戳并列时按交换律保守取失败（delay <= 0），或取较小延迟，确保合并与 provider 遍历顺序无关
+    if (!existing || entry.delay <= 0 || (existing.delay > 0 && entry.delay < existing.delay)) {
+      byTime.set(entry.time, entry)
+    }
   }
   return [...byTime.values()]
     .map((entry) => ({ entry, at: Date.parse(entry.time) }))
@@ -100,24 +101,45 @@ function mergeHistories(
     .map(({ entry }) => entry)
 }
 
-/** 把同一节点在两个 provider 里的探测样本合并：样本更密，单个实例的偶发失败不再左右结论。 */
+/** 合并两份探测记录的存活判定：以合并后最新样本为准，绝不用旧的 alive=true 掩盖更新的失败。 */
+function resolvePooledAlive(
+  leftAlive: boolean | undefined,
+  rightAlive: boolean | undefined,
+  mergedHistory: readonly ControllerProxiesHistory[]
+): boolean {
+  const latest = mergedHistory.at(-1)
+  if (latest) {
+    return latest.delay > 0
+  }
+  if (leftAlive !== undefined && rightAlive !== undefined) {
+    return leftAlive && rightAlive
+  }
+  return Boolean(leftAlive ?? rightAlive)
+}
+
+/** 把同一节点在两个 provider 里的探测样本合并：按时间归并以最新结论为准，消除旧缓存掩盖新故障。 */
 export function poolProxyInstances(
   first: ControllerProxiesDetail,
   second: ControllerProxiesDetail
 ): ControllerProxiesDetail {
   const extra: ControllerProxiesDetail['extra'] = {}
-  for (const url of new Set([...Object.keys(first.extra ?? {}), ...Object.keys(second.extra ?? {})])) {
+  for (const url of new Set([
+    ...Object.keys(first.extra ?? {}),
+    ...Object.keys(second.extra ?? {})
+  ])) {
     const left = first.extra?.[url]
     const right = second.extra?.[url]
+    const mergedHistory = mergeHistories(left?.history, right?.history)
     extra[url] = {
-      alive: Boolean(left?.alive || right?.alive),
-      history: mergeHistories(left?.history, right?.history)
+      alive: resolvePooledAlive(left?.alive, right?.alive, mergedHistory),
+      history: mergedHistory
     }
   }
+  const mergedTopHistory = mergeHistories(first.history, second.history)
   return {
     ...first,
-    alive: first.alive || second.alive,
-    history: mergeHistories(first.history, second.history),
+    alive: resolvePooledAlive(first.alive, second.alive, mergedTopHistory),
+    history: mergedTopHistory,
     extra
   }
 }

@@ -134,16 +134,16 @@ interface ControllerProxiesDetail {
   history: ControllerProxiesHistory[]
   id: string
   name: string
-  tfo: boolean
+  tfo?: boolean
   type: MihomoProxyType
-  udp: boolean
-  xudp: boolean
+  udp?: boolean
+  xudp?: boolean
   'dialer-proxy': string
   interface: string
-  mptcp: boolean
+  mptcp?: boolean
   'routing-mark': number
-  smux: boolean
-  uot: boolean
+  smux?: boolean
+  uot?: boolean
 }
 
 interface ControllerGroupDetail {

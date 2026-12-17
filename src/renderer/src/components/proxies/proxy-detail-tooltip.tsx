@@ -1,5 +1,6 @@
 import { Chip, Separator, Surface } from '@heroui-v3/react'
 import { formatDelayTestUrlDisplay } from '@renderer/utils/cursor-proxy-groups'
+import { resolveProxyTooltipStatus } from '@renderer/utils/proxy-delay-sample-age'
 import {
   judgeOtherProbeUrls,
   judgeProxyDelay,
@@ -105,12 +106,15 @@ const ProxyDetailTooltip: React.FC<Props> = ({ proxy, probeUrl, anchorEl, visibl
 
   const probeRecord = resolveProbeRecord(proxy, probeUrl)
   const history = probeRecord.history.slice(-8)
-  const verdict: ProxyDelayVerdict = isGroupProxy(proxy)
+  const isGroup = isGroupProxy(proxy)
+  const verdict: ProxyDelayVerdict = isGroup
     ? { kind: 'untested' }
     : judgeProxyDelay(probeRecord.history)
   const headerChip = describeVerdict(verdict)
-  const otherProbes: OtherProbeVerdict[] = isGroupProxy(proxy) ? [] : judgeOtherProbeUrls(proxy, probeUrl)
-  const effectiveAlive = isGroupProxy(proxy) ? true : (probeRecord.alive ?? proxy.alive)
+  const otherProbes: OtherProbeVerdict[] = isGroup ? [] : judgeOtherProbeUrls(proxy, probeUrl)
+  const statusChip = isGroup
+    ? undefined
+    : resolveProxyTooltipStatus(verdict, probeRecord.alive ?? proxy.alive)
   const validDelays = history.filter((h) => h.delay > 0).map((h) => h.delay)
   const maxDelay = validDelays.length > 0 ? Math.max(...validDelays) : 500
 
@@ -211,15 +215,14 @@ const ProxyDetailTooltip: React.FC<Props> = ({ proxy, probeUrl, anchorEl, visibl
             )
           })}
 
-          <span className="text-[10px] text-muted">状态</span>
-          <Chip
-            className="justify-self-end"
-            color={effectiveAlive ? 'success' : 'danger'}
-            variant="soft"
-            size="sm"
-          >
-            {effectiveAlive ? '在线' : '离线'}
-          </Chip>
+          {statusChip && (
+            <>
+              <span className="text-[10px] text-muted">状态</span>
+              <Chip className="justify-self-end" color={statusChip.color} variant="soft" size="sm">
+                {statusChip.text}
+              </Chip>
+            </>
+          )}
 
           {proxy.udp !== undefined && (
             <>

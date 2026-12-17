@@ -1,20 +1,24 @@
 // [INPUT] @renderer/utils/agy-probe-display（POS: agy 实测毫秒 → 秒级文案/色调） ·
-//         @renderer/utils/proxy-delay-sample-age（POS: 样本年龄文案） · ./probe-delay-control（POS: 统一实测 Chip）
+//         @renderer/utils/proxy-delay-sample-age（POS: 样本年龄文案） ·
+//         @renderer/hooks/use-sample-age-now（POS: 全局单例样本年龄时钟） · ./probe-delay-control（POS: 统一实测 Chip）
 // [OUTPUT] AgyDelayControl: agy 组状态 Chip（可用秒级 / 锁区 / 失败 / —（未探测）+ 距上次探测时间）
 // [POS] agy 组状态展示。只显示真实 agy 请求结论，绝不借用 mihomo 的 gstatic 网络延迟冒充 agy 响应时间。
 
-import React, { useEffect, useState } from 'react'
+import React from 'react'
 import { agyProbeTone, formatAgyProbeDelay } from '@renderer/utils/agy-probe-display'
-import {
-  formatProxyDelaySampleAge,
-  PROXY_DELAY_AGE_TICK_MS
-} from '@renderer/utils/proxy-delay-sample-age'
+import { formatProxyDelaySampleAge } from '@renderer/utils/proxy-delay-sample-age'
+import { useSampleAgeNow } from '@renderer/hooks/use-sample-age-now'
 import ProbeDelayControl from './probe-delay-control'
 
 function resolveDisplay(
   sample: AgyProbeSample | null,
   nowMs: number
-): { text: string; tone: 'default' | 'success' | 'warning' | 'danger'; tooltip: string; age?: string } {
+): {
+  text: string
+  tone: 'default' | 'success' | 'warning' | 'danger'
+  tooltip: string
+  age?: string
+} {
   if (!sample) {
     return {
       text: '—',
@@ -54,16 +58,7 @@ export default function AgyDelayControl({
 }: {
   sample: AgyProbeSample | null
 }): React.JSX.Element {
-  const [nowMs, setNowMs] = useState(() => Date.now())
-
-  useEffect(() => {
-    if (!sample) {
-      return
-    }
-    const timer = setInterval(() => setNowMs(Date.now()), PROXY_DELAY_AGE_TICK_MS)
-    return () => clearInterval(timer)
-  }, [sample])
-
+  const nowMs = useSampleAgeNow(sample !== null)
   const display = resolveDisplay(sample, nowMs)
   return (
     <ProbeDelayControl

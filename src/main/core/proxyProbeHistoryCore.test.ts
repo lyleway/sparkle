@@ -40,7 +40,12 @@ function detail(overrides: Partial<ControllerProxiesDetail>): ControllerProxiesD
 describe('resolveProbeRecord', () => {
   // 线上形态：顶层 history 把两个探测地址的样本按时间交错混在一起
   const mixed = detail({
-    history: [sample('10:06:19', 0), sample('10:06:28', 0), sample('10:11:15', 329), sample('10:11:31', 0)],
+    history: [
+      sample('10:06:19', 0),
+      sample('10:06:28', 0),
+      sample('10:11:15', 329),
+      sample('10:11:31', 0)
+    ],
     extra: {
       [GEMINI]: { alive: false, history: [sample('10:06:28', 0), sample('10:11:31', 0)] },
       [GENERAL_HTTP]: { alive: true, history: [sample('10:06:19', 0), sample('10:11:15', 329)] }
@@ -128,22 +133,46 @@ describe('poolProxyInstances', () => {
     )
   })
 
-  it('is alive when either instance is alive', () => {
+  it('determines alive from the latest merged sample instead of masking newer failures with OR', () => {
     const pooled = poolProxyInstances(fromProfile, fromFast)
-    assert.equal(pooled.alive, true)
-    assert.equal(resolveProbeRecord(pooled, GEMINI).alive, true)
+    // 最新样本在 10:26:25 且 delay=0，不能被 10:26:18 的旧成功掩盖为 alive=true
+    assert.equal(pooled.alive, false)
+    assert.equal(resolveProbeRecord(pooled, GEMINI).alive, false)
+    assert.equal(resolveProbeRecord(pooled, GENERAL_HTTP).alive, true)
+
+    // 反向场景：若更新的样本成功，则合并后如实反映 alive=true
+    const recovered = detail({
+      alive: true,
+      history: [sample('10:27:00', 180)],
+      extra: {
+        [GEMINI]: { alive: true, history: [sample('10:27:00', 180)] }
+      }
+    })
+    const pooledRecovered = poolProxyInstances(fromProfile, recovered)
+    assert.equal(pooledRecovered.alive, true)
+    assert.equal(resolveProbeRecord(pooledRecovered, GEMINI).alive, true)
+  })
+
+  it('uses conservative AND when both instances have no history samples', () => {
+    const a = detail({ alive: true, history: [], extra: {} })
+    const b = detail({ alive: false, history: [], extra: {} })
+    assert.equal(poolProxyInstances(a, b).alive, false)
+    assert.equal(poolProxyInstances(b, a).alive, false)
   })
 
   it('produces the same result regardless of provider order', () => {
-    assert.deepEqual(
-      poolProxyInstances(fromProfile, fromFast).history,
-      poolProxyInstances(fromFast, fromProfile).history
-    )
+    const ab = poolProxyInstances(fromProfile, fromFast)
+    const ba = poolProxyInstances(fromFast, fromProfile)
+    assert.deepEqual(ab.history, ba.history)
+    assert.equal(ab.alive, ba.alive)
+    assert.equal(resolveProbeRecord(ab, GEMINI).alive, resolveProbeRecord(ba, GEMINI).alive)
   })
 
   it('drops duplicate timestamps and keeps only the most recent samples', () => {
     const many = (start: number): ControllerProxiesHistory[] =>
-      Array.from({ length: 10 }, (_, index) => sample(`11:${String(start + index).padStart(2, '0')}:00`, 100 + index))
+      Array.from({ length: 10 }, (_, index) =>
+        sample(`11:${String(start + index).padStart(2, '0')}:00`, 100 + index)
+      )
     const pooled = poolProxyInstances(detail({ history: many(0) }), detail({ history: many(5) }))
     assert.equal(pooled.history.length, POOLED_HISTORY_LIMIT)
     assert.equal(pooled.history.at(-1)?.time, sample('11:14:00', 0).time)

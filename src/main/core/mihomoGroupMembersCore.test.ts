@@ -171,26 +171,21 @@ describe('mihomoGroupMembersCore', () => {
     assert.deepEqual([...lookup.keys()], ['HK-01'])
   })
 
-  it('resolveGroupMemberProxies describes a member the controller does not know as a live, history-less node', () => {
+  it('resolveGroupMemberProxies describes an unknown member honestly without fabricating alive or UDP', () => {
     const [ghost] = resolveGroupMemberProxies(['ghost'], {}, new Map())
 
     assert.deepEqual(ghost, {
       name: 'ghost',
       type: 'Unknown',
-      alive: true,
+      alive: false,
       history: [],
       extra: {},
       id: 'ghost',
-      tfo: false,
-      udp: true,
-      xudp: false,
-      mptcp: false,
-      smux: false,
-      uot: false,
       'dialer-proxy': '',
       interface: '',
       'routing-mark': 0
     })
+    assert.equal(ghost.udp, undefined)
   })
 
   it('resolveGroupMemberProxies trusts /proxies over the provider copy of the same name', () => {

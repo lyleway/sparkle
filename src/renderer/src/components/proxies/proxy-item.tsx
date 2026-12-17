@@ -1,8 +1,8 @@
-// [INPUT] @renderer/utils/proxy-delay-sample-age（POS: 延迟样本年龄/提示文案） · @sparkle-core/proxyDelayVerdictCore（POS: 延迟判定） ·
-//         @renderer/utils/agy-probe-display（POS: agy 实测秒级文案/色调） · ./agy-delay-control（POS: agy 真实延迟 Chip） ·
+// [INPUT] @renderer/utils/proxy-delay-sample-age（POS: 延迟样本年龄/提示文案） · @renderer/hooks/use-sample-age-now（POS: 全局单例样本年龄时钟） ·
+//         @sparkle-core/proxyDelayVerdictCore（POS: 延迟判定） · ./agy-delay-control（POS: agy 真实延迟 Chip） ·
 //         ./grok-delay-control（POS: grok 真实请求 Chip） · ./cursor-uptime-badge（POS: Cursor 专用组激活节点连续运行时长徽章）
 // [OUTPUT] ProxyItem: 节点卡片（选择、手动测速、固定、详情弹窗、Cursor 连续运行时长、agy/grok 实测 Chip）
-// [POS] 代理页节点卡片：普通组走 mihomo 延迟样本；`🎯 Cursor 专用` 激活节点附带连续运行时长徽章；`🎯 agy 专用` / `grok 专用` 走主进程真实请求快照，且不渲染 mihomo 详情弹窗。
+// [POS] 代理页节点卡片：普通组走 mihomo 延迟样本且仅在 `udp === true` 时标 UDP；三组 Cursor 专用组激活节点附带连续运行时长徽章；`🎯 agy 专用` / `grok 专用` 走主进程真实请求快照，且不渲染 mihomo 详情弹窗。
 import { Button, Card, CardBody, Tooltip } from '@heroui/react'
 import { notify } from '@renderer/utils/notification'
 import { formatUnknownErrorForUi } from '@renderer/utils/format-unknown-error'
@@ -12,9 +12,9 @@ import {
   formatFlakyDelayCaption,
   formatFlakyDelayTooltip,
   formatProxyDelaySampleAge,
-  formatProxyDelayTooltip,
-  PROXY_DELAY_AGE_TICK_MS
+  formatProxyDelayTooltip
 } from '@renderer/utils/proxy-delay-sample-age'
+import { useSampleAgeNow } from '@renderer/hooks/use-sample-age-now'
 import { effectiveProxyDelay, judgeProxyForUrl } from '@sparkle-core/proxyDelayVerdictCore'
 import { mihomoUnfixedProxy } from '@renderer/utils/ipc'
 import AgyDelayControl from './agy-delay-control'
@@ -65,8 +65,10 @@ interface ProxyDelayControlProps {
   delay: number
   historicalDelay?: number
   sampleTime?: string
+  /** 最近一次测速失败的 ISO 时间（仅 flaky 状态提供）。 */
+  failedAt?: string
   loading: boolean
-  /** 不稳定：最近一次失败但近期成功过，如实显示「超时」并标明上次成功时间与历史延迟。 */
+  /** 不稳定：最近一次失败但近期成功过，如实显示「超时」并同时标明超时时刻与上次成功样本。 */
   flaky: boolean
   onDelay: () => void
   buttonClassName: string
@@ -77,34 +79,25 @@ const ProxyDelayControl: React.FC<ProxyDelayControlProps> = ({
   delay,
   historicalDelay,
   sampleTime,
+  failedAt,
   loading,
   flaky,
   onDelay,
   buttonClassName,
   textClassName = 'text-xs'
 }) => {
-  const [ageNowMs, setAgeNowMs] = useState(() => Date.now())
-
-  useEffect(() => {
-    if (delay === -1) {
-      return
-    }
-    const timer = setInterval(() => {
-      setAgeNowMs(Date.now())
-    }, PROXY_DELAY_AGE_TICK_MS)
-    return () => clearInterval(timer)
-  }, [delay])
+  const ageNowMs = useSampleAgeNow(delay !== -1)
 
   const ageLabel = useMemo(() => {
-    if (flaky) return formatFlakyDelayCaption(sampleTime, ageNowMs)
+    if (flaky) return formatFlakyDelayCaption(failedAt, ageNowMs)
     return delay === -1 ? undefined : formatProxyDelaySampleAge(sampleTime, ageNowMs, 'zh')
-  }, [ageNowMs, delay, flaky, sampleTime])
+  }, [ageNowMs, delay, failedAt, flaky, sampleTime])
   const tooltip = useMemo(
     () =>
       flaky
-        ? formatFlakyDelayTooltip(historicalDelay ?? delay, sampleTime, ageNowMs)
+        ? formatFlakyDelayTooltip(historicalDelay ?? delay, sampleTime, failedAt, ageNowMs)
         : formatProxyDelayTooltip(delay, sampleTime, ageNowMs, 'zh'),
-    [ageNowMs, delay, flaky, historicalDelay, sampleTime]
+    [ageNowMs, delay, failedAt, flaky, historicalDelay, sampleTime]
   )
 
   const button = (
@@ -173,6 +166,7 @@ const ProxyItem: React.FC<Props> = (props) => {
   const verdict = judgeProxyForUrl(isGroup(proxy) ? {} : proxy, probeUrl)
   const delay = effectiveProxyDelay(verdict)
   const delaySampleTime = verdict.kind === 'untested' ? undefined : verdict.sampledAt
+  const delayFailedAt = verdict.kind === 'flaky' ? verdict.failedAt : undefined
   const flaky = verdict.kind === 'flaky'
 
   const [loading, setLoading] = useState(false)
@@ -337,7 +331,7 @@ const ProxyItem: React.FC<Props> = (props) => {
                   </div>
                   <div className="text-[12px] text-foreground-500 leading-snug mt-0.5 overflow-hidden whitespace-nowrap text-ellipsis">
                     <span>{proxy.type}</span>
-                    {proxy.udp !== undefined && !shouldShowGroupSelectedProxy && (
+                    {proxy.udp === true && !shouldShowGroupSelectedProxy && (
                       <span className="ml-1 opacity-60"> UDP</span>
                     )}
                     {cursorStatus && <CursorUptimeBadge status={cursorStatus} />}
@@ -373,6 +367,7 @@ const ProxyItem: React.FC<Props> = (props) => {
                       delay={delay}
                       historicalDelay={verdict.kind === 'flaky' ? verdict.delay : undefined}
                       sampleTime={delaySampleTime}
+                      failedAt={delayFailedAt}
                       loading={loading}
                       flaky={flaky}
                       onDelay={onDelay}
@@ -424,6 +419,7 @@ const ProxyItem: React.FC<Props> = (props) => {
                         delay={delay}
                         historicalDelay={verdict.kind === 'flaky' ? verdict.delay : undefined}
                         sampleTime={delaySampleTime}
+                        failedAt={delayFailedAt}
                         loading={loading}
                         flaky={flaky}
                         onDelay={onDelay}
