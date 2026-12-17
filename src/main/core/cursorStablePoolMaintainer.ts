@@ -4,7 +4,7 @@
 //         cursorStablePoolState (POS: Cursor 稳定池的持久状态与纯转移)
 // [OUTPUT] INCUMBENT_EVICTION_RETIRE_THRESHOLD · INCUMBENT_DAILY_EVICTION_RETIRE_THRESHOLD · INCUMBENT_DEGRADED_DAILY_EVICTION_THRESHOLD · INCUMBENT_EVICTION_RELOAD_COOLDOWN_MS · PoolCatalog · PoolLivenessProbe · PoolPorts · PoolRuntimeMemory · MaintenanceOutcome · INITIAL_POOL_MEMORY · maintainCursorStablePool
 // [POS] Cursor 稳定池的维护编排：刷新稳定度台账 → 对账订阅与成员 → 记存活 → 真实 IP 故障域去重 + 全协议公平按稳定度→延迟补位 →
-//       带三道安全闸门（全池零活跃连接双复核保护防整配置重载连坐兄弟窗口 + 6 小时重载限频 + 先验 Bucket 0/1/2 优质/未测替补再淘汰）的在位劣化安全淘汰；成员集合变化时落盘并让内核采用新配置。
+//       带三道安全闸门（目标节点无活跃连接双复核保护，且顶层内联副本热重载经实核验证不切断兄弟 Cursor 长流 + 6 小时重载限频 + 先验 Bucket 0/1/2 优质/未测替补再淘汰）的在位劣化安全淘汰；成员集合变化时落盘并让内核采用新配置。
 // 探测、订阅读取、DNS 解析、控制器与时钟全部由端口注入，本模块不碰 IO，行为可以脱离 mihomo 直接测试。
 
 import type { NodeEvidence } from './cursorNodeEvidenceCore'
@@ -334,7 +334,7 @@ async function fillSeats(
   return { state, fillRetryAtMs: 0 }
 }
 
-/** 24h 频死/反复孤立断连在位安全淘汰（单轮最多 1 席）：6h 限频 + 全池零活跃连接双复核保护（防整配置重载连坐兄弟窗口）+ 先验替补再原子替换。 */
+/** 24h 频死/反复孤立断连在位安全淘汰（单轮最多 1 席）：6h 限频 + 目标节点无活跃连接双复核保护（顶层内联副本热重载不切断兄弟 Cursor 长流，避免三端常驻后台连接饿死淘汰）+ 先验替补再原子替换。 */
 async function retireFrequentDeadIncumbent(
   context: RunContext,
   state: PoolState,
@@ -354,7 +354,7 @@ async function retireFrequentDeadIncumbent(
   const protectedMembers = ports.readProtectedMembers
     ? await ports.readProtectedMembers().catch(() => undefined)
     : new Set<string>()
-  if (!protectedMembers || protectedMembers.size > 0) {
+  if (!protectedMembers) {
     return state
   }
   const target = pickFrequentDeadIncumbent(state, liveness, evidence, protectedMembers)
@@ -382,9 +382,9 @@ async function retireFrequentDeadIncumbent(
   }
   if (ports.readProtectedMembers) {
     const rechecked = await ports.readProtectedMembers().catch(() => undefined)
-    if (!rechecked || rechecked.size > 0) {
+    if (!rechecked || rechecked.has(target.name)) {
       await ports.log(
-        `deferred retiring degraded member ${target.name}: cursor pool became active during replacement probe`
+        `deferred retiring degraded member ${target.name}: became active during replacement probe`
       )
       return state
     }

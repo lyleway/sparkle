@@ -145,12 +145,12 @@ function classify(
   clientDisconnects72h: number
 ): EvidenceTier {
   // 单次偶发故障（如 1 次拨号失败 + 同次切换）绝不硬判 bad：
-  // 必须见到 ≥ 2 次独立强换（≥5 分钟去重）或 ≥ 3 个独立 30 秒窗口拨号失败，或 24h 内 ≥ 2 次短命死亡 / ≥ 4 次任意强换 / ≥ 3 次单节点孤立真实断连
+  // 必须见到 ≥ 2 次独立强换（≥5 分钟去重）或 ≥ 3 个独立 30 秒窗口拨号失败，或 24h 内 ≥ 2 次短命死亡 / ≥ 4 次联合事故（强换+孤立断连） / ≥ 3 次单节点孤立真实断连
   const meetsBadEventCount =
     rawEvictionEvents >= MIN_EVICTION_EVENTS_FOR_BAD || rawDialEvents >= MIN_FAILURES_FOR_BAD
   if (
     shortLivedEvictions24h >= SHORT_LIVED_EVICTION_THRESHOLD ||
-    evictions24h >= DAILY_EVICTION_THRESHOLD ||
+    evictions24h + clientDisconnects24h >= DAILY_EVICTION_THRESHOLD ||
     clientDisconnects24h >= ISOLATED_DISCONNECT_RETIRE_THRESHOLD ||
     (hasRecentFailure && meetsBadEventCount && lower >= BAD_MIN_FAILURE_RATE)
   ) {
@@ -237,7 +237,7 @@ export function scoreNodeEvidence(
     if (
       attempts <= 0 &&
       shortLivedEvictions24h < SHORT_LIVED_EVICTION_THRESHOLD &&
-      evictions24h < DAILY_EVICTION_THRESHOLD &&
+      evictions24h + clientDisconnects24h < DAILY_EVICTION_THRESHOLD &&
       clientDisconnects24h < ISOLATED_DISCONNECT_RETIRE_THRESHOLD
     ) {
       continue
@@ -280,14 +280,16 @@ interface RankedEntry {
   readonly upperBound: number
 }
 
-/** 是否属于准稳健档（Bucket 1）：非 `bad`、Wilson 95% 上界 ≤ `GOOD_MAX_FAILURE_RATE`、近 72 小时强换 ≤ `SOLID_MAX_EVICTIONS_72H` 且孤立真实断连 < `ISOLATED_DISCONNECT_RETIRE_THRESHOLD`。 */
+/** 是否属于准稳健档（Bucket 1）：非 `bad`、Wilson 95% 上界 ≤ `GOOD_MAX_FAILURE_RATE`、近 72 小时联合事故（强换 + 孤立断连）≤ `SOLID_MAX_EVICTIONS_72H` 且孤立真实断连 < `ISOLATED_DISCONNECT_RETIRE_THRESHOLD`。 */
 export function isSolidEvidence(ev: NodeEvidence | undefined): boolean {
+  const evictions72h = ev?.evictions72h ?? 0
+  const disconnects72h = ev?.clientDisconnects72h ?? 0
   return (
     ev !== undefined &&
     ev.tier !== 'bad' &&
     ev.upperBound <= GOOD_MAX_FAILURE_RATE &&
-    (ev.evictions72h ?? 0) <= SOLID_MAX_EVICTIONS_72H &&
-    (ev.clientDisconnects72h ?? 0) < ISOLATED_DISCONNECT_RETIRE_THRESHOLD
+    evictions72h + disconnects72h <= SOLID_MAX_EVICTIONS_72H &&
+    disconnects72h < ISOLATED_DISCONNECT_RETIRE_THRESHOLD
   )
 }
 

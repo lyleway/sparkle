@@ -1203,7 +1203,27 @@ describe('parseEvidenceLedger', () => {
       '72h chronic long-stream killer must stay below untested nodes instead of bouncing back to Bucket 1'
     )
 
-    // 6) 超 72h 保留窗自动裁剪
+    // 6) 联合事故：24h 强换 + 孤立断连合计 ≥ 4 直接判 bad，72h 合计 > 3 退出准稳健档（不因分记两本账漏网）
+    const jointLedger = emptyEvidenceLedger()
+    withTally(jointLedger, NOON, 'MixNode', 20_000, 0, 0)
+    jointLedger.poolEvictions['MixNode'] = [
+      [NOON - 3 * 60 * 60_000, 0],
+      [NOON - 2 * 60 * 60_000, 0]
+    ]
+    jointLedger.clientDisconnects['MixNode'] = [
+      NOON - 90 * 60_000,
+      NOON - 30 * 60_000
+    ]
+    const joint24 = scoreNodeEvidence(jointLedger, NOON).get('MixNode')
+    assert.equal(joint24?.tier, 'bad')
+    const joint30h = scoreNodeEvidence(jointLedger, NOON + 30 * 60 * 60_000).get('MixNode')
+    assert.equal(joint30h?.tier, 'unknown')
+    assert.equal(
+      rankByEvidence(['未测节点', 'MixNode'], scoreNodeEvidence(jointLedger, NOON + 30 * 60 * 60_000))[0],
+      '未测节点'
+    )
+
+    // 7) 超 72h 保留窗自动裁剪
     pruneEvidenceLedger(ledger, tTw + 80 * 60 * 60_000)
     assert.deepEqual(ledger.clientDisconnects, {})
     assert.deepEqual(ledger.recentClientDisconnects, [])
