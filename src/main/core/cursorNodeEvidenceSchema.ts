@@ -1,12 +1,17 @@
 // [INPUT] 无外部模块依赖（纯数据结构与反序列化校验）
-// [OUTPUT] EVIDENCE_LEDGER_VERSION · NodeTally · DialBurstState · PoolEvictionRecord · GroupLastRoute · ActivePoolPin · PendingConfirmedDead · PendingProbeEviction · ScanPosition · EvidenceLedger · emptyEvidenceLedger · parseEvidenceLedger
-// [POS] 节点稳定度台账的数据结构、空台账构造与落盘反序列化校验（v13：新增纯探针长寿强换 60 秒后验真实业务佐证窗与节点最近真实失败时间），供 cursorNodeEvidenceCore 与 cursorNodeEvidenceScore 共用。
+// [OUTPUT] EVIDENCE_LEDGER_VERSION · NodeTally · DialBurstState · PoolEvictionRecord · RecentClientDisconnect · GroupLastRoute · ActivePoolPin · PendingConfirmedDead · PendingProbeEviction · ScanPosition · EvidenceLedger · emptyEvidenceLedger · parseEvidenceLedger
+// [POS] 节点稳定度台账的数据结构、空台账构造与落盘反序列化校验（v14：新增跨节点免责与联合去重后的单节点孤立真实业务断连记录），供 cursorNodeEvidenceCore、cursorNodeEvidenceDisconnect 与 cursorNodeEvidenceScore 共用。
 
-export const EVIDENCE_LEDGER_VERSION = 13
+export const EVIDENCE_LEDGER_VERSION = 14
 
 export type NodeTally = [routed: number, failed: number, evictions: number]
 export type DialBurstState = [bucket: number, count: number]
 export type PoolEvictionRecord = [atMs: number, shortLived: 0 | 1]
+
+export interface RecentClientDisconnect {
+  readonly node: string
+  readonly atMs: number
+}
 
 /** 单分组最近一次成功路由记录；发生切叶时顺带记录 `switchedAtMs`，用于在 60 秒站稳期内静默丢弃滞后到达的旧流超时。 */
 export interface GroupLastRoute {
@@ -65,6 +70,10 @@ export interface EvidenceLedger {
   lastNodeFailureAtMs: Record<string, number>
   /** 订阅原名 → 近 72 小时稳定池强换记录 `[毫秒时间戳, 是否短命(0|1)]`（5 分钟去重，供滚动 24h 短命熔断与 72h proven 判定）。 */
   poolEvictions: Record<string, PoolEvictionRecord[]>
+  /** 订阅原名 → 近 72 小时经 ±60 秒跨节点波动免责及与强换 5 分钟联合去重后的单节点孤立真实客户端断连时间戳列表。 */
+  clientDisconnects: Record<string, number[]>
+  /** 近 2 分钟内的原始客户端断连节点滑动窗，用于跨增量扫描识别 ±60 秒跨节点群体波动并回溯免责。 */
+  recentClientDisconnects: RecentClientDisconnect[]
   /** 最近一次内核启动时间戳（毫秒）：之后 60 秒内的失败属于重启冲击，不记到节点头上。 */
   lastStartupAtMs: number
   /** 已入账事件的最晚时间戳（毫秒）：不晚于它的事件都记过账，重读日志时据此跳过。 */
@@ -85,6 +94,8 @@ export function emptyEvidenceLedger(): EvidenceLedger {
     pendingProbeEvictions: {},
     lastNodeFailureAtMs: {},
     poolEvictions: {},
+    clientDisconnects: {},
+    recentClientDisconnects: [],
     lastStartupAtMs: 0,
     watermarkMs: 0,
     scanned: {}
@@ -111,6 +122,12 @@ const isEvictionRecord = (value: unknown): value is PoolEvictionRecord =>
 
 const isEvictionRecordList = (value: unknown): value is PoolEvictionRecord[] =>
   Array.isArray(value) && value.every(isEvictionRecord)
+
+const isTimestampList = (value: unknown): value is number[] =>
+  Array.isArray(value) && value.every(isCount)
+
+const isRecentClientDisconnect = (value: unknown): value is RecentClientDisconnect =>
+  isRecord(value) && typeof value.node === 'string' && isCount(value.atMs)
 
 const isActivePoolPin = (value: unknown): boolean =>
   isRecord(value) && typeof value.node === 'string' && isCount(value.atMs)
@@ -151,6 +168,8 @@ export function parseEvidenceLedger(value: unknown): EvidenceLedger | undefined 
     pendingProbeEvictions,
     lastNodeFailureAtMs,
     poolEvictions,
+    clientDisconnects,
+    recentClientDisconnects,
     lastStartupAtMs,
     watermarkMs,
     scanned
@@ -174,6 +193,10 @@ export function parseEvidenceLedger(value: unknown): EvidenceLedger | undefined 
     Object.values(lastNodeFailureAtMs).every(isCount) &&
     isRecord(poolEvictions) &&
     Object.values(poolEvictions).every(isEvictionRecordList) &&
+    isRecord(clientDisconnects) &&
+    Object.values(clientDisconnects).every(isTimestampList) &&
+    Array.isArray(recentClientDisconnects) &&
+    recentClientDisconnects.every(isRecentClientDisconnect) &&
     isCount(lastStartupAtMs) &&
     isCount(watermarkMs) &&
     isRecord(scanned) &&

@@ -760,7 +760,8 @@ describe('parseEvidenceLedger', () => {
       { ...valid, version: 10 },
       { ...valid, version: 11 },
       { ...valid, version: 12 },
-      { ...valid, version: 14 },
+      { ...valid, version: 13 },
+      { ...valid, version: 15 },
       { ...valid, days: [] },
       { ...valid, days: { '2026-12-14': { A: [1, 0] } } },
       { ...valid, days: { '2026-12-14': { A: [1, -1, 0] } } },
@@ -773,6 +774,10 @@ describe('parseEvidenceLedger', () => {
       { ...valid, lastNodeFailureAtMs: { A: -1 } },
       { ...valid, poolEvictions: { A: 'bad' } },
       { ...valid, poolEvictions: { A: [[1000, 2]] } },
+      { ...valid, clientDisconnects: { A: 'bad' } },
+      { ...valid, clientDisconnects: { A: [-1] } },
+      { ...valid, recentClientDisconnects: 'bad' },
+      { ...valid, recentClientDisconnects: [{ node: 1, atMs: 1000 }] },
       { ...valid, lastRoute: { g: { leaf: 1, atMs: 0 } } },
       { ...valid, lastRoute: { g: { leaf: 'A', atMs: 1000, switchedAtMs: -1 } } },
       { ...valid, recentFailures: { c: 'x' } },
@@ -1092,5 +1097,115 @@ describe('parseEvidenceLedger', () => {
       }
     )
     assert.deepEqual(preFailed.days['2026-12-14'].OldFail, [1, 1, 1])
+  })
+
+  it('tracks isolated client-disconnects with ±60s cross-node wave immunity, 5m joint eviction dedupe, and bad/solid/proven scoring', () => {
+    const disconnect = (atMs: number, group: string): CursorLogEvent => ({
+      kind: 'client-disconnect',
+      atMs,
+      group
+    })
+    const ledger = emptyEvidenceLedger()
+    const disconnectCount = (node: string): number => ledger.clientDisconnects[node]?.length ?? 0
+    withTally(ledger, NOON, '日本 02', 10_000, 0, 0)
+    withTally(ledger, NOON, '新加坡 I3', 1_842, 2, 0)
+    withTally(ledger, NOON, '台湾 02', 3_000, 0, 0)
+    withTally(ledger, NOON, '新加坡SG-HY2', 4_000, 0, 0)
+
+    // 1) ±60s 跨节点群体波动免责：新加坡SG-HY2 与 日本 02 相隔 1s 同断 → 两者双向免责，孤立断连均记 0
+    recordCursorLogEvent(
+      ledger,
+      route(NOON, poolNodeNameOf('新加坡SG-HY2'), CURSOR_3_DEDICATED_GROUP_NAME),
+      ANYTIME
+    )
+    recordCursorLogEvent(ledger, route(NOON, poolNodeNameOf('日本 02'), GROUP), ANYTIME)
+    recordCursorLogEvent(ledger, disconnect(NOON + 10_000, CURSOR_3_DEDICATED_GROUP_NAME), ANYTIME)
+    assert.equal(disconnectCount('新加坡SG-HY2'), 1)
+    recordCursorLogEvent(ledger, disconnect(NOON + 11_000, GROUP), ANYTIME)
+    assert.equal(disconnectCount('新加坡SG-HY2'), 0)
+    assert.equal(disconnectCount('日本 02'), 0)
+
+    // 2) 与 pool-eviction 5 分钟联合去重（无论先断连后强换，还是先强换后断连，绝不双重处罚）
+    const tJoint = NOON + 10 * 60_000
+    recordCursorLogEvent(ledger, route(tJoint - 5_000, poolNodeNameOf('日本 02'), GROUP), ANYTIME)
+    recordCursorLogEvent(ledger, disconnect(tJoint, GROUP), ANYTIME)
+    assert.equal(disconnectCount('日本 02'), 1)
+    recordCursorLogEvent(
+      ledger,
+      {
+        kind: 'pool-eviction',
+        atMs: tJoint + 2 * 60_000,
+        group: GROUP,
+        node: '日本 02',
+        confirmedDead: true
+      },
+      ANYTIME
+    )
+    assert.equal(disconnectCount('日本 02'), 0)
+
+    // 3) 同节点 5 分钟内多条并发断连只计 1 次；跨 5 分钟的 2 次孤立断连对新加坡 I3 记 2 次（不判 bad，但配合 ub>0.5% 可安全淘汰）
+    const tI3 = NOON + 30 * 60_000
+    recordCursorLogEvent(
+      ledger,
+      route(tI3 - 70_000, poolNodeNameOf('新加坡 I3'), CURSOR_3_DEDICATED_GROUP_NAME),
+      ANYTIME
+    )
+    recordCursorLogEvent(
+      ledger,
+      route(tI3 - 5_000, poolNodeNameOf('新加坡 I3'), CURSOR_3_DEDICATED_GROUP_NAME),
+      ANYTIME
+    )
+    recordCursorLogEvent(ledger, disconnect(tI3, CURSOR_3_DEDICATED_GROUP_NAME), ANYTIME)
+    recordCursorLogEvent(ledger, disconnect(tI3 + 40_000, CURSOR_3_DEDICATED_GROUP_NAME), ANYTIME)
+    recordCursorLogEvent(
+      ledger,
+      route(tI3 + 10 * 60_000, poolNodeNameOf('新加坡 I3'), CURSOR_3_DEDICATED_GROUP_NAME),
+      ANYTIME
+    )
+    recordCursorLogEvent(
+      ledger,
+      disconnect(tI3 + 10 * 60_000 + 5_000, CURSOR_3_DEDICATED_GROUP_NAME),
+      ANYTIME
+    )
+    assert.equal(disconnectCount('新加坡 I3'), 2)
+
+    // 4) 单节点 24h 内 3 次独立孤立断连（台湾 02）→ 直接触发 bad 熔断并退出准稳健档
+    const tTw = NOON + 60 * 60_000
+    for (const offsetMin of [0, 15, 30]) {
+      const at = tTw + offsetMin * 60_000
+      recordCursorLogEvent(
+        ledger,
+        route(at - 5_000, poolNodeNameOf('台湾 02'), CURSOR_LATEST_DEDICATED_GROUP_NAME),
+        ANYTIME
+      )
+      recordCursorLogEvent(ledger, disconnect(at, CURSOR_LATEST_DEDICATED_GROUP_NAME), ANYTIME)
+    }
+    assert.equal(disconnectCount('台湾 02'), 3)
+
+    const scores = scoreNodeEvidence(ledger, tTw + 40 * 60_000)
+    assert.equal(scores.get('新加坡SG-HY2')?.clientDisconnects24h, 0)
+    assert.equal(scores.get('日本 02')?.clientDisconnects24h, 0)
+    assert.equal(scores.get('新加坡 I3')?.clientDisconnects24h, 2)
+    assert.equal(scores.get('新加坡 I3')?.tier, 'unknown')
+    assert.ok((scores.get('新加坡 I3')?.upperBound ?? 0) > 0.005)
+    assert.equal(scores.get('台湾 02')?.clientDisconnects24h, 3)
+    assert.equal(scores.get('台湾 02')?.tier, 'bad')
+    assert.ok(!rankByEvidence(['日本 02', '台湾 02', '新加坡 I3'], scores).includes('台湾 02'))
+
+    // 5) 24h 过后但仍在 72h 内，台湾 02 虽解除 24h bad 熔断，但仍被 72h 孤立断连 ≥3 逐出准稳健档防无缝回流
+    const after30h = scoreNodeEvidence(ledger, tTw + 30 * 60 * 60_000)
+    assert.equal(after30h.get('台湾 02')?.clientDisconnects24h, 0)
+    assert.equal(after30h.get('台湾 02')?.clientDisconnects72h, 3)
+    assert.equal(after30h.get('台湾 02')?.tier, 'unknown')
+    assert.equal(
+      rankByEvidence(['未测节点', '台湾 02'], after30h)[0],
+      '未测节点',
+      '72h chronic long-stream killer must stay below untested nodes instead of bouncing back to Bucket 1'
+    )
+
+    // 6) 超 72h 保留窗自动裁剪
+    pruneEvidenceLedger(ledger, tTw + 80 * 60 * 60_000)
+    assert.deepEqual(ledger.clientDisconnects, {})
+    assert.deepEqual(ledger.recentClientDisconnects, [])
   })
 })

@@ -412,7 +412,7 @@ describe('maintainCursorStablePool: real-IP domain deduplication, protocol-agnos
         ['日本 HY2', evOf(INCUMBENT_EVICTION_RETIRE_THRESHOLD)],
         ['美国 01', evOf(INCUMBENT_EVICTION_RETIRE_THRESHOLD)]
       ]),
-      protectedMembers: new Set(['台湾 02'])
+      protectedMembers: new Set()
     })
 
     const first = await run(world)
@@ -461,7 +461,7 @@ describe('maintainCursorStablePool: real-IP domain deduplication, protocol-agnos
         '新加坡SG-HY2': true
       }),
       evidence: new Map([['日本JP-HY2', evOf(0, INCUMBENT_DAILY_EVICTION_RETIRE_THRESHOLD)]]),
-      protectedMembers: new Set(['日本 02', '新加坡 I3', '新加坡SG-HY2'])
+      protectedMembers: new Set()
     })
 
     const outcome = await run(world)
@@ -480,7 +480,19 @@ describe('maintainCursorStablePool: real-IP domain deduplication, protocol-agnos
     )
     const freqEvidence = new Map([['主节点', evOf(4)]])
 
-    // 1) 活跃流保护：受保护不淘汰（构造满 4 席以隔离测试频死淘汰阶段）
+    // 1) 全池活跃流保护：即使被淘汰目标自身空闲，只要任意兄弟 Cursor 节点活跃也不得触发整配置重载
+    const siblingActiveWorld = worldOf({
+      catalog: fourCatalog,
+      ranked: ['替补'],
+      stored: poolOf(['主节点', '备胎1', '备胎2', '备胎3']),
+      livenessProbe: livenessOf({ 主节点: true, 备胎1: true, 备胎2: true, 备胎3: true }),
+      evidence: freqEvidence,
+      protectedMembers: new Set(['备胎1'])
+    })
+    assert.equal((await run(siblingActiveWorld)).changed, false)
+    assert.deepEqual(siblingActiveWorld.applied, [])
+
+    // 1b) 被淘汰节点自身活跃同样受保护
     const protectedWorld = worldOf({
       catalog: fourCatalog,
       ranked: ['替补'],
@@ -503,7 +515,7 @@ describe('maintainCursorStablePool: real-IP domain deduplication, protocol-agnos
     })
     assert.equal((await run(unreadableWorld)).changed, false)
 
-    // 3) TOCTOU 二次复核：首次空闲，探测替补后变为活跃 → 放弃提交、零重载
+    // 3) TOCTOU 二次复核：首次全池空闲，探测替补期间任意兄弟节点变为活跃 → 放弃提交、零重载
     let checks = 0
     const toctouWorld = worldOf({
       catalog: fourCatalog,
@@ -513,7 +525,7 @@ describe('maintainCursorStablePool: real-IP domain deduplication, protocol-agnos
       evidence: freqEvidence,
       protectedMembers: () => {
         checks += 1
-        return checks === 1 ? new Set() : new Set(['主节点'])
+        return checks === 1 ? new Set() : new Set(['备胎2'])
       }
     })
     assert.equal((await run(toctouWorld)).changed, false)
@@ -758,5 +770,111 @@ describe('maintainCursorStablePool: real-IP domain deduplication, protocol-agnos
     })
     assert.equal((await run(crossDayBad)).changed, true)
     assert.deepEqual(membersOf(crossDayBad), ['日本 02', '新加坡 I3', '韩国KR-HY2', '日本 I2'])
+
+    // 4) 单节点孤立真实断连：24h>=2 且 ub>0.5%（如新加坡 I3 再断一次）或 72h>=3（慢性长流杀手）自动安全淘汰；偶发 1 次与低上界劳模 2 次均保留
+    const keepSingleOrVeteran = worldOf({
+      catalog,
+      ranked: ['日本 I2'],
+      stored: poolOf(['日本 02', '新加坡 I3', '韩国KR-HY2', '新加坡SG-HY2']),
+      livenessProbe: aliveAll(['日本 02', '新加坡 I3', '韩国KR-HY2', '新加坡SG-HY2']),
+      evidence: new Map([
+        [
+          '新加坡 I3',
+          {
+            tier: 'unknown',
+            failureRate: 0.0016,
+            upperBound: 0.0048,
+            attempts: 1842,
+            failureEvents: 3,
+            evictions24h: 1,
+            shortLivedEvictions24h: 0,
+            evictions72h: 1,
+            clientDisconnects24h: 1,
+            clientDisconnects72h: 1
+          }
+        ],
+        [
+          '日本 02',
+          {
+            tier: 'unknown',
+            failureRate: 0.0002,
+            upperBound: 0.0004,
+            attempts: 37930,
+            failureEvents: 6,
+            evictions24h: 0,
+            shortLivedEvictions24h: 0,
+            evictions72h: 0,
+            clientDisconnects24h: 2,
+            clientDisconnects72h: 2
+          }
+        ]
+      ]),
+      protectedMembers: new Set()
+    })
+    assert.equal((await run(keepSingleOrVeteran)).changed, false)
+
+    const retireI3OnSecondDisconnect = worldOf({
+      catalog,
+      ranked: ['日本 I2'],
+      stored: poolOf(['日本 02', '新加坡 I3', '韩国KR-HY2', '新加坡SG-HY2']),
+      livenessProbe: aliveAll(['日本 02', '新加坡 I3', '韩国KR-HY2', '新加坡SG-HY2']),
+      evidence: new Map([
+        [
+          '新加坡 I3',
+          {
+            tier: 'unknown',
+            failureRate: 0.0022,
+            upperBound: 0.0056,
+            attempts: 1842,
+            failureEvents: 4,
+            evictions24h: 1,
+            shortLivedEvictions24h: 0,
+            evictions72h: 1,
+            clientDisconnects24h: 2,
+            clientDisconnects72h: 2
+          }
+        ]
+      ]),
+      protectedMembers: new Set()
+    })
+    assert.equal((await run(retireI3OnSecondDisconnect)).changed, true)
+    assert.deepEqual(membersOf(retireI3OnSecondDisconnect), [
+      '日本 02',
+      '日本 I2',
+      '韩国KR-HY2',
+      '新加坡SG-HY2'
+    ])
+
+    const retireChronicDisconnect72h = worldOf({
+      catalog,
+      ranked: ['日本 I2'],
+      stored: poolOf(['日本 02', '新加坡 I3', '韩国KR-HY2', '新加坡SG-HY2']),
+      livenessProbe: aliveAll(['日本 02', '新加坡 I3', '韩国KR-HY2', '新加坡SG-HY2']),
+      evidence: new Map([
+        [
+          '新加坡SG-HY2',
+          {
+            tier: 'unknown',
+            failureRate: 0.0008,
+            upperBound: 0.0021,
+            attempts: 4079,
+            failureEvents: 3,
+            evictions24h: 0,
+            shortLivedEvictions24h: 0,
+            evictions72h: 0,
+            clientDisconnects24h: 1,
+            clientDisconnects72h: 3
+          }
+        ]
+      ]),
+      protectedMembers: new Set()
+    })
+    assert.equal((await run(retireChronicDisconnect72h)).changed, true)
+    assert.deepEqual(membersOf(retireChronicDisconnect72h), [
+      '日本 02',
+      '新加坡 I3',
+      '韩国KR-HY2',
+      '日本 I2'
+    ])
   })
 })

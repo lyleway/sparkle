@@ -1,0 +1,140 @@
+// [INPUT] cursorNodeEvidenceSchema::EvidenceLedger/RecentClientDisconnect (POS: 节点稳定度台账的数据结构)
+// [OUTPUT] CORRELATED_DISCONNECT_WINDOW_MS · ISOLATED_DISCONNECT_DEDUPE_MS · noteCorrelatedClientDisconnect · recordIsolatedClientDisconnect · removeNearbyClientDisconnects · pruneClientDisconnects
+// [POS] 节点稳定度台账的真实客户端孤立断连追踪纯逻辑：负责 ±60 秒跨节点群体波动双向免责（后到断连同步回溯撤销先到节点记录）、
+//       与稳定池强换（poolEvictions）5 分钟联合去重防双重处罚，以及 72 小时保留窗与 2 分钟滑动关联窗裁剪。
+
+import type { EvidenceLedger, RecentClientDisconnect } from './cursorNodeEvidenceSchema'
+
+/** ±60 秒内不同节点同时出现真实客户端断连视为共享本地/上游群体波动，免责不计为单节点长连接杀手罪证。 */
+export const CORRELATED_DISCONNECT_WINDOW_MS = 60_000
+
+/** 同节点孤立断连之间及与稳定池强换之间的联合去重窗口（5 分钟），避免多标签并发或同次故障双重记账。 */
+export const ISOLATED_DISCONNECT_DEDUPE_MS = 5 * 60_000
+
+function pruneRecentWindow(
+  recent: RecentClientDisconnect[],
+  atMs: number,
+  windowMs: number
+): RecentClientDisconnect[] {
+  return recent.filter((item) => atMs - item.atMs <= windowMs && item.atMs - atMs <= windowMs)
+}
+
+function appendRecentUnique(recent: RecentClientDisconnect[], node: string, atMs: number): void {
+  if (!recent.some((item) => item.node === node && item.atMs === atMs)) {
+    recent.push({ node, atMs })
+  }
+}
+
+function clearCorrelatedPeerRecords(
+  ledger: EvidenceLedger,
+  node: string,
+  atMs: number
+): boolean {
+  let correlated = false
+  for (const item of ledger.recentClientDisconnects) {
+    if (item.node === node || Math.abs(atMs - item.atMs) > CORRELATED_DISCONNECT_WINDOW_MS) {
+      continue
+    }
+    correlated = true
+    removeNearbyClientDisconnects(
+      ledger.clientDisconnects,
+      item.node,
+      atMs,
+      CORRELATED_DISCONNECT_WINDOW_MS
+    )
+  }
+  return correlated
+}
+
+/**
+ * 仅向关联窗口登记一条已由强换吸收的客户端断连（不新增孤立断连记录），
+ * 确保 ±60 秒内其他节点随后断连时能识别跨节点群体波动并回溯免责。
+ */
+export function noteCorrelatedClientDisconnect(
+  ledger: EvidenceLedger,
+  node: string,
+  atMs: number
+): void {
+  ledger.recentClientDisconnects = pruneRecentWindow(
+    ledger.recentClientDisconnects,
+    atMs,
+    CORRELATED_DISCONNECT_WINDOW_MS
+  )
+  clearCorrelatedPeerRecords(ledger, node, atMs)
+  appendRecentUnique(ledger.recentClientDisconnects, node, atMs)
+}
+
+/**
+ * 记录一条独立真实客户端传输断连：
+ * 1) 若 ±60 秒内存在不同节点断连，判定为跨节点群体波动，回溯撤销他节点记录且本条不落账；
+ * 2) 若同节点 5 分钟内已有强换或已落账孤立断连，联合去重防双重处罚；
+ * 3) 否则落入 `ledger.clientDisconnects[node]`。
+ */
+export function recordIsolatedClientDisconnect(
+  ledger: EvidenceLedger,
+  node: string,
+  atMs: number
+): boolean {
+  ledger.recentClientDisconnects = pruneRecentWindow(
+    ledger.recentClientDisconnects,
+    atMs,
+    CORRELATED_DISCONNECT_WINDOW_MS
+  )
+  const correlated = clearCorrelatedPeerRecords(ledger, node, atMs)
+  appendRecentUnique(ledger.recentClientDisconnects, node, atMs)
+  if (correlated) {
+    return false
+  }
+  const evictions = ledger.poolEvictions[node]
+  if (evictions?.some(([evAtMs]) => Math.abs(atMs - evAtMs) < ISOLATED_DISCONNECT_DEDUPE_MS)) {
+    return false
+  }
+  const list = (ledger.clientDisconnects[node] ??= [])
+  if (list.some((prevAtMs) => Math.abs(atMs - prevAtMs) < ISOLATED_DISCONNECT_DEDUPE_MS)) {
+    return false
+  }
+  list.push(atMs)
+  return true
+}
+
+/** 当同节点随后记入强换或触发群体波动免责时，移除窗口内已落账的孤立断连时间戳。 */
+export function removeNearbyClientDisconnects(
+  clientDisconnects: Record<string, number[]>,
+  node: string,
+  atMs: number,
+  windowMs: number
+): void {
+  const list = clientDisconnects[node]
+  if (!list) {
+    return
+  }
+  const kept = list.filter((ts) => Math.abs(atMs - ts) > windowMs)
+  if (kept.length > 0) {
+    clientDisconnects[node] = kept
+  } else {
+    delete clientDisconnects[node]
+  }
+}
+
+/** 裁剪超出 72 小时保留窗的孤立断连记录与超出 2 分钟的关联滑动窗。 */
+export function pruneClientDisconnects(
+  ledger: EvidenceLedger,
+  nowMs: number,
+  retentionMs: number,
+  futureToleranceMs: number
+): void {
+  const floor = nowMs - retentionMs
+  const ceiling = nowMs + futureToleranceMs
+  for (const [node, list] of Object.entries(ledger.clientDisconnects)) {
+    const kept = list.filter((atMs) => atMs >= floor && atMs <= ceiling)
+    if (kept.length > 0) {
+      ledger.clientDisconnects[node] = kept
+    } else {
+      delete ledger.clientDisconnects[node]
+    }
+  }
+  const recentFloor = nowMs - CORRELATED_DISCONNECT_WINDOW_MS * 2
+  ledger.recentClientDisconnects = ledger.recentClientDisconnects.filter(
+    (item) => item.atMs >= recentFloor && item.atMs <= ceiling
+  )
+}

@@ -1,8 +1,8 @@
 // [INPUT] cursorNodeEvidenceSchema::EvidenceLedger/PoolEvictionRecord (POS: 节点稳定度台账的数据结构)
-// [OUTPUT] EvidenceTier · NodeEvidence · BAD_RECENT_DAYS · EVICTION_FAILURE_WEIGHT · MIN_EVICTION_EVENTS_FOR_BAD · SHORT_LIVED_UPTIME_MS · SHORT_LIVED_EVICTION_WINDOW_MS · SHORT_LIVED_EVICTION_THRESHOLD · DAILY_EVICTION_THRESHOLD · SOLID_MAX_EVICTIONS_72H · EVICTION_RETENTION_MS · GOOD_MAX_FAILURE_RATE · SINGLE_FAILURE_BUCKET2_MAX_RATE · scoreNodeEvidence · isSolidEvidence · isHealthyReplacementEvidence · rankByEvidence
+// [OUTPUT] EvidenceTier · NodeEvidence · BAD_RECENT_DAYS · EVICTION_FAILURE_WEIGHT · MIN_EVICTION_EVENTS_FOR_BAD · SHORT_LIVED_UPTIME_MS · SHORT_LIVED_EVICTION_WINDOW_MS · SHORT_LIVED_EVICTION_THRESHOLD · DAILY_EVICTION_THRESHOLD · SOLID_MAX_EVICTIONS_72H · ISOLATED_DISCONNECT_RETIRE_THRESHOLD · ISOLATED_DISCONNECT_DEGRADED_THRESHOLD · EVICTION_RETENTION_MS · GOOD_MAX_FAILURE_RATE · SINGLE_FAILURE_BUCKET2_MAX_RATE · scoreNodeEvidence · isSolidEvidence · isHealthyReplacementEvidence · rankByEvidence
 // [POS] 节点稳定度台账的双尺度评分与排序纯逻辑：
-//       1) 长期口碑：把强换按等效失败权重并入半衰期 7 天加权 95% Wilson 区间连续排序（有分母、无悬崖、消除暴露偏差，单次故障不硬判 bad、薄样本单次偶发失败不沉底埋没，且准稳健档附带近 72 小时强换 ≤ 3 次门槛防大样本老节点频死霸榜）；
-//       2) 短期漂移：按滚动 24 小时真实在位短命死亡（存活 < 45 分钟即挂）≥ 2 次，或任意在位时长累计强换 ≥ 4 次触发短期 bad 熔断与在位安全淘汰，突破老节点历史大样本惯性。不碰 IO 与时钟。
+//       1) 长期口碑：把强换按等效失败权重并入半衰期 7 天加权 95% Wilson 区间连续排序（有分母、无悬崖、消除暴露偏差，单次故障不硬判 bad、薄样本单次偶发失败不沉底埋没，且准稳健档附带近 72 小时强换 ≤ 3 次与孤立真实断连 < 3 次门槛防频断老节点霸榜或 24h 后回流）；
+//       2) 短期漂移：按滚动 24 小时真实在位短命死亡（存活 < 45 分钟即挂）≥ 2 次、任意在位时长累计强换 ≥ 4 次，或经跨节点群体波动免责及与强换 5 分钟联合去重后的单节点孤立真实客户端断连 ≥ 3 次触发短期 bad 熔断，突破大样本老节点惯性与短连接分母稀释盲区。不碰 IO 与时钟。
 
 import type { EvidenceLedger, PoolEvictionRecord } from './cursorNodeEvidenceSchema'
 
@@ -39,6 +39,12 @@ export const DAILY_EVICTION_THRESHOLD = 4
 /** 准稳健档（Bucket 1）允许的近 72 小时强换上限：超过此数的高流量老节点退出准稳健档，让位给零失败/低强换候选。 */
 export const SOLID_MAX_EVICTIONS_72H = 3
 
+/** 滚动 24 小时单节点孤立真实业务断连达到该次数触发短期 `bad` 熔断；近 72 小时达到该次数退出准稳健档并允许在位安全淘汰（防 24h 后无缝回流）。 */
+export const ISOLATED_DISCONNECT_RETIRE_THRESHOLD = 3
+
+/** 滚动 24 小时单节点孤立真实业务断连达到该次数且 Wilson 上界已超 `GOOD_MAX_FAILURE_RATE`（0.5%）时，允许在位安全淘汰（严保低上界高流量劳模）。 */
+export const ISOLATED_DISCONNECT_DEGRADED_THRESHOLD = 2
+
 /** 滚动 72 小时内出现过强制换出的节点暂不评 `proven`，单次偶发波动不误杀为 `bad`。 */
 export const EVICTION_RETENTION_MS = BAD_RECENT_DAYS * DAY_MS
 
@@ -64,6 +70,10 @@ export interface NodeEvidence {
   readonly evictions24h?: number
   /** 滚动 24 小时内真实在位短命死亡（存活 < 45 分钟即挂）次数，供在位安全淘汰与短期熔断共用。 */
   readonly shortLivedEvictions24h?: number
+  /** 滚动 24 小时内经跨节点波动免责与强换联合去重后的单节点孤立真实客户端断连次数。 */
+  readonly clientDisconnects24h?: number
+  /** 滚动 72 小时内经跨节点波动免责与强换联合去重后的单节点孤立真实客户端断连次数。 */
+  readonly clientDisconnects72h?: number
 }
 
 function wilsonInterval(failures: number, attempts: number): [lower: number, upper: number] {
@@ -104,6 +114,24 @@ function countRecentEvictions(
   return count
 }
 
+function countRecentTimestamps(
+  timestamps: readonly number[] | undefined,
+  nowMs: number,
+  windowMs: number
+): number {
+  if (!timestamps || timestamps.length === 0) {
+    return 0
+  }
+  let count = 0
+  for (const atMs of timestamps) {
+    const age = nowMs - atMs
+    if (age >= -FUTURE_TOLERANCE_MS && age <= windowMs) {
+      count += 1
+    }
+  }
+  return count
+}
+
 function classify(
   rawDialEvents: number,
   rawEvictionEvents: number,
@@ -112,20 +140,25 @@ function classify(
   hasRecentFailure: boolean,
   shortLivedEvictions24h: number,
   evictions24h: number,
-  evictions72h: number
+  evictions72h: number,
+  clientDisconnects24h: number,
+  clientDisconnects72h: number
 ): EvidenceTier {
   // 单次偶发故障（如 1 次拨号失败 + 同次切换）绝不硬判 bad：
-  // 必须见到 ≥ 2 次独立强换（≥5 分钟去重）或 ≥ 3 个独立 30 秒窗口拨号失败，或 24h 内 ≥ 2 次短命死亡 / ≥ 4 次任意强换
+  // 必须见到 ≥ 2 次独立强换（≥5 分钟去重）或 ≥ 3 个独立 30 秒窗口拨号失败，或 24h 内 ≥ 2 次短命死亡 / ≥ 4 次任意强换 / ≥ 3 次单节点孤立真实断连
   const meetsBadEventCount =
     rawEvictionEvents >= MIN_EVICTION_EVENTS_FOR_BAD || rawDialEvents >= MIN_FAILURES_FOR_BAD
   if (
     shortLivedEvictions24h >= SHORT_LIVED_EVICTION_THRESHOLD ||
     evictions24h >= DAILY_EVICTION_THRESHOLD ||
+    clientDisconnects24h >= ISOLATED_DISCONNECT_RETIRE_THRESHOLD ||
     (hasRecentFailure && meetsBadEventCount && lower >= BAD_MIN_FAILURE_RATE)
   ) {
     return 'bad'
   }
-  return evictions72h === 0 && upper <= PROVEN_MAX_FAILURE_RATE ? 'proven' : 'unknown'
+  return evictions72h === 0 && clientDisconnects72h === 0 && upper <= PROVEN_MAX_FAILURE_RATE
+    ? 'proven'
+    : 'unknown'
 }
 
 /** 订阅原名 → 稳定度证据；从未出现在台账里的节点不在结果中（视同 unknown）。 */
@@ -158,7 +191,11 @@ export function scoreNodeEvidence(
     }
   }
 
-  const allNodes = new Set<string>([...routed.keys(), ...Object.keys(ledger.poolEvictions)])
+  const allNodes = new Set<string>([
+    ...routed.keys(),
+    ...Object.keys(ledger.poolEvictions),
+    ...Object.keys(ledger.clientDisconnects)
+  ])
   const scores = new Map<string, NodeEvidence>()
   for (const node of allNodes) {
     const ok = routed.get(node) ?? 0
@@ -187,10 +224,21 @@ export function scoreNodeEvidence(
       EVICTION_RETENTION_MS,
       false
     )
+    const clientDisconnects24h = countRecentTimestamps(
+      ledger.clientDisconnects[node],
+      nowMs,
+      SHORT_LIVED_EVICTION_WINDOW_MS
+    )
+    const clientDisconnects72h = countRecentTimestamps(
+      ledger.clientDisconnects[node],
+      nowMs,
+      EVICTION_RETENTION_MS
+    )
     if (
       attempts <= 0 &&
       shortLivedEvictions24h < SHORT_LIVED_EVICTION_THRESHOLD &&
-      evictions24h < DAILY_EVICTION_THRESHOLD
+      evictions24h < DAILY_EVICTION_THRESHOLD &&
+      clientDisconnects24h < ISOLATED_DISCONNECT_RETIRE_THRESHOLD
     ) {
       continue
     }
@@ -205,7 +253,9 @@ export function scoreNodeEvidence(
         recentFailures.has(node),
         shortLivedEvictions24h,
         evictions24h,
-        evictions72h
+        evictions72h,
+        clientDisconnects24h,
+        clientDisconnects72h
       ),
       failureRate,
       upperBound,
@@ -213,7 +263,9 @@ export function scoreNodeEvidence(
       failureEvents,
       evictions72h,
       evictions24h,
-      shortLivedEvictions24h
+      shortLivedEvictions24h,
+      clientDisconnects24h,
+      clientDisconnects72h
     })
   }
   return scores
@@ -228,13 +280,14 @@ interface RankedEntry {
   readonly upperBound: number
 }
 
-/** 是否属于准稳健档（Bucket 1）：非 `bad`、Wilson 95% 上界 ≤ `GOOD_MAX_FAILURE_RATE` 且近 72 小时强换 ≤ `SOLID_MAX_EVICTIONS_72H`。 */
+/** 是否属于准稳健档（Bucket 1）：非 `bad`、Wilson 95% 上界 ≤ `GOOD_MAX_FAILURE_RATE`、近 72 小时强换 ≤ `SOLID_MAX_EVICTIONS_72H` 且孤立真实断连 < `ISOLATED_DISCONNECT_RETIRE_THRESHOLD`。 */
 export function isSolidEvidence(ev: NodeEvidence | undefined): boolean {
   return (
     ev !== undefined &&
     ev.tier !== 'bad' &&
     ev.upperBound <= GOOD_MAX_FAILURE_RATE &&
-    (ev.evictions72h ?? 0) <= SOLID_MAX_EVICTIONS_72H
+    (ev.evictions72h ?? 0) <= SOLID_MAX_EVICTIONS_72H &&
+    (ev.clientDisconnects72h ?? 0) < ISOLATED_DISCONNECT_RETIRE_THRESHOLD
   )
 }
 
@@ -251,11 +304,16 @@ function stabilityBucket(ev: NodeEvidence | undefined): number {
   const failureEvents = ev.failureEvents ?? Number.POSITIVE_INFINITY
   const evictions72h = ev.evictions72h ?? 0
   const shortLived24h = ev.shortLivedEvictions24h ?? 0
+  const disconnects72h = ev.clientDisconnects72h ?? 0
   const isSingleDialBlip =
-    evictions72h === 0 && failureEvents <= 1 && ev.failureRate <= SINGLE_FAILURE_BUCKET2_MAX_RATE
+    evictions72h === 0 &&
+    disconnects72h <= 1 &&
+    failureEvents <= 1 &&
+    ev.failureRate <= SINGLE_FAILURE_BUCKET2_MAX_RATE
   const isSingleLongLivedEviction =
     evictions72h === 1 &&
     shortLived24h === 0 &&
+    disconnects72h === 0 &&
     failureEvents <= 2 &&
     ev.failureRate <= SINGLE_FAILURE_BUCKET2_MAX_RATE
   if (ev.failureRate === 0 || isSingleDialBlip || isSingleLongLivedEviction) {
