@@ -1045,7 +1045,35 @@ describe('parseEvidenceLedger', () => {
       '🇯🇵 日本 02': [0, 0, 1]
     })
 
-    // 场景 C：强换前 30s 已有真实拨号失败 → 强换当刻直接计 10x
+    // 场景 C：confirmed dead 后 +4s/+5s 并发断连到达且 pinned B 延迟到 +9s 才落盘 → 仅升级 1 次（[1, 0, 1]），绝不重复扣成 [1, 1, 1]
+    const delayedPinMassacre = ledgerOf(
+      {
+        kind: 'pool-pin',
+        atMs: NOON - 90 * 60_000,
+        group: GROUP,
+        node: '🇯🇵 日本 02'
+      },
+      route(NOON - 5_000, poolNodeNameOf('🇯🇵 日本 02'), GROUP),
+      {
+        kind: 'pool-eviction',
+        atMs: NOON,
+        group: GROUP,
+        node: '🇯🇵 日本 02',
+        confirmedDead: true
+      },
+      disconnect(NOON + 4_000, GROUP),
+      disconnect(NOON + 5_000, GROUP),
+      {
+        kind: 'pool-eviction',
+        atMs: NOON + 9_000,
+        group: GROUP,
+        node: '🇯🇵 日本 02',
+        nextNode: '韩国KR-HY2'
+      }
+    )
+    assert.deepEqual(delayedPinMassacre.days['2026-12-14']['🇯🇵 日本 02'], [1, 0, 1])
+
+    // 场景 D：强换前 30s 已有真实拨号失败 → 强换当刻直接计 10x
     const preFailed = ledgerOf(
       {
         kind: 'pool-pin',

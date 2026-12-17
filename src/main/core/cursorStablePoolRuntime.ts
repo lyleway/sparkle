@@ -5,7 +5,7 @@
 //         cursorProxyGroup::CURSOR_DEDICATED_GROUP_NAME/CURSOR_DELAY_TEST_URL (POS: Sparkle 分组名与目标地址常量) ·
 //         cursorStablePoolPinRuntime::pollStablePoolPinNow (POS: Cursor 稳定池粘性固定接线) ·
 //         cursorStablePoolStore::loadCursorStablePoolState/saveCursorStablePoolState (POS: 稳定池状态的落盘) ·
-//         cursorNodeEvidenceStore::refreshCursorNodeEvidence · cursorNodeEvidenceCore::GOOD_MAX_FAILURE_RATE/rankByEvidence/NodeEvidence (POS: 节点稳定度台账) ·
+//         cursorNodeEvidenceStore::refreshCursorNodeEvidence · cursorNodeEvidenceCore::isSolidEvidence/rankByEvidence/NodeEvidence (POS: 节点稳定度台账) ·
 //         defaultAutoSwitchProxy::AUTO_SELECT_DELAY_PROBE_URL (POS: 自动选择测速目标) ·
 //         sparkleFastLatencyOrder::loadSparkleFastDelaySnapshot (POS: sparkle-fast 延迟序) ·
 //         sparkleFastLatencyOrderCore::collectNodeDelays (POS: 历史折算与迟滞) ·
@@ -26,7 +26,7 @@ import { profilesDir } from '../utils/dirs'
 import { describeError } from '../utils/errorMessage'
 import { appendAppLog } from '../utils/log'
 import { parseYaml } from '../utils/yaml'
-import { GOOD_MAX_FAILURE_RATE, rankByEvidence, type NodeEvidence } from './cursorNodeEvidenceCore'
+import { isSolidEvidence, rankByEvidence, type NodeEvidence } from './cursorNodeEvidenceCore'
 import { refreshCursorNodeEvidence } from './cursorNodeEvidenceStore'
 import { CURSOR_DEDICATED_GROUP_NAMES, CURSOR_DELAY_TEST_URL } from './cursorProxyGroup'
 import {
@@ -193,10 +193,7 @@ export interface RankCandidateDeps {
 }
 
 function hasPositiveStabilityEvidence(ev: NodeEvidence | undefined): boolean {
-  if (!ev) {
-    return false
-  }
-  return ev.tier === 'proven' || ev.upperBound <= GOOD_MAX_FAILURE_RATE
+  return ev !== undefined && (ev.tier === 'proven' || isSolidEvidence(ev))
 }
 
 /**
@@ -244,7 +241,7 @@ export async function rankPoolCandidates(
     const provenCount = names.filter((name) => evidence.get(name)?.tier === 'proven').length
     const solidCount = names.filter((name) => {
       const ev = evidence.get(name)
-      return ev?.tier === 'unknown' && ev.upperBound <= GOOD_MAX_FAILURE_RATE
+      return ev?.tier === 'unknown' && isSolidEvidence(ev)
     }).length
     await deps.log(
       `candidates ranked by stability: ${provenCount} proven, ${solidCount} solid, ${eligible.length - names.length} excluded as unstable`

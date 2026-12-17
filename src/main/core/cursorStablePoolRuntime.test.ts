@@ -376,6 +376,34 @@ describe('cursorStablePoolRuntime', () => {
       await runtime.rankPoolCandidates(catalog, emptyDeps, evidence, { waitForDelays: false }),
       ['node-0']
     )
+
+    // 72h 强换 > SOLID_MAX_EVICTIONS_72H 的慢性频死节点即使 ub ≤ 0.5% 也不再视为 solid：无延迟时不偷渡进候选，日志亦不多报 solid
+    const mixedLogs: string[] = []
+    const mixedEvidence = new Map<string, NodeEvidence>([
+      [
+        'node-0',
+        { tier: 'unknown', failureRate: 0.0007, upperBound: 0.001, attempts: 30_000, evictions72h: 3 }
+      ],
+      [
+        'node-1',
+        { tier: 'unknown', failureRate: 0.0012, upperBound: 0.0017, attempts: 20_000, evictions72h: 6 }
+      ]
+    ])
+    const rankedMixed = await runtime.rankPoolCandidates(
+      catalog,
+      {
+        loadDelays: async () => new Map([['node-0', 200]]),
+        loadEvidence: async () => mixedEvidence,
+        log: async (m) => {
+          mixedLogs.push(m)
+        }
+      },
+      mixedEvidence
+    )
+    assert.deepEqual(rankedMixed, ['node-0'])
+    assert.deepEqual(mixedLogs, [
+      'candidates ranked by stability: 0 proven, 1 solid, 0 excluded as unstable'
+    ])
   })
 
   it('readProtectedCursorPoolMembers protects nodes carrying active Cursor streams and fails safe on API errors', async () => {

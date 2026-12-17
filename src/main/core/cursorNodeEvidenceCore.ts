@@ -1,12 +1,12 @@
 // [INPUT] cursorNodeEvidenceParse::CursorLogEvent (POS: 节点稳定度台账的日志解析) ·
 //         cursorNodeEvidenceRoute::ATTRIBUTION_WINDOW_MS/POST_SWITCH_SETTLE_GRACE_MS/resolveClientDisconnectLeaf/updateGroupLastRoute/pruneExpiredRouteGrace (POS: 分组路由追踪与客户端断连归属纯逻辑) ·
 //         cursorNodeEvidenceSchema (POS: 节点稳定度台账的数据结构与反序列化校验) ·
-//         cursorNodeEvidenceScore::EVICTION_RETENTION_MS/SHORT_LIVED_UPTIME_MS/scoreNodeEvidence/isHealthyReplacementEvidence/rankByEvidence (POS: 节点稳定度台账的双尺度评分与排序纯逻辑) ·
+//         cursorNodeEvidenceScore::EVICTION_RETENTION_MS/SHORT_LIVED_UPTIME_MS/scoreNodeEvidence/isSolidEvidence/isHealthyReplacementEvidence/rankByEvidence (POS: 节点稳定度台账的双尺度评分与排序纯逻辑) ·
 //         cursorProxyGroup::CURSOR_DEDICATED_GROUP_NAME/CURSOR_DEDICATED_GROUP_NAMES/isCursorDedicatedGroupName/SINGLE_CURSOR_DEDICATED_GROUP_NAME (POS: Sparkle 分组命名唯一出处) ·
 //         cursorStablePoolCore::originalNodeNameOf (POS: Cursor 稳定池的纯逻辑)
 // [OUTPUT] EvidenceLedger · NodeTally · DialBurstState · GroupLastRoute · ActivePoolPin · PendingConfirmedDead · PendingProbeEviction · PoolEvictionRecord · ScanPosition · EventWindow · EvidenceTier · NodeEvidence ·
 //          BAD_RECENT_DAYS · DIAL_BURST_CAP_PER_WINDOW · EVICTION_FAILURE_WEIGHT · MIN_EVICTION_EVENTS_FOR_BAD · POST_SWITCH_SETTLE_GRACE_MS · EVICTION_CORROBORATION_WINDOW_MS · SAME_NODE_REPIN_FALSE_EVICTION_MS · SHORT_LIVED_UPTIME_MS · SHORT_LIVED_EVICTION_WINDOW_MS · SHORT_LIVED_EVICTION_THRESHOLD · DAILY_EVICTION_THRESHOLD · SOLID_MAX_EVICTIONS_72H · GOOD_MAX_FAILURE_RATE · SINGLE_FAILURE_BUCKET2_MAX_RATE ·
-//          emptyEvidenceLedger · openEventWindow · recordCursorLogEvent · pruneEvidenceLedger · scoreNodeEvidence · isHealthyReplacementEvidence · rankByEvidence · parseEvidenceLedger
+//          emptyEvidenceLedger · openEventWindow · recordCursorLogEvent · pruneEvidenceLedger · scoreNodeEvidence · isSolidEvidence · isHealthyReplacementEvidence · rankByEvidence · parseEvidenceLedger
 // [POS] 节点稳定度台账的状态与事件入账纯逻辑（v13）：把路由、拨号失败（30 秒单窗限额防并发端口放大误杀）、客户端断连（委托 cursorNodeEvidenceRoute 按组隔离并守卫 60 秒切叶站稳期）与稳定池钉住/强换事件写入按日/滚动窗台账；
 //       长寿（≥45 分钟）且前后 60 秒无真实业务故障佐证的纯探针强换先按 1x 轻权记账并挂 60 秒后验佐证窗，窗口内若本组出现真实断连或该节点拨号失败自动补升为 10x 重罚（绝不冤枉新节点），短命强换与 degraded switch 无条件计 10x；自动撤销 30 秒内同组同节点立刻回钉的本机断网误报；统一转出 schema 与 score 入口。
 
@@ -56,6 +56,7 @@ export {
   EVICTION_FAILURE_WEIGHT,
   GOOD_MAX_FAILURE_RATE,
   isHealthyReplacementEvidence,
+  isSolidEvidence,
   MIN_EVICTION_EVENTS_FOR_BAD,
   rankByEvidence,
   scoreNodeEvidence,
@@ -218,7 +219,7 @@ function escalatePendingProbeEviction(
   node?: string
 ): boolean {
   const pending = ledger.pendingProbeEvictions[group]
-  if (!pending || pending.escalated) {
+  if (!pending) {
     return false
   }
   if (atMs < pending.atMs || atMs - pending.atMs > EVICTION_CORROBORATION_WINDOW_MS) {
@@ -227,12 +228,14 @@ function escalatePendingProbeEviction(
   if (node && pending.node !== node) {
     return false
   }
-  const tally = tallyOf(ledger, pending.atMs, pending.node)
-  if (tally[1] > 0) {
-    tally[1] -= 1
+  if (!pending.escalated) {
+    const tally = tallyOf(ledger, pending.atMs, pending.node)
+    if (tally[1] > 0) {
+      tally[1] -= 1
+    }
+    tally[2] += 1
+    pending.escalated = true
   }
-  tally[2] += 1
-  pending.escalated = true
   return true
 }
 
