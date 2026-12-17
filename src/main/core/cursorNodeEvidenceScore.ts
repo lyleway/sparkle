@@ -23,7 +23,7 @@ export const GOOD_MAX_FAILURE_RATE = BAD_MIN_FAILURE_RATE
 /** 单次稳定池强换折算进长期 Wilson 失败率的等效失败权重：让高路由劳模与脆节点按暴露量公平归一，消除绝对次数偏见。 */
 export const EVICTION_FAILURE_WEIGHT = 10
 
-/** 涉及强换事件时硬判 `bad` 至少需要的独立故障事件数（拨号/断连 + 强换），防止薄样本因单次偶发强换被一击禁赛。 */
+/** 强换维度硬判 `bad` 至少需要的独立强换次数（自带 5 分钟去重，防止单次偶发事故里的拨号失败 + 强换叠加把新节点一击禁赛）。 */
 export const MIN_EVICTION_EVENTS_FOR_BAD = 2
 
 /** 真实在位存活短于该时长（45 分钟，对齐 Cursor 单次长任务底线）即挂掉，计为短命死亡。 */
@@ -105,10 +105,10 @@ function classify(
   shortLivedEvictions24h: number,
   evictions72h: number
 ): EvidenceTier {
+  // 单次偶发故障（如 1 次拨号失败 + 同次切换）绝不硬判 bad：
+  // 必须见到 ≥ 2 次独立强换（≥5 分钟去重）或 ≥ 3 个独立 30 秒窗口拨号失败，或 24h 内 ≥ 2 次短命死亡
   const meetsBadEventCount =
-    rawEvictionEvents > 0
-      ? rawDialEvents + rawEvictionEvents >= MIN_EVICTION_EVENTS_FOR_BAD
-      : rawDialEvents >= MIN_FAILURES_FOR_BAD
+    rawEvictionEvents >= MIN_EVICTION_EVENTS_FOR_BAD || rawDialEvents >= MIN_FAILURES_FOR_BAD
   if (
     shortLivedEvictions24h >= SHORT_LIVED_EVICTION_THRESHOLD ||
     (hasRecentFailure && meetsBadEventCount && lower >= BAD_MIN_FAILURE_RATE)
@@ -218,10 +218,12 @@ function stabilityBucket(ev: NodeEvidence | undefined): number {
   }
   const failureEvents = ev.failureEvents ?? Number.POSITIVE_INFINITY
   const evictions72h = ev.evictions72h ?? 0
-  if (
-    ev.failureRate === 0 ||
-    (evictions72h === 0 && failureEvents <= 1 && ev.failureRate <= SINGLE_FAILURE_BUCKET2_MAX_RATE)
-  ) {
+  const shortLived24h = ev.shortLivedEvictions24h ?? 0
+  const isSingleDialBlip =
+    evictions72h === 0 && failureEvents <= 1 && ev.failureRate <= SINGLE_FAILURE_BUCKET2_MAX_RATE
+  const isSingleLongLivedEviction =
+    evictions72h === 1 && shortLived24h === 0 && ev.failureRate <= SINGLE_FAILURE_BUCKET2_MAX_RATE
+  if (ev.failureRate === 0 || isSingleDialBlip || isSingleLongLivedEviction) {
     return 2
   }
   return 3
@@ -231,8 +233,8 @@ function stabilityBucket(ev: NodeEvidence | undefined): number {
  * 按稳定度证据重排座位候选（严格最稳优先、剔除 bad，统一以 Wilson 95% 上界衡量）：
  * 1. `proven`（72h 零强换且上界 ≤ 0.2%，按上界由低到高）；
  * 2. 准稳健（上界 ≤ {@link GOOD_MAX_FAILURE_RATE}，统计学上已证伪为 bad，按上界由低到高）；
- * 3. 未测/零失败，或仅 1 次非强换偶发失败且失败率 ≤ 2% 的薄样本节点（保持传入延迟序，避免首秀单次波动被永久埋没在未测队列底部）；
- * 4. 已有多次失败或近期强换且上界 > 0.5% 的节点（按失败率与上界由低到高，排在未测节点之后）。
+ * 3. 未测/零失败，或仅 1 次非强换偶发失败 / 72h 仅 1 次非短命强换且失败率 ≤ 2% 的薄样本节点（保持传入延迟序，避免单次偶发故障把新节点打沉到全部未测节点底部）；
+ * 4. 已有多次失败、短命强换或 ≥ 2 次强换且上界 > 0.5% 的节点（按失败率与上界由低到高，排在未测节点之后）。
  */
 export function rankByEvidence(
   names: readonly string[],

@@ -26,13 +26,13 @@ export interface PoolState {
 }
 
 /**
- * 连续两轮（首次判死后 5 分钟自动复核，确认连续超时而非瞬时抖动）被内核判死才淘汰：
- * 淘汰会触发整配置重载，瞬时故障不值得；在位节点真死了，fallback 本身几秒内就切走，这里负责事后清理与补位。
+ * 连续三轮（首次判死后每 5 分钟复核一次，至少跨 10 分钟确认持续不通而非几分钟级服务重启）被内核判死才淘汰：
+ * 4 席热备池在单节点挂掉时已 0 秒热切且零撞车，这里给足观察耐心，避免单次短暂维护就把好节点踢出池。
  */
-export const DEAD_STRIKES_TO_EVICT = 2
+export const DEAD_STRIKES_TO_EVICT = 3
 
-/** 被淘汰节点冷却 12 小时：线路质量按小时级变化，冷却过后给它重新证明自己的机会。 */
-export const RETIRE_TTL_MS = 12 * 60 * 60 * 1000
+/** 被淘汰节点冷却 2 小时：避免刚踢出的抖动节点立刻反复进出，同时让偶发维护恢复的节点尽快公平回归验证（反复断连由台账 bad 禁赛 3 天拦截）。 */
+export const RETIRE_TTL_MS = 2 * 60 * 60 * 1000
 
 export function emptyPoolState(profileId: string): PoolState {
   return { version: POOL_STATE_VERSION, profileId, members: [], retiredAtMs: {} }

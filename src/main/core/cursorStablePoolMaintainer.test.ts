@@ -551,15 +551,18 @@ describe('maintainCursorStablePool: real-IP domain deduplication, protocol-agnos
         ])
       }
     }
-    const strike1 = await run(world)
-    assert.equal(strike1.changed, false)
-    assert.equal(strike1.needsLivenessRecheck, false)
-    assert.equal(strike1.hasPendingDeadCheck, true)
+    // 前 DEAD_STRIKES_TO_EVICT - 1 轮均仅记死亡计数并要求 5 分钟快速复核，不草率踢出
+    for (let strike = 1; strike < DEAD_STRIKES_TO_EVICT; strike += 1) {
+      const pending = await run(world)
+      assert.equal(pending.changed, false)
+      assert.equal(pending.needsLivenessRecheck, false)
+      assert.equal(pending.hasPendingDeadCheck, true)
+    }
 
-    // 5 分钟后仍死 → 第 2 轮确认淘汰并立即补入替补
-    const strike2 = await run(world)
-    assert.equal(strike2.changed, true)
-    assert.equal(strike2.hasPendingDeadCheck, false)
+    // 连续第 DEAD_STRIKES_TO_EVICT 轮仍死 → 确认淘汰并立即补入替补
+    const evicted = await run(world)
+    assert.equal(evicted.changed, true)
+    assert.equal(evicted.hasPendingDeadCheck, false)
     assert.deepEqual(membersOf(world), ['主节点', '备胎2', '备胎3', '替补'])
   })
 })

@@ -122,7 +122,7 @@ describe('recordCursorLogEvent', () => {
     assert.deepEqual(ledger.days['2026-12-14'], { A: [1, 0, 0], Z: [1, 1, 0] })
   })
 
-  it('counts the retries of one connection once, and the same connection again after a while', () => {
+  it('collapses concurrent retries and sibling connections within one 30s window into a single incident, then counts again in a later window', () => {
     const ledger = ledgerOf(
       route(NOON, 'A'),
       failure(NOON + 1000),
@@ -133,7 +133,7 @@ describe('recordCursorLogEvent', () => {
       failure(NOON + 41_000)
     )
 
-    assert.deepEqual(ledger.days['2026-12-14'], { A: [2, 3, 0] })
+    assert.deepEqual(ledger.days['2026-12-14'], { A: [2, 2, 0] })
   })
 
   it('forgets old failures so the memory stays bounded', () => {
@@ -519,13 +519,22 @@ describe('scoreNodeEvidence', () => {
     assert.equal(veteranEv?.shortLivedEvictions24h, 0)
     assert.ok((veteranEv?.upperBound ?? 1) <= 0.005, `upperBound=${veteranEv?.upperBound}`)
 
-    // 4) 薄样本仅发生 1 次强换（日本 I1 模型）：不因 W=10 单击禁赛为 bad，保留 unknown（排在未测之后）
-    const novice = withTally(emptyEvidenceLedger(), NOON, 'JP-I1', 371, 0)
+    // 4) 薄样本仅发生 1 次强换（日本 I1 模型，含同次事故 1 次拨号失败）：不因单次偶发事故被一击禁赛为 bad，保留 unknown
+    const novice = withTally(emptyEvidenceLedger(), NOON, 'JP-I1', 371, 1)
     recordCursorLogEvent(novice, pin(NOON - 20 * 60_000, 'JP-I1'), ANYTIME)
     recordCursorLogEvent(novice, eviction(NOON - 10 * 60_000, 'JP-I1'), ANYTIME)
     const noviceEv = scoreNodeEvidence(novice, NOON).get('JP-I1')
     assert.equal(noviceEv?.tier, 'unknown')
     assert.equal(noviceEv?.shortLivedEvictions24h, 1)
+
+    // 4b) 稳跑 76 分钟仅偶发 1 次非短命强换 + 1 次拨号失败（JMS s3 模型）：既不判 bad，也不算短命
+    const singleLongOutage = withTally(emptyEvidenceLedger(), NOON, 'JMS-s3', 2724, 1)
+    recordCursorLogEvent(singleLongOutage, pin(NOON - 90 * 60_000, 'JMS-s3'), ANYTIME)
+    recordCursorLogEvent(singleLongOutage, eviction(NOON - 14 * 60_000, 'JMS-s3'), ANYTIME)
+    const jmsEv = scoreNodeEvidence(singleLongOutage, NOON).get('JMS-s3')
+    assert.equal(jmsEv?.tier, 'unknown')
+    assert.equal(jmsEv?.shortLivedEvictions24h, 0)
+    assert.equal(jmsEv?.evictions72h, 1)
 
     // 5) 超过 24 小时无新短命死亡自动解除短命 bad（若长期 Wilson 仍过线则回退 unknown，72h 后无强换恢复 proven）
     assert.equal(
@@ -576,6 +585,30 @@ describe('rankByEvidence', () => {
       }
     ],
     [
+      'thin-one-long-evict',
+      {
+        tier: 'unknown',
+        failureRate: 11 / 2735,
+        upperBound: 0.0072,
+        attempts: 2735,
+        failureEvents: 2,
+        evictions72h: 1,
+        shortLivedEvictions24h: 0
+      }
+    ],
+    [
+      'thin-one-short-evict',
+      {
+        tier: 'unknown',
+        failureRate: 10 / 2500,
+        upperBound: 0.0074,
+        attempts: 2500,
+        failureEvents: 1,
+        evictions72h: 1,
+        shortLivedEvictions24h: 1
+      }
+    ],
+    [
       'thin-one-evict',
       {
         tier: 'unknown',
@@ -583,7 +616,8 @@ describe('rankByEvidence', () => {
         upperBound: 0.0476,
         attempts: 381,
         failureEvents: 1,
-        evictions72h: 1
+        evictions72h: 1,
+        shortLivedEvictions24h: 0
       }
     ],
     ['tiny-clean', { tier: 'unknown', failureRate: 0, upperBound: 0.65, attempts: 2 }],
@@ -592,7 +626,7 @@ describe('rankByEvidence', () => {
     ['awful', { tier: 'bad', failureRate: 0.02, upperBound: 0.03, attempts: 9000 }]
   ])
 
-  it('orders proven → solid → untested/thin-clean/single-dial-blip (input order) → noisy/recent-evict and drops bad', () => {
+  it('orders proven → solid → untested/thin-clean/single-dial-blip/single-long-evict (input order) → noisy/short-or-high-evict and drops bad', () => {
     assert.deepEqual(
       rankByEvidence(
         [
@@ -601,6 +635,8 @@ describe('rankByEvidence', () => {
           'noisy-high',
           'thin-clean',
           'thin-one-blip',
+          'thin-one-long-evict',
+          'thin-one-short-evict',
           'thin-one-evict',
           'proven-good',
           'tiny-clean',
@@ -620,8 +656,10 @@ describe('rankByEvidence', () => {
         'new1',
         'thin-clean',
         'thin-one-blip',
+        'thin-one-long-evict',
         'tiny-clean',
         'new2',
+        'thin-one-short-evict',
         'noisy-low',
         'thin-one-evict',
         'noisy-high'

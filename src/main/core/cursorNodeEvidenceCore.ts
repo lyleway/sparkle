@@ -63,8 +63,8 @@ const STARTUP_GRACE_MS = 60_000
 const RETENTION_DAYS = 21
 const FAILURE_MEMORY_PRUNE_SIZE = 128
 const FUTURE_TOLERANCE_MS = 5 * 60_000
-/** 单节点每个 30 秒突发窗最多记账的拨号失败数：防并发多端口把单次短时波动放大误杀，同时等于 bad 最低失败数不漏杀低流量坏节点。 */
-export const DIAL_BURST_CAP_PER_WINDOW = 3
+/** 单节点每个 30 秒突发窗最多记账 1 次拨号失败：把同一场闪断里并发多端口重试收口为 1 次独立故障，防止单次偶发闪断凑够多次失败误杀新节点。 */
+export const DIAL_BURST_CAP_PER_WINDOW = 1
 /** 同节点稳定池强换事件 5 分钟去重（合并 `confirmed dead` 与紧随其后的 `pinned Y (left X)`）。 */
 const EVICTION_DEDUPE_MS = 5 * 60_000
 /** `pin lost on X, confirmed dead` 后 30 秒内未切走而立刻重新 `pinned X`，属于本机断网/清路由误报，撤销该次强换记账。 */
