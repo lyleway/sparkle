@@ -1,7 +1,7 @@
 // [INPUT] cursorStablePoolPin::createStablePoolPin (POS: Cursor 稳定池出口的粘性固定控制器) ·
 //         cursorStablePoolCollisionCore::hasPotentialUnoccupiedTarget/planCursorPoolPinDedup/GroupPinSnapshot (POS: 三组跨组防撞与碰撞自动散开纯逻辑) ·
 //         cursorStablePoolCore::POOL_HEALTH_CHECK/originalNodeNameOf (POS: Cursor 稳定池的纯逻辑) ·
-//         cursorStablePoolHealthRuntime::observeCursorActiveNode/getCursorActiveSinceMs/quarantineCursorNode/isCursorNodeQuarantined/resetCursorHealthTracker (POS: Cursor 稳定池实时数据面自愈与连续时长追踪) ·
+//         cursorStablePoolHealthRuntime::observeCursorActiveNode/getCursorActiveSinceMs/quarantineCursorNode/isCursorNodeQuarantined/isCursorNodeEvidenceDegraded/registerCursorHealthSwitchListener/resetCursorHealthTracker (POS: Cursor 稳定池实时数据面自愈与连续时长追踪) ·
 //         cursorProxyGroup::CURSOR_DEDICATED_GROUP_NAMES/CURSOR_DELAY_TEST_URL (POS: Sparkle 分组命名的唯一出处) ·
 //         mihomoApi::mihomoGroupDetail/mihomoProxies/mihomoChangeProxy/mihomoUnfixedProxy/mihomoProxyDelay (POS: mihomo 控制器访问层) ·
 //         proxyProbeHistoryCore::resolveProbeRecord (POS: 节点探测样本唯一取数口径) ·
@@ -26,9 +26,11 @@ import { createStablePoolPin, type StablePoolPin } from './cursorStablePoolPin'
 import { originalNodeNameOf, POOL_HEALTH_CHECK } from './cursorStablePoolCore'
 import {
   getCursorActiveSinceMs,
+  isCursorNodeEvidenceDegraded,
   isCursorNodeQuarantined,
   observeCursorActiveNode,
   quarantineCursorNode,
+  registerCursorHealthSwitchListener,
   resetCursorHealthTracker
 } from './cursorStablePoolHealthRuntime'
 import {
@@ -171,10 +173,9 @@ async function rebalanceSharedPins(roundId: number): Promise<void> {
       return [{ ...snap, sinceMs: getCursorActiveSinceMs(group, snap.fixed) }]
     })
     const nowMs = Date.now()
-    if (
-      ordered.length < 2 ||
-      !hasPotentialUnoccupiedTarget(ordered, (node) => isCursorNodeQuarantined(node, nowMs))
-    ) {
+    const isAvoided = (node: string): boolean =>
+      isCursorNodeQuarantined(node, nowMs) || isCursorNodeEvidenceDegraded(node, nowMs)
+    if (ordered.length < 2 || !hasPotentialUnoccupiedTarget(ordered, isAvoided)) {
       return
     }
     const snapshotGens = new Map(
@@ -186,7 +187,7 @@ async function rebalanceSharedPins(roundId: number): Promise<void> {
     }
     const moves = planCursorPoolPinDedup(
       ordered,
-      (node) => !isCursorNodeQuarantined(node, nowMs) && isProxyAliveWithHistory(proxies, node)
+      (node) => !isAvoided(node) && isProxyAliveWithHistory(proxies, node)
     )
     for (const move of moves) {
       if (
@@ -221,6 +222,14 @@ async function rebalanceSharedPins(roundId: number): Promise<void> {
 const pins = new Map<CursorDedicatedGroupName, StablePoolPin>(
   CURSOR_DEDICATED_GROUP_NAMES.map((group) => [group, createGroupPin(group)])
 )
+
+registerCursorHealthSwitchListener((group, toNode) => {
+  pins.get(group)?.adoptPin(toNode)
+  const current = roundSnapshots.get(group)
+  if (current) {
+    roundSnapshots.set(group, { ...current, fixed: toNode })
+  }
+})
 
 let timer: NodeJS.Timeout | undefined
 

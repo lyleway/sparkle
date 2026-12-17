@@ -8,7 +8,7 @@
 //         tcpDialFailureCore::parseTcpDialFailureGroup (POS: 内核拨号失败告警纯解析) ·
 //         mihomoApi::mihomoChangeProxy/mihomoGroupDetail/mihomoProxyDelay/subscribeMihomoAlerts (POS: mihomo 控制器访问层) ·
 //         config::getAppConfig · utils/errorMessage::describeError · utils/log::appendAppLog
-// [OUTPUT] observeCursorActiveNode · getCursorActiveSinceMs · quarantineCursorNode · isCursorNodeQuarantined · resetCursorHealthTracker · getCursorPoolStatus · startCursorStablePoolHealthGuard
+// [OUTPUT] observeCursorActiveNode · getCursorActiveSinceMs · quarantineCursorNode · isCursorNodeQuarantined · isCursorNodeEvidenceDegraded · registerCursorHealthSwitchListener · resetCursorHealthTracker · getCursorPoolStatus · startCursorStablePoolHealthGuard
 // [POS] Cursor 稳定池三组独立实时数据面自愈守卫的零写盘零定时轮询运行时：
 //       1) 零磁盘 I/O 监听 mihomo 独立告警流（固定 warning 级、无限重连）中各 Cursor 专用组的拨号失败（过滤本机无路由/断网）；实时层严禁解析 Cursor 私有客户端日志；
 //       2) 仅对发生真实拨号劣化的单组结合离线台账劣化名单（跳过已知频繁断流节点）单点复测并无重载改钉（零波及另两组健康流、0 额外磁盘写）；
@@ -48,6 +48,7 @@ const trackers = new Map<CursorDedicatedGroupName, CursorPoolHealthTracker>(
 const switchingGroups = new Set<CursorDedicatedGroupName>()
 
 let started = false
+let switchListener: ((group: CursorDedicatedGroupName, toNode: string) => void) | undefined
 
 const logGroup = (group: CursorDedicatedGroupName, message: string): Promise<void> =>
   appendAppLog(`[CursorStablePool]: [${group}] ${message}\n`)
@@ -89,6 +90,25 @@ export function isCursorNodeQuarantined(node: string, nowMs: number = Date.now()
     }
   }
   return false
+}
+
+/** 查询池节点在离线稳定度台账中是否已确凿劣化（纯内存 O(1) 读，供三组防撞协调跳过待淘汰坏席位）。 */
+export function isCursorNodeEvidenceDegraded(
+  poolNode: string,
+  nowMs: number = Date.now()
+): boolean {
+  const originalName = originalNodeNameOf(poolNode)
+  if (!originalName) {
+    return false
+  }
+  return isFrequentDeadEvidence(getCachedCursorNodeEvidence(nowMs).get(originalName))
+}
+
+/** 注册数据面劣化切换回调，供粘性固定控制器立即 `adoptPin` 同步新出口，消除 0–3 秒竞态窗口。 */
+export function registerCursorHealthSwitchListener(
+  listener: ((group: CursorDedicatedGroupName, toNode: string) => void) | undefined
+): void {
+  switchListener = listener
 }
 
 export function resetCursorHealthTracker(group?: CursorDedicatedGroupName): void {
@@ -195,6 +215,7 @@ async function handleDegraded(
           otherTracker.quarantine(verdict.node, switchedAtMs)
         }
       }
+      switchListener?.(group, candidate)
       await logGroup(
         group,
         `degraded switch ${displayName(verdict.node)} -> ${displayName(candidate)} (${verdict.reason}, count=${verdict.count})`

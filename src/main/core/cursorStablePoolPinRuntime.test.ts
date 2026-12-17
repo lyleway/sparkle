@@ -30,6 +30,8 @@ const world = {
   alive: new Set<string>(),
   probed: new Set<string>(),
   quarantined: new Set<string>(),
+  degraded: new Set<string>(),
+  healthSwitchListener: undefined as ((group: string, toNode: string) => void) | undefined,
   activeSince: new Map<string, { node: string; sinceMs: number }>(),
   detailError: undefined as Error | undefined,
   detailCalls: 0,
@@ -48,6 +50,7 @@ function resetWorld(): void {
   world.alive = new Set([A, B])
   world.probed = new Set([A, B])
   world.quarantined = new Set()
+  world.degraded = new Set()
   world.activeSince = new Map()
   world.detailError = undefined
   world.detailCalls = 0
@@ -71,6 +74,12 @@ function installMocks(): void {
       },
       quarantineCursorNode: (): void => undefined,
       isCursorNodeQuarantined: (node: string): boolean => world.quarantined.has(node),
+      isCursorNodeEvidenceDegraded: (node: string): boolean => world.degraded.has(node),
+      registerCursorHealthSwitchListener: (
+        listener: ((group: string, toNode: string) => void) | undefined
+      ): void => {
+        world.healthSwitchListener = listener
+      },
       resetCursorHealthTracker: (group?: string): void => {
         if (group) world.activeSince.delete(group)
         else world.activeSince.clear()
@@ -432,5 +441,53 @@ describe('cursorStablePoolPinRuntime', () => {
       'aborted second attempt after deliberate unfix'
     )
     assert.ok(!world.logs.some((l) => l.includes('confirmed dead')))
+  })
+
+  it('never rebalances a shared healthy pin onto an evidence-degraded free seat and adopts health switches immediately', async () => {
+    world.groups = {
+      [CURSOR_DEDICATED_GROUP_NAME]: { type: 'Fallback', now: A, fixed: A, all: [A, D, B, C] },
+      [CURSOR_LATEST_DEDICATED_GROUP_NAME]: {
+        type: 'Fallback',
+        now: B,
+        fixed: B,
+        all: [B, D, C, A]
+      },
+      [CURSOR_3_DEDICATED_GROUP_NAME]: { type: 'Fallback', now: A, fixed: A, all: [C, D, A, B] }
+    }
+    world.alive = new Set([A, B, C, D])
+    world.probed = new Set([A, B, C, D])
+    // 空闲席位 C 和 D 都在离线台账中标为劣化：共钉健康节点 A 的 Cursor 3 绝不可被推入劣化席位，且零多余 /proxies 拉取
+    world.degraded = new Set([C, D])
+    world.activeSince.set(CURSOR_DEDICATED_GROUP_NAME, { node: A, sinceMs: 1_000 })
+    world.activeSince.set(CURSOR_3_DEDICATED_GROUP_NAME, { node: A, sinceMs: 2_000 })
+
+    runtime.startCursorStablePoolPin()
+    await tick()
+
+    assert.equal(world.groups[CURSOR_3_DEDICATED_GROUP_NAME].fixed, A)
+    assert.equal(
+      world.proxiesCalls,
+      0,
+      'skips /proxies fetch when all unoccupied seats are degraded'
+    )
+    assert.ok(!world.logs.some((l) => l.includes('rebalanced')))
+
+    // 数据面自愈切走 A -> B 后立刻经监听器同步 adoptPin：0-3 秒内 B 丢钉时只复测 B，绝不救回刚被换下的 A
+    world.calls = []
+    world.logs = []
+    world.healthSwitchListener?.(CURSOR_3_DEDICATED_GROUP_NAME, B)
+    world.groups[CURSOR_3_DEDICATED_GROUP_NAME].fixed = ''
+    world.groups[CURSOR_3_DEDICATED_GROUP_NAME].now = A
+    await tick()
+
+    assert.equal(
+      world.calls.some((c) => c.startsWith(`delay:${B}:`)),
+      true
+    )
+    assert.equal(
+      world.calls.some((c) => c.startsWith(`delay:${A}:`)),
+      false
+    )
+    assert.equal(world.groups[CURSOR_3_DEDICATED_GROUP_NAME].fixed, B)
   })
 })

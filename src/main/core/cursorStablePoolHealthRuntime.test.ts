@@ -221,6 +221,17 @@ describe('cursorStablePoolHealthRuntime', () => {
       runtime.isCursorNodeQuarantined(qNode, now + CURSOR_HEALTH_QUARANTINE_MS + 1),
       false
     )
+
+    // 离线台账劣化判定：非池副本返回 false，台账已标劣化返回 true，健康节点返回 false
+    assert.equal(runtime.isCursorNodeEvidenceDegraded('非池节点', now), false)
+    assert.equal(runtime.isCursorNodeEvidenceDegraded(JP, now), false)
+    world.evidence.set('新加坡 I3', {
+      tier: 'bad',
+      failureRate: 0.02,
+      upperBound: 0.03,
+      attempts: 500
+    })
+    assert.equal(runtime.isCursorNodeEvidenceDegraded(SG_BAD, now), true)
   })
 
   it('switches on sustained dial-failures while skipping evidence-degraded free seats and broadcasting quarantine', async () => {
@@ -257,8 +268,16 @@ describe('cursorStablePoolHealthRuntime', () => {
     world.alertHandler?.(dialAlert('自动选择'))
     assert.equal(world.switched.length, 0)
 
-    triggerDialFailures(CURSOR_3_DEDICATED_GROUP_NAME)
-    await flushAsync()
+    const notified: Array<{ group: string; toNode: string }> = []
+    runtime.registerCursorHealthSwitchListener((group, toNode) => {
+      notified.push({ group, toNode })
+    })
+    try {
+      triggerDialFailures(CURSOR_3_DEDICATED_GROUP_NAME)
+      await flushAsync()
+    } finally {
+      runtime.registerCursorHealthSwitchListener(undefined)
+    }
 
     assert.deepEqual(world.probed, [healthyA, healthyB])
     assert.deepEqual(world.switched, [
@@ -268,6 +287,7 @@ describe('cursorStablePoolHealthRuntime', () => {
         source: 'stable-pool-pin'
       }
     ])
+    assert.deepEqual(notified, [{ group: CURSOR_3_DEDICATED_GROUP_NAME, toNode: healthyB }])
     assert.equal(runtime.isCursorNodeQuarantined(failingSeat), true)
     assert.match(
       world.logs.join('\n'),
