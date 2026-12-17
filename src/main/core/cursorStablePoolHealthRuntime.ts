@@ -6,7 +6,7 @@
 //         tcpDialFailureCore::parseTcpDialFailureGroup (POS: 内核拨号失败告警纯解析) ·
 //         mihomoApi::mihomoChangeProxy/mihomoGroupDetail/mihomoProxyDelay/subscribeMihomoAlerts (POS: mihomo 控制器访问层) ·
 //         config::getAppConfig · utils/dirs::dataDir · utils/log::appendAppLog
-// [OUTPUT] observeCursorActiveNode · quarantineCursorNode · resetCursorHealthTracker · getCursorPoolStatus · startCursorStablePoolHealthGuard
+// [OUTPUT] observeCursorActiveNode · quarantineCursorNode · isCursorNodeQuarantined · resetCursorHealthTracker · getCursorPoolStatus · startCursorStablePoolHealthGuard
 // [POS] Cursor 稳定池三组独立实时数据面自愈守卫的零写盘低开销运行时：
 //       1) 零磁盘 I/O 监听 mihomo 独立告警流（固定 warning 级、无限重连）中各 Cursor 专用组的拨号失败（过滤本机无路由/断网）；
 //       2) 低开销追尾近 2 小时内活跃的各端 `Cursor Agent Host.*.log` 与 `molten/logs/molten.log`，按应用数据目录严格归属到对应 Cursor 组；
@@ -103,6 +103,16 @@ export function quarantineCursorNode(
   }
 }
 
+/** 查询节点是否处于 15 分钟故障隔离期内（纯内存 O(1) 读，供三组防撞协调跳过刚挂掉的节点）。 */
+export function isCursorNodeQuarantined(node: string, nowMs: number = Date.now()): boolean {
+  for (const tracker of trackers.values()) {
+    if (tracker.isQuarantined(node, nowMs)) {
+      return true
+    }
+  }
+  return false
+}
+
 export function resetCursorHealthTracker(group?: CursorDedicatedGroupName): void {
   if (group) {
     trackers.get(group)?.reset()
@@ -163,7 +173,19 @@ async function handleDegraded(
       tracker.observeActive(detail.now, Date.now())
       return
     }
-    const candidates = tracker.pickReplacements(detail.all, verdict.node, Date.now())
+    const siblingOccupied = new Set<string>()
+    for (const [otherGroup, otherTracker] of trackers) {
+      const active = otherGroup !== group ? otherTracker.snapshot().activeNode : ''
+      if (active) {
+        siblingOccupied.add(active)
+      }
+    }
+    const candidates = tracker.pickReplacements(
+      detail.all,
+      verdict.node,
+      Date.now(),
+      siblingOccupied
+    )
     for (const candidate of candidates) {
       const ok = await mihomoProxyDelay(candidate, CURSOR_DELAY_TEST_URL, {
         timeoutMs: POOL_HEALTH_CHECK.timeout

@@ -280,5 +280,16 @@ describe('parseCursorAppLogLine', () => {
         confirmedDead: true
       }
     )
+    assert.deepEqual(
+      parseCursorAppLogLine(
+        `${ts} [CursorStablePool]: [🎯 Cursor 主专用] rebalanced 日本JP-HY2 -> 新加坡 02 (avoid shared node)`
+      ),
+      {
+        kind: 'pool-pin',
+        atMs,
+        group: '🎯 Cursor 主专用',
+        node: '新加坡 02'
+      }
+    )
   })
 })

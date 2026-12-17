@@ -1,13 +1,15 @@
 // [INPUT] cursorStablePoolPin::createStablePoolPin (POS: Cursor 稳定池出口的粘性固定控制器) ·
-//         cursorStablePoolCore::POOL_HEALTH_CHECK (POS: Cursor 稳定池的纯逻辑) ·
-//         cursorStablePoolHealthRuntime::observeCursorActiveNode/quarantineCursorNode/resetCursorHealthTracker (POS: Cursor 稳定池实时数据面自愈与连续时长追踪) ·
+//         cursorStablePoolCollisionCore::hasPotentialUnoccupiedTarget/planCursorPoolPinDedup/GroupPinSnapshot (POS: 三组跨组防撞与碰撞自动散开纯逻辑) ·
+//         cursorStablePoolCore::POOL_HEALTH_CHECK/originalNodeNameOf (POS: Cursor 稳定池的纯逻辑) ·
+//         cursorStablePoolHealthRuntime::observeCursorActiveNode/quarantineCursorNode/isCursorNodeQuarantined/resetCursorHealthTracker (POS: Cursor 稳定池实时数据面自愈与连续时长追踪) ·
 //         cursorProxyGroup::CURSOR_DEDICATED_GROUP_NAMES/CURSOR_DELAY_TEST_URL (POS: Sparkle 分组命名的唯一出处) ·
 //         mihomoApi::mihomoGroupDetail/mihomoProxies/mihomoChangeProxy/mihomoUnfixedProxy/mihomoProxyDelay (POS: mihomo 控制器访问层) ·
 //         proxyProbeHistoryCore::resolveProbeRecord (POS: 节点探测样本唯一取数口径) ·
 //         utils/log::appendAppLog (POS: 应用日志)
 // [OUTPUT] startCursorStablePoolPin · notifyStablePoolUnfixed · pollStablePoolPinNow
-// [POS] Cursor 稳定池三组独立粘性固定的运行时接线：每 3 秒单次拉取 `/proxies` 快照，按组独立推进 `🎯 Cursor 主专用` / `🎯 Cursor Latest 专用` / `🎯 Cursor 3 专用` 的粘性固定控制器，
-// 互不干扰；单组被主动取消固定时仅重置该组记忆。
+// [POS] Cursor 稳定池三组独立粘性固定与跨组防撞散开的运行时接线：每 3 秒并行读三组详情（稳态零拉取 `/proxies`），
+//       按组推进 `🎯 Cursor 主专用` / `🎯 Cursor Latest 专用` / `🎯 Cursor 3 专用` 的粘性固定控制器，
+//       并在出现多组共钉同一节点且池内有存活未隔离空闲席位时，通过不关连接的 `stable-pool-pin` 平滑改钉散开。
 
 import { appendAppLog } from '../utils/log'
 import {
@@ -15,9 +17,15 @@ import {
   CURSOR_DELAY_TEST_URL,
   type CursorDedicatedGroupName
 } from './cursorProxyGroup'
-import { createStablePoolPin, type StablePoolPin } from './cursorStablePoolPin'
-import { POOL_HEALTH_CHECK } from './cursorStablePoolCore'
 import {
+  hasPotentialUnoccupiedTarget,
+  planCursorPoolPinDedup,
+  type GroupPinSnapshot
+} from './cursorStablePoolCollisionCore'
+import { createStablePoolPin, type StablePoolPin } from './cursorStablePoolPin'
+import { originalNodeNameOf, POOL_HEALTH_CHECK } from './cursorStablePoolCore'
+import {
+  isCursorNodeQuarantined,
   observeCursorActiveNode,
   quarantineCursorNode,
   resetCursorHealthTracker
@@ -33,27 +41,42 @@ import { resolveProbeRecord } from './proxyProbeHistoryCore'
 
 const POLL_INTERVAL_MS = 3000
 
-/** 仅在本轮有组未钉住并进入 `isAlive()` 时按需拉取一次 `/proxies` 且同轮共享；稳态全员已钉住时 0 次拉取。 */
+const displayName = (poolNode: string): string => originalNodeNameOf(poolNode) ?? poolNode
+
+/** 仅在本轮有组未钉住进入 `isAlive()` 或需要冲突散开时按需拉取一次 `/proxies` 且同轮共享；稳态无冲突时 0 次拉取。 */
 let roundProxiesPromise: Promise<ControllerProxies['proxies']> | undefined
+/** 本轮三组已观测到的最新固定快照（零额外 `mihomoGroupDetail` 调用）。 */
+const roundSnapshots = new Map<CursorDedicatedGroupName, GroupPinSnapshot>()
+/** 每组主动取消固定时的递增代数，防止跨异步 `/proxies` 期间把用户刚解钉的组重新改钉。 */
+const unfixGenerations = new Map<CursorDedicatedGroupName, number>()
 
 function loadRoundProxies(): Promise<ControllerProxies['proxies']> {
   roundProxiesPromise ??= mihomoProxies().then((res) => res.proxies)
   return roundProxiesPromise
 }
 
+function isProxyAliveWithHistory(proxies: ControllerProxies['proxies'], poolNode: string): boolean {
+  const proxy = proxies[poolNode]
+  if (!proxy) {
+    return false
+  }
+  // 冷重载后内核在首次体检返回前默认把新节点标为 alive:true 且 history 为空；必须等有实测样本才认活
+  const record = resolveProbeRecord(proxy, CURSOR_DELAY_TEST_URL)
+  return record.alive === true && record.history.length > 0
+}
+
 function createGroupPin(group: CursorDedicatedGroupName): StablePoolPin {
   return createStablePoolPin({
-    loadGroup: () => mihomoGroupDetail(group),
-    isAlive: async (poolNode) => {
-      const proxies = await loadRoundProxies()
-      const proxy = proxies[poolNode]
-      if (!proxy) {
-        return false
-      }
-      // 冷重载后内核在首次体检返回前默认把新节点标为 alive:true 且 history 为空；必须等有实测样本才认活
-      const record = resolveProbeRecord(proxy, CURSOR_DELAY_TEST_URL)
-      return record.alive === true && record.history.length > 0
+    loadGroup: async () => {
+      const detail = await mihomoGroupDetail(group)
+      roundSnapshots.set(group, {
+        group,
+        fixed: detail.fixed ?? '',
+        all: detail.all
+      })
+      return detail
     },
+    isAlive: async (poolNode) => isProxyAliveWithHistory(await loadRoundProxies(), poolNode),
     probe: async (poolNode) => {
       try {
         const { delay } = await mihomoProxyDelay(poolNode, CURSOR_DELAY_TEST_URL, {
@@ -66,9 +89,17 @@ function createGroupPin(group: CursorDedicatedGroupName): StablePoolPin {
     },
     pin: async (poolNode) => {
       await mihomoChangeProxy(group, poolNode, { source: 'stable-pool-pin' })
+      const current = roundSnapshots.get(group)
+      if (current) {
+        roundSnapshots.set(group, { ...current, fixed: poolNode })
+      }
     },
     unpin: async () => {
       await mihomoUnfixedProxy(group)
+      const current = roundSnapshots.get(group)
+      if (current) {
+        roundSnapshots.set(group, { ...current, fixed: '' })
+      }
     },
     quarantine: (poolNode) => {
       quarantineCursorNode(group, poolNode)
@@ -79,6 +110,48 @@ function createGroupPin(group: CursorDedicatedGroupName): StablePoolPin {
     now: Date.now,
     log: (message) => appendAppLog(`[CursorStablePool]: [${group}] ${message}\n`)
   })
+}
+
+async function rebalanceSharedPins(): Promise<void> {
+  const ordered = CURSOR_DEDICATED_GROUP_NAMES.flatMap((group) => {
+    const snap = roundSnapshots.get(group)
+    return snap ? [snap] : []
+  })
+  const nowMs = Date.now()
+  if (
+    ordered.length < 2 ||
+    !hasPotentialUnoccupiedTarget(ordered, (node) => isCursorNodeQuarantined(node, nowMs))
+  ) {
+    return
+  }
+  const snapshotGens = new Map(
+    ordered.map((item) => [item.group, unfixGenerations.get(item.group) ?? 0])
+  )
+  const proxies = await loadRoundProxies().catch(() => undefined)
+  if (!proxies) {
+    return
+  }
+  const moves = planCursorPoolPinDedup(
+    ordered,
+    (node) => !isCursorNodeQuarantined(node, nowMs) && isProxyAliveWithHistory(proxies, node)
+  )
+  for (const move of moves) {
+    if ((unfixGenerations.get(move.group) ?? 0) !== snapshotGens.get(move.group)) {
+      continue
+    }
+    try {
+      const switched = await mihomoChangeProxy(move.group, move.to, { source: 'stable-pool-pin' })
+      if (!switched) {
+        continue
+      }
+      observeCursorActiveNode(move.group, move.to, Date.now())
+      await appendAppLog(
+        `[CursorStablePool]: [${move.group}] rebalanced ${displayName(move.from)} -> ${displayName(move.to)} (avoid shared node)\n`
+      )
+    } catch {
+      // 控制器短暂失败时保留原状态，下轮继续协调
+    }
+  }
 }
 
 const pins = new Map<CursorDedicatedGroupName, StablePoolPin>(
@@ -93,6 +166,7 @@ async function runPoll(): Promise<void> {
     return
   }
   polling = true
+  roundSnapshots.clear()
   try {
     await Promise.all(
       [...pins.values()].map((pin) =>
@@ -102,7 +176,9 @@ async function runPoll(): Promise<void> {
         })
       )
     )
+    await rebalanceSharedPins()
   } finally {
+    roundSnapshots.clear()
     roundProxiesPromise = undefined
     polling = false
   }
@@ -110,10 +186,12 @@ async function runPoll(): Promise<void> {
 
 /** 池组被主动取消固定：由 mihomoUnfixedProxy 在发请求之前调用，仅重置对应 Cursor 组，其它分组忽略。 */
 export function notifyStablePoolUnfixed(group: string): void {
-  const pin = pins.get(group as CursorDedicatedGroupName)
+  const dedicatedGroup = group as CursorDedicatedGroupName
+  const pin = pins.get(dedicatedGroup)
   if (pin) {
+    unfixGenerations.set(dedicatedGroup, (unfixGenerations.get(dedicatedGroup) ?? 0) + 1)
     pin.reset()
-    resetCursorHealthTracker(group as CursorDedicatedGroupName)
+    resetCursorHealthTracker(dedicatedGroup)
   }
 }
 

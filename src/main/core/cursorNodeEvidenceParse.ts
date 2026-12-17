@@ -205,6 +205,7 @@ const APP_POOL_LINE =
 const CONFIRMED_DEAD_EVICTION = /^pin lost on (.+?), confirmed dead;/
 const COOLDOWN_LEFT_EVICTION = /^pinned (.+?) \(left (.+)\)$/
 const DEGRADED_SWITCH_EVICTION = /^degraded switch (.+?) -> (.+) \([^()]+, count=\d+\)$/
+const REBALANCED_PIN = /^rebalanced (.+?) -> (.+) \(avoid shared node\)$/
 const PLAIN_PIN = /^pinned (.+)$/
 
 /** 解析 Sparkle `app-*.log` 中的稳定池钉住起算与强制换出事件（兼容单组旧行与 `[<group>]` 多组行），纯只读重放不额外写盘。 */
@@ -254,6 +255,10 @@ export function parseCursorAppLogLine(line: string): PoolPinEvent | PoolEviction
           ...(nextNode ? { nextNode } : {})
         }
       : undefined
+  }
+  const rebalanced = REBALANCED_PIN.exec(body)?.[2]?.trim()
+  if (rebalanced) {
+    return { kind: 'pool-pin', atMs, node: rebalanced, ...groupField }
   }
   const plainPin = PLAIN_PIN.exec(body)?.[1]?.trim()
   return plainPin ? { kind: 'pool-pin', atMs, node: plainPin, ...groupField } : undefined

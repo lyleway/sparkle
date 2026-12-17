@@ -6,7 +6,7 @@
 //         profileGroupNormalize::ProxyGroupConfig (POS: 订阅分组规范化) ·
 //         proxyProbeHistoryCore::resolveProbeRecord/ProbeSource (POS: 节点探测样本唯一取数口径) ·
 //         regionPriority::isBlockedRegionNodeName (POS: 地区优先级与地区匹配)
-// [OUTPUT] CURSOR_STABLE_POOL_SIZE · CURSOR_POOL_MAX_CANDIDATES · CURSOR_POOL_ADMISSION_PROBES · CURSOR_POOL_MAX_ADMISSION_DELAY_MS · CURSOR_POOL_MIN_THROUGHPUT_KBPS · CURSOR_POOL_MAX_UNMEASURED_FAILURES · POOL_HEALTH_CHECK · PoolCandidate · PoolCatalogEntry · PoolLiveness · AdmissionPlanInput · CursorProbeOutcome · CursorThroughputOutcome · DeferredSlowCandidate · PoolWalkOptions · PoolWalkOutcome · failureDomainOf · candidateDomainsOf · applyResolvedDomains · isCursorBlockedNodeName · isDynamicIpNodeName · toPoolCandidate · selectPoolCatalog · planPoolAdmissions · walkCursorPoolCandidates · resolveStablePoolMembers · injectCursorStablePool · omitStablePoolNodes · poolNodeNameOf · originalNodeNameOf · resolvePoolLiveness
+// [OUTPUT] CURSOR_STABLE_POOL_SIZE · CURSOR_POOL_MAX_CANDIDATES · CURSOR_POOL_ADMISSION_PROBES · CURSOR_POOL_MAX_ADMISSION_DELAY_MS · CURSOR_POOL_MIN_THROUGHPUT_KBPS · CURSOR_POOL_MAX_UNMEASURED_FAILURES · POOL_HEALTH_CHECK · PoolCandidate · PoolCatalogEntry · PoolLiveness · AdmissionPlanInput · CursorProbeOutcome · CursorThroughputOutcome · DeferredSlowCandidate · PoolWalkOptions · PoolWalkOutcome · failureDomainOf · candidateDomainsOf · applyResolvedDomains · isCursorBlockedNodeName · isDynamicIpNodeName · toPoolCandidate · selectPoolCatalog · planPoolAdmissions · walkCursorPoolCandidates · resolveStablePoolMembers · buildGroupFallbackOrder · injectCursorStablePool · omitStablePoolNodes · poolNodeNameOf · originalNodeNameOf · resolvePoolLiveness
 // [POS] Cursor 稳定池的纯逻辑：候选建模（含真实 IP 故障域去重，排除封禁地区与动态 IP 节点，不做地区与协议偏置，TCP 与 hysteria2/QUIC 全部凭实战稳定度与延迟公平竞争）、
 //       补位候选规划（严格保持稳定度→延迟序 + 真实 IP 故障域去重）、
 //       把成员以内联节点副本原地注入单一 `🎯 Cursor 专用` fallback 组（不建第二个池组、不放 DIRECT）、从控制器快照读出成员存活。
@@ -46,8 +46,8 @@ interface FallbackGroupConfig extends ProxyGroupConfig {
   lazy: boolean
 }
 
-/** 池容量：一个在位、一个后备、一个给换班或复核期间的替补；再多只会增加探测量与整配置重载的机会。 */
-export const CURSOR_STABLE_POOL_SIZE = 3
+/** 池容量：3 个 Cursor 专用组各占 1 个主用席位 + 1 个常驻热备席位（Top 4），任一节点挂掉时受影响组直接热切到空闲热备，不与兄弟组撞车。 */
+export const CURSOR_STABLE_POOL_SIZE = 4
 
 /** 单次补位最多顺次验证的候选数：足够覆盖优先档位，又避免坏网时漫无止境地扫描全量订阅。 */
 export const CURSOR_POOL_MAX_CANDIDATES = 8
@@ -267,8 +267,32 @@ function rotateMembers(names: readonly string[], offset: number): string[] {
 }
 
 /**
- * 把成员以带前缀的内联副本加进顶层 `proxies`（三组共用同一份 3 个内联节点，零重复定义），
- * 并将所有已注入的 Cursor 专用组原地升级为循环错位的 `fallback` 池组（主 Top1 / Latest Top2 / Cursor3 Top3，
+ * 为第 `slotIndex` 个 Cursor 专用组构造热备优先的 fallback 成员顺序：
+ * - 当池成员数 > 分组数（如 Top 4 = 3 主用 + 1 热备）：`[本组主用, ...热备席, ...其余组主用]`，
+ *   例如 `[A, B, C, D]` → 主 `[A, D, B, C]`、Latest `[B, D, C, A]`、Cursor 3 `[C, D, A, B]`，
+ *   单节点挂掉时在 T=0 秒直接落入空闲热备 `D`，避免撞上兄弟组正在使用的节点；
+ * - 当池成员数 ≤ 分组数（冷启动或降级期间）：退回循环错位。
+ */
+export function buildGroupFallbackOrder(
+  names: readonly string[],
+  slotIndex: number,
+  groupCount: number = CURSOR_DEDICATED_GROUP_NAMES.length
+): string[] {
+  if (names.length <= 1) {
+    return [...names]
+  }
+  if (groupCount <= 1 || names.length <= groupCount) {
+    return rotateMembers(names, slotIndex)
+  }
+  const primaries = names.slice(0, groupCount)
+  const standbys = rotateMembers(names.slice(groupCount), slotIndex)
+  const rotatedPrimaries = rotateMembers(primaries, slotIndex)
+  return [rotatedPrimaries[0], ...standbys, ...rotatedPrimaries.slice(1)]
+}
+
+/**
+ * 把成员以带前缀的内联副本加进顶层 `proxies`（三组共用同一份内联节点，零重复定义），
+ * 并将所有已注入的 Cursor 专用组原地升级为热备优先错位的 `fallback` 池组（主 A→D / Latest B→D / Cursor3 C→D，
  * 移走易变自动组与 `DIRECT`——绝不让 `fallback` 在代理短暂全挂时跌落直连泄露国内 IP）。
  * 没有成员、没有 Cursor 专用组或任一组已注入池副本时不动配置。返回新增的内联节点名（供未知成员清理放行）。
  */
@@ -313,7 +337,7 @@ export function injectCursorStablePool(
     const mergedGroup: FallbackGroupConfig = {
       name,
       type: 'fallback',
-      proxies: [...rotateMembers(nodeNames, slotIndex), ...retainedLeaves],
+      proxies: [...buildGroupFallbackOrder(nodeNames, slotIndex), ...retainedLeaves],
       url: CURSOR_DELAY_TEST_URL,
       ...POOL_HEALTH_CHECK,
       interval: POOL_STAGGERED_HEALTH_INTERVALS[slotIndex] ?? POOL_HEALTH_CHECK.interval

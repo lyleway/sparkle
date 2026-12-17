@@ -128,6 +128,25 @@ describe('createCursorPoolHealthTracker', () => {
     tracker.markSwitched(B, C, START + 120_000)
     assert.deepEqual(tracker.pickReplacements(all, C, START + 180_000), [A, B])
   })
+
+  it('prefers unoccupied hot standby over sibling-occupied nodes and exposes quarantine state', () => {
+    const D = poolNodeNameOf('新加坡 02')
+    const tracker = createCursorPoolHealthTracker()
+    const all = [A, B, C, D]
+    const siblings = new Set([B, C])
+
+    assert.equal(tracker.isQuarantined(A, START), false)
+    tracker.quarantine(A, START + 10_000)
+    assert.equal(tracker.isQuarantined(A, START + 60_000), true)
+    assert.equal(tracker.isQuarantined(A, START + 10_000 + CURSOR_HEALTH_QUARANTINE_MS), false)
+
+    // 兄弟占着 B/C、D 空闲且未隔离：即使 B/C 排在 all 前面，也应优先选空闲热备 D，再回退 B/C
+    assert.deepEqual(tracker.pickReplacements(all, A, START + 60_000, siblings), [D, B, C])
+
+    // 若 D 也在隔离中而 B 未隔离但被占，仍优先健康的 B/C，最后才用隔离的 D
+    tracker.quarantine(D, START + 20_000)
+    assert.deepEqual(tracker.pickReplacements(all, A, START + 60_000, siblings), [B, C, D])
+  })
 })
 
 describe('formatContinuousDuration', () => {

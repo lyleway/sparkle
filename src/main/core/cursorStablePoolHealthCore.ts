@@ -54,8 +54,15 @@ export interface CursorPoolHealthTracker {
   recordDialFailure: (nowMs: number) => CursorHealthVerdict | undefined
   /** 记录一次 Cursor 客户端真实传输断连（30 秒去重）；达阈值时返回劣化结论。 */
   recordClientDisconnect: (nowMs: number) => CursorHealthVerdict | undefined
-  /** 挑选池内替代候选：未隔离成员按池内顺序排前，仍在 15 分钟冷却期的成员按最早到期排后兜底（避免全员冷却时死锁）。 */
-  pickReplacements: (allMembers: readonly string[], failedNode: string, nowMs: number) => string[]
+  /** 挑选池内替代候选：优先未隔离且未被兄弟组占用的席位，其次未隔离被占，再其次冷却中按最早到期兜底（避免全员冷却时死锁）。 */
+  pickReplacements: (
+    allMembers: readonly string[],
+    failedNode: string,
+    nowMs: number,
+    occupiedBySiblings?: ReadonlySet<string>
+  ) => string[]
+  /** 判断某节点当前是否处于 15 分钟隔离期内（顺带清理过期或时钟回拨条目）。 */
+  isQuarantined: (node: string, nowMs: number) => boolean
   /** 仅标记某节点进入 15 分钟冷却隔离（供粘性固定控制器在节点探针死亡或冷却放弃时同步，避免数据面自愈立刻切回）。 */
   quarantine: (node: string, nowMs: number) => void
   /** 完成无重载降级切换后：隔离旧节点并立即把连续计时切到新节点。 */
@@ -149,10 +156,23 @@ export function createCursorPoolHealthTracker(): CursorPoolHealthTracker {
     return undefined
   }
 
+  function isQuarantined(node: string, nowMs: number): boolean {
+    const until = quarantinedUntil.get(node)
+    if (until === undefined) {
+      return false
+    }
+    if (until <= nowMs || until - nowMs > CURSOR_HEALTH_QUARANTINE_MS) {
+      quarantinedUntil.delete(node)
+      return false
+    }
+    return true
+  }
+
   function pickReplacements(
     allMembers: readonly string[],
     failedNode: string,
-    nowMs: number
+    nowMs: number,
+    occupiedBySiblings?: ReadonlySet<string>
   ): string[] {
     for (const [node, until] of quarantinedUntil) {
       // 时钟回拨（until 远超一个隔离期）或已到期一律清除
@@ -160,21 +180,30 @@ export function createCursorPoolHealthTracker(): CursorPoolHealthTracker {
         quarantinedUntil.delete(node)
       }
     }
-    const fresh: string[] = []
-    const cooling: { node: string; until: number }[] = []
+    const freshFree: string[] = []
+    const freshOccupied: string[] = []
+    const coolingFree: { node: string; until: number }[] = []
+    const coolingOccupied: { node: string; until: number }[] = []
     for (const member of allMembers) {
       if (member === failedNode || originalNodeNameOf(member) === undefined) {
         continue
       }
+      const occupied = occupiedBySiblings?.has(member) === true
       const until = quarantinedUntil.get(member)
       if (until === undefined || until <= nowMs) {
-        fresh.push(member)
+        ;(occupied ? freshOccupied : freshFree).push(member)
       } else {
-        cooling.push({ node: member, until })
+        ;(occupied ? coolingOccupied : coolingFree).push({ node: member, until })
       }
     }
-    cooling.sort((a, b) => a.until - b.until)
-    return [...fresh, ...cooling.map((item) => item.node)]
+    coolingFree.sort((a, b) => a.until - b.until)
+    coolingOccupied.sort((a, b) => a.until - b.until)
+    return [
+      ...freshFree,
+      ...freshOccupied,
+      ...coolingFree.map((item) => item.node),
+      ...coolingOccupied.map((item) => item.node)
+    ]
   }
 
   function quarantine(node: string, nowMs: number): void {
@@ -202,6 +231,7 @@ export function createCursorPoolHealthTracker(): CursorPoolHealthTracker {
     recordDialFailure,
     recordClientDisconnect,
     pickReplacements,
+    isQuarantined,
     quarantine,
     markSwitched,
     reset

@@ -31,7 +31,7 @@ describe('maintainCursorStablePool: building the pool', () => {
 
     const outcome = await run(world)
 
-    assert.deepEqual(membersOf(world), ['台湾-a', '台湾-c', '韩国-d'])
+    assert.deepEqual(membersOf(world), ['台湾-a', '台湾-c', '韩国-d', '新加坡-e'])
     assert.equal(membersOf(world).length, CURSOR_STABLE_POOL_SIZE)
     assert.equal(outcome.changed, true)
     assert.deepEqual(world.applied, [PROFILE], 'one reload for the whole pool, not one per seat')
@@ -54,7 +54,7 @@ describe('maintainCursorStablePool: building the pool', () => {
 
     await run(world)
 
-    assert.deepEqual(membersOf(world), ['台湾-b', '台湾-c', '韩国-d'])
+    assert.deepEqual(membersOf(world), ['台湾-b', '台湾-c', '韩国-d', '新加坡-e'])
     const probedA = world.walkCalls.filter((call) => call.includes('台湾-a')).length
     assert.equal(probedA, 1, '台湾-a must not be re-probed when filling later seats')
   })
@@ -64,7 +64,7 @@ describe('maintainCursorStablePool: building the pool', () => {
 
     await run(world)
 
-    assert.deepEqual(membersOf(world), ['台湾-b', '台湾-c', '韩国-d'])
+    assert.deepEqual(membersOf(world), ['台湾-b', '台湾-c', '韩国-d', '新加坡-e'])
     const probedA = world.walkCalls.filter((call) => call.includes('台湾-a')).length
     assert.equal(probedA, 1, 'deferred slow candidate must not be re-probed in later seats')
   })
@@ -147,7 +147,7 @@ describe('maintainCursorStablePool: building the pool', () => {
     await run(world)
 
     assert.equal(world.stored?.profileId, PROFILE)
-    assert.deepEqual(membersOf(world), ['台湾-a', '台湾-c', '韩国-d'])
+    assert.deepEqual(membersOf(world), ['台湾-a', '台湾-c', '韩国-d', '新加坡-e'])
   })
 })
 
@@ -205,8 +205,13 @@ describe('maintainCursorStablePool: when filling cannot proceed', () => {
 describe('maintainCursorStablePool: members that stop working', () => {
   it('evicts a member only after it was seen dead in consecutive rounds, then fills the seat', async () => {
     const world = worldOf({
-      stored: poolOf(['台湾-a', '台湾-c', '韩国-d']),
-      livenessProbe: livenessOf({ '台湾-a': true, '台湾-c': false, '韩国-d': true })
+      stored: poolOf(['台湾-a', '台湾-c', '韩国-d', '新加坡-e']),
+      livenessProbe: livenessOf({
+        '台湾-a': true,
+        '台湾-c': false,
+        '韩国-d': true,
+        '新加坡-e': true
+      })
     })
 
     for (let round = 1; round < DEAD_STRIKES_TO_EVICT; round += 1) {
@@ -219,64 +224,69 @@ describe('maintainCursorStablePool: members that stop working', () => {
     const outcome = await run(world)
 
     assert.equal(outcome.changed, true)
-    assert.deepEqual(membersOf(world), ['台湾-a', '韩国-d', '新加坡-e'])
+    assert.deepEqual(membersOf(world), ['台湾-a', '韩国-d', '新加坡-e', '日本-f'])
     assert.ok('台湾-c' in (world.stored?.retiredAtMs ?? {}), 'the evicted node cools down')
     assert.deepEqual(world.applied, [PROFILE])
   })
 
   it('does not take the evicted node back while it cools down, and does after the cooldown', async () => {
     const cooling = (): PoolState =>
-      poolOf(['台湾-a', '韩国-d'], { retiredAtMs: { '台湾-c': START } })
+      poolOf(['台湾-a', '韩国-d', '日本-f'], { retiredAtMs: { '台湾-c': START } })
     const world = worldOf({
       stored: cooling(),
-      livenessProbe: livenessOf({ '台湾-a': true, '韩国-d': true }),
-      ranked: ['台湾-c', '台湾-a', '韩国-d', '新加坡-e']
+      livenessProbe: livenessOf({ '台湾-a': true, '韩国-d': true, '日本-f': true }),
+      ranked: ['台湾-c', '台湾-a', '韩国-d', '日本-f', '新加坡-e']
     })
 
     await run(world)
     assert.deepEqual(
       membersOf(world),
-      ['台湾-a', '韩国-d', '新加坡-e'],
+      ['台湾-a', '韩国-d', '日本-f', '新加坡-e'],
       '台湾-c is still cooling down'
     )
 
     world.stored = cooling()
     world.nowMs = START + RETIRE_TTL_MS
     await run(world)
-    assert.deepEqual(membersOf(world), ['台湾-a', '韩国-d', '台湾-c'])
+    assert.deepEqual(membersOf(world), ['台湾-a', '韩国-d', '日本-f', '台湾-c'])
   })
 
   it('treats every member being dead at once as a local outage and keeps the pool', async () => {
     const world = worldOf({
-      stored: poolOf(['台湾-a', '台湾-c', '韩国-d']),
-      livenessProbe: livenessOf({ '台湾-a': false, '台湾-c': false, '韩国-d': false })
+      stored: poolOf(['台湾-a', '台湾-c', '韩国-d', '新加坡-e']),
+      livenessProbe: livenessOf({
+        '台湾-a': false,
+        '台湾-c': false,
+        '韩国-d': false,
+        '新加坡-e': false
+      })
     })
 
     for (let round = 0; round <= DEAD_STRIKES_TO_EVICT; round += 1) {
       await run(world)
     }
 
-    assert.deepEqual(membersOf(world), ['台湾-a', '台湾-c', '韩国-d'])
+    assert.deepEqual(membersOf(world), ['台湾-a', '台湾-c', '韩国-d', '新加坡-e'])
     assert.deepEqual(world.saved, [])
     assert.deepEqual(world.applied, [])
   })
 
   it('drops members that left the subscription without a cooldown and fills their seats', async () => {
     const world = worldOf({
-      stored: poolOf(['台湾-a', 'renamed-node', '韩国-d']),
-      livenessProbe: livenessOf({ '台湾-a': true, '韩国-d': true })
+      stored: poolOf(['台湾-a', 'renamed-node', '韩国-d', '新加坡-e']),
+      livenessProbe: livenessOf({ '台湾-a': true, '韩国-d': true, '新加坡-e': true })
     })
 
     await run(world)
 
-    assert.deepEqual(membersOf(world), ['台湾-a', '韩国-d', '台湾-c'])
+    assert.deepEqual(membersOf(world), ['台湾-a', '韩国-d', '新加坡-e', '台湾-c'])
     assert.deepEqual(world.stored?.retiredAtMs, {})
   })
 
   it('re-applies the config when the kernel runs a different pool than the state says', async () => {
     const world = worldOf({
-      stored: poolOf(['台湾-a', '台湾-c', '韩国-d']),
-      livenessProbe: livenessOf({ '台湾-a': true, '台湾-c': true })
+      stored: poolOf(['台湾-a', '台湾-c', '韩国-d', '新加坡-e']),
+      livenessProbe: livenessOf({ '台湾-a': true, '台湾-c': true, '韩国-d': true })
     })
 
     const outcome = await run(world)
@@ -287,7 +297,7 @@ describe('maintainCursorStablePool: members that stop working', () => {
 
   it('applies a pool when the controller is reachable but the pool group is missing', async () => {
     const world = worldOf({
-      stored: poolOf(['台湾-a', '台湾-c', '韩国-d']),
+      stored: poolOf(['台湾-a', '台湾-c', '韩国-d', '新加坡-e']),
       livenessProbe: { kind: 'missing' }
     })
 
@@ -298,8 +308,13 @@ describe('maintainCursorStablePool: members that stop working', () => {
 
   it('leaves a healthy, complete, consistent pool alone without throughput eviction', async () => {
     const world = worldOf({
-      stored: poolOf(['台湾-a', '台湾-c', '韩国-d']),
-      livenessProbe: livenessOf({ '台湾-a': true, '台湾-c': true, '韩国-d': true })
+      stored: poolOf(['台湾-a', '台湾-c', '韩国-d', '新加坡-e']),
+      livenessProbe: livenessOf({
+        '台湾-a': true,
+        '台湾-c': true,
+        '韩国-d': true,
+        '新加坡-e': true
+      })
     })
 
     const outcome = await run(world)
@@ -327,20 +342,22 @@ describe('maintainCursorStablePool: real-IP domain deduplication, protocol-agnos
         entry('台湾 02', 'tw02.example.com'),
         entry('日本 02', 'jp02.example.com'),
         entry('韩国 01', 'kr01.example.com'),
-        entry('新加坡 01', 'sg01.example.com')
+        entry('新加坡 01', 'sg01.example.com'),
+        entry('美国 01', 'us01.example.com')
       ),
-      ranked: ['台湾 02', '日本 02', '韩国 01', '新加坡 01'],
+      ranked: ['台湾 02', '日本 02', '韩国 01', '新加坡 01', '美国 01'],
       resolvedDomains: new Map([
         ['tw02.example.com', ['203.0.113.0/24']],
         ['jp02.example.com', ['203.0.113.0/24']],
         ['kr01.example.com', ['198.51.100.0/24']],
-        ['sg01.example.com', ['192.0.2.0/24']]
+        ['sg01.example.com', ['192.0.2.0/24']],
+        ['us01.example.com', ['198.19.1.0/24']]
       ])
     })
 
     await run(world)
 
-    assert.deepEqual(membersOf(world), ['台湾 02', '韩国 01', '新加坡 01'])
+    assert.deepEqual(membersOf(world), ['台湾 02', '韩国 01', '新加坡 01', '美国 01'])
   })
 
   it('ranks TCP and hysteria2/UDP strictly by stability and latency with zero protocol bias across distinct domains', async () => {
@@ -349,15 +366,16 @@ describe('maintainCursorStablePool: real-IP domain deduplication, protocol-agnos
         entry('日本 HY2-1', 'u1.example.com', 'hysteria2'),
         entry('台湾 TCP-1', 't1.example.com', 'trojan'),
         entry('韩国 HY2-2', 'u2.example.com', 'hysteria2'),
-        entry('新加坡 TCP-2', 't2.example.com', 'vless')
+        entry('新加坡 TCP-2', 't2.example.com', 'vless'),
+        entry('美国 TCP-3', 't3.example.com', 'vless')
       ),
-      ranked: ['日本 HY2-1', '台湾 TCP-1', '韩国 HY2-2', '新加坡 TCP-2']
+      ranked: ['日本 HY2-1', '台湾 TCP-1', '韩国 HY2-2', '新加坡 TCP-2', '美国 TCP-3']
     })
 
     await run(world)
     assert.deepEqual(
       membersOf(world),
-      ['日本 HY2-1', '台湾 TCP-1', '韩国 HY2-2'],
+      ['日本 HY2-1', '台湾 TCP-1', '韩国 HY2-2', '新加坡 TCP-2'],
       'strictly honors stability/latency rank without protocol bias'
     )
   })
@@ -367,14 +385,20 @@ describe('maintainCursorStablePool: real-IP domain deduplication, protocol-agnos
       entry('台湾 02', 'tw02.example.com', 'hysteria2'),
       entry('日本 HY2', 'jp-hy2.example.com', 'hysteria2'),
       entry('美国 01', 'us01.example.com', 'hysteria2'),
+      entry('欧洲备', 'eu-ok.example.com', 'trojan'),
       entry('韩国 TCP', 'kr-tcp.example.com', 'anytls'),
       entry('新加坡 TCP', 'sg-tcp.example.com', 'trojan')
     )
     const world = worldOf({
       catalog,
       ranked: ['韩国 TCP', '新加坡 TCP'],
-      stored: poolOf(['台湾 02', '日本 HY2', '美国 01']),
-      livenessProbe: livenessOf({ '台湾 02': true, '日本 HY2': true, '美国 01': true }),
+      stored: poolOf(['台湾 02', '欧洲备', '日本 HY2', '美国 01']),
+      livenessProbe: livenessOf({
+        '台湾 02': true,
+        欧洲备: true,
+        '日本 HY2': true,
+        '美国 01': true
+      }),
       evidence: new Map([
         ['日本 HY2', evOf(INCUMBENT_EVICTION_RETIRE_THRESHOLD)],
         ['美国 01', evOf(INCUMBENT_EVICTION_RETIRE_THRESHOLD)]
@@ -384,14 +408,19 @@ describe('maintainCursorStablePool: real-IP domain deduplication, protocol-agnos
 
     const first = await run(world)
     assert.equal(first.changed, true)
-    assert.deepEqual(membersOf(world), ['台湾 02', '日本 HY2', '韩国 TCP'])
+    assert.deepEqual(membersOf(world), ['台湾 02', '欧洲备', '日本 HY2', '韩国 TCP'])
     assert.equal(world.stored?.lastEvictionReloadAtMs, START)
     assert.ok('美国 01' in (world.stored?.retiredAtMs ?? {}))
     assert.deepEqual(world.applied, [PROFILE])
 
     // 6 小时冷却期内，另一个频死节点不得再次触发整配置重载
     world.nowMs = START + INCUMBENT_EVICTION_RELOAD_COOLDOWN_MS - 60_000
-    world.livenessProbe = livenessOf({ '台湾 02': true, '日本 HY2': true, '韩国 TCP': true })
+    world.livenessProbe = livenessOf({
+      '台湾 02': true,
+      欧洲备: true,
+      '日本 HY2': true,
+      '韩国 TCP': true
+    })
     const duringCooldown = await run(world)
     assert.equal(duringCooldown.changed, false)
     assert.equal(world.applied.length, 1)
@@ -400,46 +429,38 @@ describe('maintainCursorStablePool: real-IP domain deduplication, protocol-agnos
     world.nowMs = START + INCUMBENT_EVICTION_RELOAD_COOLDOWN_MS
     const afterCooldown = await run(world)
     assert.equal(afterCooldown.changed, true)
-    assert.deepEqual(membersOf(world), ['台湾 02', '韩国 TCP', '新加坡 TCP'])
+    assert.deepEqual(membersOf(world), ['台湾 02', '欧洲备', '韩国 TCP', '新加坡 TCP'])
     assert.equal(world.applied.length, 2)
   })
 
   it('never retires a protected active node, sole alive node, when recheck flips active, or when no replacement passes', async () => {
-    const baseCatalog = catalogOf(
+    const fourCatalog = catalogOf(
       entry('主节点', 'a.example.com'),
-      entry('备胎', 'b.example.com'),
+      entry('备胎1', 'b1.example.com'),
+      entry('备胎2', 'b2.example.com'),
+      entry('备胎3', 'b3.example.com'),
       entry('替补', 'c.example.com')
     )
     const freqEvidence = new Map([['主节点', evOf(4)]])
 
-    // 1) 活跃流保护：受保护不淘汰
+    // 1) 活跃流保护：受保护不淘汰（构造满 4 席以隔离测试频死淘汰阶段）
     const protectedWorld = worldOf({
-      catalog: baseCatalog,
+      catalog: fourCatalog,
       ranked: ['替补'],
-      stored: poolOf(['主节点', '备胎']),
-      livenessProbe: livenessOf({ 主节点: true, 备胎: true }),
+      stored: poolOf(['主节点', '备胎1', '备胎2', '备胎3']),
+      livenessProbe: livenessOf({ 主节点: true, 备胎1: true, 备胎2: true, 备胎3: true }),
       evidence: freqEvidence,
       protectedMembers: new Set(['主节点'])
     })
-    // 注意：仅 2 席时先补满第 3 席，这里构造满 3 席以隔离测试频死淘汰阶段
-    const threeCatalog = catalogOf(
-      entry('主节点', 'a.example.com'),
-      entry('备胎1', 'b1.example.com'),
-      entry('备胎2', 'b2.example.com'),
-      entry('替补', 'c.example.com')
-    )
-    protectedWorld.catalog = threeCatalog
-    protectedWorld.stored = poolOf(['主节点', '备胎1', '备胎2'])
-    protectedWorld.livenessProbe = livenessOf({ 主节点: true, 备胎1: true, 备胎2: true })
     assert.equal((await run(protectedWorld)).changed, false)
     assert.deepEqual(protectedWorld.applied, [])
 
     // 2) readProtectedMembers 返回 undefined（控制器连接接口异常）：fail-safe 不淘汰
     const unreadableWorld = worldOf({
-      catalog: threeCatalog,
+      catalog: fourCatalog,
       ranked: ['替补'],
-      stored: poolOf(['主节点', '备胎1', '备胎2']),
-      livenessProbe: livenessOf({ 主节点: true, 备胎1: true, 备胎2: true }),
+      stored: poolOf(['主节点', '备胎1', '备胎2', '备胎3']),
+      livenessProbe: livenessOf({ 主节点: true, 备胎1: true, 备胎2: true, 备胎3: true }),
       evidence: freqEvidence,
       protectedMembers: undefined
     })
@@ -448,10 +469,10 @@ describe('maintainCursorStablePool: real-IP domain deduplication, protocol-agnos
     // 3) TOCTOU 二次复核：首次空闲，探测替补后变为活跃 → 放弃提交、零重载
     let checks = 0
     const toctouWorld = worldOf({
-      catalog: threeCatalog,
+      catalog: fourCatalog,
       ranked: ['替补'],
-      stored: poolOf(['主节点', '备胎1', '备胎2']),
-      livenessProbe: livenessOf({ 主节点: true, 备胎1: true, 备胎2: true }),
+      stored: poolOf(['主节点', '备胎1', '备胎2', '备胎3']),
+      livenessProbe: livenessOf({ 主节点: true, 备胎1: true, 备胎2: true, 备胎3: true }),
       evidence: freqEvidence,
       protectedMembers: () => {
         checks += 1
@@ -464,10 +485,10 @@ describe('maintainCursorStablePool: real-IP domain deduplication, protocol-agnos
 
     // 4) 唯一存活成员严禁淘汰
     const soleAliveWorld = worldOf({
-      catalog: threeCatalog,
+      catalog: fourCatalog,
       ranked: ['替补'],
-      stored: poolOf(['主节点', '备胎1', '备胎2']),
-      livenessProbe: livenessOf({ 主节点: true, 备胎1: false, 备胎2: false }),
+      stored: poolOf(['主节点', '备胎1', '备胎2', '备胎3']),
+      livenessProbe: livenessOf({ 主节点: true, 备胎1: false, 备胎2: false, 备胎3: false }),
       evidence: freqEvidence,
       protectedMembers: new Set()
     })
@@ -476,34 +497,35 @@ describe('maintainCursorStablePool: real-IP domain deduplication, protocol-agnos
 
     // 5) 没有合格替补时不淘汰原成员、零重载
     const noReplacementWorld = worldOf({
-      catalog: threeCatalog,
+      catalog: fourCatalog,
       ranked: ['替补'],
       failing: new Set(['替补']),
-      stored: markEvictionReload(poolOf(['主节点', '备胎1', '备胎2']), 0),
-      livenessProbe: livenessOf({ 主节点: true, 备胎1: true, 备胎2: true }),
+      stored: markEvictionReload(poolOf(['主节点', '备胎1', '备胎2', '备胎3']), 0),
+      livenessProbe: livenessOf({ 主节点: true, 备胎1: true, 备胎2: true, 备胎3: true }),
       evidence: freqEvidence,
       protectedMembers: new Set()
     })
     assert.equal((await run(noReplacementWorld)).changed, false)
-    assert.deepEqual(membersOf(noReplacementWorld), ['主节点', '备胎1', '备胎2'])
+    assert.deepEqual(membersOf(noReplacementWorld), ['主节点', '备胎1', '备胎2', '备胎3'])
     assert.deepEqual(noReplacementWorld.applied, [])
   })
 
   it('signals needsLivenessRecheck without reloading on cold-started loaded members, and signals hasPendingDeadCheck on first dead strike', async () => {
-    const threeCatalog = catalogOf(
+    const fourCatalog = catalogOf(
       entry('主节点', 'a.example.com'),
       entry('备胎1', 'b1.example.com'),
       entry('备胎2', 'b2.example.com'),
+      entry('备胎3', 'b3.example.com'),
       entry('替补', 'c.example.com')
     )
     const world = worldOf({
-      catalog: threeCatalog,
+      catalog: fourCatalog,
       ranked: ['替补'],
-      stored: poolOf(['主节点', '备胎1', '备胎2']),
+      stored: poolOf(['主节点', '备胎1', '备胎2', '备胎3']),
       livenessProbe: {
         kind: 'ok',
         liveness: {
-          loaded: new Set(['主节点', '备胎1', '备胎2']),
+          loaded: new Set(['主节点', '备胎1', '备胎2', '备胎3']),
           observed: new Map()
         }
       }
@@ -520,11 +542,12 @@ describe('maintainCursorStablePool: real-IP domain deduplication, protocol-agnos
     world.livenessProbe = {
       kind: 'ok',
       liveness: {
-        loaded: new Set(['主节点', '备胎1', '备胎2']),
+        loaded: new Set(['主节点', '备胎1', '备胎2', '备胎3']),
         observed: new Map([
           ['主节点', true],
           ['备胎1', false],
-          ['备胎2', true]
+          ['备胎2', true],
+          ['备胎3', true]
         ])
       }
     }
@@ -537,6 +560,6 @@ describe('maintainCursorStablePool: real-IP domain deduplication, protocol-agnos
     const strike2 = await run(world)
     assert.equal(strike2.changed, true)
     assert.equal(strike2.hasPendingDeadCheck, false)
-    assert.deepEqual(membersOf(world), ['主节点', '备胎2', '替补'])
+    assert.deepEqual(membersOf(world), ['主节点', '备胎2', '备胎3', '替补'])
   })
 })

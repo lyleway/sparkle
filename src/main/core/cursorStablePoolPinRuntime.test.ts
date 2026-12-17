@@ -2,15 +2,20 @@ import assert from 'node:assert/strict'
 import { afterEach, before, beforeEach, describe, it, mock } from 'node:test'
 import { setImmediate as nextMacrotask } from 'node:timers/promises'
 import {
+  CURSOR_3_DEDICATED_GROUP_NAME,
   CURSOR_DEDICATED_GROUP_NAME,
   CURSOR_DEDICATED_GROUP_NAMES,
-  CURSOR_DELAY_TEST_URL
+  CURSOR_DELAY_TEST_URL,
+  CURSOR_LATEST_DEDICATED_GROUP_NAME
 } from './cursorProxyGroup'
 import { POOL_HEALTH_CHECK, poolNodeNameOf } from './cursorStablePoolCore'
 import type * as PinRuntime from './cursorStablePoolPinRuntime'
 
 const A = poolNodeNameOf('日本 02')
 const B = poolNodeNameOf('台湾 01')
+const C = poolNodeNameOf('新加坡 01')
+const D = poolNodeNameOf('新加坡 02')
+const ALL_NODES = [A, B, C, D]
 const POLL_INTERVAL_MS = 3000
 
 interface Group {
@@ -24,6 +29,7 @@ const world = {
   groups: {} as Record<string, Group>,
   alive: new Set<string>(),
   probed: new Set<string>(),
+  quarantined: new Set<string>(),
   detailError: undefined as Error | undefined,
   detailCalls: 0,
   proxiesCalls: 0,
@@ -40,6 +46,7 @@ function resetWorld(): void {
   )
   world.alive = new Set([A, B])
   world.probed = new Set([A, B])
+  world.quarantined = new Set()
   world.detailError = undefined
   world.detailCalls = 0
   world.proxiesCalls = 0
@@ -52,6 +59,7 @@ function installMocks(): void {
     exports: {
       observeCursorActiveNode: (): void => undefined,
       quarantineCursorNode: (): void => undefined,
+      isCursorNodeQuarantined: (node: string): boolean => world.quarantined.has(node),
       resetCursorHealthTracker: (): void => undefined
     }
   })
@@ -79,7 +87,7 @@ function installMocks(): void {
         world.proxiesCalls += 1
         return {
           proxies: Object.fromEntries(
-            [A, B].map((name) => [
+            ALL_NODES.map((name) => [
               name,
               {
                 alive: world.alive.has(name),
@@ -262,5 +270,44 @@ describe('cursorStablePoolPinRuntime', () => {
 
     await tick(3)
     assert.equal(world.proxiesCalls, 1, 'steady-state pinned ticks never call /proxies')
+  })
+
+  it('rebalances colliding pinned groups onto an unoccupied alive seat while skipping quarantined nodes', async () => {
+    world.groups = {
+      [CURSOR_DEDICATED_GROUP_NAME]: { type: 'Fallback', now: B, fixed: B, all: [A, D, B, C] },
+      [CURSOR_LATEST_DEDICATED_GROUP_NAME]: {
+        type: 'Fallback',
+        now: B,
+        fixed: B,
+        all: [B, D, C, A]
+      },
+      [CURSOR_3_DEDICATED_GROUP_NAME]: { type: 'Fallback', now: C, fixed: C, all: [C, D, A, B] }
+    }
+    world.alive = new Set([A, B, C, D])
+    world.probed = new Set([A, B, C, D])
+    world.quarantined = new Set([A, D])
+    runtime.startCursorStablePoolPin()
+
+    // 所有空闲席位均处于隔离期：不拉取 /proxies，不触发改钉
+    await tick()
+    assert.equal(world.proxiesCalls, 0)
+    assert.equal(world.groups[CURSOR_DEDICATED_GROUP_NAME].fixed, B)
+
+    // 热备 D 脱离隔离期：保留首位归属 B 的 Latest，将冲突的主组平滑改钉到空闲热备 D
+    world.quarantined = new Set([A])
+    await tick()
+    assert.equal(world.proxiesCalls, 1)
+    assert.equal(world.groups[CURSOR_DEDICATED_GROUP_NAME].fixed, D)
+    assert.equal(world.groups[CURSOR_LATEST_DEDICATED_GROUP_NAME].fixed, B)
+    assert.equal(world.groups[CURSOR_3_DEDICATED_GROUP_NAME].fixed, C)
+    assert.ok(
+      world.logs.includes(
+        `[CursorStablePool]: [${CURSOR_DEDICATED_GROUP_NAME}] rebalanced 台湾 01 -> 新加坡 02 (avoid shared node)\n`
+      )
+    )
+
+    // 散开后稳态 3 组各占不同节点：后续轮询 0 次拉取 /proxies
+    await tick(3)
+    assert.equal(world.proxiesCalls, 1)
   })
 })

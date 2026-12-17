@@ -1,11 +1,18 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
-import { CURSOR_DEDICATED_GROUP_NAME, CURSOR_DELAY_TEST_URL } from './cursorProxyGroup'
+import {
+  CURSOR_3_DEDICATED_GROUP_NAME,
+  CURSOR_DEDICATED_GROUP_NAME,
+  CURSOR_DELAY_TEST_URL,
+  CURSOR_LATEST_DEDICATED_GROUP_NAME
+} from './cursorProxyGroup'
 import {
   applyResolvedDomains,
+  buildGroupFallbackOrder,
   CURSOR_POOL_MAX_CANDIDATES,
   CURSOR_POOL_MAX_UNMEASURED_FAILURES,
   CURSOR_POOL_MIN_THROUGHPUT_KBPS,
+  CURSOR_STABLE_POOL_SIZE,
   failureDomainOf,
   injectCursorStablePool,
   isCursorBlockedNodeName,
@@ -13,6 +20,7 @@ import {
   omitStablePoolNodes,
   originalNodeNameOf,
   planPoolAdmissions,
+  POOL_STAGGERED_HEALTH_INTERVALS,
   poolNodeNameOf,
   resolvePoolLiveness,
   resolveStablePoolMembers,
@@ -480,6 +488,40 @@ describe('injectCursorStablePool', () => {
 
   it('works on a profile without any proxy-groups', () => {
     assert.deepEqual(injectCursorStablePool({} as unknown as MihomoConfig, members), [])
+  })
+
+  it('uses 4-seat pool capacity with hot-standby-first fallback order and staggered intervals across all 3 Cursor groups', () => {
+    assert.equal(CURSOR_STABLE_POOL_SIZE, 4)
+    const four = [node('A'), node('B'), node('C'), node('D')]
+    const [pA, pB, pC, pD] = four.map((n) => poolNodeNameOf(String(n.name)))
+
+    assert.deepEqual(buildGroupFallbackOrder([pA, pB, pC, pD], 0), [pA, pD, pB, pC])
+    assert.deepEqual(buildGroupFallbackOrder([pA, pB, pC, pD], 1), [pB, pD, pC, pA])
+    assert.deepEqual(buildGroupFallbackOrder([pA, pB, pC, pD], 2), [pC, pD, pA, pB])
+    assert.deepEqual(buildGroupFallbackOrder([pA, pB, pC], 1), [pB, pC, pA])
+
+    const profile = {
+      'proxy-groups': [
+        { name: CURSOR_DEDICATED_GROUP_NAME, type: 'select', proxies: ['DIRECT'] },
+        { name: CURSOR_LATEST_DEDICATED_GROUP_NAME, type: 'select', proxies: ['DIRECT'] },
+        { name: CURSOR_3_DEDICATED_GROUP_NAME, type: 'select', proxies: ['DIRECT'] }
+      ]
+    } as unknown as MihomoConfig
+
+    const injected = injectCursorStablePool(profile, four)
+    assert.deepEqual(injected, [pA, pB, pC, pD])
+    assert.equal((profile.proxies as unknown as Json[]).length, 4)
+
+    const mainGroup = groupsOf(profile).find((g) => g.name === CURSOR_DEDICATED_GROUP_NAME)
+    const latestGroup = groupsOf(profile).find((g) => g.name === CURSOR_LATEST_DEDICATED_GROUP_NAME)
+    const thirdGroup = groupsOf(profile).find((g) => g.name === CURSOR_3_DEDICATED_GROUP_NAME)
+
+    assert.deepEqual(mainGroup?.proxies, [pA, pD, pB, pC])
+    assert.equal(mainGroup?.interval, POOL_STAGGERED_HEALTH_INTERVALS[0])
+    assert.deepEqual(latestGroup?.proxies, [pB, pD, pC, pA])
+    assert.equal(latestGroup?.interval, POOL_STAGGERED_HEALTH_INTERVALS[1])
+    assert.deepEqual(thirdGroup?.proxies, [pC, pD, pA, pB])
+    assert.equal(thirdGroup?.interval, POOL_STAGGERED_HEALTH_INTERVALS[2])
   })
 })
 
