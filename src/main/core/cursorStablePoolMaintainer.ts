@@ -2,9 +2,9 @@
 //         cursorStablePoolCore::CURSOR_STABLE_POOL_SIZE/CURSOR_POOL_MAX_ADMISSION_DELAY_MS/planPoolAdmissions/PoolCatalogEntry/PoolCandidate/PoolLiveness/PoolWalkOutcome (POS: Cursor 稳定池的纯逻辑) ·
 //         cursorStablePoolRetireCore (POS: 在位劣化安全淘汰与按需 DNS 预取纯决策) ·
 //         cursorStablePoolState (POS: Cursor 稳定池的持久状态与纯转移)
-// [OUTPUT] INCUMBENT_EVICTION_RETIRE_THRESHOLD · INCUMBENT_DAILY_EVICTION_RETIRE_THRESHOLD · INCUMBENT_DEGRADED_DAILY_EVICTION_THRESHOLD · INCUMBENT_EVICTION_RELOAD_COOLDOWN_MS · PoolCatalog · PoolLivenessProbe · PoolPorts · PoolRuntimeMemory · MaintenanceOutcome · INITIAL_POOL_MEMORY · maintainCursorStablePool
+// [OUTPUT] INCUMBENT_EVICTION_RETIRE_THRESHOLD · INCUMBENT_DAILY_EVICTION_RETIRE_THRESHOLD · INCUMBENT_DEGRADED_DAILY_EVICTION_THRESHOLD · INCUMBENT_EVICTION_RELOAD_COOLDOWN_MS · INCUMBENT_EMERGENCY_RELOAD_COOLDOWN_MS · PoolCatalog · PoolLivenessProbe · PoolPorts · PoolRuntimeMemory · MaintenanceOutcome · INITIAL_POOL_MEMORY · maintainCursorStablePool
 // [POS] Cursor 稳定池的维护编排：刷新稳定度台账 → 对账订阅与成员 → 记存活 → 真实 IP 故障域去重 + 全协议公平按稳定度→延迟补位 →
-//       带三道安全闸门（目标节点无活跃连接双复核保护，且顶层内联副本热重载经实核验证不切断兄弟 Cursor 长流 + 6 小时重载限频 + 先验 Bucket 0/1/2 优质/未测替补再淘汰）的在位劣化安全淘汰；成员集合变化时落盘并让内核采用新配置。
+//       带三道安全闸门（目标节点无活跃连接双复核保护 + 常规 6h 单席 / 健康席位不足 3 席时 1h 紧急批量替换全部空闲 `bad` 席位 + 先验 Bucket 0/1/2 优质/未测替补再淘汰）的在位劣化安全淘汰；成员集合变化时落盘并让内核采用新配置。
 // 探测、订阅读取、DNS 解析、控制器与时钟全部由端口注入，本模块不碰 IO，行为可以脱离 mihomo 直接测试。
 
 import type { NodeEvidence } from './cursorNodeEvidenceCore'
@@ -19,15 +19,17 @@ import {
 } from './cursorStablePoolCore'
 import {
   applyResolvedDomainsToMap,
+  canAttemptIncumbentRetire,
   collectDnsPrefetchNames,
   filterHealthyReplacementCandidates,
+  formatFrequentDeadDetail,
   INCUMBENT_DAILY_EVICTION_RETIRE_THRESHOLD,
   INCUMBENT_DEGRADED_DAILY_EVICTION_THRESHOLD,
+  INCUMBENT_EMERGENCY_RELOAD_COOLDOWN_MS,
   INCUMBENT_EVICTION_RELOAD_COOLDOWN_MS,
   INCUMBENT_EVICTION_RETIRE_THRESHOLD,
-  isEvictionReloadCoolingDown,
-  isFrequentDeadEvidence,
-  pickFrequentDeadIncumbent
+  selectRetireTargets,
+  type FrequentDeadTarget
 } from './cursorStablePoolRetireCore'
 import {
   admitMember,
@@ -46,6 +48,7 @@ import {
 export {
   INCUMBENT_DAILY_EVICTION_RETIRE_THRESHOLD,
   INCUMBENT_DEGRADED_DAILY_EVICTION_THRESHOLD,
+  INCUMBENT_EMERGENCY_RELOAD_COOLDOWN_MS,
   INCUMBENT_EVICTION_RELOAD_COOLDOWN_MS,
   INCUMBENT_EVICTION_RETIRE_THRESHOLD
 }
@@ -334,7 +337,7 @@ async function fillSeats(
   return { state, fillRetryAtMs: 0 }
 }
 
-/** 24h 频死/反复孤立断连在位安全淘汰（单轮最多 1 席）：6h 限频 + 目标节点无活跃连接双复核保护（顶层内联副本热重载不切断兄弟 Cursor 长流，避免三端常驻后台连接饿死淘汰）+ 先验替补再原子替换。 */
+/** 在位劣化安全淘汰：常规健康席位 ≥ 3 守 6h 单席冷却；健康席位 < 3 时启用 1h 紧急冷却并单次重载批量替换全部空闲 `bad` 席位。 */
 async function retireFrequentDeadIncumbent(
   context: RunContext,
   state: PoolState,
@@ -342,60 +345,84 @@ async function retireFrequentDeadIncumbent(
 ): Promise<PoolState> {
   const { ports, evidence } = context
   const nowMs = ports.now()
-  if (!evidence || evidence.size === 0 || !liveness || isEvictionReloadCoolingDown(state, nowMs)) {
-    return state
-  }
-  const hasCandidate = state.members.some((member) =>
-    isFrequentDeadEvidence(evidence.get(member.name))
-  )
-  if (!hasCandidate) {
+  if (
+    !evidence ||
+    evidence.size === 0 ||
+    !liveness ||
+    !canAttemptIncumbentRetire(state, evidence, nowMs)
+  ) {
     return state
   }
   const protectedMembers = ports.readProtectedMembers
     ? await ports.readProtectedMembers().catch(() => undefined)
     : new Set<string>()
-  if (!protectedMembers) {
+  const targets = protectedMembers
+    ? selectRetireTargets(state, liveness, evidence, protectedMembers, nowMs)
+    : []
+  if (targets.length === 0) {
     return state
   }
-  const target = pickFrequentDeadIncumbent(state, liveness, evidence, protectedMembers)
-  if (!target) {
-    return state
-  }
-  const withoutTarget = removeMembers(state, [target.name])
   const ranked = filterHealthyReplacementCandidates(
-    await ensureRankedWithDomains(context, withoutTarget),
+    await ensureRankedWithDomains(context, removeMembers(state, [targets[0].name])),
     evidence
   )
-  const step = await admitNext(
-    context,
-    withoutTarget,
-    ranked,
-    new Set([target.name]),
-    new Set<string>(),
-    new Map<string, number>(),
-    false
-  )
-  const detail = `tier=${target.tier}, short=${target.shortLivedEvictions24h}, ev24h=${target.evictions24h}, ev72h=${target.evictions72h}, disc24h=${target.clientDisconnects24h}, disc72h=${target.clientDisconnects72h}`
-  if (step.kind !== 'admitted') {
-    await ports.log(`deferred retiring degraded member ${target.name} (${detail}): no qualified replacement`)
+  const rejected = new Set<string>()
+  const deferred = new Map<string, number>()
+  const excluded = new Set(targets.map((item) => item.name))
+  const planned: Array<{ target: FrequentDeadTarget; replacement: string; detail: string }> = []
+  let probeState = state
+  for (const target of targets) {
+    const withoutTarget = removeMembers(probeState, [target.name])
+    const step = await admitNext(
+      context,
+      withoutTarget,
+      ranked,
+      excluded,
+      rejected,
+      deferred,
+      false
+    )
+    if (step.kind !== 'admitted') {
+      await ports.log(
+        `deferred retiring degraded member ${target.name} (${formatFrequentDeadDetail(target)}): no qualified replacement`
+      )
+      continue
+    }
+    excluded.add(step.node)
+    probeState = admitMember(withoutTarget, step.node)
+    planned.push({ target, replacement: step.node, detail: step.detail })
+  }
+  if (planned.length === 0) {
     return state
   }
-  if (ports.readProtectedMembers) {
-    const rechecked = await ports.readProtectedMembers().catch(() => undefined)
-    if (!rechecked || rechecked.has(target.name)) {
+  const rechecked = ports.readProtectedMembers
+    ? await ports.readProtectedMembers().catch(() => undefined)
+    : new Set<string>()
+  const confirmed = planned.filter(
+    (item) => Boolean(rechecked) && !rechecked?.has(item.target.name)
+  )
+  for (const item of planned) {
+    if (!confirmed.includes(item)) {
       await ports.log(
-        `deferred retiring degraded member ${target.name}: became active during replacement probe`
+        `deferred retiring degraded member ${item.target.name}: became active during replacement probe`
       )
-      return state
     }
   }
-  await ports.log(
-    `retired degraded member ${target.name} (${detail}), replaced with ${step.node} (${step.detail})`
-  )
-  return markEvictionReload(
-    admitMember(evictMembers(state, [target.name], nowMs), step.node),
+  if (confirmed.length === 0) {
+    return state
+  }
+  let nextState = evictMembers(
+    state,
+    confirmed.map((item) => item.target.name),
     nowMs
   )
+  for (const item of confirmed) {
+    nextState = admitMember(nextState, item.replacement)
+    await ports.log(
+      `retired degraded member ${item.target.name} (${formatFrequentDeadDetail(item.target)}), replaced with ${item.replacement} (${item.detail})`
+    )
+  }
+  return markEvictionReload(nextState, nowMs)
 }
 
 /**

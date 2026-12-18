@@ -46,8 +46,8 @@ interface FallbackGroupConfig extends ProxyGroupConfig {
   lazy: boolean
 }
 
-/** 池容量：3 个 Cursor 专用组各占 1 个主用席位 + 1 个常驻热备席位（Top 4），任一节点挂掉时受影响组直接热切到空闲热备，不与兄弟组撞车。 */
-export const CURSOR_STABLE_POOL_SIZE = 4
+/** 池容量：3 个 Cursor 专用组各占 1 个主用席位 + 2 个常驻热备席位（Top 5），即使连续两个节点故障仍保有 3 个独立健康席位，无需被迫共用。 */
+export const CURSOR_STABLE_POOL_SIZE = 5
 
 /** 单次补位最多顺次验证的候选数：足够覆盖优先档位，又避免坏网时漫无止境地扫描全量订阅。 */
 export const CURSOR_POOL_MAX_CANDIDATES = 8
@@ -292,7 +292,7 @@ export function buildGroupFallbackOrder(
 
 /**
  * 把成员以带前缀的内联副本加进顶层 `proxies`（三组共用同一份内联节点，零重复定义），
- * 并将所有已注入的 Cursor 专用组原地升级为热备优先错位的 `fallback` 池组（主 A→D / Latest B→D / Cursor3 C→D，
+ * 并将所有已注入的 Cursor 专用组原地升级为双热备错位优先的 `fallback` 池组（主 A→D→E / Latest B→E→D / Cursor3 C→D→E，
  * 移走易变自动组与 `DIRECT`——绝不让 `fallback` 在代理短暂全挂时跌落直连泄露国内 IP）。
  * 没有成员、没有 Cursor 专用组或任一组已注入池副本时不动配置。返回新增的内联节点名（供未知成员清理放行）。
  */

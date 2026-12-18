@@ -60,7 +60,8 @@ function resetWorld(): void {
           makeProxy('日本 01', '1.1.1.1'),
           makeProxy('日本 02', '2.2.2.2'),
           makeProxy('韩国 01', '3.3.3.3'),
-          makeProxy('美国 01', '4.4.4.4')
+          makeProxy('美国 01', '4.4.4.4'),
+          makeProxy('新加坡 01', '5.5.5.5')
         ]
       }
     ]
@@ -69,7 +70,8 @@ function resetWorld(): void {
     ['日本 01', 40],
     ['日本 02', 50],
     ['韩国 01', 60],
-    ['美国 01', 70]
+    ['美国 01', 70],
+    ['新加坡 01', 80]
   ])
   world.providersError = undefined
   world.proxiesResponse = {}
@@ -78,7 +80,8 @@ function resetWorld(): void {
     ['日本 01', 42],
     ['日本 02', 52],
     ['韩国 01', 62],
-    ['美国 01', 72]
+    ['美国 01', 72],
+    ['新加坡 01', 82]
   ])
   world.evidence = new Map()
   world.throughputKbps = 600
@@ -242,7 +245,8 @@ describe('cursorStablePoolRuntime maintenance loop', () => {
         makeProxy('日本 01', '1.1.1.1'),
         makeProxy('日本 02', '2.2.2.2'),
         makeProxy('韩国 01', '3.3.3.3'),
-        makeProxy('美国 01', '4.4.4.4')
+        makeProxy('美国 01', '4.4.4.4'),
+        makeProxy('新加坡 01', '5.5.5.5')
       ]
     })
     world.providerDelays = new Map([
@@ -252,7 +256,8 @@ describe('cursorStablePoolRuntime maintenance loop', () => {
       ['日本 01', 40],
       ['日本 02', 50],
       ['韩国 01', 60],
-      ['美国 01', 70]
+      ['美国 01', 70],
+      ['新加坡 01', 80]
     ])
     world.leafDelay = new Map<string, number | Error>([
       ['零延迟', 0],
@@ -261,7 +266,8 @@ describe('cursorStablePoolRuntime maintenance loop', () => {
       ['日本 01', 42],
       ['日本 02', 52],
       ['韩国 01', 62],
-      ['美国 01', 72]
+      ['美国 01', 72],
+      ['新加坡 01', 82]
     ])
 
     await runtime.runCursorStablePoolMaintenance()
@@ -278,7 +284,8 @@ describe('cursorStablePoolRuntime maintenance loop', () => {
       [poolNodeNameOf('日本 01')]: { alive: false, history: [{ delay: 0 }] },
       [poolNodeNameOf('日本 02')]: { alive: true, history: [{ delay: 50 }] },
       [poolNodeNameOf('韩国 01')]: { alive: true, history: [{ delay: 60 }] },
-      [poolNodeNameOf('美国 01')]: { alive: true, history: [{ delay: 70 }] }
+      [poolNodeNameOf('美国 01')]: { alive: true, history: [{ delay: 70 }] },
+      [poolNodeNameOf('新加坡 01')]: { alive: true, history: [{ delay: 80 }] }
     }
     await runtime.runCursorStablePoolMaintenance()
 

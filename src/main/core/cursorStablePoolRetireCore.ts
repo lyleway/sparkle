@@ -1,9 +1,10 @@
 // [INPUT] cursorNodeEvidenceCore::NodeEvidence/SHORT_LIVED_EVICTION_THRESHOLD/DAILY_EVICTION_THRESHOLD/SOLID_MAX_EVICTIONS_72H/ISOLATED_DISCONNECT_RETIRE_THRESHOLD/ISOLATED_DISCONNECT_DEGRADED_THRESHOLD/GOOD_MAX_FAILURE_RATE/isHealthyReplacementEvidence (POS: 节点稳定度台账评分与短期熔断阈值) ·
+//         cursorProxyGroup::CURSOR_DEDICATED_GROUP_NAMES (POS: Sparkle Cursor 专用组清单) ·
 //         cursorStablePoolCore::applyResolvedDomains/PoolCandidate/PoolCatalogEntry/PoolLiveness (POS: Cursor 稳定池纯逻辑) ·
 //         cursorStablePoolState::PoolState (POS: Cursor 稳定池状态)
-// [OUTPUT] INCUMBENT_EVICTION_RETIRE_THRESHOLD · INCUMBENT_DAILY_EVICTION_RETIRE_THRESHOLD · INCUMBENT_DEGRADED_DAILY_EVICTION_THRESHOLD · INCUMBENT_ISOLATED_DISCONNECT_RETIRE_THRESHOLD · INCUMBENT_DEGRADED_DISCONNECT_RETIRE_THRESHOLD · INCUMBENT_EVICTION_RELOAD_COOLDOWN_MS · DNS_PREFETCH_LIMIT · FrequentDeadTarget · isFrequentDeadEvidence · isEvictionReloadCoolingDown · pickFrequentDeadIncumbent · filterHealthyReplacementCandidates · collectDnsPrefetchNames · applyResolvedDomainsToMap
-// [POS] Cursor 稳定池在位劣化安全淘汰与按需 DNS 预取的纯决策逻辑：判断 6 小时重载冷却、筛选满足确凿劣化条件（`tier === 'bad'`、24h 短命 ≥ 2、24h 联合事故（强换+孤立断连）≥ 4、72h 联合事故 > 3、24h 强换 ≥ 3 且含短命且 Wilson 上界 > 0.5%、72h 单节点孤立真实断连 ≥ 3，或 24h 存在孤立真实断连且联合事故 ≥ 2 且 Wilson 上界 > 0.5%）、
-//       未受活跃流保护且移除后仍保留至少 1 个存活成员的在位节点（单轮最多 1 席），并过滤仅允许 Bucket 0/1/2 优质或未测候选作为替补防拿烂换烂；同时收集/合并需预解析真实 IP 故障域的少量入围节点。
+// [OUTPUT] INCUMBENT_EVICTION_RETIRE_THRESHOLD · INCUMBENT_DAILY_EVICTION_RETIRE_THRESHOLD · INCUMBENT_DEGRADED_DAILY_EVICTION_THRESHOLD · INCUMBENT_ISOLATED_DISCONNECT_RETIRE_THRESHOLD · INCUMBENT_DEGRADED_DISCONNECT_RETIRE_THRESHOLD · INCUMBENT_EVICTION_RELOAD_COOLDOWN_MS · INCUMBENT_EMERGENCY_RELOAD_COOLDOWN_MS · INCUMBENT_HEALTHY_SEAT_FLOOR · DNS_PREFETCH_LIMIT · FrequentDeadTarget · isFrequentDeadEvidence · countHealthyPoolMembers · isEvictionReloadCoolingDown · canAttemptIncumbentRetire · pickFrequentDeadIncumbent · pickFrequentDeadIncumbents · selectRetireTargets · formatFrequentDeadDetail · filterHealthyReplacementCandidates · collectDnsPrefetchNames · applyResolvedDomainsToMap
+// [POS] Cursor 稳定池在位劣化安全淘汰与按需 DNS 预取的纯决策逻辑：常规池内健康席位 ≥ 3 时守住 6 小时重载冷却、单轮最多淘汰 1 席；健康席位 < 3（被迫共用单点风险）时启用 1 小时紧急冷却并允许单次重载批量替换全部空闲 `bad` 席位；
+//       筛选满足确凿劣化条件、未受活跃流保护且移除后仍保留至少 1 个存活成员的在位节点，并过滤仅允许 Bucket 0/1/2 优质或未测候选作为替补防拿烂换烂；同时收集/合并需预解析真实 IP 故障域的少量入围节点。
 
 import {
   DAILY_EVICTION_THRESHOLD,
@@ -15,6 +16,7 @@ import {
   SOLID_MAX_EVICTIONS_72H,
   type NodeEvidence
 } from './cursorNodeEvidenceCore'
+import { CURSOR_DEDICATED_GROUP_NAMES } from './cursorProxyGroup'
 import {
   applyResolvedDomains,
   type PoolCandidate,
@@ -38,8 +40,14 @@ export const INCUMBENT_ISOLATED_DISCONNECT_RETIRE_THRESHOLD = ISOLATED_DISCONNEC
 /** 滚动 24 小时单节点孤立真实业务断连达到该次数且 Wilson 上界突破 0.5% 时，允许在安全闸门保护下提前清退，严保低上界高流量劳模。 */
 export const INCUMBENT_DEGRADED_DISCONNECT_RETIRE_THRESHOLD = ISOLATED_DISCONNECT_DEGRADED_THRESHOLD
 
-/** 频死在位淘汰触发整配置重载的最短间隔（6 小时），避免频繁重载切断 provider 组连接。 */
+/** 常规频死在位淘汰触发整配置重载的最短间隔（6 小时），避免频繁重载切断 provider 组连接。 */
 export const INCUMBENT_EVICTION_RELOAD_COOLDOWN_MS = 6 * 60 * 60 * 1000
+
+/** 池内健康席位低于 3 席（被迫共用单点风险）时的紧急淘汰重载最短间隔（1 小时），尽快补齐 3 个独立健康席位。 */
+export const INCUMBENT_EMERGENCY_RELOAD_COOLDOWN_MS = 60 * 60 * 1000
+
+/** 独立支撑全部 Cursor 专用组所需的最低健康席位数（3 席）；低于此底线即进入紧急清退模式。 */
+export const INCUMBENT_HEALTHY_SEAT_FLOOR = CURSOR_DEDICATED_GROUP_NAMES.length
 
 /** 单轮按需解析真实 IP 故障域时预取的排名前 N 候选上限（控制 DNS 并发规模）。 */
 export const DNS_PREFETCH_LIMIT = 24
@@ -91,25 +99,42 @@ export function isFrequentDeadEvidence(ev: NodeEvidence | undefined): boolean {
   )
 }
 
-/** 是否仍在 6 小时频死重载冷却期内（使用绝对差值防御系统时钟倒拨）。 */
-export function isEvictionReloadCoolingDown(state: PoolState, nowMs: number): boolean {
+/** 统计当前稳定池中未达到确凿劣化门槛的健康席位数（与实时防撞/自愈复用同一 `isFrequentDeadEvidence` 口径）。 */
+export function countHealthyPoolMembers(
+  state: PoolState,
+  evidence: ReadonlyMap<string, NodeEvidence>
+): number {
+  return state.members.filter((member) => !isFrequentDeadEvidence(evidence.get(member.name))).length
+}
+
+/** 是否仍在频死重载冷却期内（支持常规 6 小时与健康席位不足时的 1 小时紧急冷却，绝对差值防御时钟倒拨）。 */
+export function isEvictionReloadCoolingDown(
+  state: PoolState,
+  nowMs: number,
+  cooldownMs: number = INCUMBENT_EVICTION_RELOAD_COOLDOWN_MS
+): boolean {
   return (
     state.lastEvictionReloadAtMs !== undefined &&
-    Math.abs(nowMs - state.lastEvictionReloadAtMs) < INCUMBENT_EVICTION_RELOAD_COOLDOWN_MS
+    Math.abs(nowMs - state.lastEvictionReloadAtMs) < cooldownMs
   )
 }
 
-/** 筛出达到确凿劣化淘汰门槛、未受活跃 Cursor 流保护、且移除后至少还有 1 个存活成员的最高优先级淘汰目标。 */
-export function pickFrequentDeadIncumbent(
+/** 按优先级筛出达到确凿劣化门槛、未受活跃流保护、且整批移除后仍至少留 1 个存活成员的在位淘汰目标列表。 */
+export function pickFrequentDeadIncumbents(
   state: PoolState,
   liveness: PoolLiveness,
   evidence: ReadonlyMap<string, NodeEvidence>,
-  protectedMembers: ReadonlySet<string>
-): FrequentDeadTarget | undefined {
+  protectedMembers: ReadonlySet<string>,
+  options?: { readonly maxTargets?: number; readonly badOnly?: boolean }
+): FrequentDeadTarget[] {
   if (state.members.length < 2) {
-    return undefined
+    return []
   }
-  const eligible = state.members
+  const maxTargets = options?.maxTargets ?? 1
+  if (maxTargets <= 0) {
+    return []
+  }
+  const ranked = state.members
     .map((member, index) => {
       const ev = evidence.get(member.name)
       return {
@@ -128,12 +153,10 @@ export function pickFrequentDeadIncumbent(
       if (!isFrequentDeadEvidence(item.ev)) {
         return false
       }
-      if (protectedMembers.has(item.name)) {
+      if (options?.badOnly && item.tier !== 'bad') {
         return false
       }
-      return state.members.some(
-        (member) => member.name !== item.name && liveness.observed.get(member.name) === true
-      )
+      return !protectedMembers.has(item.name)
     })
     .sort(
       (a, b) =>
@@ -145,18 +168,91 @@ export function pickFrequentDeadIncumbent(
         b.evictions72h + b.clientDisconnects72h - (a.evictions72h + a.clientDisconnects72h) ||
         b.index - a.index
     )
-  const top = eligible[0]
-  return top
-    ? {
-        name: top.name,
-        tier: top.tier,
-        shortLivedEvictions24h: top.shortLivedEvictions24h,
-        evictions24h: top.evictions24h,
-        evictions72h: top.evictions72h,
-        clientDisconnects24h: top.clientDisconnects24h,
-        clientDisconnects72h: top.clientDisconnects72h
-      }
-    : undefined
+  let remainingAlive = state.members.filter(
+    (member) => liveness.observed.get(member.name) === true
+  ).length
+  const selected: FrequentDeadTarget[] = []
+  for (const item of ranked) {
+    const isAlive = liveness.observed.get(item.name) === true
+    if (remainingAlive === 0 || (isAlive && remainingAlive <= 1)) {
+      continue
+    }
+    if (isAlive) {
+      remainingAlive -= 1
+    }
+    selected.push({
+      name: item.name,
+      tier: item.tier,
+      shortLivedEvictions24h: item.shortLivedEvictions24h,
+      evictions24h: item.evictions24h,
+      evictions72h: item.evictions72h,
+      clientDisconnects24h: item.clientDisconnects24h,
+      clientDisconnects72h: item.clientDisconnects72h
+    })
+    if (selected.length >= maxTargets) {
+      break
+    }
+  }
+  return selected
+}
+
+/** 筛出达到确凿劣化淘汰门槛、未受活跃 Cursor 流保护、且移除后至少还有 1 个存活成员的最高优先级单席淘汰目标。 */
+export function pickFrequentDeadIncumbent(
+  state: PoolState,
+  liveness: PoolLiveness,
+  evidence: ReadonlyMap<string, NodeEvidence>,
+  protectedMembers: ReadonlySet<string>
+): FrequentDeadTarget | undefined {
+  return pickFrequentDeadIncumbents(state, liveness, evidence, protectedMembers, {
+    maxTargets: 1
+  })[0]
+}
+
+export function formatFrequentDeadDetail(target: FrequentDeadTarget): string {
+  return `tier=${target.tier}, short=${target.shortLivedEvictions24h}, ev24h=${target.evictions24h}, ev72h=${target.evictions72h}, disc24h=${target.clientDisconnects24h}, disc72h=${target.clientDisconnects72h}`
+}
+
+/** 本轮是否满足冷却与劣化候选前置条件（避免冷却期或无劣化成员时多余查询控制器连接）。 */
+export function canAttemptIncumbentRetire(
+  state: PoolState,
+  evidence: ReadonlyMap<string, NodeEvidence>,
+  nowMs: number
+): boolean {
+  const cooldownMs =
+    countHealthyPoolMembers(state, evidence) < INCUMBENT_HEALTHY_SEAT_FLOOR
+      ? INCUMBENT_EMERGENCY_RELOAD_COOLDOWN_MS
+      : INCUMBENT_EVICTION_RELOAD_COOLDOWN_MS
+  return (
+    !isEvictionReloadCoolingDown(state, nowMs, cooldownMs) &&
+    state.members.some((member) => isFrequentDeadEvidence(evidence.get(member.name)))
+  )
+}
+
+/** 根据当前池健康席位是否跌破 3 席底线决定本轮淘汰冷却与目标列表：常规 6h 单席，紧急 1h 批量清退全部空闲 `bad` 席位。 */
+export function selectRetireTargets(
+  state: PoolState,
+  liveness: PoolLiveness,
+  evidence: ReadonlyMap<string, NodeEvidence>,
+  protectedMembers: ReadonlySet<string>,
+  nowMs: number
+): FrequentDeadTarget[] {
+  const emergency = countHealthyPoolMembers(state, evidence) < INCUMBENT_HEALTHY_SEAT_FLOOR
+  const cooldownMs = emergency
+    ? INCUMBENT_EMERGENCY_RELOAD_COOLDOWN_MS
+    : INCUMBENT_EVICTION_RELOAD_COOLDOWN_MS
+  if (isEvictionReloadCoolingDown(state, nowMs, cooldownMs)) {
+    return []
+  }
+  if (emergency) {
+    const badBatch = pickFrequentDeadIncumbents(state, liveness, evidence, protectedMembers, {
+      maxTargets: state.members.length - 1,
+      badOnly: true
+    })
+    if (badBatch.length > 0) {
+      return badBatch
+    }
+  }
+  return pickFrequentDeadIncumbents(state, liveness, evidence, protectedMembers, { maxTargets: 1 })
 }
 
 /** 在位安全淘汰仅允许换入 Bucket 0/1/2 的优质或未测候选，杜绝拿另一个 Bucket 3 劣化节点顶替。 */

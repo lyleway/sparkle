@@ -490,14 +490,15 @@ describe('injectCursorStablePool', () => {
     assert.deepEqual(injectCursorStablePool({} as unknown as MihomoConfig, members), [])
   })
 
-  it('uses 4-seat pool capacity with hot-standby-first fallback order and staggered intervals across all 3 Cursor groups', () => {
-    assert.equal(CURSOR_STABLE_POOL_SIZE, 4)
-    const four = [node('A'), node('B'), node('C'), node('D')]
-    const [pA, pB, pC, pD] = four.map((n) => poolNodeNameOf(String(n.name)))
+  it('uses 5-seat pool capacity with dual hot-standby-first fallback order and staggered intervals across all 3 Cursor groups', () => {
+    assert.equal(CURSOR_STABLE_POOL_SIZE, 5)
+    const five = [node('A'), node('B'), node('C'), node('D'), node('E')]
+    const [pA, pB, pC, pD, pE] = five.map((n) => poolNodeNameOf(String(n.name)))
 
+    assert.deepEqual(buildGroupFallbackOrder([pA, pB, pC, pD, pE], 0), [pA, pD, pE, pB, pC])
+    assert.deepEqual(buildGroupFallbackOrder([pA, pB, pC, pD, pE], 1), [pB, pE, pD, pC, pA])
+    assert.deepEqual(buildGroupFallbackOrder([pA, pB, pC, pD, pE], 2), [pC, pD, pE, pA, pB])
     assert.deepEqual(buildGroupFallbackOrder([pA, pB, pC, pD], 0), [pA, pD, pB, pC])
-    assert.deepEqual(buildGroupFallbackOrder([pA, pB, pC, pD], 1), [pB, pD, pC, pA])
-    assert.deepEqual(buildGroupFallbackOrder([pA, pB, pC, pD], 2), [pC, pD, pA, pB])
     assert.deepEqual(buildGroupFallbackOrder([pA, pB, pC], 1), [pB, pC, pA])
 
     const profile = {
@@ -508,19 +509,19 @@ describe('injectCursorStablePool', () => {
       ]
     } as unknown as MihomoConfig
 
-    const injected = injectCursorStablePool(profile, four)
-    assert.deepEqual(injected, [pA, pB, pC, pD])
-    assert.equal((profile.proxies as unknown as Json[]).length, 4)
+    const injected = injectCursorStablePool(profile, five)
+    assert.deepEqual(injected, [pA, pB, pC, pD, pE])
+    assert.equal((profile.proxies as unknown as Json[]).length, 5)
 
     const mainGroup = groupsOf(profile).find((g) => g.name === CURSOR_DEDICATED_GROUP_NAME)
     const latestGroup = groupsOf(profile).find((g) => g.name === CURSOR_LATEST_DEDICATED_GROUP_NAME)
     const thirdGroup = groupsOf(profile).find((g) => g.name === CURSOR_3_DEDICATED_GROUP_NAME)
 
-    assert.deepEqual(mainGroup?.proxies, [pA, pD, pB, pC])
+    assert.deepEqual(mainGroup?.proxies, [pA, pD, pE, pB, pC])
     assert.equal(mainGroup?.interval, POOL_STAGGERED_HEALTH_INTERVALS[0])
-    assert.deepEqual(latestGroup?.proxies, [pB, pD, pC, pA])
+    assert.deepEqual(latestGroup?.proxies, [pB, pE, pD, pC, pA])
     assert.equal(latestGroup?.interval, POOL_STAGGERED_HEALTH_INTERVALS[1])
-    assert.deepEqual(thirdGroup?.proxies, [pC, pD, pA, pB])
+    assert.deepEqual(thirdGroup?.proxies, [pC, pD, pE, pA, pB])
     assert.equal(thirdGroup?.interval, POOL_STAGGERED_HEALTH_INTERVALS[2])
   })
 })
