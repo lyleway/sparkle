@@ -437,4 +437,49 @@ describe('cursorStablePoolHealthRuntime', () => {
     })
     assert.match(world.logs.join('\n'), /degraded switch 节点 01 failed:/)
   })
+
+  it('classifies slot timeout and controller/auth errors as unavailable so healthy seats never falsely failover or quarantine', async () => {
+    const slotError = new Error('mihomo delay probe slot wait timeout')
+    const connError = new Error('connect ECONNREFUSED /tmp/sparkle.sock')
+    const authError = new ServiceAPIError('unauthorized', { status: 401 })
+    const nodeTimeout = new ServiceAPIError('proxy timeout', { status: 504 })
+
+    world.delays.set(JP, slotError)
+    assert.equal(await runtime.probePoolNodeOnce(JP), 'unavailable')
+    // Round 1 unavailable returns immediately without waiting for round 2.
+    world.probed = []
+    assert.equal(await runtime.probePoolNodeTwoRounds(JP), 'unavailable')
+    assert.deepEqual(world.probed, [JP])
+
+    world.delays.set(JP, connError)
+    assert.equal(await runtime.probePoolNodeOnce(JP), 'unavailable')
+    world.delays.set(JP, authError)
+    assert.equal(await runtime.probePoolNodeOnce(JP), 'unavailable')
+    world.delays.set(JP, nodeTimeout)
+    assert.equal(await runtime.probePoolNodeOnce(JP), 'failed')
+
+    // Fast-path dial burst: if reprobe hits slot timeout, must stay put without failover or quarantine.
+    mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1_700_000_000_000 })
+    runtime.resetCursorHealthTracker()
+    runtime.observeCursorActiveNode(CURSOR_DEDICATED_GROUP_NAME, JP, Date.now())
+    mock.timers.tick(CURSOR_HEALTH_SETTLE_MS + 1_000)
+    world.delays.set(JP, slotError)
+    world.switched = []
+    world.alertHandler?.(dialAlert(CURSOR_DEDICATED_GROUP_NAME))
+    world.alertHandler?.(dialAlert(CURSOR_DEDICATED_GROUP_NAME))
+    await flushAsync()
+    assert.equal(world.switched.length, 0)
+    assert.equal(runtime.isCursorNodeQuarantined(JP, Date.now()), false)
+
+    // Candidate probe hitting unavailable inside failoverCursorGroup stops scanning immediately without quarantining failedNode.
+    world.probed = []
+    world.delays.set(KR, slotError)
+    world.delays.set(US, 40)
+    const switched = await runtime.failoverCursorGroup(CURSOR_DEDICATED_GROUP_NAME, JP, {
+      kind: 'confirmed-dead'
+    })
+    assert.equal(switched, false)
+    assert.deepEqual(world.probed, [KR])
+    assert.equal(runtime.isCursorNodeQuarantined(JP, Date.now()), false)
+  })
 })

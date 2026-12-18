@@ -3,12 +3,13 @@
 //         cursorStablePoolRetireCore::isFrequentDeadEvidence (POS: 节点稳定度确凿劣化判定单一事实源) ·
 //         cursorProxyGroup::CURSOR_DEDICATED_GROUP_NAMES/CURSOR_DELAY_TEST_URL (POS: Sparkle 分组命名与探测目标) ·
 //         cursorStablePoolCore::POOL_HEALTH_CHECK/originalNodeNameOf (POS: Cursor 稳定池纯逻辑) ·
+//         cursorStablePoolProbe::classifyCursorProbeError (POS: 探测失败与本地设施不可用分类) ·
 //         mihomoProxyDelayCore::isMihomoApiResourceNotFoundError (POS: 节点延迟探测错误判定) ·
 //         service/serviceErrors::isServiceConnectionError (POS: service API 连接错误分类) ·
 //         tcpDialFailureCore::parseTcpDialFailureGroup (POS: 内核拨号失败告警纯解析) ·
 //         mihomoApi::mihomoChangeProxy/mihomoGroupDetail/mihomoProxyDelay/subscribeMihomoAlerts (POS: mihomo 控制器访问层) ·
 //         config::getAppConfig · utils/errorMessage::describeError · utils/log::appendAppLog
-// [OUTPUT] LOST_PIN_REPROBE_DELAY_MS · observeCursorActiveNode · getCursorActiveSinceMs · quarantineCursorNode · isCursorNodeQuarantined · isCursorNodeEvidenceDegraded · registerCursorHealthSwitchListener · resetCursorHealthTracker · getCursorPoolStatus · probePoolNodeOnce · probePoolNodeTwoRounds · failoverCursorGroup · startCursorStablePoolHealthGuard
+// [OUTPUT] LOST_PIN_REPROBE_DELAY_MS · PoolNodeProbeStatus · observeCursorActiveNode · getCursorActiveSinceMs · quarantineCursorNode · isCursorNodeQuarantined · isCursorNodeEvidenceDegraded · registerCursorHealthSwitchListener · resetCursorHealthTracker · getCursorPoolStatus · probePoolNodeOnce · probePoolNodeTwoRounds · failoverCursorGroup · startCursorStablePoolHealthGuard
 // [POS] Cursor 稳定池三组独立单控制面故障切换执行器与实时拨号守卫运行时（零写盘零定时器）：
 //       1) 监听 mihomo 独立告警流（过滤本机无路由/断网）：单 15s 突发窗 ≥ 2 次拨号失败即触发非阻塞两轮独立复测（间隔 3s，瞬抖原地不动、双挂秒切）；2 分钟内跨 ≥ 3 个独立突发窗持续失败即直接判劣化切换；
 //       2) 向慢路径 60s 探活与快路径拨号守卫提供唯一互斥的 `failoverCursorGroup` 执行器：结合离线台账劣化名单、15 分钟隔离与兄弟组占用挑选健康替补并实测存活后再无重载改选（全池不可达如本机静默断网时原地保底不误切、不隔离）；
@@ -29,6 +30,7 @@ import {
   createCursorPoolHealthTracker,
   type CursorPoolHealthTracker
 } from './cursorStablePoolHealthCore'
+import { classifyCursorProbeError } from './cursorStablePoolProbe'
 import { isFrequentDeadEvidence } from './cursorStablePoolRetireCore'
 import {
   mihomoChangeProxy,
@@ -61,6 +63,9 @@ export type CursorFailoverTrigger =
   | { readonly kind: 'confirmed-dead' }
   | { readonly kind: 'dial-failures'; readonly count: number }
 
+/** 单点探活三态：区分节点存活、节点实测失败与本地探测设施不可用（并发槽超时 / 控制器断连 / 鉴权或资源缺失），杜绝设施异常误判在位节点死亡。 */
+export type PoolNodeProbeStatus = 'alive' | 'failed' | 'unavailable'
+
 async function sleepUnref(ms: number): Promise<void> {
   await new Promise<void>((resolve) => {
     const handle = setTimeout(resolve, ms)
@@ -68,30 +73,31 @@ async function sleepUnref(ms: number): Promise<void> {
   })
 }
 
-export async function probePoolNodeOnce(poolNode: string): Promise<boolean> {
+export async function probePoolNodeOnce(poolNode: string): Promise<PoolNodeProbeStatus> {
   try {
     const { delay } = await mihomoProxyDelay(poolNode, CURSOR_DELAY_TEST_URL, {
       timeoutMs: POOL_HEALTH_CHECK.timeout
     })
-    return typeof delay === 'number' && Number.isFinite(delay) && delay > 0
-  } catch {
-    return false
+    return typeof delay === 'number' && Number.isFinite(delay) && delay > 0 ? 'alive' : 'failed'
+  } catch (error) {
+    return classifyCursorProbeError(error) === 'unavailable' ? 'unavailable' : 'failed'
   }
 }
 
 export async function probePoolNodeTwoRounds(
   poolNode: string,
   shouldContinue?: () => boolean
-): Promise<boolean> {
-  if (await probePoolNodeOnce(poolNode)) {
-    return true
+): Promise<PoolNodeProbeStatus> {
+  const first = await probePoolNodeOnce(poolNode)
+  if (first !== 'failed') {
+    return first
   }
   if (shouldContinue && !shouldContinue()) {
-    return false
+    return 'unavailable'
   }
   await sleepUnref(LOST_PIN_REPROBE_DELAY_MS)
   if (shouldContinue && !shouldContinue()) {
-    return false
+    return 'unavailable'
   }
   return probePoolNodeOnce(poolNode)
 }
@@ -244,7 +250,11 @@ export async function failoverCursorGroup(
       collectDegradedOriginalNames(nowMs)
     )
     for (const candidate of candidates) {
-      if (!(await probePoolNodeOnce(candidate))) {
+      const status = await probePoolNodeOnce(candidate)
+      if (status === 'unavailable') {
+        return false
+      }
+      if (status !== 'alive') {
         continue
       }
       const switched = await mihomoChangeProxy(group, candidate, {
@@ -307,11 +317,11 @@ async function verifyAndFailoverOnBurst(
     if (cursorBidiOptimize === false) {
       return
     }
-    const alive = await probePoolNodeTwoRounds(
+    const status = await probePoolNodeTwoRounds(
       node,
       () => trackers.get(group)?.snapshot().activeNode === node
     )
-    if (alive) {
+    if (status !== 'failed') {
       return
     }
     if (trackers.get(group)?.snapshot().activeNode !== node) {

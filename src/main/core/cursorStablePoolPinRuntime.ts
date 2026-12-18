@@ -82,9 +82,14 @@ function createGroupPin(group: CursorDedicatedGroupName): StablePoolPin {
       })
       return detail
     },
-    probe: (poolNode) => {
+    probe: async (poolNode) => {
       const startGen = resetGenerations.get(group) ?? 0
-      return probePoolNodeTwoRounds(poolNode, () => (resetGenerations.get(group) ?? 0) === startGen)
+      return (
+        (await probePoolNodeTwoRounds(
+          poolNode,
+          () => (resetGenerations.get(group) ?? 0) === startGen
+        )) !== 'failed'
+      )
     },
     select: async (poolNode) => {
       await mihomoChangeProxy(group, poolNode, { source: 'stable-pool-pin' })
@@ -141,7 +146,11 @@ async function rebalanceSharedPins(): Promise<void> {
         if (liveCandidates.has(move.to)) {
           continue
         }
-        if (await probePoolNodeOnce(move.to)) {
+        const status = await probePoolNodeOnce(move.to)
+        if (status === 'unavailable') {
+          return
+        }
+        if (status === 'alive') {
           liveCandidates.add(move.to)
         } else {
           deadCandidates.add(move.to)

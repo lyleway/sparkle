@@ -25,6 +25,7 @@ interface Group {
 const world = {
   groups: {} as Record<string, Group>,
   alive: new Set<string>(),
+  unavailable: new Set<string>(),
   quarantined: new Set<string>(),
   degraded: new Set<string>(),
   healthSwitchListener: undefined as ((group: string, toNode: string) => void) | undefined,
@@ -44,6 +45,7 @@ function resetWorld(): void {
     ])
   )
   world.alive = new Set(ALL_NODES)
+  world.unavailable = new Set()
   world.quarantined = new Set()
   world.degraded = new Set()
   world.activeSince = new Map()
@@ -79,13 +81,15 @@ function installMocks(): void {
         if (group) world.activeSince.delete(group)
         else world.activeSince.clear()
       },
-      probePoolNodeOnce: async (node: string): Promise<boolean> => {
+      probePoolNodeOnce: async (node: string): Promise<'alive' | 'failed' | 'unavailable'> => {
         world.calls.push(`probeOnce:${node}`)
-        return world.alive.has(node)
+        if (world.unavailable.has(node)) return 'unavailable'
+        return world.alive.has(node) ? 'alive' : 'failed'
       },
-      probePoolNodeTwoRounds: async (node: string): Promise<boolean> => {
+      probePoolNodeTwoRounds: async (node: string): Promise<'alive' | 'failed' | 'unavailable'> => {
         world.calls.push(`probeTwo:${node}`)
-        return world.alive.has(node)
+        if (world.unavailable.has(node)) return 'unavailable'
+        return world.alive.has(node) ? 'alive' : 'failed'
       },
       failoverCursorGroup: async (group: string, failedNode: string): Promise<boolean> => {
         world.failoverCalls.push({ group, failedNode })
@@ -201,6 +205,15 @@ describe('cursorStablePoolPinRuntime (select single-arbitrator)', () => {
     )
     assert.equal(world.failoverCalls.length, 0)
 
+    // 60s 后在位节点遭遇本地探测槽超时（unavailable）→ 绝不误判死亡、0 切换
+    world.calls = []
+    world.unavailable.add(A)
+    mock.timers.tick(runtime.ACTIVE_PROBE_INTERVAL_MS)
+    await flush()
+    assert.equal(world.failoverCalls.length, 0)
+    assert.equal(world.groups[CURSOR_DEDICATED_GROUP_NAME].now, A)
+    world.unavailable.delete(A)
+
     // 再过 60s，A 真死 → 触发 failover 切到 D
     world.calls = []
     world.alive.delete(A)
@@ -208,6 +221,20 @@ describe('cursorStablePoolPinRuntime (select single-arbitrator)', () => {
     await flush()
     assert.deepEqual(world.failoverCalls, [{ group: CURSOR_DEDICATED_GROUP_NAME, failedNode: A }])
     assert.equal(world.groups[CURSOR_DEDICATED_GROUP_NAME].now, D)
+  })
+
+  it('aborts shared-seat rebalance without blacklisting standbys when probe facility is unavailable', async () => {
+    world.groups[CURSOR_DEDICATED_GROUP_NAME].now = A
+    world.groups[CURSOR_LATEST_DEDICATED_GROUP_NAME].now = A
+    world.groups[CURSOR_3_DEDICATED_GROUP_NAME].now = B
+    world.activeSince.set(CURSOR_DEDICATED_GROUP_NAME, { node: A, sinceMs: 1_000 })
+    world.activeSince.set(CURSOR_LATEST_DEDICATED_GROUP_NAME, { node: A, sinceMs: 5_000 })
+    world.unavailable.add(C)
+
+    await runtime.pollStablePoolPinNow()
+
+    assert.equal(world.groups[CURSOR_LATEST_DEDICATED_GROUP_NAME].now, A)
+    assert.deepEqual(world.calls, [`probeOnce:${C}`])
   })
 
   it('handles controller errors gracefully and resets only target group on notifyStablePoolUnfixed', async () => {
