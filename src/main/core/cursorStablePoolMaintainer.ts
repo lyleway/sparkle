@@ -337,6 +337,12 @@ async function fillSeats(
   return { state, fillRetryAtMs: 0 }
 }
 
+async function readProtectedSet(ports: PoolPorts): Promise<ReadonlySet<string> | undefined> {
+  return ports.readProtectedMembers
+    ? ports.readProtectedMembers().catch(() => undefined)
+    : new Set<string>()
+}
+
 /** 在位劣化安全淘汰：常规健康席位 ≥ 3 守 6h 单席冷却；健康席位 < 3 时启用 1h 紧急冷却并单次重载批量替换全部空闲 `bad` 席位。 */
 async function retireFrequentDeadIncumbent(
   context: RunContext,
@@ -345,17 +351,10 @@ async function retireFrequentDeadIncumbent(
 ): Promise<PoolState> {
   const { ports, evidence } = context
   const nowMs = ports.now()
-  if (
-    !evidence ||
-    evidence.size === 0 ||
-    !liveness ||
-    !canAttemptIncumbentRetire(state, evidence, nowMs)
-  ) {
+  if (!evidence?.size || !liveness || !canAttemptIncumbentRetire(state, evidence, nowMs)) {
     return state
   }
-  const protectedMembers = ports.readProtectedMembers
-    ? await ports.readProtectedMembers().catch(() => undefined)
-    : new Set<string>()
+  const protectedMembers = await readProtectedSet(ports)
   const targets = protectedMembers
     ? selectRetireTargets(state, liveness, evidence, protectedMembers, nowMs)
     : []
@@ -395,14 +394,12 @@ async function retireFrequentDeadIncumbent(
   if (planned.length === 0) {
     return state
   }
-  const rechecked = ports.readProtectedMembers
-    ? await ports.readProtectedMembers().catch(() => undefined)
-    : new Set<string>()
-  const confirmed = planned.filter(
-    (item) => Boolean(rechecked) && !rechecked?.has(item.target.name)
-  )
+  const rechecked = await readProtectedSet(ports)
+  const confirmed: typeof planned = []
   for (const item of planned) {
-    if (!confirmed.includes(item)) {
+    if (rechecked && !rechecked.has(item.target.name)) {
+      confirmed.push(item)
+    } else {
       await ports.log(
         `deferred retiring degraded member ${item.target.name}: became active during replacement probe`
       )
