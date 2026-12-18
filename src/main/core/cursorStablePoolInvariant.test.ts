@@ -195,15 +195,15 @@ describe('Cursor stable pool cross-module golden invariants', () => {
     const settledStart = NOW - CURSOR_HEALTH_SETTLE_MS - 10_000
     tracker.observeActive(poolNodeNameOf(JP02), settledStart)
 
-    // 3 distinct 15s dial-failure bursts within 120s -> degraded!
+    // 3 distinct 15s dial-failure bursts with >= 6 total raw failures within 120s -> degraded!
     assert.equal(tracker.recordDialFailure(NOW), undefined)
-    assert.equal(
-      tracker.recordDialFailure(NOW + CURSOR_HEALTH_DIAL_BURST_WINDOW_MS + 1_000),
-      undefined
-    )
-    const verdict = tracker.recordDialFailure(
-      NOW + (CURSOR_HEALTH_DIAL_BURST_WINDOW_MS + 1_000) * 2
-    )
+    assert.equal(tracker.recordDialFailure(NOW + 200)?.kind, 'probe-now')
+    const b2 = NOW + CURSOR_HEALTH_DIAL_BURST_WINDOW_MS + 1_000
+    assert.equal(tracker.recordDialFailure(b2), undefined)
+    assert.equal(tracker.recordDialFailure(b2 + 200)?.kind, 'probe-now')
+    const b3 = NOW + (CURSOR_HEALTH_DIAL_BURST_WINDOW_MS + 1_000) * 2
+    assert.equal(tracker.recordDialFailure(b3), undefined)
+    const verdict = tracker.recordDialFailure(b3 + 200)
     assert.equal(verdict?.kind, 'degraded')
 
     // Even though JPI2 sits before KRHY in all[], replacement picker skips bad JPI2 and picks healthy KRHY

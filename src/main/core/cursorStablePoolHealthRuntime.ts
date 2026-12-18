@@ -292,11 +292,21 @@ async function verifyAndFailoverOnBurst(
   group: CursorDedicatedGroupName,
   node: string
 ): Promise<void> {
-  if (switchingGroups.has(group) || verifyingGroups.has(group)) {
+  if (
+    originalNodeNameOf(node) === undefined ||
+    switchingGroups.has(group) ||
+    verifyingGroups.has(group)
+  ) {
     return
   }
   verifyingGroups.add(group)
   try {
+    const { cursorBidiOptimize = true } = await getAppConfig().catch(() => ({
+      cursorBidiOptimize: true
+    }))
+    if (cursorBidiOptimize === false) {
+      return
+    }
     const alive = await probePoolNodeTwoRounds(
       node,
       () => trackers.get(group)?.snapshot().activeNode === node

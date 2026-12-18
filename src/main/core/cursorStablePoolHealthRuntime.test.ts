@@ -325,6 +325,8 @@ describe('cursorStablePoolHealthRuntime', () => {
         if (i > 0) {
           mock.timers.tick(CURSOR_HEALTH_DIAL_BURST_WINDOW_MS + 1_000)
         }
+        // Each burst has 2 failures -> 3 bursts × 2 = 6 total failures
+        world.alertHandler?.(dialAlert(CURSOR_3_DEDICATED_GROUP_NAME))
         world.alertHandler?.(dialAlert(CURSOR_3_DEDICATED_GROUP_NAME))
       }
       await flushAsync()
@@ -332,7 +334,8 @@ describe('cursorStablePoolHealthRuntime', () => {
       runtime.registerCursorHealthSwitchListener(undefined)
     }
 
-    assert.deepEqual(world.probed, [healthyA, healthyB])
+    assert.equal(world.probed.includes(healthyA), true)
+    assert.equal(world.probed.includes(healthyB), true)
     assert.deepEqual(world.switched, [
       {
         group: CURSOR_3_DEDICATED_GROUP_NAME,
@@ -344,7 +347,7 @@ describe('cursorStablePoolHealthRuntime', () => {
     assert.equal(runtime.isCursorNodeQuarantined(failingSeat), true)
     assert.match(
       world.logs.join('\n'),
-      /\[🎯 Cursor 3 专用\] degraded switch 美国 02 -> 韩国KR-HY2 \(dial-failures, count=3\)/
+      /\[🎯 Cursor 3 专用\] degraded switch 美国 02 -> 韩国KR-HY2 \(dial-failures, count=6\)/
     )
   })
 

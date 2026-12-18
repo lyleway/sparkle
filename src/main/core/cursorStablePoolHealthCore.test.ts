@@ -6,6 +6,7 @@ import {
   CURSOR_HEALTH_DIAL_BURST_THRESHOLD,
   CURSOR_HEALTH_DIAL_BURST_WINDOW_MS,
   CURSOR_HEALTH_FAST_PROBE_FAILURES,
+  CURSOR_HEALTH_MIN_DEGRADED_FAILURES,
   CURSOR_HEALTH_QUARANTINE_MS,
   CURSOR_HEALTH_SETTLE_MS,
   CURSOR_HEALTH_WINDOW_MS,
@@ -103,15 +104,34 @@ describe('createCursorPoolHealthTracker', () => {
       assert.equal(tracker.recordDialFailure(burst2 + i * 500), undefined)
     }
 
-    // Burst 3 within 120s (20s after burst2, 94s after burst1): 3rd distinct burst -> degraded!
+    // Burst 3 within 120s (20s after burst2, 94s after burst1): 3rd distinct burst AND >=6 total raw failures -> degraded!
     const burst3 = burst2 + CURSOR_HEALTH_DIAL_BURST_WINDOW_MS + 5_000
     assert.deepEqual(tracker.recordDialFailure(burst3), {
       kind: 'degraded',
       degraded: true,
       node: A,
       reason: 'dial-failures',
-      count: CURSOR_HEALTH_DIAL_BURST_THRESHOLD
+      count: 11
     })
+  })
+
+  it('never degrades on 3 spaced single stray failures (1+1+1 < 6 total raw failures)', () => {
+    const tracker = createCursorPoolHealthTracker()
+    tracker.observeActive(A, START)
+    const settled = START + CURSOR_HEALTH_SETTLE_MS
+
+    assert.equal(tracker.recordDialFailure(settled), undefined)
+    assert.equal(
+      tracker.recordDialFailure(settled + CURSOR_HEALTH_DIAL_BURST_WINDOW_MS + 1_000),
+      undefined
+    )
+    // 3rd single stray failure in 120s: 3 bursts, but total raw = 3 < CURSOR_HEALTH_MIN_DEGRADED_FAILURES (6)
+    assert.equal(
+      tracker.recordDialFailure(settled + (CURSOR_HEALTH_DIAL_BURST_WINDOW_MS + 1_000) * 2),
+      undefined
+    )
+    assert.equal(CURSOR_HEALTH_DIAL_BURST_THRESHOLD, 3)
+    assert.equal(CURSOR_HEALTH_MIN_DEGRADED_FAILURES, 6)
   })
 
   it('expires old burst windows outside 120s and recovers cleanly on backwards clock jump', () => {

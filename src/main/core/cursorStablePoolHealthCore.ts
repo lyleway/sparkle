@@ -1,9 +1,9 @@
 // [INPUT] cursorStablePoolCore::originalNodeNameOf (POS: Cursor 稳定池的纯逻辑)
-// [OUTPUT] CURSOR_HEALTH_SETTLE_MS · CURSOR_HEALTH_WINDOW_MS · CURSOR_HEALTH_DIAL_BURST_WINDOW_MS · CURSOR_HEALTH_DIAL_BURST_THRESHOLD · CURSOR_HEALTH_FAST_PROBE_FAILURES · CURSOR_HEALTH_QUARANTINE_MS · CursorDegradedReason · CursorHealthVerdict · CursorActiveSnapshot · CursorPoolHealthTracker · createCursorPoolHealthTracker · formatContinuousDuration
+// [OUTPUT] CURSOR_HEALTH_SETTLE_MS · CURSOR_HEALTH_WINDOW_MS · CURSOR_HEALTH_DIAL_BURST_WINDOW_MS · CURSOR_HEALTH_DIAL_BURST_THRESHOLD · CURSOR_HEALTH_MIN_DEGRADED_FAILURES · CURSOR_HEALTH_FAST_PROBE_FAILURES · CURSOR_HEALTH_QUARANTINE_MS · CursorDegradedReason · CursorHealthVerdict · CursorActiveSnapshot · CursorPoolHealthTracker · createCursorPoolHealthTracker · formatContinuousDuration
 // [POS] Cursor 稳定池三组独立实时数据面自愈与连续运行时长纯逻辑（零 IO、零时钟、全内存）：
 //       1) 跟踪各 Cursor 专用组当前激活出口的连续在位起点（换节点或内核重置即归零）；
 //       2) 在站稳期（60s）后对内核拨号失败按 15 秒突发窗去重：单次突发 ≥ 2 条时立刻下发 `probe-now` 触发两轮独立复测（2–3 秒瞬抖零误切，真死秒切），
-//          2 分钟内跨 ≥ 3 个独立突发窗持续失败时下发 `degraded` 绕过探针兜底（捕获探针绿灯但数据面黑洞）；
+//          2 分钟内同时满足跨 ≥ 3 个独立突发窗且累计 ≥ 6 条原始失败时下发 `degraded` 绕过探针兜底（既防 3 条零星分散失败误切，又防单次并发放大，同时捕获探针绿灯但数据面黑洞）；
 //       3) 结合离线台账劣化名单与 15 分钟隔离期优先挑选健康且未被兄弟组占用的池内备选供无重载改选（永不死锁）。
 
 import { originalNodeNameOf } from './cursorStablePoolCore'
@@ -17,8 +17,11 @@ export const CURSOR_HEALTH_WINDOW_MS = 120_000
 /** 拨号突发去重窗口（15 秒）：同一场 2–3 秒瞬抖里并发多条 socket 超时只计为 1 个独立故障窗。 */
 export const CURSOR_HEALTH_DIAL_BURST_WINDOW_MS = 15_000
 
-/** 观察窗口内累计达到这么多独立拨号突发窗即判持续数据面劣化，绕过探针直接切走。 */
+/** 观察窗口内累计达到这么多独立拨号突发窗（且总失败数达底线）即判持续数据面劣化，绕过探针直接切走。 */
 export const CURSOR_HEALTH_DIAL_BURST_THRESHOLD = 3
+
+/** 判持续数据面劣化所需的 2 分钟内最低原始拨号失败总数：防止 3 次零星单条失败（1+1+1）绕过探针误切健康节点。 */
+export const CURSOR_HEALTH_MIN_DEGRADED_FAILURES = 6
 
 /** 单个 15 秒突发窗内原始拨号失败达到此次数即触发一次非阻塞两轮独立复测，实现真死秒级止损。 */
 export const CURSOR_HEALTH_FAST_PROBE_FAILURES = 2
@@ -27,6 +30,7 @@ export const CURSOR_HEALTH_FAST_PROBE_FAILURES = 2
 export const CURSOR_HEALTH_QUARANTINE_MS = 15 * 60_000
 
 const MAX_BURST_WINDOWS = 16
+const MAX_RAW_FAILURES = 64
 
 export type CursorDegradedReason = 'dial-failures'
 
@@ -85,13 +89,13 @@ export interface CursorPoolHealthTracker {
   reset: () => void
 }
 
-function pruneBurstWindows(windows: number[], nowMs: number): void {
+function pruneTimestamps(timestamps: number[], nowMs: number, maxLen: number): void {
   const cutoff = nowMs - CURSOR_HEALTH_WINDOW_MS
-  while (windows.length > 0 && windows[0] < cutoff) {
-    windows.shift()
+  while (timestamps.length > 0 && timestamps[0] < cutoff) {
+    timestamps.shift()
   }
-  if (windows.length > MAX_BURST_WINDOWS) {
-    windows.splice(0, windows.length - MAX_BURST_WINDOWS)
+  if (timestamps.length > maxLen) {
+    timestamps.splice(0, timestamps.length - maxLen)
   }
 }
 
@@ -99,12 +103,14 @@ export function createCursorPoolHealthTracker(): CursorPoolHealthTracker {
   let activeNode = ''
   let sinceMs = 0
   let burstWindows: number[] = []
+  let rawFailures: number[] = []
   let currentBurstRawCount = 0
   let currentBurstProbed = false
   const quarantinedUntil = new Map<string, number>()
 
   function clearEvents(): void {
     burstWindows = []
+    rawFailures = []
     currentBurstRawCount = 0
     currentBurstProbed = false
   }
@@ -139,23 +145,30 @@ export function createCursorPoolHealthTracker(): CursorPoolHealthTracker {
     const lastBurst = burstWindows[burstWindows.length - 1]
     if (lastBurst === undefined || nowMs < lastBurst) {
       burstWindows = [nowMs]
+      rawFailures = [nowMs]
       currentBurstRawCount = 1
       currentBurstProbed = false
     } else if (nowMs - lastBurst >= CURSOR_HEALTH_DIAL_BURST_WINDOW_MS) {
       burstWindows.push(nowMs)
+      rawFailures.push(nowMs)
       currentBurstRawCount = 1
       currentBurstProbed = false
     } else {
+      rawFailures.push(nowMs)
       currentBurstRawCount += 1
     }
-    pruneBurstWindows(burstWindows, nowMs)
-    if (burstWindows.length >= CURSOR_HEALTH_DIAL_BURST_THRESHOLD) {
+    pruneTimestamps(burstWindows, nowMs, MAX_BURST_WINDOWS)
+    pruneTimestamps(rawFailures, nowMs, MAX_RAW_FAILURES)
+    if (
+      burstWindows.length >= CURSOR_HEALTH_DIAL_BURST_THRESHOLD &&
+      rawFailures.length >= CURSOR_HEALTH_MIN_DEGRADED_FAILURES
+    ) {
       return {
         kind: 'degraded',
         degraded: true,
         node: activeNode,
         reason: 'dial-failures',
-        count: burstWindows.length
+        count: rawFailures.length
       }
     }
     if (!currentBurstProbed && currentBurstRawCount >= CURSOR_HEALTH_FAST_PROBE_FAILURES) {

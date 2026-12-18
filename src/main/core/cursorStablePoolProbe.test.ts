@@ -110,6 +110,18 @@ describe('cursorStablePoolProbe', () => {
     assert.equal(liveness.observed.get('韩国 01'), false)
     assert.equal(liveness.observed.get('坏节点'), false)
 
+    // 设施/并发槽超时（unavailable）绝不误记为节点死亡（不写入 observed）
+    const slotBusy = await probe.probeLoadedPoolLiveness(
+      new Set(['日本 02', '韩国 01']),
+      async (poolName) => {
+        if (poolName.includes('日本 02')) return { delay: 80 }
+        throw new Error('mihomo delay probe slot wait timeout')
+      }
+    )
+    assert.ok(slotBusy)
+    assert.equal(slotBusy.observed.get('日本 02'), true)
+    assert.equal(slotBusy.observed.has('韩国 01'), false)
+
     // 控制器连接全失败时返回 undefined（映射为 unreachable），不误记死亡计数
     const unreachable = await probe.probeLoadedPoolLiveness(new Set(['日本 02']), async () => {
       const err = new Error('connect ECONNREFUSED') as NodeJS.ErrnoException
