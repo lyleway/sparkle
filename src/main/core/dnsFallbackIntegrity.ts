@@ -15,12 +15,16 @@ const OVERSEAS_PUBLIC_DNS_HOSTS = new Set([
   '8.8.8.8',
   '8.8.4.4',
   '9.9.9.9',
+  '2606:4700:4700::1111',
+  '2606:4700:4700::1001',
+  '2001:4860:4860::8888',
+  '2001:4860:4860::8844',
   'dns.google',
-  'cloudflare-dns.com',
-  'chrome.cloudflare-dns.com',
   'one.one.one.one',
   'dns.quad9.net'
 ])
+
+const OVERSEAS_PUBLIC_DNS_SUFFIXES = ['cloudflare-dns.com'] as const
 
 const DOMESTIC_PUBLIC_DNS_HOSTS = new Set([
   '223.5.5.5',
@@ -30,16 +34,21 @@ const DOMESTIC_PUBLIC_DNS_HOSTS = new Set([
   '120.53.53.53',
   '114.114.114.114',
   '180.76.76.76',
-  'dns.alidns.com',
-  'doh.pub',
-  'sm2.doh.pub',
-  'dot.pub'
+  '2400:3200::1',
+  '2400:3200:baba::1',
+  '2402:4e00::'
 ])
+
+const DOMESTIC_PUBLIC_DNS_SUFFIXES = ['alidns.com', 'doh.pub', 'dot.pub'] as const
 
 export const BROWSER_DOH_BYPASS_GUARD_RULES = [
   'DOMAIN,chrome.cloudflare-dns.com,REJECT',
   'DOMAIN,use-application-dns.net,REJECT'
 ] as const
+
+function matchesDomainSuffix(host: string, suffixes: readonly string[]): boolean {
+  return suffixes.some((suffix) => host === suffix || host.endsWith(`.${suffix}`))
+}
 
 /** 提取 mihomo DNS 服务器条目中的主机名/IP，剥离协议、端口与 `#代理组` 后缀。 */
 function extractDnsServerHost(entry: string): string {
@@ -58,15 +67,25 @@ function extractDnsServerHost(entry: string): string {
     const end = withoutFragment.indexOf(']')
     return end > 1 ? withoutFragment.slice(1, end).toLowerCase() : ''
   }
+  // 裸 IPv6 地址包含多个冒号，不能按单冒号切端口。
+  if (withoutFragment.indexOf(':') !== withoutFragment.lastIndexOf(':')) {
+    return withoutFragment.toLowerCase()
+  }
   return withoutFragment.split(':', 1)[0].toLowerCase()
 }
 
 function isOverseasPublicDns(entry: string): boolean {
-  return OVERSEAS_PUBLIC_DNS_HOSTS.has(extractDnsServerHost(entry))
+  const host = extractDnsServerHost(entry)
+  return (
+    OVERSEAS_PUBLIC_DNS_HOSTS.has(host) || matchesDomainSuffix(host, OVERSEAS_PUBLIC_DNS_SUFFIXES)
+  )
 }
 
 function isDomesticPublicDns(entry: string): boolean {
-  return DOMESTIC_PUBLIC_DNS_HOSTS.has(extractDnsServerHost(entry))
+  const host = extractDnsServerHost(entry)
+  return (
+    DOMESTIC_PUBLIC_DNS_HOSTS.has(host) || matchesDomainSuffix(host, DOMESTIC_PUBLIC_DNS_SUFFIXES)
+  )
 }
 
 function stripOverseasPublicDns(entries: string[] | undefined): string[] {
@@ -173,7 +192,14 @@ function isDoHOnly(nameservers: string[] | undefined): boolean {
   if (!nameservers?.length) {
     return true
   }
-  return nameservers.every((entry) => entry.startsWith('https://') || entry.startsWith('http://'))
+  return nameservers.every((entry) => {
+    const normalized = entry.trim().toLowerCase()
+    return (
+      normalized.startsWith('https://') ||
+      normalized.startsWith('http://') ||
+      normalized.startsWith('h3://')
+    )
+  })
 }
 
 /** DoH bootstrap can fail under TUN; enforce domestic-only primary/direct resolvers. */

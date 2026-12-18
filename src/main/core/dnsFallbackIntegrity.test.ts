@@ -186,4 +186,32 @@ describe('dnsFallbackIntegrity', () => {
     ensureBrowserDohBypassGuardRules(enabled)
     assert.deepEqual(enabled.rules, once)
   })
+
+  it('strips IPv6, subdomain, uppercase, bracketed, and h3 overseas/domestic DNS cross-contamination', () => {
+    const profile = {
+      dns: {
+        enable: true,
+        'default-nameserver': ['2606:4700:4700::1111', '[2001:4860:4860::8888]:53', '223.5.5.5'],
+        nameserver: [
+          'HTTPS://mozilla.cloudflare-dns.com/dns-query',
+          'tls://[2606:4700:4700::1001]:853',
+          'h3://1.1.1.1/dns-query#PROXY',
+          'HTTPS://doh.pub/dns-query'
+        ],
+        'direct-nameserver': ['2001:4860:4860::8844', '10.200.150.212'],
+        fallback: ['2400:3200::1', 'tls://dns.alidns.com', 'https://dns.google/dns-query']
+      }
+    } as unknown as MihomoConfig
+
+    ensureDnsFallbackIntegrity(profile)
+
+    assert.deepEqual(profile.dns?.['default-nameserver'], ['223.5.5.5'])
+    assert.deepEqual(profile.dns?.nameserver, [
+      'tls://223.5.5.5',
+      'tls://1.12.12.12',
+      'HTTPS://doh.pub/dns-query'
+    ])
+    assert.deepEqual(profile.dns?.['direct-nameserver'], ['10.200.150.212'])
+    assert.deepEqual(profile.dns?.fallback, ['https://dns.google/dns-query'])
+  })
 })
