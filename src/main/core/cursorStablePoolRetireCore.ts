@@ -2,7 +2,7 @@
 //         cursorProxyGroup::CURSOR_DEDICATED_GROUP_NAMES (POS: Sparkle Cursor 专用组清单) ·
 //         cursorStablePoolCore::applyResolvedDomains/PoolCandidate/PoolCatalogEntry/PoolLiveness (POS: Cursor 稳定池纯逻辑) ·
 //         cursorStablePoolState::PoolState (POS: Cursor 稳定池状态)
-// [OUTPUT] INCUMBENT_EVICTION_RETIRE_THRESHOLD · INCUMBENT_DAILY_EVICTION_RETIRE_THRESHOLD · INCUMBENT_DEGRADED_DAILY_EVICTION_THRESHOLD · INCUMBENT_ISOLATED_DISCONNECT_RETIRE_THRESHOLD · INCUMBENT_DEGRADED_DISCONNECT_RETIRE_THRESHOLD · INCUMBENT_EVICTION_RELOAD_COOLDOWN_MS · INCUMBENT_EMERGENCY_RELOAD_COOLDOWN_MS · INCUMBENT_HEALTHY_SEAT_FLOOR · DNS_PREFETCH_LIMIT · FrequentDeadTarget · isFrequentDeadEvidence · countHealthyPoolMembers · isEvictionReloadCoolingDown · canAttemptIncumbentRetire · pickFrequentDeadIncumbent · pickFrequentDeadIncumbents · selectRetireTargets · formatFrequentDeadDetail · filterHealthyReplacementCandidates · collectDnsPrefetchNames · applyResolvedDomainsToMap
+// [OUTPUT] INCUMBENT_EVICTION_RETIRE_THRESHOLD · INCUMBENT_DAILY_EVICTION_RETIRE_THRESHOLD · INCUMBENT_DEGRADED_DAILY_EVICTION_THRESHOLD · INCUMBENT_ISOLATED_DISCONNECT_RETIRE_THRESHOLD · INCUMBENT_DEGRADED_DISCONNECT_RETIRE_THRESHOLD · INCUMBENT_EVICTION_RELOAD_COOLDOWN_MS · INCUMBENT_EMERGENCY_RELOAD_COOLDOWN_MS · INCUMBENT_HEALTHY_SEAT_FLOOR · DNS_PREFETCH_LIMIT · FrequentDeadTarget · PlannedRetireReplacement · isFrequentDeadEvidence · countHealthyPoolMembers · isEvictionReloadCoolingDown · canAttemptIncumbentRetire · pickFrequentDeadIncumbents · selectRetireTargets · splitConfirmedRetirePlans · applyConfirmedRetires · formatFrequentDeadDetail · filterHealthyReplacementCandidates · collectDnsPrefetchNames · applyResolvedDomainsToMap
 // [POS] Cursor 稳定池在位劣化安全淘汰与按需 DNS 预取的纯决策逻辑：常规池内健康席位 ≥ 3 时守住 6 小时重载冷却、单轮最多淘汰 1 席；健康席位 < 3（被迫共用单点风险）时启用 1 小时紧急冷却并允许单次重载批量替换全部空闲 `bad` 席位；
 //       筛选满足确凿劣化条件、未受活跃流保护且移除后仍保留至少 1 个存活成员的在位节点，并过滤仅允许 Bucket 0/1/2 优质或未测候选作为替补防拿烂换烂；同时收集/合并需预解析真实 IP 故障域的少量入围节点。
 
@@ -23,7 +23,12 @@ import {
   type PoolCatalogEntry,
   type PoolLiveness
 } from './cursorStablePoolCore'
-import type { PoolState } from './cursorStablePoolState'
+import {
+  admitMember,
+  evictMembers,
+  markEvictionReload,
+  type PoolState
+} from './cursorStablePoolState'
 
 /** 滚动 24 小时内短命死亡（真实在位 < 45 分钟即挂）达到该次数时，允许在安全闸门保护下淘汰该在位成员（与选拔短期 bad 熔断共用同一阈值）。 */
 export const INCUMBENT_EVICTION_RETIRE_THRESHOLD = SHORT_LIVED_EVICTION_THRESHOLD
@@ -196,16 +201,45 @@ export function pickFrequentDeadIncumbents(
   return selected
 }
 
-/** 筛出达到确凿劣化淘汰门槛、未受活跃 Cursor 流保护、且移除后至少还有 1 个存活成员的最高优先级单席淘汰目标。 */
-export function pickFrequentDeadIncumbent(
+export interface PlannedRetireReplacement {
+  readonly target: FrequentDeadTarget
+  readonly replacement: string
+  readonly detail: string
+}
+
+export function splitConfirmedRetirePlans(
+  planned: readonly PlannedRetireReplacement[],
+  recheckedProtected: ReadonlySet<string> | undefined
+): {
+  readonly confirmed: readonly PlannedRetireReplacement[]
+  readonly deferred: readonly PlannedRetireReplacement[]
+} {
+  const confirmed: PlannedRetireReplacement[] = []
+  const deferred: PlannedRetireReplacement[] = []
+  for (const item of planned) {
+    if (recheckedProtected && !recheckedProtected.has(item.target.name)) {
+      confirmed.push(item)
+    } else {
+      deferred.push(item)
+    }
+  }
+  return { confirmed, deferred }
+}
+
+export function applyConfirmedRetires(
   state: PoolState,
-  liveness: PoolLiveness,
-  evidence: ReadonlyMap<string, NodeEvidence>,
-  protectedMembers: ReadonlySet<string>
-): FrequentDeadTarget | undefined {
-  return pickFrequentDeadIncumbents(state, liveness, evidence, protectedMembers, {
-    maxTargets: 1
-  })[0]
+  confirmed: readonly PlannedRetireReplacement[],
+  nowMs: number
+): PoolState {
+  let nextState = evictMembers(
+    state,
+    confirmed.map((item) => item.target.name),
+    nowMs
+  )
+  for (const item of confirmed) {
+    nextState = admitMember(nextState, item.replacement)
+  }
+  return markEvictionReload(nextState, nowMs)
 }
 
 export function formatFrequentDeadDetail(target: FrequentDeadTarget): string {

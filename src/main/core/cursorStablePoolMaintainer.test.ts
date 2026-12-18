@@ -509,6 +509,89 @@ describe('maintainCursorStablePool: real-IP domain deduplication, protocol-agnos
     assert.deepEqual(membersOf(world), ['日本 02', '韩国KR-HY2', '台湾 01', '美国 02', '新加坡 01'])
     assert.ok('日本-优化' in (world.stored?.retiredAtMs ?? {}))
     assert.ok('新加坡SG-A' in (world.stored?.retiredAtMs ?? {}))
+
+    // 场景 2：旧 4 席池扩容至 5 席的同一轮里，若健康席位仍不足 3 席，单次重载同步补位并清退全部空闲 bad 席位（不拖延 30 分钟）
+    const upgradeWarm = worldOf({
+      catalog,
+      ranked: ['台湾 01', '美国 02', '德国 01'],
+      stored: markEvictionReload(
+        poolOf(['日本 02', '韩国KR-HY2', '日本-优化', '新加坡SG-A']),
+        START
+      ),
+      nowMs: START + INCUMBENT_EMERGENCY_RELOAD_COOLDOWN_MS,
+      livenessProbe: livenessOf({
+        '日本 02': true,
+        '韩国KR-HY2': true,
+        '日本-优化': true,
+        '新加坡SG-A': true
+      }),
+      evidence: new Map([
+        [
+          '日本 02',
+          {
+            tier: 'unknown',
+            failureRate: 0.001,
+            upperBound: 0.0012,
+            attempts: 20_000,
+            evictions72h: 4
+          }
+        ],
+        ['日本-优化', evOf(3)],
+        ['新加坡SG-A', evOf(5)]
+      ]),
+      protectedMembers: new Set(['日本 02', '韩国KR-HY2'])
+    })
+    const warmOutcome = await run(upgradeWarm)
+    assert.equal(warmOutcome.changed, true)
+    assert.equal(
+      upgradeWarm.applied.length,
+      1,
+      'expands 4->5 and clears both bad seats in 1 reload'
+    )
+    assert.deepEqual(membersOf(upgradeWarm), [
+      '日本 02',
+      '韩国KR-HY2',
+      '台湾 01',
+      '美国 02',
+      '德国 01'
+    ])
+    assert.equal(warmOutcome.needsLivenessRecheck, false)
+
+    // 场景 3：冷启动首轮（observed 为空）4→5 扩容后健康席位仍不足 3 席，必须请求 15s 补查而非等 30 分钟
+    const upgradeCold = worldOf({
+      catalog,
+      ranked: ['台湾 01', '美国 02', '德国 01'],
+      stored: markEvictionReload(
+        poolOf(['日本 02', '韩国KR-HY2', '日本-优化', '新加坡SG-A']),
+        START
+      ),
+      nowMs: START + INCUMBENT_EMERGENCY_RELOAD_COOLDOWN_MS,
+      livenessProbe: {
+        kind: 'ok',
+        liveness: {
+          loaded: new Set(['日本 02', '韩国KR-HY2', '日本-优化', '新加坡SG-A']),
+          observed: new Map()
+        }
+      },
+      evidence: new Map([
+        [
+          '日本 02',
+          {
+            tier: 'unknown',
+            failureRate: 0.001,
+            upperBound: 0.0012,
+            attempts: 20_000,
+            evictions72h: 4
+          }
+        ],
+        ['日本-优化', evOf(3)],
+        ['新加坡SG-A', evOf(5)]
+      ]),
+      protectedMembers: new Set(['日本 02', '韩国KR-HY2'])
+    })
+    const coldOutcome = await run(upgradeCold)
+    assert.equal(coldOutcome.changed, true)
+    assert.equal(coldOutcome.needsLivenessRecheck, true)
   })
 
   it('also retires an idle chronic-failing incumbent with >=4 total 24h evictions even when none were short-lived', async () => {

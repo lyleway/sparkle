@@ -18,9 +18,11 @@ import {
   type PoolWalkOutcome
 } from './cursorStablePoolCore'
 import {
+  applyConfirmedRetires,
   applyResolvedDomainsToMap,
   canAttemptIncumbentRetire,
   collectDnsPrefetchNames,
+  countHealthyPoolMembers,
   filterHealthyReplacementCandidates,
   formatFrequentDeadDetail,
   INCUMBENT_DAILY_EVICTION_RETIRE_THRESHOLD,
@@ -28,15 +30,16 @@ import {
   INCUMBENT_EMERGENCY_RELOAD_COOLDOWN_MS,
   INCUMBENT_EVICTION_RELOAD_COOLDOWN_MS,
   INCUMBENT_EVICTION_RETIRE_THRESHOLD,
+  INCUMBENT_HEALTHY_SEAT_FLOOR,
   selectRetireTargets,
-  type FrequentDeadTarget
+  splitConfirmedRetirePlans,
+  type PlannedRetireReplacement
 } from './cursorStablePoolRetireCore'
 import {
   admitMember,
   DEAD_STRIKES_TO_EVICT,
   emptyPoolState,
   evictMembers,
-  markEvictionReload,
   poolMemberNames,
   preserveMemberSlots,
   pruneRetired,
@@ -368,7 +371,7 @@ async function retireFrequentDeadIncumbent(
   const rejected = new Set<string>()
   const deferred = new Map<string, number>()
   const excluded = new Set(targets.map((item) => item.name))
-  const planned: Array<{ target: FrequentDeadTarget; replacement: string; detail: string }> = []
+  const planned: PlannedRetireReplacement[] = []
   let probeState = state
   for (const target of targets) {
     const withoutTarget = removeMembers(probeState, [target.name])
@@ -394,33 +397,33 @@ async function retireFrequentDeadIncumbent(
   if (planned.length === 0) {
     return state
   }
-  const rechecked = await readProtectedSet(ports)
-  const confirmed: typeof planned = []
-  for (const item of planned) {
-    if (rechecked && !rechecked.has(item.target.name)) {
-      confirmed.push(item)
-    } else {
-      await ports.log(
-        `deferred retiring degraded member ${item.target.name}: became active during replacement probe`
-      )
-    }
+  const { confirmed, deferred: activeDeferred } = splitConfirmedRetirePlans(
+    planned,
+    await readProtectedSet(ports)
+  )
+  for (const item of activeDeferred) {
+    await ports.log(
+      `deferred retiring degraded member ${item.target.name}: became active during replacement probe`
+    )
   }
   if (confirmed.length === 0) {
     return state
   }
-  let nextState = evictMembers(
-    state,
-    confirmed.map((item) => item.target.name),
-    nowMs
-  )
   for (const item of confirmed) {
-    nextState = admitMember(nextState, item.replacement)
     await ports.log(
       `retired degraded member ${item.target.name} (${formatFrequentDeadDetail(item.target)}), replaced with ${item.replacement} (${item.detail})`
     )
   }
-  return markEvictionReload(nextState, nowMs)
+  return applyConfirmedRetires(state, confirmed, nowMs)
 }
+
+const skippedOutcome = (memory: PoolRuntimeMemory): MaintenanceOutcome => ({
+  memory,
+  changed: false,
+  needsBootstrapRetry: false,
+  hasPendingDeadCheck: false,
+  needsLivenessRecheck: false
+})
 
 /**
  * 一轮维护。订阅暂时读不到或为空、控制器不可达时整轮跳过：此时没有足够证据。
@@ -432,23 +435,11 @@ export async function maintainCursorStablePool(
 ): Promise<MaintenanceOutcome> {
   const catalog = await ports.loadCatalog()
   if (!catalog || catalog.entries.length === 0) {
-    return {
-      memory,
-      changed: false,
-      needsBootstrapRetry: false,
-      hasPendingDeadCheck: false,
-      needsLivenessRecheck: false
-    }
+    return skippedOutcome(memory)
   }
   const probe = await ports.readLiveness()
   if (probe.kind === 'unreachable') {
-    return {
-      memory,
-      changed: false,
-      needsBootstrapRetry: false,
-      hasPendingDeadCheck: false,
-      needsLivenessRecheck: false
-    }
+    return skippedOutcome(memory)
   }
   const liveness = probe.kind === 'ok' ? probe.liveness : undefined
   const evidence = ports.loadEvidence
@@ -476,7 +467,10 @@ export async function maintainCursorStablePool(
   state = await observeLiveness(context, state, liveness)
   const filled = await fillSeats(context, state, memory.fillRetryAtMs)
   state = filled.state
-  if (sameMembers(initial, state)) {
+  const hasHealthyShortfall = (current: PoolState): boolean =>
+    evidence !== undefined &&
+    countHealthyPoolMembers(current, evidence) < INCUMBENT_HEALTHY_SEAT_FLOOR
+  if (sameMembers(initial, state) || hasHealthyShortfall(state)) {
     state = await retireFrequentDeadIncumbent(context, state, liveness)
   }
   state = preserveMemberSlots(initial.members, state)
@@ -491,7 +485,7 @@ export async function maintainCursorStablePool(
   }
   const hasPendingDeadCheck = state.members.some((member) => member.deadStrikes > 0)
   const needsLivenessRecheck =
-    !changed &&
+    (!changed || hasHealthyShortfall(state)) &&
     state.members.length > 0 &&
     liveness !== undefined &&
     state.members.some((member) => !liveness.observed.has(member.name))
