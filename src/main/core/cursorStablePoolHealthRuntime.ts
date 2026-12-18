@@ -1,4 +1,4 @@
-// [INPUT] cursorStablePoolHealthCore::createCursorPoolHealthTracker/CursorPoolHealthTracker/CursorHealthVerdict (POS: Cursor 稳定池实时数据面自愈与连续时长纯逻辑) ·
+// [INPUT] cursorStablePoolHealthCore::createCursorPoolHealthTracker/CursorPoolHealthTracker (POS: Cursor 稳定池实时数据面自愈与连续时长纯逻辑) ·
 //         cursorNodeEvidenceStore::getCachedCursorNodeEvidence (POS: 节点稳定度台账内存只读缓存) ·
 //         cursorStablePoolRetireCore::isFrequentDeadEvidence (POS: 节点稳定度确凿劣化判定单一事实源) ·
 //         cursorProxyGroup::CURSOR_DEDICATED_GROUP_NAMES/CURSOR_DELAY_TEST_URL (POS: Sparkle 分组命名与探测目标) ·
@@ -8,10 +8,10 @@
 //         tcpDialFailureCore::parseTcpDialFailureGroup (POS: 内核拨号失败告警纯解析) ·
 //         mihomoApi::mihomoChangeProxy/mihomoGroupDetail/mihomoProxyDelay/subscribeMihomoAlerts (POS: mihomo 控制器访问层) ·
 //         config::getAppConfig · utils/errorMessage::describeError · utils/log::appendAppLog
-// [OUTPUT] observeCursorActiveNode · getCursorActiveSinceMs · quarantineCursorNode · isCursorNodeQuarantined · isCursorNodeEvidenceDegraded · registerCursorHealthSwitchListener · resetCursorHealthTracker · getCursorPoolStatus · startCursorStablePoolHealthGuard
-// [POS] Cursor 稳定池三组独立实时数据面自愈守卫的零写盘零定时轮询运行时：
-//       1) 零磁盘 I/O 监听 mihomo 独立告警流（固定 warning 级、无限重连）中各 Cursor 专用组的拨号失败（过滤本机无路由/断网）；实时层严禁解析 Cursor 私有客户端日志；
-//       2) 仅对发生真实拨号劣化的单组结合离线台账劣化名单（跳过已知频繁断流节点）单点复测并无重载改钉（零波及另两组健康流、0 额外磁盘写）；
+// [OUTPUT] LOST_PIN_REPROBE_DELAY_MS · observeCursorActiveNode · getCursorActiveSinceMs · quarantineCursorNode · isCursorNodeQuarantined · isCursorNodeEvidenceDegraded · registerCursorHealthSwitchListener · resetCursorHealthTracker · getCursorPoolStatus · probePoolNodeOnce · probePoolNodeTwoRounds · failoverCursorGroup · startCursorStablePoolHealthGuard
+// [POS] Cursor 稳定池三组独立单控制面故障切换执行器与实时拨号守卫运行时（零写盘零定时器）：
+//       1) 监听 mihomo 独立告警流（过滤本机无路由/断网）：单 15s 突发窗 ≥ 2 次拨号失败即触发非阻塞两轮独立复测（间隔 3s，瞬抖原地不动、双挂秒切）；2 分钟内跨 ≥ 3 个独立突发窗持续失败即直接判劣化切换；
+//       2) 向慢路径 60s 探活与快路径拨号守卫提供唯一互斥的 `failoverCursorGroup` 执行器：结合离线台账劣化名单、15 分钟隔离与兄弟组占用挑选健康替补并实测存活后再无重载改选（全池不可达如本机静默断网时原地保底不误切、不隔离）；
 //       3) 零磁盘读提供主进程三组独立内存快照 `getCursorPoolStatus` 供代理页展示各组连续运行时长与台账实绩。
 
 import { getAppConfig } from '../config'
@@ -27,7 +27,6 @@ import {
 import { originalNodeNameOf, POOL_HEALTH_CHECK } from './cursorStablePoolCore'
 import {
   createCursorPoolHealthTracker,
-  type CursorHealthVerdict,
   type CursorPoolHealthTracker
 } from './cursorStablePoolHealthCore'
 import { isFrequentDeadEvidence } from './cursorStablePoolRetireCore'
@@ -42,10 +41,14 @@ import { parseTcpDialFailureGroup } from './tcpDialFailureCore'
 
 const LOCAL_NETWORK_FAILURE = /network is unreachable|no route to host|network is down/i
 
+/** 独立复测首次失败后间隔 3 秒补测 1 次：过滤 2–3 秒瞬抖误切，仅持续断流（≥ 8–13 秒）双挂才切换。 */
+export const LOST_PIN_REPROBE_DELAY_MS = 3000
+
 const trackers = new Map<CursorDedicatedGroupName, CursorPoolHealthTracker>(
   CURSOR_DEDICATED_GROUP_NAMES.map((group) => [group, createCursorPoolHealthTracker()])
 )
 const switchingGroups = new Set<CursorDedicatedGroupName>()
+const verifyingGroups = new Set<CursorDedicatedGroupName>()
 
 let started = false
 let switchListener: ((group: CursorDedicatedGroupName, toNode: string) => void) | undefined
@@ -53,6 +56,45 @@ let switchListener: ((group: CursorDedicatedGroupName, toNode: string) => void) 
 const logGroup = (group: CursorDedicatedGroupName, message: string): Promise<void> =>
   appendAppLog(`[CursorStablePool]: [${group}] ${message}\n`)
 const displayName = (poolNode: string): string => originalNodeNameOf(poolNode) ?? poolNode
+
+export type CursorFailoverTrigger =
+  | { readonly kind: 'confirmed-dead' }
+  | { readonly kind: 'dial-failures'; readonly count: number }
+
+async function sleepUnref(ms: number): Promise<void> {
+  await new Promise<void>((resolve) => {
+    const handle = setTimeout(resolve, ms)
+    handle.unref()
+  })
+}
+
+export async function probePoolNodeOnce(poolNode: string): Promise<boolean> {
+  try {
+    const { delay } = await mihomoProxyDelay(poolNode, CURSOR_DELAY_TEST_URL, {
+      timeoutMs: POOL_HEALTH_CHECK.timeout
+    })
+    return typeof delay === 'number' && Number.isFinite(delay) && delay > 0
+  } catch {
+    return false
+  }
+}
+
+export async function probePoolNodeTwoRounds(
+  poolNode: string,
+  shouldContinue?: () => boolean
+): Promise<boolean> {
+  if (await probePoolNodeOnce(poolNode)) {
+    return true
+  }
+  if (shouldContinue && !shouldContinue()) {
+    return false
+  }
+  await sleepUnref(LOST_PIN_REPROBE_DELAY_MS)
+  if (shouldContinue && !shouldContinue()) {
+    return false
+  }
+  return probePoolNodeOnce(poolNode)
+}
 
 export function observeCursorActiveNode(
   group: CursorDedicatedGroupName,
@@ -71,7 +113,7 @@ export function getCursorActiveSinceMs(group: CursorDedicatedGroupName, node: st
   return snap && snap.activeNode === node && snap.sinceMs > 0 ? snap.sinceMs : 0
 }
 
-/** 物理节点在任一组判死或冷却放弃时，同步广播到全部 3 个 Cursor 专用组隔离 15 分钟（零写盘），防止兄弟组切入刚挂掉的坏节点。 */
+/** 物理节点确认死亡或劣化切出时，同步广播到全部 3 个 Cursor 专用组隔离 15 分钟（零写盘），防止兄弟组切入刚挂掉的坏节点。 */
 export function quarantineCursorNode(
   _group: CursorDedicatedGroupName,
   node: string,
@@ -104,7 +146,7 @@ export function isCursorNodeEvidenceDegraded(
   return isFrequentDeadEvidence(getCachedCursorNodeEvidence(nowMs).get(originalName))
 }
 
-/** 注册数据面劣化切换回调，供粘性固定控制器立即 `adoptPin` 同步新出口，消除 0–3 秒竞态窗口。 */
+/** 注册故障切换回调，供守卫运行时同步新出口快照。 */
 export function registerCursorHealthSwitchListener(
   listener: ((group: CursorDedicatedGroupName, toNode: string) => void) | undefined
 ): void {
@@ -159,27 +201,32 @@ function collectDegradedOriginalNames(nowMs: number): ReadonlySet<string> {
   return degraded
 }
 
-async function handleDegraded(
+/**
+ * 唯一故障切换执行器（快路径拨号守卫与慢路径 60s 探活共用，按组互斥）：
+ * 仅在池内实测找到至少 1 个存活替补时才执行无重载改选并隔离旧节点；若全池不可达（如本机静默断网），原地保底不误切、不隔离。
+ */
+export async function failoverCursorGroup(
   group: CursorDedicatedGroupName,
-  verdict: CursorHealthVerdict
-): Promise<void> {
+  failedNode: string,
+  trigger: CursorFailoverTrigger
+): Promise<boolean> {
   if (switchingGroups.has(group)) {
-    return
+    return false
   }
   const tracker = trackers.get(group)
   if (!tracker) {
-    return
+    return false
   }
   switchingGroups.add(group)
   try {
     const { cursorBidiOptimize = true } = await getAppConfig()
     if (cursorBidiOptimize === false) {
-      return
+      return false
     }
     const detail = await mihomoGroupDetail(group)
-    if (detail.now !== verdict.node) {
+    if (detail.now !== failedNode) {
       tracker.observeActive(detail.now, Date.now())
-      return
+      return false
     }
     const siblingOccupied = new Set<string>()
     for (const [otherGroup, otherTracker] of trackers) {
@@ -191,46 +238,78 @@ async function handleDegraded(
     const nowMs = Date.now()
     const candidates = tracker.pickReplacements(
       detail.all,
-      verdict.node,
+      failedNode,
       nowMs,
       siblingOccupied,
       collectDegradedOriginalNames(nowMs)
     )
     for (const candidate of candidates) {
-      const ok = await mihomoProxyDelay(candidate, CURSOR_DELAY_TEST_URL, {
-        timeoutMs: POOL_HEALTH_CHECK.timeout
-      })
-        .then((res) => typeof res.delay === 'number' && res.delay > 0)
-        .catch(() => false)
-      if (!ok) {
+      if (!(await probePoolNodeOnce(candidate))) {
         continue
       }
-      await mihomoChangeProxy(group, candidate, {
+      const switched = await mihomoChangeProxy(group, candidate, {
         source: 'stable-pool-pin'
       })
+      if (!switched) {
+        return false
+      }
       const switchedAtMs = Date.now()
-      tracker.markSwitched(verdict.node, candidate, switchedAtMs)
+      tracker.markSwitched(failedNode, candidate, switchedAtMs)
       for (const [otherGroup, otherTracker] of trackers) {
         if (otherGroup !== group) {
-          otherTracker.quarantine(verdict.node, switchedAtMs)
+          otherTracker.quarantine(failedNode, switchedAtMs)
         }
       }
       switchListener?.(group, candidate)
-      await logGroup(
-        group,
-        `degraded switch ${displayName(verdict.node)} -> ${displayName(candidate)} (${verdict.reason}, count=${verdict.count})`
-      )
-      return
+      if (trigger.kind === 'confirmed-dead') {
+        await logGroup(
+          group,
+          `pin lost on ${displayName(failedNode)}, confirmed dead; switched to ${displayName(candidate)}`
+        )
+      } else {
+        await logGroup(
+          group,
+          `degraded switch ${displayName(failedNode)} -> ${displayName(candidate)} (${trigger.kind}, count=${trigger.count})`
+        )
+      }
+      return true
     }
+    return false
   } catch (error) {
     if (!isServiceConnectionError(error) && !isMihomoApiResourceNotFoundError(error)) {
       await logGroup(
         group,
-        `degraded switch ${displayName(verdict.node)} failed: ${describeError(error)}`
+        `degraded switch ${displayName(failedNode)} failed: ${describeError(error)}`
       ).catch(() => undefined)
     }
+    return false
   } finally {
     switchingGroups.delete(group)
+  }
+}
+
+async function verifyAndFailoverOnBurst(
+  group: CursorDedicatedGroupName,
+  node: string
+): Promise<void> {
+  if (switchingGroups.has(group) || verifyingGroups.has(group)) {
+    return
+  }
+  verifyingGroups.add(group)
+  try {
+    const alive = await probePoolNodeTwoRounds(
+      node,
+      () => trackers.get(group)?.snapshot().activeNode === node
+    )
+    if (alive) {
+      return
+    }
+    if (trackers.get(group)?.snapshot().activeNode !== node) {
+      return
+    }
+    await failoverCursorGroup(group, node, { kind: 'confirmed-dead' })
+  } finally {
+    verifyingGroups.delete(group)
   }
 }
 
@@ -250,8 +329,16 @@ export function startCursorStablePoolHealthGuard(): void {
       return
     }
     const verdict = tracker.recordDialFailure(Date.now())
-    if (verdict) {
-      void handleDegraded(dialGroup, verdict)
+    if (!verdict) {
+      return
+    }
+    if (verdict.kind === 'degraded') {
+      void failoverCursorGroup(dialGroup, verdict.node, {
+        kind: 'dial-failures',
+        count: verdict.count
+      })
+    } else {
+      void verifyAndFailoverOnBurst(dialGroup, verdict.node)
     }
   })
 }

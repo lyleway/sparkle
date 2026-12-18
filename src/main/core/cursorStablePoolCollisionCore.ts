@@ -13,7 +13,7 @@ export interface GroupPinSnapshot {
   readonly group: CursorDedicatedGroupName
   readonly fixed: string
   readonly all: readonly string[]
-  /** 该组在 `fixed` 节点上的连续在位起点时间戳（毫秒，>0 有效）；冲突裁决时更早者为老住户优先保留。 */
+  /** 该组在当前出口节点上的连续在位起点时间戳（毫秒，>0 有效）；冲突裁决时更早者为老住户优先保留。 */
   readonly sinceMs?: number
 }
 

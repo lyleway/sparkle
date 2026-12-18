@@ -1,391 +1,145 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
-import { setImmediate as nextMacrotask } from 'node:timers/promises'
-import {
-  STICKY_PIN_RESTORE_COOLDOWN_MS,
-  type StickyPinGroupSnapshot
-} from './autoSelectStickyPinCore'
 import { poolNodeNameOf } from './cursorStablePoolCore'
-import { createStablePoolPin, type StablePoolPin } from './cursorStablePoolPin'
-import { createCursorPoolHealthTracker } from './cursorStablePoolHealthCore'
+import {
+  createStablePoolPin,
+  type StablePoolGroupSnapshot,
+  type StablePoolPin,
+  type StablePoolPinDeps
+} from './cursorStablePoolPin'
 
 const A = poolNodeNameOf('日本 02')
-const B = poolNodeNameOf('台湾 01')
-const C = poolNodeNameOf('美国 03')
+const B = poolNodeNameOf('韩国 01')
+const C = poolNodeNameOf('日本 M1')
 
-/** 把内核 fallback 的语义建成可操作的小世界：固定且存活就用固定；固定节点一死，内核自己清固定并改走首个存活成员。 */
-class World {
-  readonly members = [A, B, C]
-  readonly alive = new Set<string>([A, B, C])
-  fixed = ''
-  now = A
-  clock = 1_700_000_000_000
-  readonly calls: string[] = []
-  readonly logs: string[] = []
-  readonly quarantined: string[] = []
-  readonly activeReports: string[] = []
-  /** 依次在每次 loadGroup 返回前执行：模拟等待期间有人改了内核。 */
-  loadHooks: Array<() => void> = []
-  /** 卡住探测：模拟独立探测还在途中。 */
-  gate: Promise<void> | undefined
-
-  settle(): void {
-    if (this.fixed && !this.alive.has(this.fixed)) {
-      this.fixed = ''
-    }
-    this.now = this.fixed || this.members.find((m) => this.alive.has(m)) || this.members[0]
-  }
-
-  kill(node: string): void {
-    this.alive.delete(node)
-    this.settle()
-  }
-
-  revive(node: string): void {
-    this.alive.add(node)
-    this.settle()
-  }
-
-  /** 全组并发体检的偶发误报：节点其实健康，内核却清掉了它的固定并改走别的成员。 */
-  blip(node: string): void {
-    if (this.fixed === node) {
-      this.fixed = ''
-    }
-    this.now = this.members.find((m) => m !== node && this.alive.has(m)) ?? node
-  }
-
-  snapshot(): StickyPinGroupSnapshot {
-    return { type: 'Fallback', now: this.now, fixed: this.fixed, all: [...this.members] }
-  }
-
-  pinCalls(): string[] {
-    return this.calls.filter((call) => call.startsWith('pin:'))
-  }
-
-  clearHistory(): void {
-    this.calls.length = 0
-    this.logs.length = 0
-    this.quarantined.length = 0
-    this.activeReports.length = 0
-  }
+interface FakeWorld {
+  now: string
+  all: string[]
+  alive: Set<string>
+  selected: string[]
+  probed: string[]
+  failovers: string[]
+  activeReported: string[]
+  logs: string[]
 }
 
-function createRig(world: World): StablePoolPin {
-  return createStablePoolPin({
-    loadGroup: async () => {
-      world.loadHooks.shift()?.()
-      return world.snapshot()
-    },
-    isAlive: async (node) => world.alive.has(node),
-    probe: async (node) => {
-      world.calls.push(`probe:${node}`)
-      await world.gate
+function makeHarness(initial?: Partial<FakeWorld>): {
+  world: FakeWorld
+  pin: StablePoolPin
+} {
+  const world: FakeWorld = {
+    now: A,
+    all: [A, B, C],
+    alive: new Set([A, B, C]),
+    selected: [],
+    probed: [],
+    failovers: [],
+    activeReported: [],
+    logs: [],
+    ...initial
+  }
+  const deps: StablePoolPinDeps = {
+    loadGroup: async (): Promise<StablePoolGroupSnapshot> => ({
+      now: world.now,
+      all: [...world.all]
+    }),
+    probe: async (node): Promise<boolean> => {
+      world.probed.push(node)
       return world.alive.has(node)
     },
-    pin: async (node) => {
-      world.calls.push(`pin:${node}`)
-      world.fixed = node
-      world.settle()
+    select: async (node): Promise<void> => {
+      world.selected.push(node)
+      world.now = node
     },
-    unpin: async () => {
-      world.calls.push('unpin')
-      world.fixed = ''
-      world.settle()
-    },
-    quarantine: (node) => {
-      world.quarantined.push(node)
+    failover: async (failedNode): Promise<boolean> => {
+      world.failovers.push(failedNode)
+      const replacement = world.all.find((n) => n !== failedNode && world.alive.has(n))
+      if (!replacement) {
+        return false
+      }
+      world.now = replacement
+      return true
     },
     onActiveNode: (node) => {
-      world.activeReports.push(node)
+      world.activeReported.push(node)
     },
-    now: () => world.clock,
-    log: async (message) => {
-      world.logs.push(message)
+    log: async (msg) => {
+      world.logs.push(msg)
     }
-  })
-}
-
-async function poll(pin: StablePoolPin, world: World, times = 1): Promise<void> {
-  for (let i = 0; i < times; i += 1) {
-    world.clock += 3000
-    await pin.pollOnce()
   }
+  return { world, pin: createStablePoolPin(deps) }
 }
 
-describe('cursorStablePoolPin', () => {
-  it('pins the member the kernel picked once it has stayed first for two polls', async () => {
-    const world = new World()
-    const pin = createRig(world)
+describe('cursorStablePoolPin (select single-arbitrator controller)', () => {
+  it('aligns active node without probing during startup/reload checks and respects valid selection', async () => {
+    const { world, pin } = makeHarness({ now: B })
+    await pin.pollOnce({ probeActive: false })
 
-    await poll(pin, world)
-    assert.deepEqual(world.pinCalls(), [], 'one observation is not enough')
+    assert.deepEqual(world.activeReported, [B])
+    assert.equal(world.probed.length, 0)
+    assert.equal(world.selected.length, 0)
+    assert.equal(world.failovers.length, 0)
+  })
 
-    await poll(pin, world)
-    assert.deepEqual(world.pinCalls(), [`pin:${A}`])
+  it('repairs orphan or empty selection immediately using pickInitial or first pool member', async () => {
+    const { world, pin } = makeHarness({ now: poolNodeNameOf('已淘汰节点'), all: [A, B] })
+    await pin.pollOnce({ probeActive: false })
+
+    assert.deepEqual(world.selected, [A])
+    assert.equal(world.now, A)
+    assert.deepEqual(world.activeReported, [A])
     assert.deepEqual(world.logs, ['pinned 日本 02'])
   })
 
-  it('never pins a member the kernel reports dead, even when every member is dead', async () => {
-    const world = new World()
-    world.alive.clear()
-    world.settle()
-    const pin = createRig(world)
+  it('absorbs healthy or transient-blip active nodes silently with zero switches during 60s probe', async () => {
+    const { world, pin } = makeHarness({ now: A, alive: new Set([A, B]) })
+    await pin.pollOnce({ probeActive: true })
+    await pin.pollOnce({ probeActive: true })
 
-    await poll(pin, world, 4)
-
-    assert.deepEqual(world.pinCalls(), [])
+    assert.deepEqual(world.probed, [A, A])
+    assert.equal(world.failovers.length, 0)
+    assert.equal(world.now, A)
+    assert.equal(world.logs.length, 0)
   })
 
-  it('keeps the pinned member when an earlier member recovers', async () => {
-    const world = new World()
-    world.kill(A)
-    const pin = createRig(world)
-    await poll(pin, world, 2)
-    assert.deepEqual(world.pinCalls(), [`pin:${B}`])
+  it('triggers evidence-aware failover only when 2-round probe confirms active pool node dead', async () => {
+    const { world, pin } = makeHarness({ now: A, alive: new Set([B, C]) })
+    await pin.pollOnce({ probeActive: true })
 
-    world.revive(A)
-    await poll(pin, world, 5)
-
-    assert.equal(world.now, B, 'fallback alone would flip back to the first member')
-    assert.deepEqual(world.pinCalls(), [`pin:${B}`])
+    assert.deepEqual(world.probed, [A])
+    assert.deepEqual(world.failovers, [A])
+    assert.equal(world.now, B)
   })
 
-  it('hands the pin to the next live member only after the pinned one is confirmed dead', async () => {
-    const world = new World()
-    const pin = createRig(world)
-    await poll(pin, world, 2)
-    world.clearHistory()
+  it('skips probing non-pool manual selections and ignores stale in-flight probes after adoptPin or reset', async () => {
+    const { world, pin } = makeHarness({ now: '用户手选节点', all: [A, B, '用户手选节点'] })
+    await pin.pollOnce({ probeActive: true })
+    assert.equal(world.probed.length, 0)
+    assert.deepEqual(world.activeReported, ['用户手选节点'])
 
-    world.kill(A)
-    await poll(pin, world)
-    assert.deepEqual(world.calls, [`probe:${A}`], 'a single-point retest comes first')
-    assert.deepEqual(world.quarantined, [A], 'confirmed dead node is immediately quarantined')
-    assert.deepEqual(world.logs, [
-      "pin lost on 日本 02, confirmed dead; following the pool's fallback"
-    ])
-
-    await poll(pin, world, 2)
-    assert.deepEqual(world.pinCalls(), [`pin:${B}`])
-    assert.equal(world.logs.at(-1), 'pinned 台湾 01 (left 日本 02)')
-  })
-
-  it('restores the pin after a probe blip, and replaces a member that blips again within the cooldown', async () => {
-    const world = new World()
-    const pin = createRig(world)
-    await poll(pin, world, 2)
-    world.clearHistory()
-
-    world.blip(A)
-    await poll(pin, world)
-    assert.deepEqual(world.calls, [`probe:${A}`, `pin:${A}`])
-    assert.deepEqual(world.logs, ['restored pin on 日本 02 after a single probe blip'])
-
-    await poll(pin, world)
-    assert.deepEqual(
-      world.calls,
-      [`probe:${A}`, `pin:${A}`],
-      'a quiet poll leaves the restored pin alone'
-    )
-
-    world.clearHistory()
-    world.clock += STICKY_PIN_RESTORE_COOLDOWN_MS / 2
-    world.blip(A)
-    await poll(pin, world, 3)
-
-    assert.deepEqual(world.pinCalls(), [`pin:${B}`])
-    assert.ok(!world.calls.includes(`probe:${A}`), 'no second restore attempt inside the cooldown')
-    assert.deepEqual(
-      world.quarantined,
-      [A],
-      'abandoned cooldown member is also quarantined to prevent ping-pong'
-    )
-  })
-
-  it('releases an orphan pin that points outside the pool so fallback can fail over again', async () => {
-    const world = new World()
-    world.fixed = poolNodeNameOf('已移除节点')
-    const pin = createRig(world)
-
-    await poll(pin, world)
-
-    assert.deepEqual(world.calls, ['unpin'])
-    assert.deepEqual(world.logs, ['released orphan pin 已移除节点'])
-  })
-
-  it('leaves a pin that was already in place alone', async () => {
-    const world = new World()
-    world.fixed = C
-    world.settle()
-    const pin = createRig(world)
-
-    await poll(pin, world, 5)
-
-    assert.deepEqual(world.calls, [])
-    assert.deepEqual(world.quarantined, [])
-    assert.equal(world.now, C)
-  })
-
-  it('does not treat a user unfix as a lost pin', async () => {
-    const world = new World()
-    const pin = createRig(world)
-    await poll(pin, world, 2)
-    world.clearHistory()
-
-    world.fixed = ''
-    pin.reset()
-    await poll(pin, world)
-    assert.deepEqual(world.calls, [], 'nothing to restore')
-
-    await poll(pin, world)
-    assert.deepEqual(world.pinCalls(), [`pin:${A}`], 'a fresh observation pins the live member')
-  })
-
-  it('drops a restore that a reset overtook while the probe was running', async () => {
-    const world = new World()
-    const pin = createRig(world)
-    await poll(pin, world, 2)
-    world.clearHistory()
-
-    world.blip(A)
-    let release!: () => void
-    world.gate = new Promise<void>((resolve) => {
-      release = resolve
-    })
-    const inFlight = poll(pin, world)
-    await nextMacrotask()
-    assert.deepEqual(world.calls, [`probe:${A}`], 'the poll is parked inside the probe')
-
-    pin.reset()
-    release()
-    await inFlight
-
-    assert.deepEqual(world.calls, [`probe:${A}`], 'the stale verdict must not touch the kernel')
-  })
-
-  it('drops a pin decision when someone else pinned while the member was being checked', async () => {
-    const world = new World()
-    const pin = createRig(world)
-    await poll(pin, world)
-
-    world.loadHooks = [
-      () => undefined,
-      () => {
-        world.fixed = B
-        world.settle()
-      }
-    ]
-    await poll(pin, world)
-
-    assert.deepEqual(world.pinCalls(), [])
-    assert.equal(world.fixed, B)
-  })
-
-  it('does not pin again when the same member got pinned while it was being checked', async () => {
-    const world = new World()
-    const pin = createRig(world)
-    await poll(pin, world)
-
-    world.loadHooks = [
-      () => undefined,
-      () => {
-        world.fixed = A
-        world.settle()
-      }
-    ]
-    await poll(pin, world)
-
-    assert.deepEqual(world.pinCalls(), [])
-    assert.deepEqual(world.logs, [])
-  })
-
-  it('drops a pin decision that a reset overtook while the member was being checked', async () => {
-    const world = new World()
-    const pin = createRig(world)
-    await poll(pin, world)
-
-    world.loadHooks = [() => undefined, () => pin.reset()]
-    await poll(pin, world)
-
-    assert.deepEqual(world.pinCalls(), [])
-  })
-
-  it('surfaces controller failures to the caller', async () => {
-    const pin = createStablePoolPin({
-      loadGroup: async () => {
-        throw new Error('controller down')
+    // In-flight probe superseded by adoptPin does not failover
+    let releaseProbe = (): void => undefined
+    const failovers: string[] = []
+    const slowPin = createStablePoolPin({
+      loadGroup: async () => ({ now: A, all: [A, B] }),
+      probe: async () => {
+        await new Promise<void>((r) => {
+          releaseProbe = r
+        })
+        return false
       },
-      isAlive: async () => true,
-      probe: async () => true,
-      pin: async () => undefined,
-      unpin: async () => undefined,
-      now: () => 0,
+      select: async () => undefined,
+      failover: async (node) => {
+        failovers.push(node)
+        return true
+      },
       log: async () => undefined
     })
-
-    await assert.rejects(pin.pollOnce(), /controller down/)
-  })
-
-  it('preserves continuous active uptime across a single probe blip and only resets once a new exit is pinned', async () => {
-    const world = new World()
-    const tracker = createCursorPoolHealthTracker()
-    const pin = createStablePoolPin({
-      loadGroup: async () => world.snapshot(),
-      isAlive: async (node) => world.alive.has(node),
-      probe: async (node) => world.alive.has(node),
-      pin: async (node) => {
-        world.fixed = node
-        world.settle()
-      },
-      unpin: async () => {
-        world.fixed = ''
-        world.settle()
-      },
-      onActiveNode: (node) => {
-        tracker.observeActive(node, world.clock)
-      },
-      now: () => world.clock,
-      log: async (message) => {
-        world.logs.push(message)
-      }
-    })
-
-    await poll(pin, world, 2)
-    const originalSinceMs = tracker.snapshot().sinceMs
-    assert.equal(tracker.snapshot().activeNode, A)
-    assert.ok(originalSinceMs > 0)
-
-    // 3.5 小时后并发体检单次抖动：内核临时切到 B，但单点复测秒级救回 A，连续时长必须分毫不差
-    world.clock += 3.5 * 60 * 60_000
-    world.blip(A)
-    await poll(pin, world, 2)
-    assert.equal(tracker.snapshot().activeNode, A)
-    assert.equal(tracker.snapshot().sinceMs, originalSinceMs)
-
-    // 真正死亡并换到 B 钉住后，连续计时才切到 B 重新起算
-    world.clock += 60_000
-    world.kill(A)
-    await poll(pin, world, 3)
-    assert.equal(tracker.snapshot().activeNode, B)
-    assert.ok(tracker.snapshot().sinceMs > originalSinceMs)
-  })
-
-  it('syncs internal pinned memory on adoptPin so an immediate drop verifies the adopted node rather than the stale shared node', async () => {
-    const world = new World()
-    const pin = createRig(world)
-    await poll(pin, world, 2)
-    assert.equal(world.fixed, A)
-
-    // 外部防撞散开把本组从 A 平滑改钉到 B，同步 adoptPin(B)
-    world.fixed = B
-    world.settle()
-    pin.adoptPin(B)
-    world.calls.length = 0
-
-    // 紧接着 B 丢固定：应单点复测 B，绝不能误把旧冲突节点 A 救回来
-    world.blip(B)
-    await poll(pin, world)
-    assert.ok(world.calls.includes(`probe:${B}`))
-    assert.ok(!world.calls.includes(`probe:${A}`))
-    assert.equal(world.fixed, B)
+    const inflight = slowPin.pollOnce({ probeActive: true })
+    await Promise.resolve()
+    slowPin.adoptPin(B)
+    releaseProbe()
+    await inflight
+    assert.equal(failovers.length, 0)
   })
 })

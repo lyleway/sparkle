@@ -5,7 +5,7 @@ import {
   CURSOR_DEDICATED_GROUP_NAME,
   CURSOR_LATEST_DEDICATED_GROUP_NAME
 } from './cursorProxyGroup'
-import { POOL_HEALTH_CHECK, poolNodeNameOf } from './cursorStablePoolCore'
+import { poolNodeNameOf } from './cursorStablePoolCore'
 import { POOL_STATE_VERSION } from './cursorStablePoolState'
 import {
   GROUP,
@@ -49,7 +49,7 @@ describe('factory: Cursor stable pool', () => {
     assert.ok((cursor?.proxies as string[]).includes('Sparkle-台湾'))
   })
 
-  it('merges one shared fallback pool across 3 staggered Cursor groups without duplicating inline proxies', async () => {
+  it('merges one shared select pool across 3 staggered Cursor groups without duplicating inline proxies', async () => {
     state.profile = subscription({
       proxies: [proxy('日本 01'), proxy('台湾 01'), proxy('美国 01')]
     })
@@ -65,15 +65,13 @@ describe('factory: Cursor stable pool', () => {
     const primary = groupOf(config, CURSOR_DEDICATED_GROUP_NAME)
     const latest = groupOf(config, CURSOR_LATEST_DEDICATED_GROUP_NAME)
     const cursor3 = groupOf(config, CURSOR_3_DEDICATED_GROUP_NAME)
-    assert.equal(primary?.type, 'fallback')
+    assert.equal(primary?.type, 'select')
+    assert.equal(latest?.type, 'select')
+    assert.equal(cursor3?.type, 'select')
     assert.deepEqual(primary?.proxies, [jp, tw, us])
     assert.deepEqual(latest?.proxies, [tw, us, jp])
     assert.deepEqual(cursor3?.proxies, [us, jp, tw])
-    assert.equal(primary?.lazy, false, 'probing must continue while Cursor is idle')
-    assert.equal(primary?.interval, 30)
-    assert.equal(latest?.interval, 37)
-    assert.equal(cursor3?.interval, 43)
-    assert.equal(primary?.timeout, POOL_HEALTH_CHECK.timeout)
+    assert.equal(primary?.interval, undefined)
     assert.equal(
       groupNames(config).filter((name) => name.includes('Cursor')).length,
       3,

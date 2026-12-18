@@ -9,11 +9,11 @@
 // [OUTPUT] CURSOR_STABLE_POOL_SIZE · CURSOR_POOL_MAX_CANDIDATES · CURSOR_POOL_ADMISSION_PROBES · CURSOR_POOL_MAX_ADMISSION_DELAY_MS · CURSOR_POOL_MIN_THROUGHPUT_KBPS · CURSOR_POOL_MAX_UNMEASURED_FAILURES · POOL_HEALTH_CHECK · PoolCandidate · PoolCatalogEntry · PoolLiveness · AdmissionPlanInput · CursorProbeOutcome · CursorThroughputOutcome · DeferredSlowCandidate · PoolWalkOptions · PoolWalkOutcome · failureDomainOf · candidateDomainsOf · applyResolvedDomains · isCursorBlockedNodeName · isDynamicIpNodeName · toPoolCandidate · selectPoolCatalog · planPoolAdmissions · walkCursorPoolCandidates · resolveStablePoolMembers · buildGroupFallbackOrder · injectCursorStablePool · omitStablePoolNodes · poolNodeNameOf · originalNodeNameOf · resolvePoolLiveness
 // [POS] Cursor 稳定池的纯逻辑：候选建模（含真实 IP 故障域去重，排除封禁地区与动态 IP 节点，不做地区与协议偏置，TCP 与 hysteria2/QUIC 全部凭实战稳定度与延迟公平竞争）、
 //       补位候选规划（严格保持稳定度→延迟序 + 真实 IP 故障域去重）、
-//       把成员以内联节点副本原地注入单一 `🎯 Cursor 专用` fallback 组（不建第二个池组、不放 DIRECT）、从控制器快照读出成员存活。
+//       把成员以内联节点副本原地注入 `🎯 Cursor 主 / Latest / 3 专用` `select` 组（不建第二个池组、不放 DIRECT）、从控制器快照读出成员载入与存活状态。
 // 为什么是内联节点：provider 节点在整配置重载时被替换，其上的长连接随之被切断；
 // 顶层 `proxies` 里的节点副本不属于任何 provider，整配置重载甚至移除副本都不切断已有的流，成员只在池维护流程明确换人时才变化。
-// 为什么是 fallback：它总是取首个存活成员，节点被判死后新连接立即改走后备；
-// fallback 本身无迟滞（原节点恢复后立即回切），所以出口另由 cursorStablePoolPin 钉住，只在钉住的节点真挂掉时才换。
+// 为什么是 `select` 单控制面：原生 `fallback` 在单次 5s 探针超时即清 `fixed` 切流，且三组共用同一内联节点时任意组超时会跨组连坐清 `fixed`、按静态顺位盲落劣化节点；
+// 改用 `select` 后由 Sparkle 单一守卫（快路径拨号突发复测 + 慢路径 60s 在位双次探活 + 证据感知挑替补）全权决策，彻底消除双控制面拔河与 IP 横跳。
 // 不碰 IO 与时钟，落盘在 cursorStablePoolStore，探测与编排在 cursorStablePoolMaintainer。
 
 import { resolveGroupRole } from './autoSwitchPolicy'
@@ -39,13 +39,6 @@ export {
 
 type ProxyRecord = Record<string, unknown>
 
-interface FallbackGroupConfig extends ProxyGroupConfig {
-  url: string
-  interval: number
-  timeout: number
-  lazy: boolean
-}
-
 /** 池容量：3 个 Cursor 专用组各占 1 个主用席位 + 2 个常驻热备席位（Top 5），即使连续两个节点故障仍保有 3 个独立健康席位，无需被迫共用。 */
 export const CURSOR_STABLE_POOL_SIZE = 5
 
@@ -56,13 +49,10 @@ export const CURSOR_POOL_MAX_CANDIDATES = 8
 const POOL_NODE_PREFIX = '稳定池·'
 
 /**
- * lazy:false 持续探测：默认的 lazy 在没有流量时停止探测，冷启动或长时间空闲后的第一次拨号仍会落在已死的节点上。
- * 三组共用同一份 3 个内联节点，采用互质错峰周期（30s / 37s / 43s）打散同刻 3× 并发惊群，
- * 同时配合 3 秒实时拨号失败守卫保持秒级故障兜底。
+ * 单控制面在位探活与单点直测参数：每 60 秒仅对当前 3 个在位节点做单点保活（失败隔 3 秒补测 1 次，连续 2 次均挂才切换），
+ * 配合 15 秒实时拨号突发守卫实现秒级故障止损，同时彻底消除内核侧并发探针轰炸与单次超时误切。
  */
-export const POOL_HEALTH_CHECK = { interval: 30, timeout: 5000, lazy: false } as const
-
-export const POOL_STAGGERED_HEALTH_INTERVALS = [30, 37, 43] as const
+export const POOL_HEALTH_CHECK = { interval: 60, timeout: 5000, lazy: false } as const
 
 const IPV4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.\d{1,3}$/
 
@@ -292,8 +282,8 @@ export function buildGroupFallbackOrder(
 
 /**
  * 把成员以带前缀的内联副本加进顶层 `proxies`（三组共用同一份内联节点，零重复定义），
- * 并将所有已注入的 Cursor 专用组原地升级为双热备错位优先的 `fallback` 池组（主 A→D→E / Latest B→E→D / Cursor3 C→D→E，
- * 移走易变自动组与 `DIRECT`——绝不让 `fallback` 在代理短暂全挂时跌落直连泄露国内 IP）。
+ * 并将所有已注入的 Cursor 专用组原地收口为双热备错位优先的 `select` 池组（主 A→D→E / Latest B→E→D / Cursor3 C→D→E，
+ * 移走易变自动组与 `DIRECT`——冷启动默认各自落首席天然无碰撞，切换全权由 Sparkle 单一守卫经证据排序执行）。
  * 没有成员、没有 Cursor 专用组或任一组已注入池副本时不动配置。返回新增的内联节点名（供未知成员清理放行）。
  */
 export function injectCursorStablePool(
@@ -334,13 +324,10 @@ export function injectCursorStablePool(
     const retainedLeaves = (cursorGroup.proxies ?? []).filter(
       (leaf) => leaf !== 'DIRECT' && !isVolatileCursorMember(leaf)
     )
-    const mergedGroup: FallbackGroupConfig = {
+    const mergedGroup: ProxyGroupConfig = {
       name,
-      type: 'fallback',
-      proxies: [...buildGroupFallbackOrder(nodeNames, slotIndex), ...retainedLeaves],
-      url: CURSOR_DELAY_TEST_URL,
-      ...POOL_HEALTH_CHECK,
-      interval: POOL_STAGGERED_HEALTH_INTERVALS[slotIndex] ?? POOL_HEALTH_CHECK.interval
+      type: 'select',
+      proxies: [...buildGroupFallbackOrder(nodeNames, slotIndex), ...retainedLeaves]
     }
     groups[groupIndex] = mergedGroup
   }

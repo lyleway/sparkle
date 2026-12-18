@@ -230,7 +230,7 @@ export function parseCursorMoltenLogLine(line: string): ClientDisconnectEvent | 
 
 const APP_POOL_LINE =
   /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z)\s+\[CursorStablePool\]:\s+(?:\[([^\]]+)\]\s+)?(.*)$/
-const CONFIRMED_DEAD_EVICTION = /^pin lost on (.+?), confirmed dead;/
+const CONFIRMED_DEAD_EVICTION = /^pin lost on (.+?), confirmed dead;(?: switched to (.+))?/
 const COOLDOWN_LEFT_EVICTION = /^pinned (.+?) \(left (.+)\)$/
 const DEGRADED_SWITCH_EVICTION = /^degraded switch (.+?) -> (.+) \([^()]+, count=\d+\)$/
 const REBALANCED_PIN = /^rebalanced (.+?) -> (.+) \(avoid shared node\)$/
@@ -252,9 +252,18 @@ export function parseCursorAppLogLine(line: string): PoolPinEvent | PoolEviction
   const group = match[2]?.trim()
   const groupField = group ? { group } : {}
   const body = match[3]
-  const confirmedDead = CONFIRMED_DEAD_EVICTION.exec(body)?.[1]?.trim()
+  const confirmedDeadMatch = CONFIRMED_DEAD_EVICTION.exec(body)
+  const confirmedDead = confirmedDeadMatch?.[1]?.trim()
   if (confirmedDead) {
-    return { kind: 'pool-eviction', atMs, node: confirmedDead, confirmedDead: true, ...groupField }
+    const nextNode = confirmedDeadMatch?.[2]?.trim()
+    return {
+      kind: 'pool-eviction',
+      atMs,
+      node: confirmedDead,
+      confirmedDead: true,
+      ...groupField,
+      ...(nextNode ? { nextNode } : {})
+    }
   }
   const cooldownLeft = COOLDOWN_LEFT_EVICTION.exec(body)
   if (cooldownLeft) {

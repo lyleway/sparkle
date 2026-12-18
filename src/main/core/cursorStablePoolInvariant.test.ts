@@ -1,0 +1,250 @@
+import assert from 'node:assert/strict'
+import { describe, it } from 'node:test'
+import {
+  emptyEvidenceLedger,
+  openEventWindow,
+  recordCursorLogEvent,
+  scoreNodeEvidence
+} from './cursorNodeEvidenceCore'
+import { parseCursorAppLogLine } from './cursorNodeEvidenceParse'
+import {
+  CURSOR_3_DEDICATED_GROUP_NAME,
+  CURSOR_DEDICATED_GROUP_NAME,
+  CURSOR_LATEST_DEDICATED_GROUP_NAME
+} from './cursorProxyGroup'
+import { injectCursorStablePool, poolNodeNameOf } from './cursorStablePoolCore'
+import {
+  createCursorPoolHealthTracker,
+  CURSOR_HEALTH_DIAL_BURST_WINDOW_MS,
+  CURSOR_HEALTH_SETTLE_MS
+} from './cursorStablePoolHealthCore'
+import { createStablePoolPin } from './cursorStablePoolPin'
+import { isFrequentDeadEvidence } from './cursorStablePoolRetireCore'
+
+const DAY = 24 * 60 * 60_000
+const NOW = Date.parse('2026-12-18T08:00:00.000Z')
+const JP02 = '🇯🇵 日本 02'
+const JPI2 = '🇯🇵 日本 I2'
+const KRHY = '韩国KR-HY2'
+const SG_BAD = '新加坡SG-A'
+
+/**
+ * 五层跨模块黄金不变量回归锁（严禁 mock 中间层）：
+ * cursorStablePoolCore -> cursorStablePoolPin -> cursorStablePoolHealthCore -> cursorNodeEvidenceCore/Score -> cursorStablePoolRetireCore
+ * 任何未来改动只要破坏下列任一底线，测试立即红灯，防止“改 A 坏 B”。
+ */
+describe('Cursor stable pool cross-module golden invariants', () => {
+  it('Invariant 1: high-volume veteran with 2 brief blips in 10m (alive on reprobe) causes 0 switch and 0 eviction', async () => {
+    const profile = {
+      'proxy-groups': [
+        { name: CURSOR_DEDICATED_GROUP_NAME, type: 'select', proxies: ['DIRECT'] },
+        { name: CURSOR_LATEST_DEDICATED_GROUP_NAME, type: 'select', proxies: ['DIRECT'] },
+        { name: CURSOR_3_DEDICATED_GROUP_NAME, type: 'select', proxies: ['DIRECT'] }
+      ]
+    } as unknown as MihomoConfig
+    injectCursorStablePool(profile, [
+      { name: JP02, type: 'anytls', server: '1.1.1.1', port: 443 },
+      { name: KRHY, type: 'hysteria2', server: '2.2.2.2', port: 443 },
+      { name: JPI2, type: 'trojan', server: '3.3.3.3', port: 443 }
+    ])
+    const groups = profile['proxy-groups'] as Array<{
+      name: string
+      type: string
+      proxies: string[]
+    }>
+    assert.equal(groups[0].type, 'select', 'Cursor groups must use single-arbitrator select')
+
+    const active = poolNodeNameOf(JP02)
+    const tracker = createCursorPoolHealthTracker()
+    const settledStart = NOW - CURSOR_HEALTH_SETTLE_MS - 10_000
+    tracker.observeActive(active, settledStart)
+
+    let current = active
+    let switches = 0
+    const logs: string[] = []
+    const pin = createStablePoolPin({
+      loadGroup: async () => ({ now: current, all: groups[0].proxies }),
+      probe: async () => true, // 2-3s blip: independent reprobe succeeds
+      select: async (n) => {
+        current = n
+        switches += 1
+      },
+      failover: async () => {
+        switches += 1
+        return true
+      },
+      log: async (m) => {
+        logs.push(m)
+      }
+    })
+
+    // Reproduce 15:26 (4 concurrent fails in 3s) + 15:27 (5 concurrent fails 74s later)
+    const verdicts = [
+      tracker.recordDialFailure(NOW),
+      tracker.recordDialFailure(NOW + 500),
+      tracker.recordDialFailure(NOW + 1_500),
+      tracker.recordDialFailure(NOW + 3_000),
+      tracker.recordDialFailure(NOW + 74_000),
+      tracker.recordDialFailure(NOW + 74_500),
+      tracker.recordDialFailure(NOW + 75_000),
+      tracker.recordDialFailure(NOW + 75_500),
+      tracker.recordDialFailure(NOW + 76_000)
+    ]
+    assert.equal(
+      verdicts.some((v) => v?.kind === 'degraded'),
+      false,
+      'two 2-3s bursts must never trigger blind degraded switch'
+    )
+    assert.equal(verdicts.filter((v) => v?.kind === 'probe-now').length, 2)
+
+    // Both fast-path & slow-path probes pass -> 0 switch, 0 eviction logs
+    await pin.pollOnce({ probeActive: true })
+    await pin.pollOnce({ probeActive: true })
+    assert.equal(current, active)
+    assert.equal(switches, 0)
+    assert.equal(logs.length, 0)
+  })
+
+  it('Invariant 2: low-upperBound veteran (<=0.5%) is never falsely retired by 72h eviction count alone', () => {
+    const ledger = emptyEvidenceLedger()
+    const win = openEventWindow(ledger, NOW)
+    // 20,000 routes across 3 days with only 10 failures (~0.05%) + 5 historical evictions > SOLID_MAX_EVICTIONS_72H
+    for (let d = 2; d >= 0; d -= 1) {
+      const base = NOW - d * DAY - 60_000
+      for (let i = 0; i < 4000; i += 1) {
+        recordCursorLogEvent(
+          ledger,
+          {
+            kind: 'route',
+            atMs: base + i,
+            group: CURSOR_DEDICATED_GROUP_NAME,
+            leaf: poolNodeNameOf(JP02)
+          },
+          win
+        )
+      }
+    }
+    for (let i = 0; i < 5; i += 1) {
+      recordCursorLogEvent(
+        ledger,
+        {
+          kind: 'pool-eviction',
+          atMs: NOW - (i + 1) * 10 * 60 * 60_000,
+          group: CURSOR_DEDICATED_GROUP_NAME,
+          node: JP02
+        },
+        win
+      )
+    }
+    const ev = scoreNodeEvidence(ledger, NOW).get(JP02)
+    assert.ok(ev)
+    assert.ok(ev.upperBound <= 0.005, `expected veteran upperBound <= 0.5%, got ${ev.upperBound}`)
+    assert.equal(
+      isFrequentDeadEvidence(ev),
+      false,
+      'low-upperBound veteran must not be retired by historical 72h eviction count'
+    )
+  })
+
+  it('Invariant 3: genuinely dead or 3-burst degraded node fails over immediately to healthy unoccupied seat, skipping bad seats', async () => {
+    const ledger = emptyEvidenceLedger()
+    const win = openEventWindow(ledger, NOW)
+    // Mark JPI2 as bad in evidence ledger
+    for (let i = 0; i < 100; i += 1) {
+      recordCursorLogEvent(
+        ledger,
+        {
+          kind: 'route',
+          atMs: NOW - 3600_000 + i * 100,
+          group: CURSOR_DEDICATED_GROUP_NAME,
+          leaf: poolNodeNameOf(JPI2)
+        },
+        win
+      )
+    }
+    for (let i = 0; i < 6; i += 1) {
+      const t = NOW - 1800_000 + i * 40_000
+      recordCursorLogEvent(
+        ledger,
+        {
+          kind: 'route',
+          atMs: t - 1_000,
+          group: CURSOR_DEDICATED_GROUP_NAME,
+          leaf: poolNodeNameOf(JPI2)
+        },
+        win
+      )
+      recordCursorLogEvent(
+        ledger,
+        {
+          kind: 'failure',
+          atMs: t,
+          group: CURSOR_DEDICATED_GROUP_NAME,
+          connection: `198.18.0.1:${50000 + i}>api2.cursor.sh`
+        },
+        win
+      )
+    }
+    const scored = scoreNodeEvidence(ledger, NOW)
+    const degradedNames = new Set(
+      [...scored.entries()].filter(([, e]) => isFrequentDeadEvidence(e)).map(([name]) => name)
+    )
+    assert.equal(degradedNames.has(JPI2), true)
+
+    const tracker = createCursorPoolHealthTracker()
+    const settledStart = NOW - CURSOR_HEALTH_SETTLE_MS - 10_000
+    tracker.observeActive(poolNodeNameOf(JP02), settledStart)
+
+    // 3 distinct 15s dial-failure bursts within 120s -> degraded!
+    assert.equal(tracker.recordDialFailure(NOW), undefined)
+    assert.equal(
+      tracker.recordDialFailure(NOW + CURSOR_HEALTH_DIAL_BURST_WINDOW_MS + 1_000),
+      undefined
+    )
+    const verdict = tracker.recordDialFailure(
+      NOW + (CURSOR_HEALTH_DIAL_BURST_WINDOW_MS + 1_000) * 2
+    )
+    assert.equal(verdict?.kind, 'degraded')
+
+    // Even though JPI2 sits before KRHY in all[], replacement picker skips bad JPI2 and picks healthy KRHY
+    const order = tracker.pickReplacements(
+      [poolNodeNameOf(JP02), poolNodeNameOf(JPI2), poolNodeNameOf(KRHY)],
+      poolNodeNameOf(JP02),
+      NOW + 40_000,
+      new Set(),
+      degradedNames
+    )
+    assert.equal(order[0], poolNodeNameOf(KRHY))
+  })
+
+  it('Invariant 4: short-lived frequent-dead bad node and single-line confirmed-dead switch logs are accurately retired', () => {
+    const ledger = emptyEvidenceLedger()
+    const win = openEventWindow(ledger, NOW)
+    const line1 =
+      '2026-12-18T06:00:00.000Z [CursorStablePool]: [🎯 Cursor 3 专用] pinned 新加坡SG-A'
+    const line2 =
+      '2026-12-18T06:10:00.000Z [CursorStablePool]: [🎯 Cursor 3 专用] pin lost on 新加坡SG-A, confirmed dead; switched to 韩国KR-HY2'
+    const line3 =
+      '2026-12-18T07:00:00.000Z [CursorStablePool]: [🎯 Cursor 3 专用] pinned 新加坡SG-A'
+    const line4 =
+      '2026-12-18T07:15:00.000Z [CursorStablePool]: [🎯 Cursor 3 专用] pin lost on 新加坡SG-A, confirmed dead; switched to 韩国KR-HY2'
+
+    for (const line of [line1, line2, line3, line4]) {
+      const parsed = parseCursorAppLogLine(line)
+      assert.ok(parsed, `failed to parse: ${line}`)
+      recordCursorLogEvent(ledger, parsed, win)
+    }
+
+    const parsedSwitch = parseCursorAppLogLine(line2)
+    assert.equal(parsedSwitch?.kind, 'pool-eviction')
+    if (parsedSwitch?.kind === 'pool-eviction') {
+      assert.equal(parsedSwitch.node, SG_BAD)
+      assert.equal(parsedSwitch.nextNode, KRHY)
+      assert.equal(parsedSwitch.confirmedDead, true)
+    }
+
+    const ev = scoreNodeEvidence(ledger, NOW).get(SG_BAD)
+    assert.ok(ev)
+    assert.equal(isFrequentDeadEvidence(ev), true)
+  })
+})

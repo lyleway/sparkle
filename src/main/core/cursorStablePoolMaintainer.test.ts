@@ -530,9 +530,9 @@ describe('maintainCursorStablePool: real-IP domain deduplication, protocol-agnos
           '日本 02',
           {
             tier: 'unknown',
-            failureRate: 0.001,
-            upperBound: 0.0012,
-            attempts: 20_000,
+            failureRate: 0.004,
+            upperBound: 0.008,
+            attempts: 2_000,
             evictions72h: 4
           }
         ],
@@ -578,9 +578,9 @@ describe('maintainCursorStablePool: real-IP domain deduplication, protocol-agnos
           '日本 02',
           {
             tier: 'unknown',
-            failureRate: 0.001,
-            upperBound: 0.0012,
-            attempts: 20_000,
+            failureRate: 0.004,
+            upperBound: 0.008,
+            attempts: 2_000,
             evictions72h: 4
           }
         ],
@@ -908,8 +908,9 @@ describe('maintainCursorStablePool: real-IP domain deduplication, protocol-agnos
     assert.equal((await run(keepHealthy)).changed, false)
     assert.deepEqual(keepHealthy.applied, [])
 
-    // 3) 72h 慢性频死老节点（日本JP-HY2: ev72=6, ev24=1, short=0）与跨天统计 bad 节点（台湾 02: tier=bad, ev24=0）均可安全淘汰
-    const chronic72h = worldOf({
+    // 3) 72h 慢性频死且上界已破 0.5% 的节点（ev72=6, ub=0.8%）与跨天统计 bad 节点（台湾 02）均可安全淘汰；
+    //    而上界 ≤ 0.5% 的高流量低失败率劳模（ev72=6, ub=0.17%）即使 72h 强换 > 3 也绝不误淘汰
+    const lowUbVeteran72h = worldOf({
       catalog,
       ranked: ['日本 I2'],
       stored: poolOf(['日本 02', '新加坡 I3', '韩国KR-HY2', '台湾 01', '日本JP-HY2']),
@@ -922,6 +923,30 @@ describe('maintainCursorStablePool: real-IP domain deduplication, protocol-agnos
             failureRate: 0.0012,
             upperBound: 0.0017,
             attempts: 20126,
+            failureEvents: 8,
+            evictions24h: 1,
+            shortLivedEvictions24h: 0,
+            evictions72h: 6
+          }
+        ]
+      ]),
+      protectedMembers: new Set()
+    })
+    assert.equal((await run(lowUbVeteran72h)).changed, false)
+
+    const chronic72h = worldOf({
+      catalog,
+      ranked: ['日本 I2'],
+      stored: poolOf(['日本 02', '新加坡 I3', '韩国KR-HY2', '台湾 01', '日本JP-HY2']),
+      livenessProbe: aliveAll(['日本 02', '新加坡 I3', '韩国KR-HY2', '台湾 01', '日本JP-HY2']),
+      evidence: new Map([
+        [
+          '日本JP-HY2',
+          {
+            tier: 'unknown',
+            failureRate: 0.004,
+            upperBound: 0.008,
+            attempts: 2000,
             failureEvents: 8,
             evictions24h: 1,
             shortLivedEvictions24h: 0,
@@ -1073,8 +1098,8 @@ describe('maintainCursorStablePool: real-IP domain deduplication, protocol-agnos
           '新加坡SG-HY2',
           {
             tier: 'unknown',
-            failureRate: 0.0008,
-            upperBound: 0.0021,
+            failureRate: 0.0062,
+            upperBound: 0.0094,
             attempts: 4079,
             failureEvents: 4,
             evictions24h: 0,

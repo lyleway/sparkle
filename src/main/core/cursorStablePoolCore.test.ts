@@ -3,7 +3,6 @@ import { describe, it } from 'node:test'
 import {
   CURSOR_3_DEDICATED_GROUP_NAME,
   CURSOR_DEDICATED_GROUP_NAME,
-  CURSOR_DELAY_TEST_URL,
   CURSOR_LATEST_DEDICATED_GROUP_NAME
 } from './cursorProxyGroup'
 import {
@@ -20,7 +19,6 @@ import {
   omitStablePoolNodes,
   originalNodeNameOf,
   planPoolAdmissions,
-  POOL_STAGGERED_HEALTH_INTERVALS,
   poolNodeNameOf,
   resolvePoolLiveness,
   resolveStablePoolMembers,
@@ -417,7 +415,7 @@ describe('pool node names', () => {
 describe('injectCursorStablePool', () => {
   const members = [node('日本 01'), node('台湾 01', { type: 'hysteria2' })]
 
-  it('adds inline copies, a fallback pool group, and makes the pool the Cursor group default', () => {
+  it('adds inline copies and converts the Cursor group in-place into a select pool group', () => {
     const profile = profileWith(['DIRECT', '手动备用', 'Sparkle-日本', 'Sparkle-台湾', '自动选择'])
 
     const names = injectCursorStablePool(profile, members)
@@ -431,12 +429,8 @@ describe('injectCursorStablePool', () => {
     const cursor = groupsOf(profile).find((group) => group.name === CURSOR_DEDICATED_GROUP_NAME)
     assert.deepEqual(cursor, {
       name: CURSOR_DEDICATED_GROUP_NAME,
-      type: 'fallback',
-      proxies: [...names, '手动备用'],
-      url: CURSOR_DELAY_TEST_URL,
-      interval: 30,
-      timeout: 5000,
-      lazy: false
+      type: 'select',
+      proxies: [...names, '手动备用']
     })
     assert.equal(
       groupsOf(profile).length,
@@ -490,7 +484,7 @@ describe('injectCursorStablePool', () => {
     assert.deepEqual(injectCursorStablePool({} as unknown as MihomoConfig, members), [])
   })
 
-  it('uses 5-seat pool capacity with dual hot-standby-first fallback order and staggered intervals across all 3 Cursor groups', () => {
+  it('uses 5-seat pool capacity with dual hot-standby-first staggered select order across all 3 Cursor groups', () => {
     assert.equal(CURSOR_STABLE_POOL_SIZE, 5)
     const five = [node('A'), node('B'), node('C'), node('D'), node('E')]
     const [pA, pB, pC, pD, pE] = five.map((n) => poolNodeNameOf(String(n.name)))
@@ -517,12 +511,12 @@ describe('injectCursorStablePool', () => {
     const latestGroup = groupsOf(profile).find((g) => g.name === CURSOR_LATEST_DEDICATED_GROUP_NAME)
     const thirdGroup = groupsOf(profile).find((g) => g.name === CURSOR_3_DEDICATED_GROUP_NAME)
 
+    assert.equal(mainGroup?.type, 'select')
     assert.deepEqual(mainGroup?.proxies, [pA, pD, pE, pB, pC])
-    assert.equal(mainGroup?.interval, POOL_STAGGERED_HEALTH_INTERVALS[0])
+    assert.equal(latestGroup?.type, 'select')
     assert.deepEqual(latestGroup?.proxies, [pB, pE, pD, pC, pA])
-    assert.equal(latestGroup?.interval, POOL_STAGGERED_HEALTH_INTERVALS[1])
+    assert.equal(thirdGroup?.type, 'select')
     assert.deepEqual(thirdGroup?.proxies, [pC, pD, pE, pA, pB])
-    assert.equal(thirdGroup?.interval, POOL_STAGGERED_HEALTH_INTERVALS[2])
   })
 })
 

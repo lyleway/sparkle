@@ -70,7 +70,7 @@ export interface FrequentDeadTarget {
 /**
  * 节点是否达到在位安全淘汰的确凿劣化门槛（零误杀新节点、纯探针抖动与低上界高流量劳模）：
  * 1. 台账已硬判 `bad`（含 24h 短命 ≥ 2、24h 联合事故 ≥ 4、24h 单节点孤立断连 ≥ 3 或统计学 95% 置信度确认劣于 0.5%）；
- * 2. 滚动 72 小时联合事故（强换 + 孤立断连，5 分钟互斥去重）> `SOLID_MAX_EVICTIONS_72H`（≥ 4 次，清退跨天慢性频死老油条）；
+ * 2. 滚动 72 小时联合事故（强换 + 孤立断连，5 分钟互斥去重）> `SOLID_MAX_EVICTIONS_72H`（≥ 4 次）且 Wilson 上界已突破 `GOOD_MAX_FAILURE_RATE`（0.5%，清退跨天慢性频死老油条，严保上界 ≤ 0.5% 的高流量劳模）；
  * 3. 滚动 24 小时强换 ≥ 3 次且含短命死亡（≥ 1），同时 Wilson 上界已超 `GOOD_MAX_FAILURE_RATE`（0.5%，严守不误伤高流量劳模）；
  * 4. 滚动 72 小时单节点孤立真实断连 ≥ 3 次，或 24 小时存在至少 1 次孤立真实断连且联合事故（强换 + 孤立断连）≥ 2 次同时 Wilson 上界已超 0.5%（堵死断连与强换分记两本账的夹缝盲区，同时绝不误杀纯探针抖动与低上界劳模）。
  */
@@ -89,7 +89,7 @@ export function isFrequentDeadEvidence(ev: NodeEvidence | undefined): boolean {
     ev.tier === 'bad' ||
     shortLived24h >= INCUMBENT_EVICTION_RETIRE_THRESHOLD ||
     disruptions24h >= INCUMBENT_DAILY_EVICTION_RETIRE_THRESHOLD ||
-    disruptions72h > SOLID_MAX_EVICTIONS_72H ||
+    (disruptions72h > SOLID_MAX_EVICTIONS_72H && ev.upperBound > GOOD_MAX_FAILURE_RATE) ||
     disconnects72h >= INCUMBENT_ISOLATED_DISCONNECT_RETIRE_THRESHOLD
   ) {
     return true

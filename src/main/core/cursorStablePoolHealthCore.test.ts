@@ -3,7 +3,9 @@ import { describe, it } from 'node:test'
 import { poolNodeNameOf } from './cursorStablePoolCore'
 import {
   createCursorPoolHealthTracker,
-  CURSOR_HEALTH_DIAL_FAILURE_THRESHOLD,
+  CURSOR_HEALTH_DIAL_BURST_THRESHOLD,
+  CURSOR_HEALTH_DIAL_BURST_WINDOW_MS,
+  CURSOR_HEALTH_FAST_PROBE_FAILURES,
   CURSOR_HEALTH_QUARANTINE_MS,
   CURSOR_HEALTH_SETTLE_MS,
   CURSOR_HEALTH_WINDOW_MS,
@@ -23,11 +25,9 @@ describe('createCursorPoolHealthTracker', () => {
     tracker.observeActive(A, START)
     assert.deepEqual(tracker.snapshot(), { activeNode: A, originalName: '美国 02', sinceMs: START })
 
-    // 同一节点持续在位时不重置起始时刻
     tracker.observeActive(A, START + 90_000)
     assert.equal(tracker.snapshot().sinceMs, START)
 
-    // 切换到新节点后重新开始计时
     tracker.observeActive(B, START + 120_000)
     assert.deepEqual(tracker.snapshot(), {
       activeNode: B,
@@ -43,7 +43,7 @@ describe('createCursorPoolHealthTracker', () => {
     const tracker = createCursorPoolHealthTracker()
     tracker.observeActive(A, START)
 
-    for (let i = 0; i < CURSOR_HEALTH_DIAL_FAILURE_THRESHOLD + 2; i += 1) {
+    for (let i = 0; i < 10; i += 1) {
       assert.equal(tracker.recordDialFailure(START + CURSOR_HEALTH_SETTLE_MS - 1), undefined)
     }
   })
@@ -55,14 +55,12 @@ describe('createCursorPoolHealthTracker', () => {
     const siblings = new Set([B, C])
     const degraded = new Set(['新加坡 I3'])
 
-    // 新加坡 I3 空闲且未隔离，但台账已标劣化：必须跳过它，优先选健康但被兄弟占用的 B/C，最后才用 D 兜底
     assert.deepEqual(tracker.pickReplacements(all, A, START + 60_000, siblings, degraded), [
       B,
       C,
       D
     ])
 
-    // 即使 B/C 也已进入 15 分钟冷却，仍优先未隔离的 D，而在全员冷却时健康节点 B 排在更早到期但劣化的 D 之前
     tracker.quarantine(D, START + 10_000)
     tracker.quarantine(B, START + 20_000)
     tracker.quarantine(C, START + 30_000)
@@ -73,26 +71,65 @@ describe('createCursorPoolHealthTracker', () => {
     ])
   })
 
-  it('expires old failures outside the sliding window and triggers on burst dial failures', () => {
+  it('dedupes concurrent dial failures per 15s burst window, emits one fast probe-now per burst, and degrades only at >=3 distinct bursts within 120s', () => {
     const tracker = createCursorPoolHealthTracker()
     tracker.observeActive(A, START)
     const settled = START + CURSOR_HEALTH_SETTLE_MS
 
-    // 窗口前缘先记 4 次，过完 2 分钟后应自然滑出窗口
-    for (let i = 0; i < 4; i += 1) {
-      assert.equal(tracker.recordDialFailure(settled + i * 1000), undefined)
+    // Burst 1: 5 concurrent failures in 3s -> triggers probe-now ONCE at failure #2, NOT degraded!
+    assert.equal(tracker.recordDialFailure(settled), undefined)
+    assert.deepEqual(tracker.recordDialFailure(settled + 500), {
+      kind: 'probe-now',
+      degraded: false,
+      node: A,
+      reason: 'dial-burst',
+      count: CURSOR_HEALTH_FAST_PROBE_FAILURES
+    })
+    assert.equal(tracker.recordDialFailure(settled + 1_000), undefined)
+    assert.equal(tracker.recordDialFailure(settled + 2_000), undefined)
+    assert.equal(tracker.recordDialFailure(settled + 3_000), undefined)
+
+    // Burst 2 (74s later, reproducing 15:26 + 15:27 on 日本 02): 5 concurrent fails -> only 2nd burst, still probe-now, NOT degraded!
+    const burst2 = settled + 74_000
+    assert.equal(tracker.recordDialFailure(burst2), undefined)
+    assert.deepEqual(tracker.recordDialFailure(burst2 + 400), {
+      kind: 'probe-now',
+      degraded: false,
+      node: A,
+      reason: 'dial-burst',
+      count: CURSOR_HEALTH_FAST_PROBE_FAILURES
+    })
+    for (let i = 2; i < 5; i += 1) {
+      assert.equal(tracker.recordDialFailure(burst2 + i * 500), undefined)
     }
-    const later = settled + CURSOR_HEALTH_WINDOW_MS + 10_000
-    for (let i = 0; i < CURSOR_HEALTH_DIAL_FAILURE_THRESHOLD - 1; i += 1) {
-      assert.equal(tracker.recordDialFailure(later + i * 1000), undefined)
-    }
-    const verdict = tracker.recordDialFailure(later + 10_000)
-    assert.deepEqual(verdict, {
+
+    // Burst 3 within 120s (20s after burst2, 94s after burst1): 3rd distinct burst -> degraded!
+    const burst3 = burst2 + CURSOR_HEALTH_DIAL_BURST_WINDOW_MS + 5_000
+    assert.deepEqual(tracker.recordDialFailure(burst3), {
+      kind: 'degraded',
       degraded: true,
       node: A,
       reason: 'dial-failures',
-      count: CURSOR_HEALTH_DIAL_FAILURE_THRESHOLD
+      count: CURSOR_HEALTH_DIAL_BURST_THRESHOLD
     })
+  })
+
+  it('expires old burst windows outside 120s and recovers cleanly on backwards clock jump', () => {
+    const tracker = createCursorPoolHealthTracker()
+    tracker.observeActive(A, START)
+    const settled = START + CURSOR_HEALTH_SETTLE_MS
+
+    // 2 bursts expire after 120s
+    assert.equal(tracker.recordDialFailure(settled), undefined)
+    assert.equal(
+      tracker.recordDialFailure(settled + CURSOR_HEALTH_DIAL_BURST_WINDOW_MS + 1_000),
+      undefined
+    )
+
+    const later = settled + CURSOR_HEALTH_WINDOW_MS + 30_000
+    assert.equal(tracker.recordDialFailure(later), undefined)
+    // Backwards clock jump resets burst history without crashing or falsely degrading
+    assert.equal(tracker.recordDialFailure(later - 5_000), undefined)
   })
 
   it('prioritizes non-quarantined pool copies while keeping cooling nodes as earliest-expiry fallback', () => {
@@ -104,25 +141,20 @@ describe('createCursorPoolHealthTracker', () => {
     assert.equal(tracker.snapshot().activeNode, B)
     assert.equal(tracker.snapshot().sinceMs, START + 100_000)
 
-    // 未隔离的 C 排第一；仍在隔离期的 A 排在后面兜底，且非稳定池副本绝不参与轮换
     assert.deepEqual(tracker.pickReplacements(all, B, START + 200_000), [C, A])
-    // 15 分钟隔离到期后 A 恢复到正常池序首位
     assert.deepEqual(
       tracker.pickReplacements(all, B, START + 100_000 + CURSOR_HEALTH_QUARANTINE_MS),
       [A, C]
     )
-    // 系统时钟大幅回拨时，未来的隔离时间戳自动失效，不永久锁死节点
     assert.deepEqual(tracker.pickReplacements(all, B, START - 10_000), [A, C])
   })
 
-  it('supports direct quarantine (from pin controller) and orders all-cooling fallbacks by earliest expiry', () => {
+  it('supports direct quarantine and orders all-cooling fallbacks by earliest expiry', () => {
     const tracker = createCursorPoolHealthTracker()
     const all = [A, B, C]
-    // 19:49 探针确认 A 死亡隔离，20:04 B 劣化切换时直接跳过 A 选中满血的 C
     tracker.quarantine(A, START + 10_000)
     assert.deepEqual(tracker.pickReplacements(all, B, START + 60_000), [C, A])
 
-    // 若随后 B 也劣化被隔离、C 紧接着劣化，A 比 B 更早出事（更早到期），优先尝试 A 兜底永不死锁
     tracker.markSwitched(B, C, START + 120_000)
     assert.deepEqual(tracker.pickReplacements(all, C, START + 180_000), [A, B])
   })
@@ -138,10 +170,8 @@ describe('createCursorPoolHealthTracker', () => {
     assert.equal(tracker.isQuarantined(A, START + 60_000), true)
     assert.equal(tracker.isQuarantined(A, START + 10_000 + CURSOR_HEALTH_QUARANTINE_MS), false)
 
-    // 兄弟占着 B/C、D 空闲且未隔离：即使 B/C 排在 all 前面，也应优先选空闲热备 D，再回退 B/C
     assert.deepEqual(tracker.pickReplacements(all, A, START + 60_000, siblings), [D, B, C])
 
-    // 若 D 也在隔离中而 B 未隔离但被占，仍优先健康的 B/C，最后才用隔离的 D
     tracker.quarantine(D, START + 20_000)
     assert.deepEqual(tracker.pickReplacements(all, A, START + 60_000, siblings), [B, C, D])
   })

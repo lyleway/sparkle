@@ -94,4 +94,28 @@ describe('cursorStablePoolProbe', () => {
     )
     assert.equal(probe.classifyCursorProbeError(new Error('unexpected TLS EOF')), 'failed')
   })
+
+  it('probes loaded pool members directly for select-mode maintenance liveness', async () => {
+    const empty = await probe.probeLoadedPoolLiveness(new Set(), async () => ({ delay: 50 }))
+    assert.deepEqual(empty, { loaded: new Set(), observed: new Map() })
+
+    const loaded = new Set(['日本 02', '韩国 01', '坏节点'])
+    const liveness = await probe.probeLoadedPoolLiveness(loaded, async (poolName) => {
+      if (poolName.includes('日本 02')) return { delay: 120 }
+      if (poolName.includes('韩国 01')) return { delay: 0 }
+      throw new ServiceAPIError('timeout', { status: 504 })
+    })
+    assert.ok(liveness)
+    assert.equal(liveness.observed.get('日本 02'), true)
+    assert.equal(liveness.observed.get('韩国 01'), false)
+    assert.equal(liveness.observed.get('坏节点'), false)
+
+    // 控制器连接全失败时返回 undefined（映射为 unreachable），不误记死亡计数
+    const unreachable = await probe.probeLoadedPoolLiveness(new Set(['日本 02']), async () => {
+      const err = new Error('connect ECONNREFUSED') as NodeJS.ErrnoException
+      err.code = 'ECONNREFUSED'
+      throw err
+    })
+    assert.equal(unreachable, undefined)
+  })
 })

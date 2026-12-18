@@ -1,9 +1,10 @@
 // [INPUT] cursorStablePoolCore::originalNodeNameOf (POS: Cursor 稳定池的纯逻辑)
-// [OUTPUT] CURSOR_HEALTH_SETTLE_MS · CURSOR_HEALTH_WINDOW_MS · CURSOR_HEALTH_DIAL_FAILURE_THRESHOLD · CURSOR_HEALTH_QUARANTINE_MS · CursorDegradedReason · CursorHealthVerdict · CursorActiveSnapshot · CursorPoolHealthTracker · createCursorPoolHealthTracker · formatContinuousDuration
+// [OUTPUT] CURSOR_HEALTH_SETTLE_MS · CURSOR_HEALTH_WINDOW_MS · CURSOR_HEALTH_DIAL_BURST_WINDOW_MS · CURSOR_HEALTH_DIAL_BURST_THRESHOLD · CURSOR_HEALTH_FAST_PROBE_FAILURES · CURSOR_HEALTH_QUARANTINE_MS · CursorDegradedReason · CursorHealthVerdict · CursorActiveSnapshot · CursorPoolHealthTracker · createCursorPoolHealthTracker · formatContinuousDuration
 // [POS] Cursor 稳定池三组独立实时数据面自愈与连续运行时长纯逻辑（零 IO、零时钟、全内存）：
 //       1) 跟踪各 Cursor 专用组当前激活出口的连续在位起点（换节点或内核重置即归零）；
-//       2) 在站稳期（60s）后累计 2 分钟窗口内的内核拨号失败，达阈值即判定当前出口数据面劣化，
-//          结合离线台账劣化名单与 15 分钟隔离期优先挑选健康且未被兄弟组占用的池内备选供无重载改钉（永不死锁）。
+//       2) 在站稳期（60s）后对内核拨号失败按 15 秒突发窗去重：单次突发 ≥ 2 条时立刻下发 `probe-now` 触发两轮独立复测（2–3 秒瞬抖零误切，真死秒切），
+//          2 分钟内跨 ≥ 3 个独立突发窗持续失败时下发 `degraded` 绕过探针兜底（捕获探针绿灯但数据面黑洞）；
+//       3) 结合离线台账劣化名单与 15 分钟隔离期优先挑选健康且未被兄弟组占用的池内备选供无重载改选（永不死锁）。
 
 import { originalNodeNameOf } from './cursorStablePoolCore'
 
@@ -13,22 +14,37 @@ export const CURSOR_HEALTH_SETTLE_MS = 60_000
 /** 实时劣化观察窗口（2 分钟）：既能及时捕获持续拨号失败，又不会把零星偶发错误攒成误切。 */
 export const CURSOR_HEALTH_WINDOW_MS = 120_000
 
-/** `[TCP] dial <Cursor 专用组>` 拨号失败在窗口内达到此次数即判数据面劣化。 */
-export const CURSOR_HEALTH_DIAL_FAILURE_THRESHOLD = 6
+/** 拨号突发去重窗口（15 秒）：同一场 2–3 秒瞬抖里并发多条 socket 超时只计为 1 个独立故障窗。 */
+export const CURSOR_HEALTH_DIAL_BURST_WINDOW_MS = 15_000
 
-/** 被数据面守卫换下或探针判死的出口隔离 15 分钟，防止在席位之间乒乓震荡。 */
+/** 观察窗口内累计达到这么多独立拨号突发窗即判持续数据面劣化，绕过探针直接切走。 */
+export const CURSOR_HEALTH_DIAL_BURST_THRESHOLD = 3
+
+/** 单个 15 秒突发窗内原始拨号失败达到此次数即触发一次非阻塞两轮独立复测，实现真死秒级止损。 */
+export const CURSOR_HEALTH_FAST_PROBE_FAILURES = 2
+
+/** 被数据面守卫换下或双次复测判死的出口隔离 15 分钟，防止在席位之间乒乓震荡。 */
 export const CURSOR_HEALTH_QUARANTINE_MS = 15 * 60_000
 
-const MAX_FAILURE_TIMESTAMPS = 32
+const MAX_BURST_WINDOWS = 16
 
 export type CursorDegradedReason = 'dial-failures'
 
-export interface CursorHealthVerdict {
-  readonly degraded: true
-  readonly node: string
-  readonly reason: CursorDegradedReason
-  readonly count: number
-}
+export type CursorHealthVerdict =
+  | {
+      readonly kind: 'degraded'
+      readonly degraded: true
+      readonly node: string
+      readonly reason: CursorDegradedReason
+      readonly count: number
+    }
+  | {
+      readonly kind: 'probe-now'
+      readonly degraded: false
+      readonly node: string
+      readonly reason: 'dial-burst'
+      readonly count: number
+    }
 
 export interface CursorActiveSnapshot {
   /** 当前组激活成员名（池内带前缀名或原名）；未观测到时为空串。 */
@@ -44,7 +60,7 @@ export interface CursorPoolHealthTracker {
   observeActive: (node: string, nowMs: number) => void
   /** 获取当前连续在位快照（纯内存读）。 */
   snapshot: () => CursorActiveSnapshot
-  /** 记录一次内核拨号失败；达阈值时返回劣化结论。 */
+  /** 记录一次内核拨号失败；单窗突发触发 `probe-now`，跨窗持续劣化触发 `degraded`。 */
   recordDialFailure: (nowMs: number) => CursorHealthVerdict | undefined
   /**
    * 挑选池内替代候选（永不死锁）：
@@ -61,32 +77,36 @@ export interface CursorPoolHealthTracker {
   ) => string[]
   /** 判断某节点当前是否处于 15 分钟隔离期内（顺带清理过期或时钟回拨条目）。 */
   isQuarantined: (node: string, nowMs: number) => boolean
-  /** 仅标记某节点进入 15 分钟冷却隔离（供粘性固定控制器在节点探针死亡或冷却放弃时同步，避免数据面自愈立刻切回）。 */
+  /** 标记某节点进入 15 分钟冷却隔离，避免兄弟组立刻切回刚挂掉的节点。 */
   quarantine: (node: string, nowMs: number) => void
-  /** 完成无重载降级切换后：隔离旧节点并立即把连续计时切到新节点。 */
+  /** 完成无重载切换后：隔离旧节点并立即把连续计时切到新节点。 */
   markSwitched: (fromNode: string, toNode: string, nowMs: number) => void
   /** 内核重启或控制器断联时清空当前连续计时与实时计数。 */
   reset: () => void
 }
 
-function pruneWindow(timestamps: number[], nowMs: number): void {
+function pruneBurstWindows(windows: number[], nowMs: number): void {
   const cutoff = nowMs - CURSOR_HEALTH_WINDOW_MS
-  while (timestamps.length > 0 && timestamps[0] < cutoff) {
-    timestamps.shift()
+  while (windows.length > 0 && windows[0] < cutoff) {
+    windows.shift()
   }
-  if (timestamps.length > MAX_FAILURE_TIMESTAMPS) {
-    timestamps.splice(0, timestamps.length - MAX_FAILURE_TIMESTAMPS)
+  if (windows.length > MAX_BURST_WINDOWS) {
+    windows.splice(0, windows.length - MAX_BURST_WINDOWS)
   }
 }
 
 export function createCursorPoolHealthTracker(): CursorPoolHealthTracker {
   let activeNode = ''
   let sinceMs = 0
-  let dialFailures: number[] = []
+  let burstWindows: number[] = []
+  let currentBurstRawCount = 0
+  let currentBurstProbed = false
   const quarantinedUntil = new Map<string, number>()
 
   function clearEvents(): void {
-    dialFailures = []
+    burstWindows = []
+    currentBurstRawCount = 0
+    currentBurstProbed = false
   }
 
   function isSettled(nowMs: number): boolean {
@@ -116,14 +136,36 @@ export function createCursorPoolHealthTracker(): CursorPoolHealthTracker {
     if (!isSettled(nowMs)) {
       return undefined
     }
-    dialFailures.push(nowMs)
-    pruneWindow(dialFailures, nowMs)
-    if (dialFailures.length >= CURSOR_HEALTH_DIAL_FAILURE_THRESHOLD) {
+    const lastBurst = burstWindows[burstWindows.length - 1]
+    if (lastBurst === undefined || nowMs < lastBurst) {
+      burstWindows = [nowMs]
+      currentBurstRawCount = 1
+      currentBurstProbed = false
+    } else if (nowMs - lastBurst >= CURSOR_HEALTH_DIAL_BURST_WINDOW_MS) {
+      burstWindows.push(nowMs)
+      currentBurstRawCount = 1
+      currentBurstProbed = false
+    } else {
+      currentBurstRawCount += 1
+    }
+    pruneBurstWindows(burstWindows, nowMs)
+    if (burstWindows.length >= CURSOR_HEALTH_DIAL_BURST_THRESHOLD) {
       return {
+        kind: 'degraded',
         degraded: true,
         node: activeNode,
         reason: 'dial-failures',
-        count: dialFailures.length
+        count: burstWindows.length
+      }
+    }
+    if (!currentBurstProbed && currentBurstRawCount >= CURSOR_HEALTH_FAST_PROBE_FAILURES) {
+      currentBurstProbed = true
+      return {
+        kind: 'probe-now',
+        degraded: false,
+        node: activeNode,
+        reason: 'dial-burst',
+        count: currentBurstRawCount
       }
     }
     return undefined

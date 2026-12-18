@@ -1,7 +1,7 @@
 // [INPUT] cursorStablePoolMaintainer::maintainCursorStablePool/INITIAL_POOL_MEMORY/PoolPorts/PoolLivenessProbe (POS: Cursor 稳定池的维护编排) ·
 //         cursorStablePoolCore::POOL_HEALTH_CHECK/CursorProbeOutcome/originalNodeNameOf/selectPoolCatalog/resolvePoolLiveness/walkCursorPoolCandidates (POS: Cursor 稳定池的纯逻辑) ·
 //         cursorStablePoolDns::resolvePoolServerDomains (POS: 真实 IP 故障域解析) ·
-//         cursorStablePoolProbe::classifyCursorProbeError/probeCursorThroughput/probeCursorThroughputWithLog (POS: 准入带宽实测与探测错误分类) ·
+//         cursorStablePoolProbe::classifyCursorProbeError/probeCursorThroughput/probeCursorThroughputWithLog/probeLoadedPoolLiveness (POS: 准入带宽实测、维护轮在位/热备存活直测与探测错误分类) ·
 //         cursorProxyGroup::CURSOR_DEDICATED_GROUP_NAME/CURSOR_DELAY_TEST_URL (POS: Sparkle 分组名与目标地址常量) ·
 //         cursorStablePoolPinRuntime::pollStablePoolPinNow (POS: Cursor 稳定池粘性固定接线) ·
 //         cursorStablePoolStore::loadCursorStablePoolState/saveCursorStablePoolState (POS: 稳定池状态的落盘) ·
@@ -12,7 +12,7 @@
 //         sparkleFastProviderCore::FAST_NODE_PROVIDER_FILENAME/FAST_NODE_PROVIDER_ID/NodeDelayMap (POS: sparkle-fast provider 文件生成) ·
 //         subscriptionQuotaCore::filterHealthySubscriptionEntries/formatExcludedSubscriptions/resolveSubscriptionOwners (POS: 订阅余量与到期健康判定) ·
 //         overrideProfile::overrideProfile (POS: 覆写层) · provider::extractProxies (POS: provider 文件热刷新) ·
-//         mihomoApi::mihomoGetConnections/mihomoGroupDetail/mihomoProxies/mihomoProxyProviders/mihomoProviderLeafDelay (POS: mihomo 控制器访问层) ·
+//         mihomoApi::mihomoGetConnections/mihomoGroupDetail/mihomoProxies/mihomoProxyDelay/mihomoProxyProviders/mihomoProviderLeafDelay (POS: mihomo 控制器访问层) ·
 //         mihomoProbeCoordinator::withMihomoDelayProbeSlot (POS: 全局 delay 并发槽) ·
 //         runtimeConfigSync::regenerateAndSyncProfile (POS: 运行时配置对齐接线) · utils/dirs::profilesDir · utils/yaml::parseYaml · utils/log::appendAppLog
 // [OUTPUT] RankCandidateDeps · classifyCursorProbeError · probeCursorThroughput · loadFastDelays · rankPoolCandidates · readProtectedCursorPoolMembers · runCursorStablePoolMaintenance · startCursorStablePoolLoop
@@ -50,7 +50,8 @@ import { pollStablePoolPinNow } from './cursorStablePoolPinRuntime'
 import {
   classifyCursorProbeError,
   probeCursorThroughput,
-  probeCursorThroughputWithLog
+  probeCursorThroughputWithLog,
+  probeLoadedPoolLiveness
 } from './cursorStablePoolProbe'
 import { loadCursorStablePoolState, saveCursorStablePoolState } from './cursorStablePoolStore'
 import { AUTO_SELECT_DELAY_PROBE_URL } from './defaultAutoSwitchProxy'
@@ -59,6 +60,7 @@ import {
   mihomoGroupDetail,
   mihomoProviderLeafDelay,
   mihomoProxies,
+  mihomoProxyDelay,
   mihomoProxyProviders
 } from './mihomoApi'
 import { withMihomoDelayProbeSlot } from './mihomoProbeCoordinator'
@@ -354,8 +356,17 @@ function createPorts(): PoolPorts {
     saveState: saveCursorStablePoolState,
     readLiveness: async (): Promise<PoolLivenessProbe> => {
       try {
-        const liveness = resolvePoolLiveness((await mihomoProxies()).proxies)
-        return liveness ? { kind: 'ok', liveness } : { kind: 'missing' }
+        const initial = resolvePoolLiveness((await mihomoProxies()).proxies)
+        if (!initial) {
+          return { kind: 'missing' }
+        }
+        const loaded = initial.loaded ?? new Set<string>()
+        const liveness = await probeLoadedPoolLiveness(loaded, (poolName) =>
+          mihomoProxyDelay(poolName, CURSOR_DELAY_TEST_URL, {
+            timeoutMs: POOL_HEALTH_CHECK.timeout
+          })
+        )
+        return liveness ? { kind: 'ok', liveness } : { kind: 'unreachable' }
       } catch {
         return { kind: 'unreachable' }
       }

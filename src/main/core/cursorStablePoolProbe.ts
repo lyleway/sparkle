@@ -1,18 +1,20 @@
-// [INPUT] cursorStablePoolCore::CURSOR_POOL_MIN_THROUGHPUT_KBPS/CursorThroughputOutcome (POS: Cursor 稳定池的纯逻辑) ·
+// [INPUT] cursorStablePoolCore::CURSOR_POOL_MIN_THROUGHPUT_KBPS/CursorThroughputOutcome/PoolLiveness/poolNodeNameOf (POS: Cursor 稳定池的纯逻辑) ·
 //         mihomoProxyDelayCore::isMihomoApiResourceNotFoundError (POS: 节点延迟探测错误判定) ·
 //         nodeThroughputMemory::rememberHealthyThroughputNode (POS: 跨组健康吞吐缓存) ·
 //         service/serviceErrors::ServiceAPIError/isServiceConnectionError (POS: service API 连接/拒绝错误分类) ·
 //         sparkleNodeQualityCore::ADMISSION_KBPS/ThroughputReading (POS: 节点质量闸门纯决策层) ·
 //         sparkleThroughputProbe::measureNodeThroughput/GOOGLE_TARGET/CONTROL_TARGET/ThroughputTarget (POS: 单节点下载吞吐实测) ·
 //         utils/log::appendAppLog (POS: 应用日志)
-// [OUTPUT] probeCursorThroughput · probeCursorThroughputWithLog · classifyCursorProbeError
-// [POS] Cursor 稳定池准入探测辅助：封装独立带宽实测（不读写自动选择沉底）与 mihomo 单点延迟探测错误分类（区分节点失败与设施不可用）。
+// [OUTPUT] probeCursorThroughput · probeCursorThroughputWithLog · classifyCursorProbeError · probeLoadedPoolLiveness
+// [POS] Cursor 稳定池探测辅助：封装独立带宽实测（不读写自动选择沉底）、mihomo 单点延迟探测错误分类（区分节点失败与设施不可用），以及 `select` 模式下维护轮按需并发直测已载入池席位存活。
 
 import { isServiceConnectionError, ServiceAPIError } from '../service/serviceErrors'
 import { appendAppLog } from '../utils/log'
 import {
   CURSOR_POOL_MIN_THROUGHPUT_KBPS,
-  type CursorThroughputOutcome
+  poolNodeNameOf,
+  type CursorThroughputOutcome,
+  type PoolLiveness
 } from './cursorStablePoolCore'
 import { isMihomoApiResourceNotFoundError } from './mihomoProxyDelayCore'
 import { rememberHealthyThroughputNode } from './nodeThroughputMemory'
@@ -86,4 +88,34 @@ export function classifyCursorProbeError(error: unknown): 'failed' | 'unavailabl
     return 'unavailable'
   }
   return 'failed'
+}
+
+/**
+ * `select` 模式下内核不对空闲热备席做后台体检：每轮维护（默认 30 分钟）对已载入的 5 个池席位按需并发直测一次，
+ * 准确观测在位与热备席存活；若全部返回控制器连接异常则判为 `unreachable` 防止误记死亡计数。
+ */
+export async function probeLoadedPoolLiveness(
+  loaded: ReadonlySet<string>,
+  probeDelay: (poolName: string) => Promise<{ delay?: number }>
+): Promise<PoolLiveness | undefined> {
+  if (loaded.size === 0) {
+    return { loaded, observed: new Map() }
+  }
+  const observed = new Map<string, boolean>()
+  let connectionErrors = 0
+  await Promise.all(
+    [...loaded].map(async (original) => {
+      try {
+        const { delay } = await probeDelay(poolNodeNameOf(original))
+        observed.set(original, typeof delay === 'number' && Number.isFinite(delay) && delay > 0)
+      } catch (error) {
+        if (isServiceConnectionError(error)) {
+          connectionErrors += 1
+        } else {
+          observed.set(original, false)
+        }
+      }
+    })
+  )
+  return connectionErrors === loaded.size ? undefined : { loaded, observed }
 }

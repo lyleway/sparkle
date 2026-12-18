@@ -213,7 +213,13 @@ describe('cursorStablePoolRuntime maintenance loop', () => {
         mihomoGetConnections: async () => ({ connections: [] }),
         mihomoChangeProxy: async () => true,
         mihomoUnfixedProxy: async () => ({}),
-        mihomoProxyDelay: async () => ({ delay: 50 }),
+        mihomoProxyDelay: async (poolName: string) => {
+          const entry = world.proxiesResponse[poolName]
+          if (entry && entry.alive === false) {
+            return { delay: 0 }
+          }
+          return { delay: entry?.history?.[0]?.delay ?? 50 }
+        },
         mihomoProviderLeafDelay: async (_provider: string, node: string) => {
           const val = world.leafDelay.get(node)
           if (val instanceof Error) {

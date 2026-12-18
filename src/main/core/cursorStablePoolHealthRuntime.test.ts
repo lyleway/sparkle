@@ -1,17 +1,17 @@
 import assert from 'node:assert/strict'
-import { before, beforeEach, describe, it, mock } from 'node:test'
+import { afterEach, before, beforeEach, describe, it, mock } from 'node:test'
 import { setImmediate as nextMacrotask } from 'node:timers/promises'
 import type { NodeEvidence } from './cursorNodeEvidenceCore'
 import {
   CURSOR_3_DEDICATED_GROUP_NAME,
   CURSOR_DEDICATED_GROUP_NAME,
   CURSOR_DELAY_TEST_URL,
-  CURSOR_LATEST_DEDICATED_GROUP_NAME,
-  type CursorDedicatedGroupName
+  CURSOR_LATEST_DEDICATED_GROUP_NAME
 } from './cursorProxyGroup'
 import { POOL_HEALTH_CHECK, poolNodeNameOf } from './cursorStablePoolCore'
 import {
-  CURSOR_HEALTH_DIAL_FAILURE_THRESHOLD,
+  CURSOR_HEALTH_DIAL_BURST_THRESHOLD,
+  CURSOR_HEALTH_DIAL_BURST_WINDOW_MS,
   CURSOR_HEALTH_QUARANTINE_MS,
   CURSOR_HEALTH_SETTLE_MS
 } from './cursorStablePoolHealthCore'
@@ -48,9 +48,9 @@ function resetWorld(): void {
   world.cursorBidiOptimize = true
   world.evidence = new Map()
   world.groups = {
-    [CURSOR_DEDICATED_GROUP_NAME]: { type: 'Fallback', now: JP, all: [JP, KR, US, SG_BAD] },
-    [CURSOR_LATEST_DEDICATED_GROUP_NAME]: { type: 'Fallback', now: KR, all: [KR, US, SG_BAD, JP] },
-    [CURSOR_3_DEDICATED_GROUP_NAME]: { type: 'Fallback', now: US, all: [US, SG_BAD, JP, KR] }
+    [CURSOR_DEDICATED_GROUP_NAME]: { type: 'Selector', now: JP, all: [JP, KR, US, SG_BAD] },
+    [CURSOR_LATEST_DEDICATED_GROUP_NAME]: { type: 'Selector', now: KR, all: [KR, US, SG_BAD, JP] },
+    [CURSOR_3_DEDICATED_GROUP_NAME]: { type: 'Selector', now: US, all: [US, SG_BAD, JP, KR] }
   }
   world.delays = new Map([
     [JP, 45],
@@ -76,16 +76,6 @@ function dialAlert(group: string, detail = 'i/o timeout'): { type: string; paylo
 async function flushAsync(): Promise<void> {
   await nextMacrotask()
   await nextMacrotask()
-}
-
-function triggerDialFailures(
-  group: CursorDedicatedGroupName,
-  count: number = CURSOR_HEALTH_DIAL_FAILURE_THRESHOLD
-): void {
-  assert.ok(world.alertHandler, 'expected subscribeMihomoAlerts to be registered')
-  for (let i = 0; i < count; i += 1) {
-    world.alertHandler(dialAlert(group))
-  }
 }
 
 describe('cursorStablePoolHealthRuntime', () => {
@@ -160,13 +150,16 @@ describe('cursorStablePoolHealthRuntime', () => {
     delete require.cache[require.resolve('./cursorStablePoolHealthRuntime')]
     runtime = require('./cursorStablePoolHealthRuntime') as typeof HealthRuntime
     runtime.startCursorStablePoolHealthGuard()
-    // 验证幂等：第二次调用不再重复订阅告警流
     runtime.startCursorStablePoolHealthGuard()
   })
 
   beforeEach(() => {
     resetWorld()
     runtime.resetCursorHealthTracker()
+  })
+
+  afterEach(() => {
+    mock.timers.reset()
   })
 
   it('registers the mihomo alert subscription idempotently and exposes uptime, quarantine, and status snapshots', () => {
@@ -207,12 +200,10 @@ describe('cursorStablePoolHealthRuntime', () => {
       sinceMs: 0
     })
 
-    // 单组重置只清空目标组
     runtime.resetCursorHealthTracker(CURSOR_LATEST_DEDICATED_GROUP_NAME)
     assert.equal(runtime.getCursorActiveSinceMs(CURSOR_LATEST_DEDICATED_GROUP_NAME, KR), 0)
     assert.equal(runtime.getCursorActiveSinceMs(CURSOR_DEDICATED_GROUP_NAME, JP), now - 120_000)
 
-    // 跨组隔离广播及到期清理
     const qNode = poolNodeNameOf('临时测试节点')
     assert.equal(runtime.isCursorNodeQuarantined(qNode, now), false)
     runtime.quarantineCursorNode(CURSOR_DEDICATED_GROUP_NAME, qNode, now)
@@ -222,7 +213,6 @@ describe('cursorStablePoolHealthRuntime', () => {
       false
     )
 
-    // 离线台账劣化判定：非池副本返回 false，台账已标劣化返回 true，健康节点返回 false
     assert.equal(runtime.isCursorNodeEvidenceDegraded('非池节点', now), false)
     assert.equal(runtime.isCursorNodeEvidenceDegraded(JP, now), false)
     world.evidence.set('新加坡 I3', {
@@ -234,14 +224,75 @@ describe('cursorStablePoolHealthRuntime', () => {
     assert.equal(runtime.isCursorNodeEvidenceDegraded(SG_BAD, now), true)
   })
 
-  it('switches on sustained dial-failures while skipping evidence-degraded free seats and broadcasting quarantine', async () => {
+  it('absorbs transient 2-3s dial bursts when fast reprobe passes, and switches only when 2-round reprobe confirms dead', async () => {
+    mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1_700_000_000_000 })
+    const settledAt = Date.now() - CURSOR_HEALTH_SETTLE_MS - 5_000
+    runtime.observeCursorActiveNode(CURSOR_DEDICATED_GROUP_NAME, JP, settledAt)
+    runtime.observeCursorActiveNode(CURSOR_LATEST_DEDICATED_GROUP_NAME, KR, settledAt)
+    runtime.observeCursorActiveNode(CURSOR_3_DEDICATED_GROUP_NAME, US, settledAt)
+
+    // 1. 瞬抖突发 4 条：第 2 条触发快速复测，JP 仍存活 → 原地不动、0 切换、0 隔离
+    world.delays.set(JP, 45)
+    for (let i = 0; i < 4; i += 1) {
+      world.alertHandler?.(dialAlert(CURSOR_DEDICATED_GROUP_NAME))
+    }
+    await flushAsync()
+    assert.deepEqual(world.probed, [JP])
+    assert.equal(world.switched.length, 0)
+    assert.equal(runtime.isCursorNodeQuarantined(JP), false)
+
+    // 2. 下一个 15s 窗内 JP 真挂透（两轮复测双挂），跳过 bad 席位直接切到健康替补
+    mock.timers.tick(CURSOR_HEALTH_DIAL_BURST_WINDOW_MS + 1_000)
+    world.probed = []
+    world.delays.set(JP, new Error('timeout'))
+    world.evidence.set('新加坡 I3', {
+      tier: 'bad',
+      failureRate: 0.02,
+      upperBound: 0.03,
+      attempts: 500
+    })
+    world.alertHandler?.(dialAlert(CURSOR_DEDICATED_GROUP_NAME))
+    world.alertHandler?.(dialAlert(CURSOR_DEDICATED_GROUP_NAME))
+    await flushAsync()
+    // 隔 3 秒补测第 2 次仍失败 → 触发 confirmed-dead 切换
+    mock.timers.tick(runtime.LOST_PIN_REPROBE_DELAY_MS)
+    await flushAsync()
+
+    assert.deepEqual(world.probed, [JP, JP, KR])
+    assert.deepEqual(world.switched, [
+      { group: CURSOR_DEDICATED_GROUP_NAME, target: KR, source: 'stable-pool-pin' }
+    ])
+    assert.equal(runtime.isCursorNodeQuarantined(JP), true)
+    assert.match(
+      world.logs.join('\n'),
+      /\[🎯 Cursor 主专用\] pin lost on 日本 02, confirmed dead; switched to 韩国KR-HY2/
+    )
+  })
+
+  it('stays put without switching or quarantining when all replacements fail (local Wi-Fi outage)', async () => {
+    const settledAt = Date.now() - CURSOR_HEALTH_SETTLE_MS - 5_000
+    runtime.observeCursorActiveNode(CURSOR_DEDICATED_GROUP_NAME, JP, settledAt)
+    for (const node of [JP, KR, US, SG_BAD]) {
+      world.delays.set(node, new Error('timeout'))
+    }
+    const switched = await runtime.failoverCursorGroup(CURSOR_DEDICATED_GROUP_NAME, JP, {
+      kind: 'confirmed-dead'
+    })
+    assert.equal(switched, false)
+    assert.equal(world.switched.length, 0)
+    assert.equal(runtime.isCursorNodeQuarantined(JP), false)
+    assert.equal(world.logs.length, 0)
+  })
+
+  it('switches on 3 distinct dial-failure burst windows within 120s while skipping degraded free seats', async () => {
+    mock.timers.enable({ apis: ['Date'], now: 1_700_000_000_000 })
     const settledAt = Date.now() - CURSOR_HEALTH_SETTLE_MS - 5_000
     const badSeat = poolNodeNameOf('新加坡 I3')
     const failingSeat = poolNodeNameOf('美国 02')
     const healthyA = poolNodeNameOf('日本 02')
     const healthyB = poolNodeNameOf('韩国KR-HY2')
     world.groups[CURSOR_3_DEDICATED_GROUP_NAME] = {
-      type: 'Fallback',
+      type: 'Selector',
       now: failingSeat,
       all: [failingSeat, badSeat, healthyA, healthyB]
     }
@@ -249,7 +300,6 @@ describe('cursorStablePoolHealthRuntime', () => {
     runtime.observeCursorActiveNode(CURSOR_LATEST_DEDICATED_GROUP_NAME, healthyB, settledAt)
     runtime.observeCursorActiveNode(CURSOR_3_DEDICATED_GROUP_NAME, failingSeat, settledAt)
 
-    // 新加坡 I3 在离线台账中已确凿劣化（24h 联合事故 + 上界 > 0.5%），虽然空闲但绝不能先于健康席位被选中
     world.evidence.set('新加坡 I3', {
       tier: 'unknown',
       failureRate: 0.004,
@@ -258,12 +308,10 @@ describe('cursorStablePoolHealthRuntime', () => {
       evictions24h: 1,
       clientDisconnects24h: 1
     })
-    // 顺带验证探测失败自动跳过：healthyA 探测抛错，应顺延切到 healthyB，仍不跳进 badSeat
     world.delays.set(healthyA, new Error('timeout'))
     world.delays.set(healthyB, 52)
     world.delays.set(badSeat, 40)
 
-    // 本机断网告警与非 Cursor 组告警一律过滤
     world.alertHandler?.(dialAlert(CURSOR_3_DEDICATED_GROUP_NAME, 'network is unreachable'))
     world.alertHandler?.(dialAlert('自动选择'))
     assert.equal(world.switched.length, 0)
@@ -273,7 +321,12 @@ describe('cursorStablePoolHealthRuntime', () => {
       notified.push({ group, toNode })
     })
     try {
-      triggerDialFailures(CURSOR_3_DEDICATED_GROUP_NAME)
+      for (let i = 0; i < CURSOR_HEALTH_DIAL_BURST_THRESHOLD; i += 1) {
+        if (i > 0) {
+          mock.timers.tick(CURSOR_HEALTH_DIAL_BURST_WINDOW_MS + 1_000)
+        }
+        world.alertHandler?.(dialAlert(CURSOR_3_DEDICATED_GROUP_NAME))
+      }
       await flushAsync()
     } finally {
       runtime.registerCursorHealthSwitchListener(undefined)
@@ -291,7 +344,7 @@ describe('cursorStablePoolHealthRuntime', () => {
     assert.equal(runtime.isCursorNodeQuarantined(failingSeat), true)
     assert.match(
       world.logs.join('\n'),
-      /\[🎯 Cursor 3 专用\] degraded switch 美国 02 -> 韩国KR-HY2 \(dial-failures, count=6\)/
+      /\[🎯 Cursor 3 专用\] degraded switch 美国 02 -> 韩国KR-HY2 \(dial-failures, count=3\)/
     )
   })
 
@@ -301,31 +354,41 @@ describe('cursorStablePoolHealthRuntime', () => {
     const seat2 = poolNodeNameOf('节点 02')
     const seat3 = poolNodeNameOf('节点 03')
     world.groups[CURSOR_DEDICATED_GROUP_NAME] = {
-      type: 'Fallback',
+      type: 'Selector',
       now: seat1,
       all: [seat1, seat2, seat3]
     }
     world.delays.set(seat2, 50)
     world.delays.set(seat3, 60)
 
-    // 1. cursorBidiOptimize === false 时不动作
+    // 1. cursorBidiOptimize === false
     world.cursorBidiOptimize = false
     runtime.observeCursorActiveNode(CURSOR_DEDICATED_GROUP_NAME, seat1, settledAt)
-    triggerDialFailures(CURSOR_DEDICATED_GROUP_NAME)
-    await flushAsync()
+    assert.equal(
+      await runtime.failoverCursorGroup(CURSOR_DEDICATED_GROUP_NAME, seat1, {
+        kind: 'dial-failures',
+        count: 3
+      }),
+      false
+    )
     assert.equal(world.switched.length, 0)
 
-    // 2. detail.now 已切走时仅同步 observeActive，不重复切换
+    // 2. detail.now 已切走时仅同步 observeActive
     world.cursorBidiOptimize = true
     runtime.resetCursorHealthTracker()
     runtime.observeCursorActiveNode(CURSOR_DEDICATED_GROUP_NAME, seat1, settledAt)
     world.groups[CURSOR_DEDICATED_GROUP_NAME].now = seat2
-    triggerDialFailures(CURSOR_DEDICATED_GROUP_NAME)
-    await flushAsync()
+    assert.equal(
+      await runtime.failoverCursorGroup(CURSOR_DEDICATED_GROUP_NAME, seat1, {
+        kind: 'dial-failures',
+        count: 3
+      }),
+      false
+    )
     assert.equal(world.switched.length, 0)
     assert.equal(runtime.getCursorActiveSinceMs(CURSOR_DEDICATED_GROUP_NAME, seat2) > 0, true)
 
-    // 3. 并发防重入：正在切换中收到新告警不再叠发第二次切换
+    // 3. 并发防重入
     runtime.resetCursorHealthTracker()
     world.groups[CURSOR_DEDICATED_GROUP_NAME].now = seat1
     runtime.observeCursorActiveNode(CURSOR_DEDICATED_GROUP_NAME, seat1, settledAt)
@@ -334,29 +397,41 @@ describe('cursorStablePoolHealthRuntime', () => {
       releaseHold = resolve
     })
     world.holdChange = { promise: holdPromise, release: releaseHold }
-    triggerDialFailures(CURSOR_DEDICATED_GROUP_NAME, CURSOR_HEALTH_DIAL_FAILURE_THRESHOLD + 2)
+    const p1 = runtime.failoverCursorGroup(CURSOR_DEDICATED_GROUP_NAME, seat1, {
+      kind: 'dial-failures',
+      count: 3
+    })
+    const p2 = runtime.failoverCursorGroup(CURSOR_DEDICATED_GROUP_NAME, seat1, {
+      kind: 'confirmed-dead'
+    })
     await nextMacrotask()
     releaseHold()
-    await flushAsync()
+    const [r1, r2] = await Promise.all([p1, p2])
+    assert.equal(r1, true)
+    assert.equal(r2, false)
     assert.equal(world.switched.length, 1)
     world.holdChange = undefined
 
-    // 4. 控制器连接/404 错误静默跳过，真实 500 错误记一行清晰失败日志且不抛异常
+    // 4. 连接错静默、500 错误记一行日志
     runtime.resetCursorHealthTracker()
     world.logs = []
     world.groups[CURSOR_DEDICATED_GROUP_NAME].now = seat1
     runtime.observeCursorActiveNode(CURSOR_DEDICATED_GROUP_NAME, seat1, settledAt)
     world.detailError = new Error('connect ECONNREFUSED /tmp/sparkle.sock')
-    triggerDialFailures(CURSOR_DEDICATED_GROUP_NAME)
-    await flushAsync()
+    await runtime.failoverCursorGroup(CURSOR_DEDICATED_GROUP_NAME, seat1, {
+      kind: 'dial-failures',
+      count: 3
+    })
     assert.equal(world.logs.length, 0)
 
     runtime.resetCursorHealthTracker()
     world.detailError = undefined
     world.changeError = new ServiceAPIError('proxy switch rejected', { status: 500 })
     runtime.observeCursorActiveNode(CURSOR_DEDICATED_GROUP_NAME, seat1, settledAt)
-    triggerDialFailures(CURSOR_DEDICATED_GROUP_NAME)
-    await flushAsync()
+    await runtime.failoverCursorGroup(CURSOR_DEDICATED_GROUP_NAME, seat1, {
+      kind: 'dial-failures',
+      count: 3
+    })
     assert.match(world.logs.join('\n'), /degraded switch 节点 01 failed:/)
   })
 })
