@@ -1,14 +1,81 @@
 // [INPUT] 无本地依赖
-// [OUTPUT] ensureDnsBootstrapResilience · ensureDnsFallbackIntegrity · ensureTunStrictRoute
-// [POS] DNS 完整性：纯 DoH 的引导 / 上游 DNS 前置 UDP / TLS 解析器避免 TUN 下引导失败，补全抗污染 fallback 与 fallback-filter，TUN 开启时强制 strict-route。
+// [OUTPUT] BROWSER_DOH_BYPASS_GUARD_RULES · ensureBrowserDohBypassGuardRules · ensureDnsBootstrapResilience · ensureDnsFallbackIntegrity · ensureTunStrictRoute
+// [POS] DNS 完整性与国内/海外解析器正交隔离：主解析与直连解析仅用国内 DNS 并清洗海外公共 DNS 防止国内 CDN 漂移，抗污染 fallback 仅用海外加密 DNS，前置拦截浏览器自动 DoH 旁路端点，TUN 开启时强制 strict-route。
 
 const OVERSEAS_FALLBACK = [
-  'tls://223.5.5.5',
   'tls://1.1.1.1',
   'https://1.1.1.1/dns-query',
   'https://8.8.8.8/dns-query',
   'https://dns.google/dns-query'
 ] as const
+
+const OVERSEAS_PUBLIC_DNS_HOSTS = new Set([
+  '1.1.1.1',
+  '1.0.0.1',
+  '8.8.8.8',
+  '8.8.4.4',
+  '9.9.9.9',
+  'dns.google',
+  'cloudflare-dns.com',
+  'chrome.cloudflare-dns.com',
+  'one.one.one.one',
+  'dns.quad9.net'
+])
+
+const DOMESTIC_PUBLIC_DNS_HOSTS = new Set([
+  '223.5.5.5',
+  '223.6.6.6',
+  '119.29.29.29',
+  '1.12.12.12',
+  '120.53.53.53',
+  '114.114.114.114',
+  '180.76.76.76',
+  'dns.alidns.com',
+  'doh.pub',
+  'sm2.doh.pub',
+  'dot.pub'
+])
+
+export const BROWSER_DOH_BYPASS_GUARD_RULES = [
+  'DOMAIN,chrome.cloudflare-dns.com,REJECT',
+  'DOMAIN,use-application-dns.net,REJECT'
+] as const
+
+/** 提取 mihomo DNS 服务器条目中的主机名/IP，剥离协议、端口与 `#代理组` 后缀。 */
+function extractDnsServerHost(entry: string): string {
+  const withoutFragment = entry.trim().split('#', 1)[0].trim()
+  if (!withoutFragment) {
+    return ''
+  }
+  if (withoutFragment.includes('://')) {
+    try {
+      return new URL(withoutFragment).hostname.toLowerCase().replace(/^\[|\]$/g, '')
+    } catch {
+      return ''
+    }
+  }
+  if (withoutFragment.startsWith('[')) {
+    const end = withoutFragment.indexOf(']')
+    return end > 1 ? withoutFragment.slice(1, end).toLowerCase() : ''
+  }
+  return withoutFragment.split(':', 1)[0].toLowerCase()
+}
+
+function isOverseasPublicDns(entry: string): boolean {
+  return OVERSEAS_PUBLIC_DNS_HOSTS.has(extractDnsServerHost(entry))
+}
+
+function isDomesticPublicDns(entry: string): boolean {
+  return DOMESTIC_PUBLIC_DNS_HOSTS.has(extractDnsServerHost(entry))
+}
+
+function stripOverseasPublicDns(entries: string[] | undefined): string[] {
+  return (entries ?? []).filter((entry) => !isOverseasPublicDns(entry))
+}
+
+function stripDomesticPublicDns(entries: string[] | undefined): string[] {
+  return (entries ?? []).filter((entry) => !isDomesticPublicDns(entry))
+}
 
 const FALLBACK_FILTER_IPCIDR = [
   '240.0.0.0/4',
@@ -68,8 +135,13 @@ function prependStringList(preferred: readonly string[], existing: string[] | un
   return merged
 }
 
-const UDP_BOOTSTRAP_NAMESERVERS = ['223.5.5.5', '1.1.1.1'] as const
-const TLS_BOOTSTRAP_NAMESERVERS = ['tls://223.5.5.5', 'tls://1.1.1.1'] as const
+const DOMESTIC_UDP_BOOTSTRAP_NAMESERVERS = ['223.5.5.5', '119.29.29.29'] as const
+const DOMESTIC_TLS_BOOTSTRAP_NAMESERVERS = ['tls://223.5.5.5', 'tls://1.12.12.12'] as const
+const DOMESTIC_PROXY_SERVER_NAMESERVERS = [
+  '223.5.5.5',
+  '119.29.29.29',
+  'tls://223.5.5.5'
+] as const
 
 /** nameserver-policy bypasses fallback; strip overseas domains from subscription overlays. */
 const STRIP_NAMESERVER_POLICY_DOMAINS = [
@@ -104,7 +176,7 @@ function isDoHOnly(nameservers: string[] | undefined): boolean {
   return nameservers.every((entry) => entry.startsWith('https://') || entry.startsWith('http://'))
 }
 
-/** DoH bootstrap can fail under TUN; prepend UDP/TLS resolvers for reliable anti-pollution. */
+/** DoH bootstrap can fail under TUN; enforce domestic-only primary/direct resolvers. */
 export function ensureDnsBootstrapResilience(profile: MihomoConfig): void {
   if (!profile.dns?.enable) {
     return
@@ -112,29 +184,28 @@ export function ensureDnsBootstrapResilience(profile: MihomoConfig): void {
 
   const dns = profile.dns as MihomoDNSConfig
 
-  if (isDoHOnly(dns['default-nameserver'])) {
-    dns['default-nameserver'] = prependStringList(
-      UDP_BOOTSTRAP_NAMESERVERS,
-      dns['default-nameserver']
-    )
-  }
+  const cleanedDefault = stripOverseasPublicDns(dns['default-nameserver'])
+  dns['default-nameserver'] = isDoHOnly(cleanedDefault)
+    ? prependStringList(DOMESTIC_UDP_BOOTSTRAP_NAMESERVERS, cleanedDefault)
+    : cleanedDefault
 
-  if (isDoHOnly(dns.nameserver)) {
-    dns.nameserver = prependStringList(TLS_BOOTSTRAP_NAMESERVERS, dns.nameserver)
-  } else if (dns.nameserver?.length) {
-    dns.nameserver = dns.nameserver.filter(
-      (entry) => !entry.startsWith('https://') && !entry.startsWith('http://')
-    )
-  }
+  const cleanedNameservers = stripOverseasPublicDns(dns.nameserver)
+  dns.nameserver = isDoHOnly(cleanedNameservers)
+    ? prependStringList(DOMESTIC_TLS_BOOTSTRAP_NAMESERVERS, cleanedNameservers)
+    : cleanedNameservers
 
-  // 仅在订阅未配置 proxy-server-nameserver 时补全默认解析器；
-  // 若订阅已自带私有 DoH（如 IP-literal DoH），绝不混入 223.5.5.5 / 1.1.1.1 并发抢答毒化节点解析。
+  const cleanedDirect = stripOverseasPublicDns(dns['direct-nameserver'])
+  dns['direct-nameserver'] =
+    cleanedDirect.length > 0 ? cleanedDirect : [...DOMESTIC_TLS_BOOTSTRAP_NAMESERVERS]
+
+  // 仅在订阅未配置 proxy-server-nameserver 时补全纯国内解析器；
+  // 若订阅已自带私有 DoH（如 IP-literal DoH），绝不混入公共 DNS 并发抢答毒化节点解析。
   if (!dns['proxy-server-nameserver']?.length) {
-    dns['proxy-server-nameserver'] = [...UDP_BOOTSTRAP_NAMESERVERS, 'tls://223.5.5.5']
+    dns['proxy-server-nameserver'] = [...DOMESTIC_PROXY_SERVER_NAMESERVERS]
   }
 }
 
-/** Preserve subscription fallback DNS; inject geoip-based anti-pollution when missing. */
+/** Preserve overseas subscription fallback DNS; inject pure-overseas fallback when missing. */
 export function ensureDnsFallbackIntegrity(profile: MihomoConfig): void {
   if (!profile.dns?.enable) {
     return
@@ -144,10 +215,8 @@ export function ensureDnsFallbackIntegrity(profile: MihomoConfig): void {
   stripPollutionSensitiveNameserverPolicy(profile)
 
   const dns = profile.dns as MihomoDNSConfig
-
-  if (!dns.fallback?.length) {
-    dns.fallback = [...OVERSEAS_FALLBACK]
-  }
+  const cleanedFallback = stripDomesticPublicDns(dns.fallback)
+  dns.fallback = cleanedFallback.length > 0 ? cleanedFallback : [...OVERSEAS_FALLBACK]
 
   const existingFilter = (dns['fallback-filter'] ?? {}) as NonNullable<
     MihomoDNSConfig['fallback-filter']
@@ -159,6 +228,23 @@ export function ensureDnsFallbackIntegrity(profile: MihomoConfig): void {
     ipcidr: mergeStringList(asStringList(existingFilter.ipcidr), FALLBACK_FILTER_IPCIDR),
     domain: mergeStringList(asStringList(existingFilter.domain), FALLBACK_FILTER_DOMAINS)
   }
+}
+
+/**
+ * Block browser automatic DoH bypass endpoints ahead of subscription rules when mihomo DNS is on.
+ * Must run immediately before injectQuicTrafficRules so QUIC/STUN stay at indices 0..1 while
+ * these rules stay ahead of any subscription `DOMAIN-KEYWORD,chrome,...` proxy rule.
+ */
+export function ensureBrowserDohBypassGuardRules(profile: MihomoConfig): void {
+  if (!profile.dns?.enable) {
+    return
+  }
+
+  const guard = new Set<string>(BROWSER_DOH_BYPASS_GUARD_RULES)
+  const rest = ((profile.rules as string[] | undefined) ?? []).filter(
+    (rule) => !guard.has(rule.trim())
+  )
+  profile.rules = [...BROWSER_DOH_BYPASS_GUARD_RULES, ...rest] as MihomoConfig['rules']
 }
 
 /** Prevent DNS/connection leak when TUN is enabled (subscription default). */

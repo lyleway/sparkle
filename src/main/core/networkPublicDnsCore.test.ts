@@ -13,8 +13,10 @@ describe('networkPublicDnsCore', () => {
     assert.equal(shouldPersistOriginDns('Empty'), false)
   })
 
-  it('uses dual public DNS servers for TUN bootstrap', () => {
-    assert.equal(PUBLIC_DNS_SERVERS, '223.5.5.5 1.1.1.1')
-    assert.deepEqual(publicDnsServerList(), ['223.5.5.5', '1.1.1.1'])
+  it('uses domestic-only dual public DNS servers so Chromium automatic Secure DNS does not bypass mihomo', () => {
+    assert.equal(PUBLIC_DNS_SERVERS, '223.5.5.5 119.29.29.29')
+    assert.deepEqual(publicDnsServerList(), ['223.5.5.5', '119.29.29.29'])
+    assert.ok(!publicDnsServerList().includes('1.1.1.1'))
+    assert.ok(!publicDnsServerList().includes('8.8.8.8'))
   })
 })

@@ -175,6 +175,7 @@ describe('factory: runtime config pipeline', () => {
 
       const config = await rig.generate()
       const dns = config.dns as Json
+      const rules = rulesOf(config)
 
       assert.equal(config['log-level'], 'info')
       assert.equal(config.mode, undefined, 'the default mode is not written out')
@@ -183,6 +184,15 @@ describe('factory: runtime config pipeline', () => {
       assert.ok(Object.keys(dns['nameserver-policy'] as Json).includes('+.koolearn.com'))
       assert.ok((dns['fake-ip-filter'] as string[]).includes('+.cursor.sh'))
       assert.ok((dns.fallback as string[]).length > 0)
+      assert.ok(!(dns.fallback as string[]).some((entry) => entry.includes('223.5.5.5')))
+      assert.ok(!(dns.nameserver as string[]).some((entry) => entry.includes('1.1.1.1')))
+      assert.deepEqual(dns['direct-nameserver'], ['tls://223.5.5.5', 'tls://1.12.12.12'])
+      assert.deepEqual(rules.slice(0, 4), [
+        'AND,((DST-PORT,443),(NETWORK,UDP)),REJECT',
+        'DOMAIN-SUFFIX,stun.cloudflare.com,REJECT',
+        'DOMAIN,chrome.cloudflare-dns.com,REJECT',
+        'DOMAIN,use-application-dns.net,REJECT'
+      ])
       assert.equal((config.sniffer as Json)['parse-pure-ip'], true)
       assert.equal((config.sniffer as Json)['force-dns-mapping'], true)
     })

@@ -1,9 +1,14 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
-import { ensureDnsFallbackIntegrity, ensureTunStrictRoute } from './dnsFallbackIntegrity'
+import {
+  BROWSER_DOH_BYPASS_GUARD_RULES,
+  ensureBrowserDohBypassGuardRules,
+  ensureDnsFallbackIntegrity,
+  ensureTunStrictRoute
+} from './dnsFallbackIntegrity'
 
 describe('dnsFallbackIntegrity', () => {
-  it('injects fallback and geoip fallback-filter when missing', () => {
+  it('injects pure-overseas fallback, domestic direct-nameserver, and fallback-filter when missing', () => {
     const profile = {
       dns: {
         enable: true,
@@ -11,8 +16,13 @@ describe('dnsFallbackIntegrity', () => {
       }
     } as unknown as MihomoConfig
     ensureDnsFallbackIntegrity(profile)
-    assert.deepEqual(profile.dns?.fallback, [
+    assert.deepEqual(profile.dns?.nameserver, [
       'tls://223.5.5.5',
+      'tls://1.12.12.12',
+      'https://doh.pub/dns-query'
+    ])
+    assert.deepEqual(profile.dns?.['direct-nameserver'], ['tls://223.5.5.5', 'tls://1.12.12.12'])
+    assert.deepEqual(profile.dns?.fallback, [
       'tls://1.1.1.1',
       'https://1.1.1.1/dns-query',
       'https://8.8.8.8/dns-query',
@@ -26,11 +36,11 @@ describe('dnsFallbackIntegrity', () => {
     assert.ok(!(filter.domain as string[] | undefined)?.includes('+.chatgpt.com'))
   })
 
-  it('preserves subscription fallback and merges filter domains', () => {
+  it('preserves overseas subscription fallback, strips domestic entries from fallback, and merges filter domains', () => {
     const profile = {
       dns: {
         enable: true,
-        fallback: ['https://1.0.0.1/dns-query'],
+        fallback: ['tls://223.5.5.5', 'https://1.0.0.1/dns-query'],
         'fallback-filter': {
           geoip: true,
           'geoip-code': 'CN',
@@ -59,24 +69,49 @@ describe('dnsFallbackIntegrity', () => {
     const profile = { dns: { enable: false } } as unknown as MihomoConfig
     ensureDnsFallbackIntegrity(profile)
     assert.equal(profile.dns?.fallback, undefined)
+    assert.equal(profile.dns?.['direct-nameserver'], undefined)
   })
 
-  it('prepends UDP/TLS bootstrap when default-nameserver is DoH-only', () => {
+  it('strips overseas public DNS from default/primary/direct nameservers and fills domestic bootstrap', () => {
     const profile = {
       dns: {
         enable: true,
         'default-nameserver': ['https://1.1.1.1/dns-query'],
-        nameserver: ['https://8.8.8.8/dns-query'],
+        nameserver: ['https://8.8.8.8/dns-query', 'tls://1.1.1.1:853', 'https://doh.pub/dns-query'],
+        'direct-nameserver': ['1.1.1.1', 'tls://1.1.1.1#PROXY'],
         'proxy-server-nameserver': ['https://dns.google/dns-query']
       }
     } as unknown as MihomoConfig
     ensureDnsFallbackIntegrity(profile)
-    assert.deepEqual(profile.dns?.['default-nameserver'], [
-      '223.5.5.5',
-      '1.1.1.1',
-      'https://1.1.1.1/dns-query'
+    assert.deepEqual(profile.dns?.['default-nameserver'], ['223.5.5.5', '119.29.29.29'])
+    assert.deepEqual(profile.dns?.nameserver, [
+      'tls://223.5.5.5',
+      'tls://1.12.12.12',
+      'https://doh.pub/dns-query'
     ])
-    assert.deepEqual(profile.dns?.nameserver?.slice(0, 2), ['tls://223.5.5.5', 'tls://1.1.1.1'])
+    assert.deepEqual(profile.dns?.['direct-nameserver'], ['tls://223.5.5.5', 'tls://1.12.12.12'])
+  })
+
+  it('strips overseas public DNS from dirty mixed subscription nameservers without breaking idempotency', () => {
+    const profile = {
+      dns: {
+        enable: true,
+        nameserver: ['tls://1.1.1.1', 'tls://223.5.5.5', '8.8.8.8', 'https://dns.alidns.com/dns-query'],
+        fallback: ['tls://223.5.5.5', 'https://doh.pub/dns-query']
+      }
+    } as unknown as MihomoConfig
+    ensureDnsFallbackIntegrity(profile)
+    assert.deepEqual(profile.dns?.nameserver, ['tls://223.5.5.5', 'https://dns.alidns.com/dns-query'])
+    assert.deepEqual(profile.dns?.fallback, [
+      'tls://1.1.1.1',
+      'https://1.1.1.1/dns-query',
+      'https://8.8.8.8/dns-query',
+      'https://dns.google/dns-query'
+    ])
+
+    const snapshot = structuredClone(profile.dns)
+    ensureDnsFallbackIntegrity(profile)
+    assert.deepEqual(profile.dns, snapshot)
   })
 
   it('preserves subscription private DoH in proxy-server-nameserver without racing public DNS', () => {
@@ -95,7 +130,7 @@ describe('dnsFallbackIntegrity', () => {
     assert.deepEqual(profile.dns?.['proxy-server-nameserver'], privateDoh)
   })
 
-  it('fills default UDP/TLS proxy-server-nameserver when subscription leaves it empty', () => {
+  it('fills domestic-only UDP/TLS proxy-server-nameserver when subscription leaves it empty', () => {
     const profile = {
       dns: {
         enable: true,
@@ -106,12 +141,12 @@ describe('dnsFallbackIntegrity', () => {
     ensureDnsFallbackIntegrity(profile)
     assert.deepEqual(profile.dns?.['proxy-server-nameserver'], [
       '223.5.5.5',
-      '1.1.1.1',
+      '119.29.29.29',
       'tls://223.5.5.5'
     ])
   })
 
-  it('preserves existing UDP bootstrap nameservers', () => {
+  it('preserves existing domestic UDP/TLS bootstrap and strips overseas DoH from nameserver', () => {
     const profile = {
       dns: {
         enable: true,
@@ -122,5 +157,33 @@ describe('dnsFallbackIntegrity', () => {
     ensureDnsFallbackIntegrity(profile)
     assert.deepEqual(profile.dns?.['default-nameserver'], ['223.5.5.5'])
     assert.deepEqual(profile.dns?.nameserver, ['tls://223.5.5.5'])
+  })
+
+  it('prepends browser DoH bypass guard rules once when dns is enabled and skips when disabled', () => {
+    const disabled = {
+      dns: { enable: false },
+      rules: ['DOMAIN-KEYWORD,chrome,🔍 Google', 'MATCH,DIRECT']
+    } as unknown as MihomoConfig
+    ensureBrowserDohBypassGuardRules(disabled)
+    assert.deepEqual(disabled.rules, ['DOMAIN-KEYWORD,chrome,🔍 Google', 'MATCH,DIRECT'])
+
+    const enabled = {
+      dns: { enable: true },
+      rules: [
+        'DOMAIN-KEYWORD,chrome,🔍 Google',
+        `  ${BROWSER_DOH_BYPASS_GUARD_RULES[0]}  `,
+        'MATCH,DIRECT'
+      ]
+    } as unknown as MihomoConfig
+    ensureBrowserDohBypassGuardRules(enabled)
+    assert.deepEqual(enabled.rules, [
+      ...BROWSER_DOH_BYPASS_GUARD_RULES,
+      'DOMAIN-KEYWORD,chrome,🔍 Google',
+      'MATCH,DIRECT'
+    ])
+
+    const once = [...(enabled.rules as string[])]
+    ensureBrowserDohBypassGuardRules(enabled)
+    assert.deepEqual(enabled.rules, once)
   })
 })

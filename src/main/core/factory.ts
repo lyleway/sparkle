@@ -11,7 +11,7 @@
 //         dedicatedGroups::resolveDedicatedGroupSwitches (POS: 可开关专用组注册表与开关解析) ·
 //         dedicatedTrafficRuleInjection::injectDedicatedTrafficRules/injectRegionTrafficRules (POS: 香港 / grok / Gemini / 地区组专用流量前置规则) ·
 //         defaultAutoSwitchProxy::ensureSelectGroupsDefaultToAutoSwitch (POS: 自动选择与地区组默认配置) ·
-//         dnsFallbackIntegrity::ensureDnsFallbackIntegrity/ensureTunStrictRoute (POS: DNS 引导与 fallback 完整性) ·
+//         dnsFallbackIntegrity::ensureBrowserDohBypassGuardRules/ensureDnsFallbackIntegrity/ensureTunStrictRoute (POS: DNS 引导、国内/海外正交隔离与浏览器 DoH 旁路防护) ·
 //         fakeIpRoutingIntegrity::ensureFakeIpRoutingIntegrity (POS: fake-ip 路由一致性) ·
 //         mailTrafficRuleInjection::injectMailTrafficRules (POS: 海外邮件客户端前置规则) ·
 //         overrideProfile::overrideProfile (POS: 覆写层) ·
@@ -81,7 +81,11 @@ import { loadCursorStablePoolState } from './cursorStablePoolStore'
 import { ensureCorporateDirectRules, ensureCorporateDnsPolicy } from './corporateDirectRules'
 import { ensureDomesticDirectRules } from './domesticDirectRules'
 import { ensureFakeIpRoutingIntegrity } from './fakeIpRoutingIntegrity'
-import { ensureDnsFallbackIntegrity, ensureTunStrictRoute } from './dnsFallbackIntegrity'
+import {
+  ensureBrowserDohBypassGuardRules,
+  ensureDnsFallbackIntegrity,
+  ensureTunStrictRoute
+} from './dnsFallbackIntegrity'
 import { applyVlessVisionMuxGuard, summarizeVlessVisionMuxGuard } from './vlessVisionMuxGuardCore'
 import { showNotification } from '../utils/notification'
 import { CURSOR_DEDICATED_GROUP_NAME } from './cursorProxyGroup'
@@ -328,6 +332,7 @@ async function generateProfileImpl(): Promise<void> {
     await appendAppLog(`[Factory]: appended MATCH fallback -> ${matchFallback}\n`)
   }
   await logGenerateProfileStep('match_fallback', stepStartedAtMs)
+  ensureBrowserDohBypassGuardRules(profile)
   injectQuicTrafficRules(profile)
   await logGenerateProfileStep('quic_traffic_rules', stepStartedAtMs)
 
