@@ -147,7 +147,7 @@ const ProxyDelayControl: React.FC<ProxyDelayControlProps> = ({
 
 const ProxyTransportBadge: React.FC<{ transport: ProxyTransport }> = ({ transport }) => (
   <span
-    className={`ml-1 px-1 rounded text-[10px] font-medium ${
+    className={`ml-1 px-1 rounded text-[10px] font-medium align-[1px] ${
       transport === 'udp'
         ? 'bg-warning/15 text-warning-600 dark:text-warning-400'
         : 'bg-primary/10 text-primary-600 dark:text-primary-400'

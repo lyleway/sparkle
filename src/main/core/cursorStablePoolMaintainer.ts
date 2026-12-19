@@ -3,7 +3,7 @@
 //         cursorStablePoolRetireCore (POS: 在位劣化安全淘汰与按需 DNS 预取纯决策) ·
 //         cursorStablePoolState (POS: Cursor 稳定池的持久状态与纯转移)
 // [OUTPUT] INCUMBENT_EVICTION_RETIRE_THRESHOLD · INCUMBENT_DAILY_EVICTION_RETIRE_THRESHOLD · INCUMBENT_DEGRADED_DAILY_EVICTION_THRESHOLD · INCUMBENT_EVICTION_RELOAD_COOLDOWN_MS · INCUMBENT_EMERGENCY_RELOAD_COOLDOWN_MS · PoolCatalog · PoolLivenessProbe · PoolPorts · PoolRuntimeMemory · MaintenanceOutcome · INITIAL_POOL_MEMORY · maintainCursorStablePool
-// [POS] Cursor 稳定池的维护编排：刷新稳定度台账 → 对账订阅与成员 → 记存活 → 真实 IP 故障域去重 + 全协议公平按稳定度→延迟补位 →
+// [POS] Cursor 稳定池的维护编排：刷新稳定度台账 → 对账订阅与成员 → 记存活 → 真实 IP 故障域去重 + UDP/QUIC 软上限 2 席按稳定度→延迟补位至 6 席 →
 //       带三道安全闸门（目标节点无活跃连接双复核保护 + 常规 6h 单席 / 健康席位不足 3 席时 1h 紧急批量替换全部空闲 `bad` 席位 + 先验 Bucket 0/1/2 优质/未测替补再淘汰）的在位劣化安全淘汰；成员集合变化时落盘并让内核采用新配置。
 // 探测、订阅读取、DNS 解析、控制器与时钟全部由端口注入，本模块不碰 IO，行为可以脱离 mihomo 直接测试。
 
@@ -25,11 +25,6 @@ import {
   countHealthyPoolMembers,
   filterHealthyReplacementCandidates,
   formatFrequentDeadDetail,
-  INCUMBENT_DAILY_EVICTION_RETIRE_THRESHOLD,
-  INCUMBENT_DEGRADED_DAILY_EVICTION_THRESHOLD,
-  INCUMBENT_EMERGENCY_RELOAD_COOLDOWN_MS,
-  INCUMBENT_EVICTION_RELOAD_COOLDOWN_MS,
-  INCUMBENT_EVICTION_RETIRE_THRESHOLD,
   INCUMBENT_HEALTHY_SEAT_FLOOR,
   selectRetireTargets,
   splitConfirmedRetirePlans,
@@ -54,7 +49,7 @@ export {
   INCUMBENT_EMERGENCY_RELOAD_COOLDOWN_MS,
   INCUMBENT_EVICTION_RELOAD_COOLDOWN_MS,
   INCUMBENT_EVICTION_RETIRE_THRESHOLD
-}
+} from './cursorStablePoolRetireCore'
 
 const FILL_RETRY_COOLDOWN_MS = 2 * 60 * 60 * 1000
 const FILL_EMPTY_RETRY_COOLDOWN_MS = 10 * 60 * 1000
@@ -230,12 +225,16 @@ async function admitFromCandidates(
 ): Promise<AdmitStep> {
   const members = memberCandidates(context, state)
   let walked = false
-  // 先只收新真实 IP 故障域的节点；没有合格者再放宽到同域，宁可同域凑满也不留空位。
+  // 先只收新真实 IP 故障域与未超 UDP 上限的节点；没有合格者再放宽，宁可凑满也不留空位。
   for (const relaxDomain of [false, true]) {
     const candidates = planPoolAdmissions({
       ranked,
       members,
-      excluded: new Set([...excluded, ...rejected]),
+      excluded: new Set([
+        ...excluded,
+        ...rejected,
+        ...(maxDelayMs === undefined ? [] : deferred.keys())
+      ]),
       relaxDomain
     })
     if (candidates.length === 0) {
@@ -276,11 +275,12 @@ async function admitNext(
   deferred: Map<string, number>,
   logAdmission = true
 ): Promise<AdmitStep> {
+  const baseExcluded = new Set([...Object.keys(state.retiredAtMs), ...extraExcluded])
   const fastStep = await admitFromCandidates(
     context,
     state,
     ranked,
-    new Set([...Object.keys(state.retiredAtMs), ...extraExcluded, ...deferred.keys()]),
+    baseExcluded,
     rejected,
     deferred,
     CURSOR_POOL_MAX_ADMISSION_DELAY_MS,
@@ -299,7 +299,7 @@ async function admitNext(
     context,
     state,
     deferredRanked,
-    new Set([...Object.keys(state.retiredAtMs), ...extraExcluded]),
+    baseExcluded,
     rejected,
     deferred,
     undefined,

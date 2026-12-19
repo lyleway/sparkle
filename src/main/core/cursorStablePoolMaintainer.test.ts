@@ -111,6 +111,29 @@ describe('maintainCursorStablePool: building the pool', () => {
     assert.deepEqual(membersOf(world), ['快-100', '慢-900', '慢-1100'])
   })
 
+  it('does not re-probe slow nodes deferred in the strict pass during the relaxed fast pass', async () => {
+    const world = worldOf({
+      catalog: catalogOf(
+        entry('主-a', '203.0.113.1'),
+        entry('快-同域', '203.0.113.2'),
+        entry('慢-异域', 'slow.beta.com')
+      ),
+      ranked: ['主-a', '慢-异域', '快-同域'],
+      slowDelays: new Map([['慢-异域', 950]])
+    })
+
+    await run(world)
+
+    assert.deepEqual(membersOf(world), ['主-a', '快-同域', '慢-异域'])
+    // 第 1 席 主-a 立即入选；第 2 席严格轮（800ms）延后 慢-异域 后，放宽轮仅测 快-同域、绝不重复测 慢-异域；第 3 席才进入无延迟红线兜底轮收入 慢-异域
+    assert.deepEqual(world.walkCalls, [
+      ['主-a', '慢-异域', '快-同域'],
+      ['慢-异域'],
+      ['快-同域'],
+      ['慢-异域']
+    ])
+  })
+
   it('accepts a node from a failure domain already in the pool when nothing else qualifies', async () => {
     const world = worldOf({
       catalog: catalogOf(
