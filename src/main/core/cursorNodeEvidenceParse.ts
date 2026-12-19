@@ -80,8 +80,9 @@ const CURSOR_HOST = new RegExp(
 )
 
 const LOCAL_NETWORK_FAILURE = /network is unreachable|no route to host|network is down/i
-/** 仅匹配目标地址为 IPv6 的拨号失败（如纯 IPv4 Wi-Fi 拨 IPv6 入口），避免误触发全局断网宽限；源地址 `[::]:port->IPv4:port` 仍视为本机 IPv4 断网。 */
-const IPV6_DIAL_DESTINATION = /(?:dial (?:tcp|udp)\d* |->)\[[0-9a-fA-F:]+\]:\d+/i
+/** 仅匹配目标地址为 IPv6 或私网/局域网 IPv4 的拨号失败（纯 IPv4 环境下拨 IPv6 入口或离线局域网主机 `no route to host` 不代表整机断网）；双栈 `[::]:port->公网IPv4:port` 仍视为本机 IPv4 断网。 */
+const NON_GLOBAL_IPV4_DIAL_DESTINATION =
+  /(?:dial (?:tcp|udp)\d* |->)(?:\[[0-9a-fA-F:]+\]:\d+|(?:10\.|127\.|169\.254\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.)\d)/i
 const LOG_TIME_PREFIX = /^time="([^"]+)" /
 /** Cursor 客户端日志里的本机无路由/网卡断开/本机 DNS 失败（如 macOS `configd` 崩溃清路由）：非代理节点故障，不计入节点台账。 */
 const LOCAL_CLIENT_NETWORK_FAILURE =
@@ -120,7 +121,7 @@ export function parseCursorLogLine(line: string): CursorLogEvent | undefined {
     line.includes('[TCP] dial ') &&
     LOCAL_NETWORK_FAILURE.test(line)
   ) {
-    if (IPV6_DIAL_DESTINATION.test(line)) {
+    if (NON_GLOBAL_IPV4_DIAL_DESTINATION.test(line)) {
       return undefined
     }
     const timeMatch = LOG_TIME_PREFIX.exec(line)

@@ -90,13 +90,20 @@ describe('parseCursorLogLine', () => {
         kind: 'local-network-down',
         atMs: AT_MS
       })
-      // 纯 IPv6 目标地址不可达不代表本机 IPv4 断网，仅丢弃不触发全局宽限
-      for (const ipv6Error of [
+      // 纯 IPv6 目标或私网/局域网目标不可达不代表本机公网 IPv4 断网，仅丢弃不触发全局宽限
+      for (const nonGlobalError of [
         'dial tcp [2606:4700::1]:443: connect: network is unreachable',
         'dial tcp6 [2606:4700::1]:443: connect: no route to host',
-        'write udp [::]:54321->[2606:4700::1]:443: sendmsg: network is unreachable'
+        'write udp [::]:54321->[2606:4700::1]:443: sendmsg: network is unreachable',
+        'dial tcp 192.168.1.99:8080: connect: no route to host',
+        'dial tcp 10.0.0.5:443: connect: no route to host',
+        'dial tcp 172.16.0.10:443: connect: network is unreachable'
       ]) {
-        assert.equal(parseCursorLogLine(failure('api2.cursor.sh', ipv6Error)), undefined, ipv6Error)
+        assert.equal(
+          parseCursorLogLine(failure('api2.cursor.sh', nonGlobalError)),
+          undefined,
+          nonGlobalError
+        )
       }
     })
 
