@@ -4,9 +4,11 @@ import {
   BAD_RECENT_DAYS,
   DIAL_BURST_CAP_PER_WINDOW,
   emptyEvidenceLedger,
+  isSolidEvidence,
   LOCAL_NETWORK_GRACE_MS,
   openEventWindow,
   parseEvidenceLedger,
+  PROVEN_EVICTION_COOLDOWN_DAYS,
   pruneEvidenceLedger,
   rankByEvidence,
   recordCursorLogEvent,
@@ -686,15 +688,34 @@ describe('scoreNodeEvidence', () => {
     assert.equal(jmsEv?.shortLivedEvictions24h, 0)
     assert.equal(jmsEv?.evictions72h, 1)
 
-    // 5) 超过 24 小时无新短命死亡自动解除短命 bad（24h 回退 unknown，72h 恢复 proven）；无真实故障佐证的纯探针短命当即零污蔑
+    // 5) 超过 24 小时解除短命 bad；72 小时后归零 evictions72h 回准稳健档（Bucket 1），但 7 天冷却期内暂不授予 proven 防池外闲置 3 天插队压过零强换金牌节点；满 7 天无新强换恢复 proven
     assert.equal(
       scoreNodeEvidence(shortLived, NOON + SHORT_LIVED_EVICTION_WINDOW_MS + 1000).get('JP01')?.tier,
       'unknown'
     )
+    const after72h = scoreNodeEvidence(shortLived, NOON + BAD_RECENT_DAYS * DAY + 1000).get('JP01')
+    assert.equal(after72h?.tier, 'unknown')
+    assert.equal(after72h?.evictions72h, 0)
+    assert.equal(isSolidEvidence(after72h), true)
     assert.equal(
-      scoreNodeEvidence(shortLived, NOON + BAD_RECENT_DAYS * DAY + 1000).get('JP01')?.tier,
+      scoreNodeEvidence(shortLived, NOON + PROVEN_EVICTION_COOLDOWN_DAYS * DAY + 1000).get('JP01')
+        ?.tier,
       'proven'
     )
+    // 复现防插队：高流量老节点强换后在池外干躺 72h，即使 ub 更低（0.13% < 0.17%）也不得抢在零强换 proven 节点前面
+    const vsClean = withTally(emptyEvidenceLedger(), NOON, 'CleanGold', 5000, 1, 0)
+    withTally(vsClean, NOON, 'IdleEvicted', 44_000, 0, 4)
+    const scoresAt72h = scoreNodeEvidence(vsClean, NOON + BAD_RECENT_DAYS * DAY + 1000)
+    assert.equal(scoresAt72h.get('CleanGold')?.tier, 'proven')
+    assert.equal(scoresAt72h.get('IdleEvicted')?.tier, 'unknown')
+    assert.ok(
+      (scoresAt72h.get('IdleEvicted')?.upperBound ?? 1) <
+        (scoresAt72h.get('CleanGold')?.upperBound ?? 0)
+    )
+    assert.deepEqual(rankByEvidence(['IdleEvicted', 'CleanGold'], scoresAt72h), [
+      'CleanGold',
+      'IdleEvicted'
+    ])
     const probeOnlyShort = withTally(emptyEvidenceLedger(), NOON, 'JP-PROBE-SHORT', 25_000, 0)
     recordCursorLogEvent(probeOnlyShort, pin(NOON - 50 * 60_000, 'JP-PROBE-SHORT'), ANYTIME)
     recordCursorLogEvent(

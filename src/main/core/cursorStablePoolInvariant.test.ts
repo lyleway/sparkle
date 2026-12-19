@@ -280,4 +280,33 @@ describe('Cursor stable pool cross-module golden invariants', () => {
     assert.equal(probeOnlyEv, undefined)
     assert.equal(isFrequentDeadEvidence(probeOnlyEv), false)
   })
+
+  it('Invariant 5: 72h isolated disconnect retirement respects veteran upperBound guard without weakening 24h acute killer ban', () => {
+    // 1) 30k 路由低上界劳模 72h 内分散 3 次孤立断连（每天 1 次，ub ≈ 0.03% <= 0.5%）→ 不误淘汰
+    const veteran = emptyEvidenceLedger()
+    veteran.days['2026-12-17'] = { [KRHY]: [30_000, 3, 0] }
+    veteran.clientDisconnects[KRHY] = [NOW - 50 * 3600_000, NOW - 26 * 3600_000, NOW - 2 * 3600_000]
+    const vetEv = scoreNodeEvidence(veteran, NOW).get(KRHY)
+    assert.ok(vetEv)
+    assert.equal(vetEv.clientDisconnects72h, 3)
+    assert.ok(vetEv.upperBound <= 0.005)
+    assert.equal(isFrequentDeadEvidence(vetEv), false)
+
+    // 2) 小样本/高上界脆节点 72h 内 3 次孤立断连（ub > 0.5%）→ 精准淘汰
+    const flaky = emptyEvidenceLedger()
+    flaky.days['2026-12-17'] = { [SG_BAD]: [1_000, 3, 0] }
+    flaky.clientDisconnects[SG_BAD] = [NOW - 50 * 3600_000, NOW - 26 * 3600_000, NOW - 2 * 3600_000]
+    const flakyEv = scoreNodeEvidence(flaky, NOW).get(SG_BAD)
+    assert.ok(flakyEv)
+    assert.ok(flakyEv.upperBound > 0.005)
+    assert.equal(isFrequentDeadEvidence(flakyEv), true)
+
+    // 3) 哪怕 30k 劳模，24h 内连发 3 次孤立断连（急性长流杀手）→ 直接 tier=bad 并淘汰
+    const acute = emptyEvidenceLedger()
+    acute.days['2026-12-18'] = { [JP02]: [30_000, 3, 0] }
+    acute.clientDisconnects[JP02] = [NOW - 6 * 3600_000, NOW - 3 * 3600_000, NOW - 1 * 3600_000]
+    const acuteEv = scoreNodeEvidence(acute, NOW).get(JP02)
+    assert.equal(acuteEv?.tier, 'bad')
+    assert.equal(isFrequentDeadEvidence(acuteEv), true)
+  })
 })

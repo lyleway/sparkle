@@ -1,5 +1,5 @@
 // [INPUT] cursorNodeEvidenceSchema::EvidenceLedger/PoolEvictionRecord (POS: 节点稳定度台账的数据结构)
-// [OUTPUT] EvidenceTier · NodeEvidence · BAD_RECENT_DAYS · EVICTION_FAILURE_WEIGHT · MIN_EVICTION_EVENTS_FOR_BAD · SHORT_LIVED_UPTIME_MS · SHORT_LIVED_EVICTION_WINDOW_MS · SHORT_LIVED_EVICTION_THRESHOLD · DAILY_EVICTION_THRESHOLD · SOLID_MAX_EVICTIONS_72H · ISOLATED_DISCONNECT_RETIRE_THRESHOLD · ISOLATED_DISCONNECT_DEGRADED_THRESHOLD · EVICTION_RETENTION_MS · GOOD_MAX_FAILURE_RATE · SINGLE_FAILURE_BUCKET2_MAX_RATE · scoreNodeEvidence · isSolidEvidence · isHealthyReplacementEvidence · rankByEvidence
+// [OUTPUT] EvidenceTier · NodeEvidence · BAD_RECENT_DAYS · PROVEN_EVICTION_COOLDOWN_DAYS · EVICTION_FAILURE_WEIGHT · MIN_EVICTION_EVENTS_FOR_BAD · SHORT_LIVED_UPTIME_MS · SHORT_LIVED_EVICTION_WINDOW_MS · SHORT_LIVED_EVICTION_THRESHOLD · DAILY_EVICTION_THRESHOLD · SOLID_MAX_EVICTIONS_72H · ISOLATED_DISCONNECT_RETIRE_THRESHOLD · ISOLATED_DISCONNECT_DEGRADED_THRESHOLD · EVICTION_RETENTION_MS · GOOD_MAX_FAILURE_RATE · SINGLE_FAILURE_BUCKET2_MAX_RATE · scoreNodeEvidence · isSolidEvidence · isHealthyReplacementEvidence · rankByEvidence
 // [POS] 节点稳定度台账的双尺度评分与排序纯逻辑：
 //       1) 长期口碑：把强换按等效失败权重并入半衰期 7 天加权 95% Wilson 区间连续排序（有分母、无悬崖、消除暴露偏差，单次故障不硬判 bad、薄样本单次偶发失败不沉底埋没，且准稳健档附带近 72 小时强换 ≤ 3 次与孤立真实断连 < 3 次门槛防频断老节点霸榜或 24h 后回流）；
 //       2) 短期漂移：按滚动 24 小时真实在位短命死亡（存活 < 45 分钟即挂）≥ 2 次、任意在位时长累计强换 ≥ 4 次，或经跨节点群体波动免责及与强换 5 分钟联合去重后的单节点孤立真实客户端断连 ≥ 3 次触发短期 bad 熔断，突破大样本老节点惯性与短连接分母稀释盲区。不碰 IO 与时钟。
@@ -16,6 +16,9 @@ const MIN_FAILURES_FOR_BAD = 3
 
 /** `bad` 硬禁赛仅对近这么几天内出现过失败/强换的节点生效：好口碑仍保留 21 天，连续 3 天无新故障即自动解禁。 */
 export const BAD_RECENT_DAYS = 3
+
+/** 发生过真实故障强换的节点在这么多天内暂不授予 `proven` 金牌：72 小时后先回准稳健档（Bucket 1）正常竞争，防池外闲置 3 天靠老路由分母直跳回 #1 金牌插队。 */
+export const PROVEN_EVICTION_COOLDOWN_DAYS = 7
 
 /** 准稳健档 Wilson 95% 上界红线：与 `bad` 判定下界对齐，统计学上已证伪为不稳定即可优先于未测节点。 */
 export const GOOD_MAX_FAILURE_RATE = BAD_MIN_FAILURE_RATE
@@ -39,13 +42,13 @@ export const DAILY_EVICTION_THRESHOLD = 4
 /** 准稳健档（Bucket 1）允许的近 72 小时强换上限：超过此数的高流量老节点退出准稳健档，让位给零失败/低强换候选。 */
 export const SOLID_MAX_EVICTIONS_72H = 3
 
-/** 滚动 24 小时单节点孤立真实业务断连达到该次数触发短期 `bad` 熔断；近 72 小时达到该次数退出准稳健档并允许在位安全淘汰（防 24h 后无缝回流）。 */
+/** 滚动 24 小时单节点孤立真实业务断连达到该次数触发短期 `bad` 熔断；近 72 小时达到该次数退出准稳健档，且上界超 0.5% 时允许在位安全淘汰（防 24h 后无缝回流，同时严保低上界高流量劳模）。 */
 export const ISOLATED_DISCONNECT_RETIRE_THRESHOLD = 3
 
 /** 滚动 24 小时单节点孤立真实业务断连达到该次数且 Wilson 上界已超 `GOOD_MAX_FAILURE_RATE`（0.5%）时，允许在位安全淘汰（严保低上界高流量劳模）。 */
 export const ISOLATED_DISCONNECT_DEGRADED_THRESHOLD = 2
 
-/** 滚动 72 小时内出现过强制换出的节点暂不评 `proven`，单次偶发波动不误杀为 `bad`。 */
+/** 滚动 72 小时强换与孤立真实断连统计保留窗（单次偶发波动不误杀为 `bad`；`proven` 金牌另有 7 天强换冷却窗）。 */
 export const EVICTION_RETENTION_MS = BAD_RECENT_DAYS * DAY_MS
 
 /** 薄样本仅有 1 次非强换偶发失败且失败率不超过此线时，不沉底埋没在全部未测节点之后。 */
@@ -138,6 +141,7 @@ function classify(
   lower: number,
   upper: number,
   hasRecentFailure: boolean,
+  hasRecentEviction7d: boolean,
   shortLivedEvictions24h: number,
   evictions24h: number,
   evictions72h: number,
@@ -156,7 +160,10 @@ function classify(
   ) {
     return 'bad'
   }
-  return evictions72h === 0 && clientDisconnects72h === 0 && upper <= PROVEN_MAX_FAILURE_RATE
+  return !hasRecentEviction7d &&
+    evictions72h === 0 &&
+    clientDisconnects72h === 0 &&
+    upper <= PROVEN_MAX_FAILURE_RATE
     ? 'proven'
     : 'unknown'
 }
@@ -172,6 +179,7 @@ export function scoreNodeEvidence(
   const rawDialEvents = new Map<string, number>()
   const rawEvictionEvents = new Map<string, number>()
   const recentFailures = new Set<string>()
+  const recentEvictions7d = new Set<string>()
   for (const [day, nodes] of Object.entries(ledger.days)) {
     const ageDays = Math.max(0, (nowMs - Date.parse(`${day}T12:00:00Z`)) / DAY_MS)
     const weight = 0.5 ** (ageDays / HALF_LIFE_DAYS)
@@ -187,6 +195,9 @@ export function scoreNodeEvidence(
       }
       if ((bad > 0 || evict > 0) && ageDays <= BAD_RECENT_DAYS) {
         recentFailures.add(node)
+      }
+      if (evict > 0 && ageDays <= PROVEN_EVICTION_COOLDOWN_DAYS) {
+        recentEvictions7d.add(node)
       }
     }
   }
@@ -251,6 +262,7 @@ export function scoreNodeEvidence(
         lower,
         upperBound,
         recentFailures.has(node),
+        recentEvictions7d.has(node),
         shortLivedEvictions24h,
         evictions24h,
         evictions72h,
@@ -331,7 +343,7 @@ export function isHealthyReplacementEvidence(ev: NodeEvidence | undefined): bool
 
 /**
  * 按稳定度证据重排座位候选（严格最稳优先、剔除 bad，统一以 Wilson 95% 上界衡量）：
- * 1. `proven`（72h 零强换且上界 ≤ 0.2%，按上界由低到高）；
+ * 1. `proven`（7 天无真实故障强换、72h 零强换与零孤立真实断连，且上界 ≤ 0.2%，按上界由低到高）；
  * 2. 准稳健（上界 ≤ {@link GOOD_MAX_FAILURE_RATE}，统计学上已证伪为 bad，按上界由低到高）；
  * 3. 未测/零失败，或仅 1 次非强换偶发失败 / 72h 仅 1 次非短命强换且失败率 ≤ 2% 的薄样本节点（保持传入延迟序，避免单次偶发故障把新节点打沉到全部未测节点底部）；
  * 4. 已有多次失败、短命强换或 ≥ 2 次强换且上界 > 0.5% 的节点（按失败率与上界由低到高，排在未测节点之后）。
