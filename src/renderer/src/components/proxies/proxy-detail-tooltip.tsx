@@ -8,6 +8,7 @@ import {
   type ProxyDelayVerdict
 } from '@sparkle-core/proxyDelayVerdictCore'
 import { resolveProbeRecord } from '@sparkle-core/proxyProbeHistoryCore'
+import { resolveProxyTransport } from '@sparkle-core/proxyTransportCore'
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 
@@ -107,6 +108,7 @@ const ProxyDetailTooltip: React.FC<Props> = ({ proxy, probeUrl, anchorEl, visibl
   const probeRecord = resolveProbeRecord(proxy, probeUrl)
   const history = probeRecord.history.slice(-8)
   const isGroup = isGroupProxy(proxy)
+  const transport = isGroup ? undefined : resolveProxyTransport(proxy.type)
   const verdict: ProxyDelayVerdict = isGroup
     ? { kind: 'untested' }
     : judgeProxyDelay(probeRecord.history)
@@ -196,6 +198,20 @@ const ProxyDetailTooltip: React.FC<Props> = ({ proxy, probeUrl, anchorEl, visibl
             {proxy.type}
           </Chip>
 
+          {transport && (
+            <>
+              <span className="text-[10px] text-muted">传输</span>
+              <Chip
+                className="justify-self-end"
+                color={transport === 'udp' ? 'warning' : 'accent'}
+                variant="soft"
+                size="sm"
+              >
+                {transport === 'udp' ? 'UDP' : 'TCP'}
+              </Chip>
+            </>
+          )}
+
           <span className="text-[10px] text-muted">探测</span>
           <Chip className="justify-self-end" variant="soft" size="sm">
             {formatDelayTestUrlDisplay(probeUrl)}
@@ -226,7 +242,7 @@ const ProxyDetailTooltip: React.FC<Props> = ({ proxy, probeUrl, anchorEl, visibl
 
           {proxy.udp !== undefined && (
             <>
-              <span className="text-[10px] text-muted">UDP</span>
+              <span className="text-[10px] text-muted">UDP 转发</span>
               <Chip
                 className="justify-self-end"
                 color={proxy.udp ? 'success' : 'danger'}

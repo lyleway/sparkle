@@ -6,6 +6,7 @@ import { mihomoChangeProxy, mihomoGroupDelay } from './utils/ipc'
 import { useAppConfig } from './hooks/use-app-config'
 import { calcTraffic } from './utils/calc'
 import { effectiveProxyDelay, judgeProxyForUrl } from '@sparkle-core/proxyDelayVerdictCore'
+import { resolveProxyTransport } from '@sparkle-core/proxyTransportCore'
 import { DEFAULT_GENERAL_DELAY_TEST_URL } from './utils/cursor-proxy-groups'
 
 interface TrafficData {
@@ -198,6 +199,7 @@ const TrayMenuApp: React.FC = () => {
                   {group.all?.map((proxy) => {
                     const isActive = proxy.name === group.now
                     const delay = getProxyDelay(proxy, group)
+                    const transport = 'now' in proxy ? undefined : resolveProxyTransport(proxy.type)
                     return (
                       <div
                         key={proxy.name}
@@ -208,7 +210,7 @@ const TrayMenuApp: React.FC = () => {
                         ${isActive ? 'bg-primary/15 border border-primary/30' : 'hover:bg-default-100'}
                       `}
                       >
-                        <div className="flex items-center gap-2 flex-1 min-w-0">
+                        <div className="flex items-center gap-1.5 flex-1 min-w-0">
                           {isActive && (
                             <IoCheckmarkCircle className="text-primary text-sm shrink-0" />
                           )}
@@ -217,6 +219,17 @@ const TrayMenuApp: React.FC = () => {
                           >
                             {proxy.name}
                           </span>
+                          {transport && (
+                            <span
+                              className={`px-1 rounded text-[9px] font-medium shrink-0 ${
+                                transport === 'udp'
+                                  ? 'bg-warning/15 text-warning-600 dark:text-warning-400'
+                                  : 'bg-primary/10 text-primary-600 dark:text-primary-400'
+                              }`}
+                            >
+                              {transport === 'udp' ? 'UDP' : 'TCP'}
+                            </span>
+                          )}
                         </div>
                         <Chip
                           size="sm"

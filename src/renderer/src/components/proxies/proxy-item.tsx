@@ -1,8 +1,8 @@
 // [INPUT] @renderer/utils/proxy-delay-sample-age（POS: 延迟样本年龄/提示文案） · @renderer/hooks/use-sample-age-now（POS: 全局单例样本年龄时钟） ·
-//         @sparkle-core/proxyDelayVerdictCore（POS: 延迟判定） · ./agy-delay-control（POS: agy 真实延迟 Chip） ·
-//         ./grok-delay-control（POS: grok 真实请求 Chip） · ./cursor-uptime-badge（POS: Cursor 专用组激活节点连续运行时长徽章）
-// [OUTPUT] ProxyItem: 节点卡片（选择、手动测速、固定、详情弹窗、Cursor 连续运行时长、agy/grok 实测 Chip）
-// [POS] 代理页节点卡片：普通组走 mihomo 延迟样本且仅在 `udp === true` 时标 UDP；三组 Cursor 专用组激活节点附带连续运行时长徽章；`🎯 agy 专用` / `grok 专用` 走主进程真实请求快照，且不渲染 mihomo 详情弹窗。
+//         @sparkle-core/proxyDelayVerdictCore（POS: 延迟判定） · @sparkle-core/proxyTransportCore（POS: 节点底层传输协议 TCP/UDP 判定） ·
+//         ./agy-delay-control（POS: agy 真实延迟 Chip） · ./grok-delay-control（POS: grok 真实请求 Chip） · ./cursor-uptime-badge（POS: Cursor 专用组激活节点连续运行时长徽章）
+// [OUTPUT] ProxyItem: 节点卡片（选择、手动测速、固定、TCP/UDP 底层传输标识、详情弹窗、Cursor 连续运行时长、agy/grok 实测 Chip）
+// [POS] 代理页节点卡片：普通组走 mihomo 延迟样本并按协议底层传输层展示 TCP/UDP 标识（双行与单行布局均展示，区分于 UDP 转发开关）；三组 Cursor 专用组激活节点附带连续运行时长徽章；`🎯 agy 专用` / `grok 专用` 走主进程真实请求快照，且不渲染 mihomo 详情弹窗。
 import { Button, Card, CardBody, Tooltip } from '@heroui/react'
 import { notify } from '@renderer/utils/notification'
 import { formatUnknownErrorForUi } from '@renderer/utils/format-unknown-error'
@@ -16,6 +16,7 @@ import {
 } from '@renderer/utils/proxy-delay-sample-age'
 import { useSampleAgeNow } from '@renderer/hooks/use-sample-age-now'
 import { effectiveProxyDelay, judgeProxyForUrl } from '@sparkle-core/proxyDelayVerdictCore'
+import { resolveProxyTransport, type ProxyTransport } from '@sparkle-core/proxyTransportCore'
 import { mihomoUnfixedProxy } from '@renderer/utils/ipc'
 import AgyDelayControl from './agy-delay-control'
 import CursorUptimeBadge from './cursor-uptime-badge'
@@ -144,6 +145,19 @@ const ProxyDelayControl: React.FC<ProxyDelayControlProps> = ({
   )
 }
 
+const ProxyTransportBadge: React.FC<{ transport: ProxyTransport }> = ({ transport }) => (
+  <span
+    className={`ml-1 px-1 rounded text-[10px] font-medium ${
+      transport === 'udp'
+        ? 'bg-warning/15 text-warning-600 dark:text-warning-400'
+        : 'bg-primary/10 text-primary-600 dark:text-primary-400'
+    }`}
+    title={transport === 'udp' ? '底层传输：UDP / QUIC' : '底层传输：TCP'}
+  >
+    {transport === 'udp' ? 'UDP' : 'TCP'}
+  </span>
+)
+
 const ProxyItem: React.FC<Props> = (props) => {
   const {
     mutateProxies,
@@ -162,6 +176,7 @@ const ProxyItem: React.FC<Props> = (props) => {
   } = props
   const shouldShowGroupSelectedProxy =
     showGroupSelectedProxy && isGroup(proxy) && Boolean(proxy.now)
+  const transport = isGroup(proxy) ? undefined : resolveProxyTransport(proxy.type)
 
   const verdict = judgeProxyForUrl(isGroup(proxy) ? {} : proxy, probeUrl)
   const delay = effectiveProxyDelay(verdict)
@@ -331,8 +346,8 @@ const ProxyItem: React.FC<Props> = (props) => {
                   </div>
                   <div className="text-[12px] text-foreground-500 leading-snug mt-0.5 overflow-hidden whitespace-nowrap text-ellipsis">
                     <span>{proxy.type}</span>
-                    {proxy.udp === true && !shouldShowGroupSelectedProxy && (
-                      <span className="ml-1 opacity-60"> UDP</span>
+                    {transport && !shouldShowGroupSelectedProxy && (
+                      <ProxyTransportBadge transport={transport} />
                     )}
                     {cursorStatus && <CursorUptimeBadge status={cursorStatus} />}
                     {shouldShowGroupSelectedProxy && (
@@ -383,6 +398,9 @@ const ProxyItem: React.FC<Props> = (props) => {
                   {proxyDisplayLayout === 'single' && (
                     <>
                       <div className="inline ml-2 text-foreground-500">{proxy.type}</div>
+                      {transport && !shouldShowGroupSelectedProxy && (
+                        <ProxyTransportBadge transport={transport} />
+                      )}
                       {cursorStatus && <CursorUptimeBadge status={cursorStatus} />}
                       {shouldShowGroupSelectedProxy && (
                         <div className="inline ml-2 text-foreground-500 flag-emoji">

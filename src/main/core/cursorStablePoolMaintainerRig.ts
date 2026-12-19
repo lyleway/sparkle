@@ -38,7 +38,7 @@ export const catalogOf = (...entries: PoolCatalogEntry[]): PoolCatalog => ({
   entries
 })
 
-/** a/b 同域（同一 /24），c/d/e/f/g 各自独立域：用来观察故障域去重与严格顺序（不做地区重排）。 */
+/** a/b 同域（同一 /24），c/d/e/f/g/h 各自独立域：用来观察故障域去重与严格顺序（不做地区重排）。 */
 export const CATALOG = catalogOf(
   entry('台湾-a', '203.0.113.10'),
   entry('台湾-b', '203.0.113.20'),
@@ -46,7 +46,8 @@ export const CATALOG = catalogOf(
   entry('韩国-d', 'd1.gamma.com', 'anytls'),
   entry('新加坡-e', 'e1.delta.com'),
   entry('日本-f', 'f1.epsilon.com'),
-  entry('美国-g', 'g1.zeta.com')
+  entry('美国-g', 'g1.zeta.com'),
+  entry('德国-h', 'h1.eta.com')
 )
 
 export interface World {

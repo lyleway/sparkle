@@ -16,6 +16,7 @@ import {
   injectCursorStablePool,
   isCursorBlockedNodeName,
   isDynamicIpNodeName,
+  MAX_UDP_POOL_SEATS,
   omitStablePoolNodes,
   originalNodeNameOf,
   planPoolAdmissions,
@@ -77,19 +78,21 @@ describe('failureDomainOf', () => {
 })
 
 describe('toPoolCandidate', () => {
-  it('models nodes across all protocols (TCP and UDP/QUIC) without protocol or region bias', () => {
+  it('models nodes across all protocols (TCP and UDP/QUIC) with exact transport classification', () => {
     assert.deepEqual(toPoolCandidate(node('🇹🇼 台湾 V1')), {
       name: '🇹🇼 台湾 V1',
-      domain: '🇹🇼 台湾 v1.example.com'
+      domain: '🇹🇼 台湾 v1.example.com',
+      transport: 'tcp'
     })
     assert.deepEqual(toPoolCandidate(node('a', { type: 'anytls' })), {
       name: 'a',
-      domain: 'a.example.com'
+      domain: 'a.example.com',
+      transport: 'tcp'
     })
     for (const type of ['hysteria', 'hysteria2', 'tuic', 'wireguard', ' Hysteria2 ']) {
       assert.deepEqual(
         toPoolCandidate(node('u', { type })),
-        { name: 'u', domain: 'u.example.com' },
+        { name: 'u', domain: 'u.example.com', transport: 'udp' },
         type
       )
     }
@@ -221,6 +224,48 @@ describe('planPoolAdmissions', () => {
       }),
       ['新加坡 01'],
       'jp02 shares 203.0.113.0/24 with tw02 despite having a different subdomain'
+    )
+  })
+
+  it('caps UDP/QUIC admissions at MAX_UDP_POOL_SEATS when strict, and relaxes as soft fallback', () => {
+    assert.equal(MAX_UDP_POOL_SEATS, 2)
+    const udp1: PoolCandidate = { name: 'hy2-1', domain: 'u1.com', transport: 'udp' }
+    const udp2: PoolCandidate = { name: 'hy2-2', domain: 'u2.com', transport: 'udp' }
+    const udp3: PoolCandidate = { name: 'hy2-3', domain: 'u3.com', transport: 'udp' }
+    const tcp1: PoolCandidate = { name: 'tcp-1', domain: 't1.com', transport: 'tcp' }
+    const tcp2: PoolCandidate = { name: 'tcp-2', domain: 't2.com', transport: 'tcp' }
+
+    assert.deepEqual(
+      planPoolAdmissions({
+        ranked: [udp1, udp2, udp3, tcp1, tcp2],
+        members: [udp1],
+        excluded: new Set(),
+        relaxDomain: false
+      }),
+      ['hy2-2', 'hy2-3', 'tcp-1', 'tcp-2'],
+      'below UDP cap, UDP candidates keep their exact rank order'
+    )
+
+    assert.deepEqual(
+      planPoolAdmissions({
+        ranked: [udp1, udp2, udp3, tcp1, tcp2],
+        members: [udp1, udp2],
+        excluded: new Set(),
+        relaxDomain: false
+      }),
+      ['tcp-1', 'tcp-2'],
+      'at UDP cap, strict pass skips additional UDP nodes so TCP seats are guaranteed'
+    )
+
+    assert.deepEqual(
+      planPoolAdmissions({
+        ranked: [udp1, udp2, udp3],
+        members: [udp1, udp2],
+        excluded: new Set(),
+        relaxDomain: true
+      }),
+      ['hy2-3'],
+      'relaxed pass falls back to UDP so UDP-only subscriptions never leave empty seats'
     )
   })
 })
@@ -484,14 +529,15 @@ describe('injectCursorStablePool', () => {
     assert.deepEqual(injectCursorStablePool({} as unknown as MihomoConfig, members), [])
   })
 
-  it('uses 5-seat pool capacity with dual hot-standby-first staggered select order across all 3 Cursor groups', () => {
-    assert.equal(CURSOR_STABLE_POOL_SIZE, 5)
-    const five = [node('A'), node('B'), node('C'), node('D'), node('E')]
-    const [pA, pB, pC, pD, pE] = five.map((n) => poolNodeNameOf(String(n.name)))
+  it('uses 6-seat pool capacity with 1:1 disjoint hot-standby staggered select order across all 3 Cursor groups', () => {
+    assert.equal(CURSOR_STABLE_POOL_SIZE, 6)
+    const six = [node('A'), node('B'), node('C'), node('D'), node('E'), node('F')]
+    const [pA, pB, pC, pD, pE, pF] = six.map((n) => poolNodeNameOf(String(n.name)))
 
+    assert.deepEqual(buildGroupFallbackOrder([pA, pB, pC, pD, pE, pF], 0), [pA, pD, pE, pF, pB, pC])
+    assert.deepEqual(buildGroupFallbackOrder([pA, pB, pC, pD, pE, pF], 1), [pB, pE, pF, pD, pC, pA])
+    assert.deepEqual(buildGroupFallbackOrder([pA, pB, pC, pD, pE, pF], 2), [pC, pF, pD, pE, pA, pB])
     assert.deepEqual(buildGroupFallbackOrder([pA, pB, pC, pD, pE], 0), [pA, pD, pE, pB, pC])
-    assert.deepEqual(buildGroupFallbackOrder([pA, pB, pC, pD, pE], 1), [pB, pE, pD, pC, pA])
-    assert.deepEqual(buildGroupFallbackOrder([pA, pB, pC, pD, pE], 2), [pC, pD, pE, pA, pB])
     assert.deepEqual(buildGroupFallbackOrder([pA, pB, pC, pD], 0), [pA, pD, pB, pC])
     assert.deepEqual(buildGroupFallbackOrder([pA, pB, pC], 1), [pB, pC, pA])
 
@@ -503,20 +549,20 @@ describe('injectCursorStablePool', () => {
       ]
     } as unknown as MihomoConfig
 
-    const injected = injectCursorStablePool(profile, five)
-    assert.deepEqual(injected, [pA, pB, pC, pD, pE])
-    assert.equal((profile.proxies as unknown as Json[]).length, 5)
+    const injected = injectCursorStablePool(profile, six)
+    assert.deepEqual(injected, [pA, pB, pC, pD, pE, pF])
+    assert.equal((profile.proxies as unknown as Json[]).length, 6)
 
     const mainGroup = groupsOf(profile).find((g) => g.name === CURSOR_DEDICATED_GROUP_NAME)
     const latestGroup = groupsOf(profile).find((g) => g.name === CURSOR_LATEST_DEDICATED_GROUP_NAME)
     const thirdGroup = groupsOf(profile).find((g) => g.name === CURSOR_3_DEDICATED_GROUP_NAME)
 
     assert.equal(mainGroup?.type, 'select')
-    assert.deepEqual(mainGroup?.proxies, [pA, pD, pE, pB, pC])
+    assert.deepEqual(mainGroup?.proxies, [pA, pD, pE, pF, pB, pC])
     assert.equal(latestGroup?.type, 'select')
-    assert.deepEqual(latestGroup?.proxies, [pB, pE, pD, pC, pA])
+    assert.deepEqual(latestGroup?.proxies, [pB, pE, pF, pD, pC, pA])
     assert.equal(thirdGroup?.type, 'select')
-    assert.deepEqual(thirdGroup?.proxies, [pC, pD, pE, pA, pB])
+    assert.deepEqual(thirdGroup?.proxies, [pC, pF, pD, pE, pA, pB])
   })
 })
 
