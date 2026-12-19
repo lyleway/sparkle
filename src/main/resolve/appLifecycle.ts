@@ -1,5 +1,6 @@
 import { app, ipcMain, powerMonitor, type BrowserWindow, type IpcMainEvent } from 'electron'
 import { stopCore } from '../core/manager'
+import { stopSystemPowerGuard } from '../core/systemPowerGuard'
 import { disableSysProxySync, triggerSysProxy } from '../sys/sysproxy'
 import { markGracefulGuiQuit } from '../sys/guiGracefulQuitMarker'
 import { isUpgradeQuiesceActive } from '../sys/upgradeQuiesce'
@@ -55,6 +56,7 @@ export function initAppQuitLifecycle(context: AppQuitLifecycleContext): void {
   })
 
   app.on('will-quit', () => {
+    stopSystemPowerGuard()
     disableSysProxySync()
   })
 }

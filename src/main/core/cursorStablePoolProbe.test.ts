@@ -173,6 +173,21 @@ describe('cursorStablePoolProbe', () => {
         return { kind: 'failed' }
       })
       assert.equal(throughput.kind, 'unavailable')
+
+      // 准入直测 api2.cursor.sh 跨休眠/掉线也必须返回 unavailable 而非 failed
+      online = true
+      guard.onHeartbeat()
+      for (let i = 0; i < 2; i++) {
+        wallMs += 5_000
+        monoMs += 5_000
+        guard.onHeartbeat()
+      }
+      assert.equal(guard.isReady(), true)
+      const admission = await probe.probeCursorCandidate('日本 02', async () => {
+        guard.onSuspend()
+        throw new ServiceAPIError('timeout', { status: 504 })
+      })
+      assert.equal(admission.kind, 'unavailable')
     } finally {
       resetSystemPowerGuardForTests()
     }

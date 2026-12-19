@@ -1,5 +1,6 @@
 // [INPUT] config::addProfileItem/getProfileConfig (POS: 应用 / 内核 / 订阅 / 覆写配置读写) ·
 //         profileUpdaterCore::createDueProfileUpdateRunner (POS: 订阅到期判定与更新执行) ·
+//         systemPowerGuard::isSystemPowerReady (POS: 全局电源与网络就绪守卫) ·
 //         utils/log::appendAppLog (POS: 应用日志与内核日志) ·
 //         utils/notification::showNotification (POS: 应用通知)
 // [OUTPUT] runDueProfileUpdates · initProfileUpdater: 订阅到期检查与 GUI 心跳
@@ -9,6 +10,7 @@ import { addProfileItem, getProfileConfig } from '../config'
 import { appendAppLog } from '../utils/log'
 import { showNotification } from '../utils/notification'
 import { createDueProfileUpdateRunner } from './profileUpdaterCore'
+import { isSystemPowerReady } from './systemPowerGuard'
 
 const HEARTBEAT_INTERVAL_MS = 5 * 60 * 1000
 /** 启动后先让核心与探测预热走完：订阅更新会热重载 provider，过早触发会清掉刚测出的延迟记录。 */
@@ -32,12 +34,14 @@ let generation = 0
 
 function scheduleNextCheck(delayMs: number, owner: number): void {
   heartbeat = setTimeout(async () => {
-    try {
-      await runDueProfileUpdates()
-    } catch (error) {
-      await appendAppLog(
-        `[ProfileUpdater]: heartbeat failed: ${error instanceof Error ? error.message : String(error)}\n`
-      )
+    if (isSystemPowerReady()) {
+      try {
+        await runDueProfileUpdates()
+      } catch (error) {
+        await appendAppLog(
+          `[ProfileUpdater]: heartbeat failed: ${error instanceof Error ? error.message : String(error)}\n`
+        )
+      }
     }
     if (owner === generation) {
       scheduleNextCheck(HEARTBEAT_INTERVAL_MS, owner)

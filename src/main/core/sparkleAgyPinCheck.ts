@@ -9,6 +9,7 @@
 //         sparkleAgyReputation::recordAgyVerdict (POS: agy 节点声誉) ·
 //         sparkleAgyRound::convergeRoundProvider/selectPin/AgyRound (POS: agy 一轮巡检上下文) ·
 //         sparkleAgyState::clearAgyRepairBackoff/confirmAgyPin (POS: agy 巡检状态持久化) ·
+//         systemPowerGuard::getSystemPowerEpoch/isPowerEpochStillValid (POS: 全局电源与网络就绪守卫) ·
 //         utils/bestEffortLog::bestEffortLog (POS: 永不 reject 的日志包装) ·
 //         utils/log::appendAppLog (POS: 应用日志与内核日志)
 // [OUTPUT] checkPin · keepPin · PinCheck
@@ -31,6 +32,7 @@ import type { AgyProbeVerdict, AgyProxyRecord } from './sparkleAgyProviderCore'
 import { recordAgyVerdict } from './sparkleAgyReputation'
 import { convergeRoundProvider, selectPin, type AgyRound } from './sparkleAgyRound'
 import { clearAgyRepairBackoff, confirmAgyPin } from './sparkleAgyState'
+import { getSystemPowerEpoch, isPowerEpochStillValid } from './systemPowerGuard'
 
 /**
  * pin 复测的探测超时：agy CLI 冷启动 + 模型排队可能超过 30s，给足 90s。
@@ -105,6 +107,10 @@ export async function checkPin(
   production: AgyProductionVerdict,
   deadlineAtMs: number
 ): Promise<PinCheck> {
+  const startEpoch = getSystemPowerEpoch()
+  if (!isPowerEpochStillValid(startEpoch)) {
+    return { kind: 'no-time' }
+  }
   const { cache, proxies, pinName, pinProxy, state } = round
   if (!pinName || !pinProxy) {
     state.pinUnknownStreak = 0
@@ -112,7 +118,7 @@ export async function checkPin(
   }
 
   const outcome = await probePin(pinName, deadlineAtMs)
-  if (!outcome) {
+  if (!outcome || !isPowerEpochStillValid(startEpoch)) {
     return { kind: 'no-time' }
   }
   // 定论会清掉未验证标记，日志要记复测当时的样子。

@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict'
 import { afterEach, beforeEach, describe, it, mock } from 'node:test'
 import { setImmediate as settle } from 'node:timers/promises'
+import { resetSystemPowerGuardForTests, setSystemPowerGuardForTests } from './systemPowerGuard'
+import { createSystemPowerGuard } from './systemPowerGuardCore'
 
 const HEARTBEAT_MS = 5 * 60 * 1000
 const STARTUP_DELAY_MS = 60 * 1000
@@ -210,5 +212,43 @@ describe('profileUpdater', () => {
     await advance(HEARTBEAT_MS)
     await runDueProfileUpdates()
     assert.equal(world.notices.length, 1, 'once per streak')
+  })
+
+  it('skips scheduled heartbeat updates during dark-wake settling and resumes once ready', async () => {
+    let wallMs = Date.now()
+    let monoMs = 10_000
+    let idleSec = 3600
+    const guard = createSystemPowerGuard({
+      nowWallMs: () => wallMs,
+      nowMonoMs: () => monoMs,
+      isOnline: () => true,
+      getIdleTimeSec: () => idleSec
+    })
+    guard.onLockScreen()
+    wallMs += 3_600_000
+    assert.equal(guard.isReady(), false)
+    setSystemPowerGuardForTests(guard)
+    try {
+      const { initProfileUpdater } = loadModule()
+      initProfileUpdater()
+
+      await advance(STARTUP_DELAY_MS)
+      assert.deepEqual(world.updated, [], 'must not fetch subscriptions during dark-wake')
+
+      // 用户解锁并走完 20s 冷静期后，下一拍心跳恢复正常拉取
+      idleSec = 0
+      guard.onUnlockScreen()
+      for (let i = 0; i < 4; i++) {
+        wallMs += 5_000
+        monoMs += 5_000
+        guard.onHeartbeat()
+      }
+      assert.equal(guard.isReady(), true)
+
+      await advance(HEARTBEAT_MS)
+      assert.deepEqual(world.updated, ['main'])
+    } finally {
+      resetSystemPowerGuardForTests()
+    }
   })
 })

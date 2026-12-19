@@ -1,7 +1,7 @@
 // [INPUT] cursorStablePoolMaintainer::maintainCursorStablePool/INITIAL_POOL_MEMORY/PoolPorts/PoolLivenessProbe (POS: Cursor 稳定池的维护编排) ·
 //         cursorStablePoolCore::POOL_HEALTH_CHECK/CursorProbeOutcome/originalNodeNameOf/selectPoolCatalog/resolvePoolLiveness/walkCursorPoolCandidates (POS: Cursor 稳定池的纯逻辑) ·
 //         cursorStablePoolDns::resolvePoolServerDomains (POS: 真实 IP 故障域解析) ·
-//         cursorStablePoolProbe::classifyCursorProbeError/probeCursorThroughput/probeCursorThroughputWithLog/probeLoadedPoolLiveness (POS: 准入带宽实测、维护轮在位/热备存活直测与探测错误分类) ·
+//         cursorStablePoolProbe::classifyCursorProbeError/probeCursorCandidate/probeCursorThroughput/probeCursorThroughputWithLog/probeLoadedPoolLiveness (POS: 准入直测与带宽实测、维护轮在位/热备存活直测与探测错误分类) ·
 //         cursorProxyGroup::CURSOR_DEDICATED_GROUP_NAME/CURSOR_DELAY_TEST_URL (POS: Sparkle 分组名与目标地址常量) ·
 //         cursorStablePoolPinRuntime::pollStablePoolPinNow (POS: Cursor 稳定池粘性固定接线) ·
 //         cursorStablePoolStore::loadCursorStablePoolState/saveCursorStablePoolState (POS: 稳定池状态的落盘) ·
@@ -35,8 +35,7 @@ import {
   POOL_HEALTH_CHECK,
   resolvePoolLiveness,
   selectPoolCatalog,
-  walkCursorPoolCandidates,
-  type CursorProbeOutcome
+  walkCursorPoolCandidates
 } from './cursorStablePoolCore'
 import { resolvePoolServerDomains } from './cursorStablePoolDns'
 import {
@@ -50,6 +49,7 @@ import {
 import { pollStablePoolPinNow } from './cursorStablePoolPinRuntime'
 import {
   classifyCursorProbeError,
+  probeCursorCandidate,
   probeCursorThroughput,
   probeCursorThroughputWithLog,
   probeLoadedPoolLiveness
@@ -316,25 +316,6 @@ export async function readProtectedCursorPoolMembers(
   }
 }
 
-async function probeCursorCandidate(profileId: string, node: string): Promise<CursorProbeOutcome> {
-  try {
-    const result = await withMihomoDelayProbeSlot(() =>
-      mihomoProviderLeafDelay(profileId, node, CURSOR_DELAY_TEST_URL, POOL_HEALTH_CHECK.timeout)
-    )
-    if (typeof result.delay === 'number' && Number.isFinite(result.delay) && result.delay > 0) {
-      return { kind: 'ok', delayMs: result.delay }
-    }
-    await log(`skipped ${node} (api2.cursor.sh probe returned no delay)`)
-    return { kind: 'failed' }
-  } catch (error) {
-    if (classifyCursorProbeError(error) === 'unavailable') {
-      return { kind: 'unavailable', reason: describeError(error) }
-    }
-    await log(`skipped ${node} (api2.cursor.sh probe failed)`)
-    return { kind: 'failed' }
-  }
-}
-
 async function applyMembership(profileId: string): Promise<void> {
   const { regenerateAndSyncProfile } = await import('./runtimeConfigSync')
   await regenerateAndSyncProfile(profileId)
@@ -376,7 +357,17 @@ function createPorts(): PoolPorts {
     walk: (candidates, profileId, options) =>
       walkCursorPoolCandidates(
         candidates,
-        (node) => probeCursorCandidate(profileId, node),
+        (node) =>
+          probeCursorCandidate(node, () =>
+            withMihomoDelayProbeSlot(() =>
+              mihomoProviderLeafDelay(
+                profileId,
+                node,
+                CURSOR_DELAY_TEST_URL,
+                POOL_HEALTH_CHECK.timeout
+              )
+            )
+          ),
         probeCursorThroughputWithLog,
         {
           maxDelayMs: options?.maxDelayMs,

@@ -132,6 +132,22 @@ describe('systemPowerGuardCore', () => {
     // 若机器保持醒着满 60s（非短暗唤醒），最终安全放行绝不死锁
     h.advanceActive(DARK_WAKE_SETTLE_MS - 45_000)
     assert.equal(h.guard.isReady(), true)
+    // 模拟真实 macOS 短暗唤醒（0-1s USB-C 唤醒，单调钟几乎没走）后再睡 1 小时：第二次 clock-gap 绝不能被 2s 去重误吞
+    const hShort = createHarness()
+    hShort.guard.onLockScreen()
+    hShort.sleepFor(3600_000, { emitSuspend: false, emitResume: false })
+    assert.equal(hShort.guard.isReady(), false)
+    const epochDW1 = hShort.guard.getEpoch()
+    const logsDW1 = hShort.logs.length
+
+    hShort.wallMs += 1_000
+    hShort.monoMs += 1_000
+    hShort.guard.isReady()
+
+    hShort.sleepFor(3600_000, { emitSuspend: false, emitResume: false })
+    assert.equal(hShort.guard.isReady(), false)
+    assert.ok(hShort.guard.getEpoch() > epochDW1)
+    assert.ok(hShort.logs.length > logsDW1)
   })
 
   it('treats unlocked idle DarkWake (no password on sleep) as dark-wake via idleTimeSec', () => {

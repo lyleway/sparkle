@@ -4,7 +4,7 @@
 //         sparkleGrokProbeSnapshot::syncGrokProbeSnapshot (POS: grok 展示快照) ·
 //         sparkleGrokProviderCore::orderGrokCandidates/orderGrokProxies/orderGrokRepairCandidates/grokProxyName… (POS: grok provider 与快照) ·
 //         utils/log::appendAppLog (POS: 应用日志与内核日志) ·
-//         systemPowerGuard::isSystemPowerReady (POS: 全局电源与网络就绪守卫) ·
+//         systemPowerGuard::getSystemPowerEpoch/isPowerEpochStillValid/isSystemPowerReady (POS: 全局电源与网络就绪守卫) ·
 //         dedicatedGroups::runWhenEnabled (POS: 可开关专用组注册表与开关解析)
 // [OUTPUT] bootstrapSparkleGrokProvider · startSparkleGrokProbeLoop
 // [POS] `grok 专用` 的选路探针：节点是否可用只由「真实请求 grok.com 得到 200 且无 cf-mitigated challenge」判定；
@@ -14,7 +14,7 @@
 
 import { getProfile, getProfileConfig } from '../config'
 import { appendAppLog } from '../utils/log'
-import { isSystemPowerReady } from './systemPowerGuard'
+import { getSystemPowerEpoch, isPowerEpochStillValid, isSystemPowerReady } from './systemPowerGuard'
 import { extractProxies } from './provider'
 import { computeProxyNodeFingerprint } from './proxyNodeFingerprintCore'
 import { currentGrokNode, refreshGrokPoolIfDue, switchGrokNode } from './sparkleGrokGroupControl'
@@ -103,14 +103,21 @@ function extendRepairBackoff(): number {
 async function tryNode(
   proxy: GrokProxyRecord,
   mixedPort: number,
-  cache: Map<string, GrokNodeProbeRecord>
+  cache: Map<string, GrokNodeProbeRecord>,
+  startEpoch: number
 ): Promise<boolean> {
+  if (!isPowerEpochStillValid(startEpoch)) {
+    return false
+  }
   const name = grokProxyName(proxy)
   markRepairAttempt(proxy)
-  if (!(await switchGrokNode(name))) {
+  if (!(await switchGrokNode(name)) || !isPowerEpochStillValid(startEpoch)) {
     return false
   }
   const check = await requestGrokViaRoute(mixedPort)
+  if (!isPowerEpochStillValid(startEpoch)) {
+    return false
+  }
   if (check.ok) {
     recordRouted(cache, proxy, check)
     return true
@@ -127,8 +134,12 @@ async function discoverWorking(
   proxies: readonly GrokProxyRecord[],
   cache: Map<string, GrokNodeProbeRecord>,
   mixedPort: number,
-  deadline: number
+  deadline: number,
+  startEpoch: number
 ): Promise<string | null> {
+  if (!isPowerEpochStillValid(startEpoch)) {
+    return null
+  }
   await writeProviderDocument(proxies)
   await reloadGrokProvider()
 
@@ -144,6 +155,7 @@ async function discoverWorking(
   )
   for (const proxy of candidates) {
     if (
+      !isPowerEpochStillValid(startEpoch) ||
       working.length >= DISCOVERY_TARGET_ALIVE ||
       probed >= MAX_PROBES_PER_REPAIR ||
       Date.now() >= deadline
@@ -151,9 +163,13 @@ async function discoverWorking(
       break
     }
     probed += 1
-    if (await tryNode(proxy, mixedPort, cache)) {
+    if (await tryNode(proxy, mixedPort, cache, startEpoch)) {
       working.push(proxy)
     }
+  }
+
+  if (!isPowerEpochStillValid(startEpoch)) {
+    return null
   }
 
   if (working.length === 0) {
@@ -180,18 +196,31 @@ async function ensureGrokSelection(
   proxies: readonly GrokProxyRecord[],
   cache: Map<string, GrokNodeProbeRecord>,
   mixedPort: number,
-  deadline: number
+  deadline: number,
+  startEpoch: number
 ): Promise<GrokSelectionResult> {
   const current = await currentGrokNode()
+  if (!isPowerEpochStillValid(startEpoch)) {
+    return { selected: null, scanned: false }
+  }
   const currentProxy = proxies.find((proxy) => grokProxyName(proxy) === current)
   if (currentProxy) {
     let check = await requestGrokViaRoute(mixedPort)
+    if (!isPowerEpochStillValid(startEpoch)) {
+      return { selected: null, scanned: false }
+    }
     // 网络超时是瞬时的：同一节点再给一次机会，避免因为一次抖动就断连接、换节点。
     if (!check.ok && check.status === 0) {
       await new Promise((resolve) => {
         setTimeout(resolve, 1000)
       })
+      if (!isPowerEpochStillValid(startEpoch)) {
+        return { selected: null, scanned: false }
+      }
       check = await requestGrokViaRoute(mixedPort)
+      if (!isPowerEpochStillValid(startEpoch)) {
+        return { selected: null, scanned: false }
+      }
     }
     if (check.ok) {
       recordRouted(cache, currentProxy, check)
@@ -218,6 +247,9 @@ async function ensureGrokSelection(
   )
   let probed = 0
   for (const proxy of pool) {
+    if (!isPowerEpochStillValid(startEpoch)) {
+      return { selected: null, scanned: false }
+    }
     const name = grokProxyName(proxy)
     if (name === current) {
       continue
@@ -226,16 +258,23 @@ async function ensureGrokSelection(
       break
     }
     probed += 1
-    if (await tryNode(proxy, mixedPort, cache)) {
+    if (await tryNode(proxy, mixedPort, cache, startEpoch)) {
       return { selected: name }
     }
   }
 
-  const discovered = await discoverWorking(proxies, cache, mixedPort, deadline)
+  if (!isPowerEpochStillValid(startEpoch)) {
+    return { selected: null, scanned: false }
+  }
+  const discovered = await discoverWorking(proxies, cache, mixedPort, deadline, startEpoch)
   return discovered ? { selected: discovered } : { selected: null, scanned: true }
 }
 
 export async function bootstrapSparkleGrokProvider(): Promise<void> {
+  const startEpoch = getSystemPowerEpoch()
+  if (!isPowerEpochStillValid(startEpoch)) {
+    return
+  }
   if (probeRunning) {
     if (Date.now() - probeStartedAt < PROBE_PASS_MAX_MS) {
       return
@@ -248,7 +287,7 @@ export async function bootstrapSparkleGrokProvider(): Promise<void> {
   const deadline = probeStartedAt + PROBE_PASS_MAX_MS
   try {
     const proxies = await loadCurrentGrokProxies()
-    if (proxies.length === 0) {
+    if (proxies.length === 0 || !isPowerEpochStillValid(startEpoch)) {
       return
     }
 
@@ -258,9 +297,15 @@ export async function bootstrapSparkleGrokProvider(): Promise<void> {
 
     // 每 5 分钟全量刷新池内延迟：不切组/不断连，只更新展示与缓存。
     await refreshGrokPoolIfDue(proxies, cache)
+    if (!isPowerEpochStillValid(startEpoch)) {
+      return
+    }
 
     if (cache.size === 0) {
-      const selected = await discoverWorking(proxies, cache, mixedPort, deadline)
+      const selected = await discoverWorking(proxies, cache, mixedPort, deadline, startEpoch)
+      if (!isPowerEpochStillValid(startEpoch)) {
+        return
+      }
       await saveSparkleGrokProbeCache(cache)
       syncGrokProbeSnapshot(proxies, cache)
       if (selected) {
@@ -278,7 +323,10 @@ export async function bootstrapSparkleGrokProvider(): Promise<void> {
     await writeGrokProviderFromCache(proxies, cache)
     await ensureGrokProviderReloaded()
 
-    const result = await ensureGrokSelection(proxies, cache, mixedPort, deadline)
+    const result = await ensureGrokSelection(proxies, cache, mixedPort, deadline, startEpoch)
+    if (!isPowerEpochStillValid(startEpoch)) {
+      return
+    }
     await saveSparkleGrokProbeCache(cache)
     syncGrokProbeSnapshot(proxies, cache)
     if (result.selected !== null) {

@@ -4,6 +4,8 @@
 
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
+import { resetSystemPowerGuardForTests, setSystemPowerGuardForTests } from './systemPowerGuard'
+import { createSystemPowerGuard } from './systemPowerGuardCore'
 import {
   HK1,
   JP1,
@@ -357,5 +359,30 @@ describe('sparkleGrokProbe：provider 成员维护', () => {
     await runBootstrap(grok())
 
     assert.deepEqual(readProviderMembers(), ['新加坡-1', '台湾-1', '香港-1'])
+  })
+
+  it('休眠或暗唤醒期间中止探测，绝不把健康节点缓存改写成失败或触发退避', async () => {
+    const guard = createSystemPowerGuard({
+      nowWallMs: () => NOW,
+      nowMonoMs: () => 10_000,
+      isOnline: () => true,
+      getIdleTimeSec: () => 0
+    })
+    setSystemPowerGuardForTests(guard)
+    try {
+      seedHealthyPool()
+      skipPoolRefresh()
+      guard.onSuspend()
+      world.defaultRouted = networkFailure()
+
+      await runBootstrap(grok())
+
+      assert.equal(world.requests.length, 0)
+      assert.equal(readCache()[cacheKey(JP1)]?.alive, true)
+      assert.equal(readCache()[cacheKey(US1)]?.alive, true)
+      assertNoLog('WARN no usable node')
+    } finally {
+      resetSystemPowerGuardForTests()
+    }
   })
 })

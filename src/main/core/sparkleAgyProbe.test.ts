@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
+import { resetSystemPowerGuardForTests, setSystemPowerGuardForTests } from './systemPowerGuard'
+import { createSystemPowerGuard } from './systemPowerGuardCore'
 import {
   AGY_GROUP,
   HANG,
@@ -263,5 +265,33 @@ describe('sparkleAgyProbe bootstrap: overlapping calls and failures', () => {
     world.updateFailure = undefined
     await runBootstrap(agy())
     assert.equal(callsStarting('update:').length, 2, 'the pool was still not applied, so retry')
+  })
+
+  it('aborts in-flight pin check without bumping pinUnknownStreak when system suspends mid-CLI probe', async () => {
+    const guard = createSystemPowerGuard({
+      nowWallMs: () => NOW,
+      nowMonoMs: () => 10_000,
+      isOnline: () => true,
+      getIdleTimeSec: () => 0
+    })
+    setSystemPowerGuardForTests(guard)
+    try {
+      world.onSpawn = () => {
+        guard.onSuspend()
+      }
+      world.defaultOutcome = {
+        kind: 'chunks',
+        chunks: [{ stream: 'stderr', text: 'context deadline exceeded' }],
+        code: 1
+      }
+
+      await runBootstrap(agy())
+
+      assert.equal(world.spawns.length, 1)
+      assertNoLog('streak=1')
+      assertNoLog('repair start')
+    } finally {
+      resetSystemPowerGuardForTests()
+    }
   })
 })

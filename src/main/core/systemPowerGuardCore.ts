@@ -110,6 +110,7 @@ export function createSystemPowerGuard(deps: SystemPowerGuardDeps): SystemPowerG
     lastMonoMs = monoMs
 
     if (
+      reason === 'resume' &&
       phase === 'settling' &&
       settleKind === 'wake' &&
       monoMs - settleStartedMonoMs < DUPLICATE_WAKE_DEDUPE_MS

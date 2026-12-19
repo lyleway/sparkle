@@ -5,15 +5,18 @@
 //         sparkleNodeQualityCore::ADMISSION_KBPS/ThroughputReading (POS: 节点质量闸门纯决策层) ·
 //         sparkleThroughputProbe::measureNodeThroughput/GOOGLE_TARGET/CONTROL_TARGET/ThroughputTarget (POS: 单节点下载吞吐实测) ·
 //         systemPowerGuard::getSystemPowerEpoch/isPowerEpochStillValid (POS: 全局电源与网络就绪守卫) ·
+//         utils/errorMessage::describeError (POS: 错误文案提取) ·
 //         utils/log::appendAppLog (POS: 应用日志)
-// [OUTPUT] probeCursorThroughput · probeCursorThroughputWithLog · classifyCursorProbeError · probeLoadedPoolLiveness
+// [OUTPUT] probeCursorCandidate · probeCursorThroughput · probeCursorThroughputWithLog · classifyCursorProbeError · probeLoadedPoolLiveness
 // [POS] Cursor 稳定池探测辅助：封装独立带宽实测（不读写自动选择沉底）、mihomo 单点延迟探测错误分类（区分节点失败与设施不可用），以及 `select` 模式下维护轮按需并发直测已载入池席位存活。
 
 import { isServiceConnectionError, ServiceAPIError } from '../service/serviceErrors'
+import { describeError } from '../utils/errorMessage'
 import { appendAppLog } from '../utils/log'
 import {
   CURSOR_POOL_MIN_THROUGHPUT_KBPS,
   poolNodeNameOf,
+  type CursorProbeOutcome,
   type CursorThroughputOutcome,
   type PoolLiveness
 } from './cursorStablePoolCore'
@@ -106,6 +109,34 @@ export function classifyCursorProbeError(error: unknown): 'failed' | 'unavailabl
  * `select` 模式下内核不对空闲热备席做后台体检：每轮维护（默认 30 分钟）对已载入的 5 个池席位按需限并发直测一次（≤2 并发，贴合全局探测槽上限），
  * 准确观测在位与热备席存活；设施/并发槽不可用（`classifyCursorProbeError === 'unavailable'`）绝不记为节点死亡，全部不可用时返回 `undefined`（映射为 `unreachable`）。
  */
+/** 单点准入直测 `api2.cursor.sh`：跨休眠/断网或设施不可用一律返 unavailable，绝不误拒健康候选。 */
+export async function probeCursorCandidate(
+  node: string,
+  probeLeaf: () => Promise<{ delay?: number }>
+): Promise<CursorProbeOutcome> {
+  const startEpoch = getSystemPowerEpoch()
+  if (!isPowerEpochStillValid(startEpoch)) {
+    return { kind: 'unavailable', reason: 'system power/network settling' }
+  }
+  try {
+    const result = await probeLeaf()
+    if (!isPowerEpochStillValid(startEpoch)) {
+      return { kind: 'unavailable', reason: 'system power/network settling' }
+    }
+    if (typeof result.delay === 'number' && Number.isFinite(result.delay) && result.delay > 0) {
+      return { kind: 'ok', delayMs: result.delay }
+    }
+    await log(`skipped ${node} (api2.cursor.sh probe returned no delay)`)
+    return { kind: 'failed' }
+  } catch (error) {
+    if (!isPowerEpochStillValid(startEpoch) || classifyCursorProbeError(error) === 'unavailable') {
+      return { kind: 'unavailable', reason: describeError(error) }
+    }
+    await log(`skipped ${node} (api2.cursor.sh probe failed)`)
+    return { kind: 'failed' }
+  }
+}
+
 export async function probeLoadedPoolLiveness(
   loaded: ReadonlySet<string>,
   probeDelay: (poolName: string) => Promise<{ delay?: number }>
