@@ -15,6 +15,7 @@
 //         utils/dirs::profilesDir (POS: 应用目录与路径常量) ·
 //         utils/log::appendAppLog (POS: 应用日志与内核日志) ·
 //         utils/yaml::stringifyYaml (POS: YAML 解析与序列化) ·
+//         systemPowerGuard::getSystemPowerEpoch/isPowerEpochStillValid/isSystemPowerReady (POS: 全局电源与网络就绪守卫) ·
 //         dedicatedGroups::runWhenEnabled (POS: 可开关专用组注册表与开关解析)
 // [OUTPUT] loadGeminiBlockedNodeNames · verifyNodeGeminiRegion · rebuildAndReloadSparkleFastProvider · bootstrapSparkleGeminiRegionAudit · startSparkleGeminiRegionAuditLoop
 // [POS] 识别「HTTP 200 但被 Google GeoIP 判定为送中/不支持地区（如 vXmutd="ZZ"/"CN"/"HK" 或 google.cn）」的节点：
@@ -29,6 +30,7 @@ import path from 'path'
 import { profilesDir } from '../utils/dirs'
 import { appendAppLog } from '../utils/log'
 import { stringifyYaml } from '../utils/yaml'
+import { getSystemPowerEpoch, isPowerEpochStillValid, isSystemPowerReady } from './systemPowerGuard'
 import { AUTO_SELECT_GROUP_NAME } from './cursorProxyGroup'
 import { AUTO_SELECT_DELAY_PROBE_URL } from './defaultAutoSwitchProxy'
 import {
@@ -223,7 +225,8 @@ let auditInFlight = false
  * 提前把潜伏的“送中”节点剔除出 `自动选择` 候选池，并把确认解锁的节点维护进 `gemini专用`。
  */
 export async function bootstrapSparkleGeminiRegionAudit(): Promise<void> {
-  if (auditInFlight) {
+  const startEpoch = getSystemPowerEpoch()
+  if (auditInFlight || !isPowerEpochStillValid(startEpoch)) {
     return
   }
   auditInFlight = true
@@ -254,10 +257,16 @@ export async function bootstrapSparkleGeminiRegionAudit(): Promise<void> {
 
     let newlyRejected = 0
     for (const name of dueAliveNames) {
+      if (!isPowerEpochStillValid(startEpoch)) {
+        return
+      }
       const res = await verifyNodeGeminiRegion(name, {
         skipProviderReloadOnReject: true,
         maxAgeMs: REFRESH_AFTER_MS
       })
+      if (!isPowerEpochStillValid(startEpoch)) {
+        return
+      }
       if (res.definitive && !res.eligible) {
         newlyRejected += 1
       }
@@ -291,6 +300,9 @@ export function startSparkleGeminiRegionAuditLoop(isEnabled: DedicatedGroupGate)
     return
   }
   geminiAuditTimer = setInterval(() => {
+    if (!isSystemPowerReady()) {
+      return
+    }
     runWhenEnabled(isEnabled, bootstrapSparkleGeminiRegionAudit).catch(() => undefined)
   }, AUDIT_INTERVAL_MS)
   geminiAuditTimer.unref()

@@ -6,6 +6,7 @@
 //         sparkleGeminiGuardCore::HEAD_GUARD_TICK_MS/GEMINI_SESSION_GAP_MS/SESSION_START_CHECK_DELAY_MS/headVerdictMaxAgeMs/isGeminiActivityLog (POS: Gemini 队首守护的纯规则) ·
 //         sparkleGeminiProbe::verifyNodeGeminiRegion (POS: Gemini 地区探测与缓存) ·
 //         sparkleGeminiProviderSync::rebuildAndReloadGeminiProvider (POS: gemini专用 provider 与判定的对账) ·
+//         systemPowerGuard::isSystemPowerReady (POS: 全局电源与网络就绪守卫) ·
 //         utils/errorMessage::describeError (POS: 失败路径上的异常文本化) ·
 //         utils/log::appendAppLog (POS: 应用日志与内核日志)
 // [OUTPUT] startSparkleGeminiCurrentNodeGuardLoop
@@ -33,6 +34,7 @@ import {
   SESSION_START_CHECK_DELAY_MS
 } from './sparkleGeminiGuardCore'
 import { verifyNodeGeminiRegion } from './sparkleGeminiProbe'
+import { isSystemPowerReady } from './systemPowerGuard'
 import { rebuildAndReloadGeminiProvider } from './sparkleGeminiProviderSync'
 
 /** 一次检查最多连验几个队首：换上来的新队首同样可能不合格，但不能让一次检查无休止地追下去。 */
@@ -110,7 +112,7 @@ async function checkGeminiHead(): Promise<void> {
 }
 
 function scheduleCheck(): void {
-  if (checkQueued) {
+  if (checkQueued || !isSystemPowerReady()) {
     return
   }
   checkQueued = true

@@ -6,6 +6,7 @@
 //         cursorStablePoolProbe::classifyCursorProbeError (POS: 探测失败与本地设施不可用分类) ·
 //         mihomoProxyDelayCore::isMihomoApiResourceNotFoundError (POS: 节点延迟探测错误判定) ·
 //         service/serviceErrors::isServiceConnectionError (POS: service API 连接错误分类) ·
+//         systemPowerGuard::getSystemPowerEpoch/isPowerEpochStillValid/isSystemPowerReady (POS: 全局电源与网络就绪守卫) ·
 //         tcpDialFailureCore::parseTcpDialFailureGroup (POS: 内核拨号失败告警纯解析) ·
 //         mihomoApi::mihomoChangeProxy/mihomoGroupDetail/mihomoProxyDelay/subscribeMihomoAlerts (POS: mihomo 控制器访问层) ·
 //         config::getAppConfig · utils/errorMessage::describeError · utils/log::appendAppLog
@@ -39,6 +40,7 @@ import {
   subscribeMihomoAlerts
 } from './mihomoApi'
 import { isMihomoApiResourceNotFoundError } from './mihomoProxyDelayCore'
+import { getSystemPowerEpoch, isPowerEpochStillValid, isSystemPowerReady } from './systemPowerGuard'
 import { parseTcpDialFailureGroup } from './tcpDialFailureCore'
 
 const LOCAL_NETWORK_FAILURE = /network is unreachable|no route to host|network is down/i
@@ -74,12 +76,22 @@ async function sleepUnref(ms: number): Promise<void> {
 }
 
 export async function probePoolNodeOnce(poolNode: string): Promise<PoolNodeProbeStatus> {
+  const startEpoch = getSystemPowerEpoch()
+  if (!isPowerEpochStillValid(startEpoch)) {
+    return 'unavailable'
+  }
   try {
     const { delay } = await mihomoProxyDelay(poolNode, CURSOR_DELAY_TEST_URL, {
       timeoutMs: POOL_HEALTH_CHECK.timeout
     })
+    if (!isPowerEpochStillValid(startEpoch)) {
+      return 'unavailable'
+    }
     return typeof delay === 'number' && Number.isFinite(delay) && delay > 0 ? 'alive' : 'failed'
   } catch (error) {
+    if (!isPowerEpochStillValid(startEpoch)) {
+      return 'unavailable'
+    }
     return classifyCursorProbeError(error) === 'unavailable' ? 'unavailable' : 'failed'
   }
 }
@@ -88,18 +100,25 @@ export async function probePoolNodeTwoRounds(
   poolNode: string,
   shouldContinue?: () => boolean
 ): Promise<PoolNodeProbeStatus> {
+  const startEpoch = getSystemPowerEpoch()
+  const stillValid = (): boolean =>
+    isPowerEpochStillValid(startEpoch) && (!shouldContinue || shouldContinue())
+  if (!stillValid()) {
+    return 'unavailable'
+  }
   const first = await probePoolNodeOnce(poolNode)
   if (first !== 'failed') {
     return first
   }
-  if (shouldContinue && !shouldContinue()) {
+  if (!stillValid()) {
     return 'unavailable'
   }
   await sleepUnref(LOST_PIN_REPROBE_DELAY_MS)
-  if (shouldContinue && !shouldContinue()) {
+  if (!stillValid()) {
     return 'unavailable'
   }
-  return probePoolNodeOnce(poolNode)
+  const second = await probePoolNodeOnce(poolNode)
+  return stillValid() ? second : 'unavailable'
 }
 
 export function observeCursorActiveNode(
@@ -216,7 +235,8 @@ export async function failoverCursorGroup(
   failedNode: string,
   trigger: CursorFailoverTrigger
 ): Promise<boolean> {
-  if (switchingGroups.has(group)) {
+  const startEpoch = getSystemPowerEpoch()
+  if (switchingGroups.has(group) || !isPowerEpochStillValid(startEpoch)) {
     return false
   }
   const tracker = trackers.get(group)
@@ -250,8 +270,11 @@ export async function failoverCursorGroup(
       collectDegradedOriginalNames(nowMs)
     )
     for (const candidate of candidates) {
+      if (!isPowerEpochStillValid(startEpoch)) {
+        return false
+      }
       const status = await probePoolNodeOnce(candidate)
-      if (status === 'unavailable') {
+      if (status === 'unavailable' || !isPowerEpochStillValid(startEpoch)) {
         return false
       }
       if (status !== 'alive') {
@@ -340,7 +363,7 @@ export function startCursorStablePoolHealthGuard(): void {
   }
   started = true
   subscribeMihomoAlerts((entry) => {
-    if (LOCAL_NETWORK_FAILURE.test(entry.payload)) {
+    if (!isSystemPowerReady() || LOCAL_NETWORK_FAILURE.test(entry.payload)) {
       return
     }
     const dialGroup = parseTcpDialFailureGroup(entry) as CursorDedicatedGroupName | undefined

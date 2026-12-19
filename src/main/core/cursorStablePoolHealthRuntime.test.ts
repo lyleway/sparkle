@@ -17,6 +17,8 @@ import {
 } from './cursorStablePoolHealthCore'
 import type * as HealthRuntime from './cursorStablePoolHealthRuntime'
 import { ServiceAPIError } from '../service/serviceErrors'
+import { resetSystemPowerGuardForTests, setSystemPowerGuardForTests } from './systemPowerGuard'
+import { createSystemPowerGuard } from './systemPowerGuardCore'
 
 const JP = poolNodeNameOf('日本 02')
 const KR = poolNodeNameOf('韩国KR-HY2')
@@ -481,5 +483,49 @@ describe('cursorStablePoolHealthRuntime', () => {
     assert.equal(switched, false)
     assert.deepEqual(world.probed, [KR])
     assert.equal(runtime.isCursorNodeQuarantined(JP, Date.now()), false)
+  })
+
+  it('aborts probePoolNodeTwoRounds, failoverCursorGroup, and alert stream during dark-wake settling', async () => {
+    let wallMs = 1_700_000_000_000
+    const monoMs = 10_000
+    const guard = createSystemPowerGuard({
+      nowWallMs: () => wallMs,
+      nowMonoMs: () => monoMs,
+      isOnline: () => true,
+      getIdleTimeSec: () => 3600
+    })
+    setSystemPowerGuardForTests(guard)
+    try {
+      // 模拟 macOS 暗唤醒（无 resume，纯墙钟跳变 1 小时）
+      wallMs += 3600_000
+      assert.equal(guard.isReady(), false)
+
+      world.probed = []
+      world.switched = []
+      world.delays.set(JP, new ServiceAPIError('timeout', { status: 504 }))
+      world.delays.set(KR, 50)
+
+      assert.equal(await runtime.probePoolNodeOnce(JP), 'unavailable')
+      assert.equal(await runtime.probePoolNodeTwoRounds(JP), 'unavailable')
+      assert.equal(
+        await runtime.failoverCursorGroup(CURSOR_DEDICATED_GROUP_NAME, JP, {
+          kind: 'confirmed-dead'
+        }),
+        false
+      )
+      assert.deepEqual(world.probed, [])
+      assert.deepEqual(world.switched, [])
+      assert.equal(runtime.isCursorNodeQuarantined(JP, Date.now()), false)
+
+      // 暗唤醒期间内核残留 socket 拨号失败告警直接忽略，不触发快路径切换
+      runtime.resetCursorHealthTracker()
+      runtime.observeCursorActiveNode(CURSOR_DEDICATED_GROUP_NAME, JP, Date.now())
+      world.alertHandler?.(dialAlert(CURSOR_DEDICATED_GROUP_NAME))
+      world.alertHandler?.(dialAlert(CURSOR_DEDICATED_GROUP_NAME))
+      await flushAsync()
+      assert.deepEqual(world.switched, [])
+    } finally {
+      resetSystemPowerGuardForTests()
+    }
   })
 })

@@ -6,6 +6,7 @@
 //         cursorProxyGroup::AUTO_SELECT_GROUP_NAME (POS: Sparkle 分组名常量与判定谓词) ·
 //         defaultAutoSwitchProxy::AUTO_SELECT_DELAY_PROBE_TIMEOUT_MS/AUTO_SELECT_DELAY_PROBE_URL (POS: 自动选择与地区组默认配置) ·
 //         sparkleFastProviderCore::FAST_NODE_PROVIDER_ID (POS: sparkle-fast provider 文件生成) ·
+//         systemPowerGuard::getSystemPowerEpoch/isPowerEpochStillValid/isSystemPowerReady (POS: 全局电源与网络就绪守卫) ·
 //         utils/log::appendAppLog (POS: 应用日志与内核日志)
 // [OUTPUT] startAutoSelectStickyPin · notifyAutoSelectUnfixed
 // [POS] 轮询 `自动选择`：fallback 选出的存活节点稳定后固定下来，让它只在该节点真挂掉时才换；
@@ -15,6 +16,7 @@
 // 轮询 `GET /proxies/{group}` 不触发 lazy 体检；固定节点的 Gemini 地区复核按 5 分钟节流，避免每 3 秒解析订阅文件。
 
 import { appendAppLog } from '../utils/log'
+import { getSystemPowerEpoch, isPowerEpochStillValid, isSystemPowerReady } from './systemPowerGuard'
 import {
   admitPinCandidate,
   observePinnedNode,
@@ -145,7 +147,14 @@ async function pinAdmittedNode(
 
 async function pollOnce(): Promise<void> {
   const startGen = stateGeneration
+  const startEpoch = getSystemPowerEpoch()
+  if (!isPowerEpochStillValid(startEpoch)) {
+    return
+  }
   const group = await mihomoGroupDetail(AUTO_SELECT_GROUP_NAME)
+  if (!isPowerEpochStillValid(startEpoch)) {
+    return
+  }
   observePinnedNode(group.fixed)
   const decision = decideStickyPin(group, memory)
   memory = decision.memory
@@ -179,6 +188,9 @@ async function pollOnce(): Promise<void> {
 
   if (action.kind === 'verify-lost-pin') {
     const alive = await probeNodeAlive(action.node)
+    if (!isPowerEpochStillValid(startEpoch)) {
+      return
+    }
     if (!alive) {
       await appendAppLog(`[AutoSelectSticky]: confirmed dead ${action.node}\n`)
       return
@@ -205,7 +217,7 @@ async function pollOnce(): Promise<void> {
   }
 
   if (action.kind === 'pin') {
-    if (await ensureNodeAlive(action.node)) {
+    if ((await ensureNodeAlive(action.node)) && isPowerEpochStillValid(startEpoch)) {
       await pinAdmittedNode(action.node, group, startGen)
     }
     return
@@ -220,7 +232,7 @@ export function startAutoSelectStickyPin(): void {
     return
   }
   pollTimer = setInterval(() => {
-    if (polling) {
+    if (polling || !isSystemPowerReady()) {
       return
     }
     polling = true

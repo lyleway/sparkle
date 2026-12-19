@@ -4,6 +4,7 @@
 //         service/serviceErrors::ServiceAPIError/isServiceConnectionError (POS: service API 连接/拒绝错误分类) ·
 //         sparkleNodeQualityCore::ADMISSION_KBPS/ThroughputReading (POS: 节点质量闸门纯决策层) ·
 //         sparkleThroughputProbe::measureNodeThroughput/GOOGLE_TARGET/CONTROL_TARGET/ThroughputTarget (POS: 单节点下载吞吐实测) ·
+//         systemPowerGuard::getSystemPowerEpoch/isPowerEpochStillValid (POS: 全局电源与网络就绪守卫) ·
 //         utils/log::appendAppLog (POS: 应用日志)
 // [OUTPUT] probeCursorThroughput · probeCursorThroughputWithLog · classifyCursorProbeError · probeLoadedPoolLiveness
 // [POS] Cursor 稳定池探测辅助：封装独立带宽实测（不读写自动选择沉底）、mihomo 单点延迟探测错误分类（区分节点失败与设施不可用），以及 `select` 模式下维护轮按需并发直测已载入池席位存活。
@@ -25,6 +26,7 @@ import {
   measureNodeThroughput,
   type ThroughputTarget
 } from './sparkleThroughputProbe'
+import { getSystemPowerEpoch, isPowerEpochStillValid } from './systemPowerGuard'
 
 const log = (message: string): Promise<void> => appendAppLog(`[CursorStablePool]: ${message}\n`)
 
@@ -40,7 +42,14 @@ export async function probeCursorThroughput(
     target: ThroughputTarget
   ) => Promise<ThroughputReading> = measureNodeThroughput
 ): Promise<CursorThroughputOutcome> {
+  const startEpoch = getSystemPowerEpoch()
+  if (!isPowerEpochStillValid(startEpoch)) {
+    return { kind: 'unavailable', reason: 'system power/network settling' }
+  }
   const primary = await measure(node, GOOGLE_TARGET)
+  if (!isPowerEpochStillValid(startEpoch)) {
+    return { kind: 'unavailable', reason: 'system power/network settling' }
+  }
   if (primary.kind === 'unavailable') {
     return { kind: 'unavailable', reason: 'throughput probe channel unavailable' }
   }
@@ -48,6 +57,9 @@ export async function probeCursorThroughput(
     return { kind: 'measured', kbps: primary.kbps }
   }
   const control = await measure(node, CONTROL_TARGET)
+  if (!isPowerEpochStillValid(startEpoch)) {
+    return { kind: 'unavailable', reason: 'system power/network settling' }
+  }
   if (control.kind === 'unavailable') {
     return { kind: 'unavailable', reason: 'throughput probe channel unavailable' }
   }
@@ -98,6 +110,10 @@ export async function probeLoadedPoolLiveness(
   loaded: ReadonlySet<string>,
   probeDelay: (poolName: string) => Promise<{ delay?: number }>
 ): Promise<PoolLiveness | undefined> {
+  const startEpoch = getSystemPowerEpoch()
+  if (!isPowerEpochStillValid(startEpoch)) {
+    return undefined
+  }
   if (loaded.size === 0) {
     return { loaded, observed: new Map() }
   }
@@ -106,6 +122,9 @@ export async function probeLoadedPoolLiveness(
   const names = [...loaded]
   const CONCURRENCY = 2
   for (let i = 0; i < names.length; i += CONCURRENCY) {
+    if (!isPowerEpochStillValid(startEpoch)) {
+      return undefined
+    }
     const batch = names.slice(i, i + CONCURRENCY)
     await Promise.all(
       batch.map(async (original) => {
@@ -121,6 +140,9 @@ export async function probeLoadedPoolLiveness(
         }
       })
     )
+  }
+  if (!isPowerEpochStillValid(startEpoch)) {
+    return undefined
   }
   return unavailableErrors === loaded.size ? undefined : { loaded, observed }
 }

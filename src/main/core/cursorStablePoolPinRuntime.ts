@@ -4,6 +4,7 @@
 //         cursorStablePoolHealthRuntime::LOST_PIN_REPROBE_DELAY_MS/observeCursorActiveNode/getCursorActiveSinceMs/isCursorNodeQuarantined/isCursorNodeEvidenceDegraded/registerCursorHealthSwitchListener/resetCursorHealthTracker/probePoolNodeOnce/probePoolNodeTwoRounds/failoverCursorGroup (POS: Cursor 稳定池统一故障切换执行器与连续时长追踪) ·
 //         cursorProxyGroup::CURSOR_DEDICATED_GROUP_NAMES (POS: Sparkle 分组命名的唯一出处) ·
 //         mihomoApi::mihomoGroupDetail/mihomoChangeProxy (POS: mihomo 控制器访问层) ·
+//         systemPowerGuard::isSystemPowerReady (POS: 全局电源与网络就绪守卫) ·
 //         utils/log::appendAppLog (POS: 应用日志)
 // [OUTPUT] LOST_PIN_REPROBE_DELAY_MS · ACTIVE_PROBE_INTERVAL_MS · startCursorStablePoolPin · notifyStablePoolUnfixed · pollStablePoolPinNow
 // [POS] Cursor 稳定池三组 `select` 单控制面在位守卫与跨组防撞散开的运行时接线：
@@ -33,6 +34,7 @@ import {
 } from './cursorStablePoolHealthRuntime'
 import { createStablePoolPin, type StablePoolPin } from './cursorStablePoolPin'
 import { mihomoChangeProxy, mihomoGroupDetail } from './mihomoApi'
+import { isSystemPowerReady } from './systemPowerGuard'
 
 export { LOST_PIN_REPROBE_DELAY_MS }
 
@@ -209,6 +211,9 @@ registerCursorHealthSwitchListener((group, toNode) => {
 let timer: NodeJS.Timeout | undefined
 
 async function pollGroupOnce(group: CursorDedicatedGroupName, probeActive: boolean): Promise<void> {
+  if (probeActive && !isSystemPowerReady()) {
+    return
+  }
   const pin = pins.get(group)
   if (!pin || activeGroupPolls.has(group)) {
     return
@@ -225,6 +230,9 @@ async function pollGroupOnce(group: CursorDedicatedGroupName, probeActive: boole
 }
 
 async function runPoll(probeActive: boolean): Promise<void> {
+  if (probeActive && !isSystemPowerReady()) {
+    return
+  }
   const idleGroups = CURSOR_DEDICATED_GROUP_NAMES.filter((group) => !activeGroupPolls.has(group))
   if (idleGroups.length === 0) {
     return

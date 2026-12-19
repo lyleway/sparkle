@@ -4,6 +4,8 @@ import type * as ProbeModule from './cursorStablePoolProbe'
 import { ADMISSION_KBPS, type ThroughputReading } from './sparkleNodeQualityCore'
 import type { ThroughputTarget } from './sparkleThroughputProbe'
 import { ServiceAPIError } from '../service/serviceErrors'
+import { resetSystemPowerGuardForTests, setSystemPowerGuardForTests } from './systemPowerGuard'
+import { createSystemPowerGuard } from './systemPowerGuardCore'
 
 const world = {
   readings: new Map<string, ThroughputReading>(),
@@ -129,5 +131,50 @@ describe('cursorStablePoolProbe', () => {
       throw err
     })
     assert.equal(unreachable, undefined)
+  })
+
+  it('aborts in-flight liveness and throughput probes when system suspends or drops offline', async () => {
+    let wallMs = 1_700_000_000_000
+    let monoMs = 10_000
+    let online = true
+    const guard = createSystemPowerGuard({
+      nowWallMs: () => wallMs,
+      nowMonoMs: () => monoMs,
+      isOnline: () => online,
+      getIdleTimeSec: () => 0
+    })
+    setSystemPowerGuardForTests(guard)
+    try {
+      let calls = 0
+      const liveness = await probe.probeLoadedPoolLiveness(
+        new Set(['日本 02', '韩国 01', '美国 02', '日本JP-HY2']),
+        async () => {
+          calls += 1
+          if (calls === 2) {
+            guard.onSuspend()
+          }
+          throw new ServiceAPIError('timeout', { status: 504 })
+        }
+      )
+      assert.equal(liveness, undefined)
+      assert.equal(calls, 2)
+
+      // 恢复在线就绪后，中途掉线也必须返回 unavailable 而非 failed
+      guard.onResume()
+      for (let i = 0; i < 4; i++) {
+        wallMs += 5_000
+        monoMs += 5_000
+        guard.onHeartbeat()
+      }
+      assert.equal(guard.isReady(), true)
+
+      const throughput = await probe.probeCursorThroughput('日本 02', async () => {
+        online = false
+        return { kind: 'failed' }
+      })
+      assert.equal(throughput.kind, 'unavailable')
+    } finally {
+      resetSystemPowerGuardForTests()
+    }
   })
 })

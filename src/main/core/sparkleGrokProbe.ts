@@ -4,6 +4,7 @@
 //         sparkleGrokProbeSnapshot::syncGrokProbeSnapshot (POS: grok 展示快照) ·
 //         sparkleGrokProviderCore::orderGrokCandidates/orderGrokProxies/orderGrokRepairCandidates/grokProxyName… (POS: grok provider 与快照) ·
 //         utils/log::appendAppLog (POS: 应用日志与内核日志) ·
+//         systemPowerGuard::isSystemPowerReady (POS: 全局电源与网络就绪守卫) ·
 //         dedicatedGroups::runWhenEnabled (POS: 可开关专用组注册表与开关解析)
 // [OUTPUT] bootstrapSparkleGrokProvider · startSparkleGrokProbeLoop
 // [POS] `grok 专用` 的选路探针：节点是否可用只由「真实请求 grok.com 得到 200 且无 cf-mitigated challenge」判定；
@@ -13,6 +14,7 @@
 
 import { getProfile, getProfileConfig } from '../config'
 import { appendAppLog } from '../utils/log'
+import { isSystemPowerReady } from './systemPowerGuard'
 import { extractProxies } from './provider'
 import { computeProxyNodeFingerprint } from './proxyNodeFingerprintCore'
 import { currentGrokNode, refreshGrokPoolIfDue, switchGrokNode } from './sparkleGrokGroupControl'
@@ -309,6 +311,9 @@ export function startSparkleGrokProbeLoop(isEnabled: DedicatedGroupGate): void {
     return
   }
   grokProbeTimer = setInterval(() => {
+    if (!isSystemPowerReady()) {
+      return
+    }
     runWhenEnabled(isEnabled, bootstrapSparkleGrokProvider).catch(() => undefined)
   }, RECHECK_INTERVAL_MS)
   grokProbeTimer.unref()

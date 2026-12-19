@@ -8,6 +8,7 @@
 //         sparkleManagedPins (POS: Sparkle 带宽守护托管固定表) ·
 //         sparkleNodeQualityCache::loadSunkNodeNames/markNodesSunk (POS: 共享沉底节点缓存) ·
 //         sparkleThroughputProbe::CONTROL_TARGET/GOOGLE_TARGET/measureNodeThroughput (POS: 单节点下载吞吐实测) ·
+//         systemPowerGuard::getSystemPowerEpoch/isPowerEpochStillValid/isSystemPowerReady (POS: 全局电源与网络就绪守卫) ·
 //         utils/log::appendAppLog (POS: 应用日志)
 // [OUTPUT] startActiveGroupQualityGuard: 启动地区组与专用组按需带宽质量守护
 // [POS] 地区组与专用组按需带宽守护的运行时接线层：把真实的控制器、吞吐探针、共享缓存、agy 放行台账与定时器接到 activeGroupQualityEngine。
@@ -36,6 +37,7 @@ import { loadAgyProviderMemory } from './sparkleAgyState'
 import { isSparkleManagedPin, setSparkleManagedPin } from './sparkleManagedPins'
 import { loadSunkNodeNames, markNodesSunk } from './sparkleNodeQualityCache'
 import { CONTROL_TARGET, GOOGLE_TARGET, measureNodeThroughput } from './sparkleThroughputProbe'
+import { getSystemPowerEpoch, isPowerEpochStillValid, isSystemPowerReady } from './systemPowerGuard'
 
 function toSnapshot(group: ControllerMixedGroup): ActiveGroupSnapshot {
   return {
@@ -82,11 +84,27 @@ async function loadCurrentAgyAllowedNodes(nowMs: number): Promise<ReadonlySet<st
 }
 
 const defaultGuard = createActiveGroupQualityGuard({
-  subscribeLogs: subscribeMihomoLogs,
+  subscribeLogs: (listener) =>
+    subscribeMihomoLogs((entry) => {
+      if (isSystemPowerReady()) {
+        listener(entry)
+      }
+    }),
   loadConnections: mihomoGetConnections,
   loadGroups: async () => (await mihomoGroups()).map(toSnapshot),
-  measure: (node, role) =>
-    measureNodeThroughput(node, role === 'primary' ? GOOGLE_TARGET : CONTROL_TARGET),
+  measure: async (node, role) => {
+    const startEpoch = getSystemPowerEpoch()
+    if (!isPowerEpochStillValid(startEpoch)) {
+      return { kind: 'unavailable', reason: 'system power/network settling' }
+    }
+    const reading = await measureNodeThroughput(
+      node,
+      role === 'primary' ? GOOGLE_TARGET : CONTROL_TARGET
+    )
+    return isPowerEpochStillValid(startEpoch)
+      ? reading
+      : { kind: 'unavailable', reason: 'system power/network settling' }
+  },
   loadSunk: loadSunkNodeNames,
   markSunk: markNodesSunk,
   isRecentlyHealthy: isRecentlyHealthyThroughputNode,
@@ -105,7 +123,11 @@ const defaultGuard = createActiveGroupQualityGuard({
     return () => clearTimeout(timer)
   },
   scheduleInterval: (task, intervalMs) => {
-    const timer = setInterval(task, intervalMs)
+    const timer = setInterval(() => {
+      if (isSystemPowerReady()) {
+        task()
+      }
+    }, intervalMs)
     timer.unref()
     return () => clearInterval(timer)
   }

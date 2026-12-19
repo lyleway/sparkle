@@ -9,6 +9,7 @@
 //         utils/dirs::dataDir/profilesDir (POS: 应用目录与路径常量) ·
 //         utils/log::appendAppLog (POS: 应用日志与内核日志) ·
 //         utils/yaml::parseYaml/stringifyYaml (POS: YAML 解析与序列化) ·
+//         systemPowerGuard::getSystemPowerEpoch/isPowerEpochStillValid/isSystemPowerReady (POS: 全局电源与网络就绪守卫) ·
 //         dedicatedGroups::runWhenEnabled (POS: 可开关专用组注册表与开关解析)
 // [OUTPUT] MailProviderWriteResult · loadSparkleMailProbeCache · saveSparkleMailProbeCache · writeSparkleMailProviderFromCache · ensureMailProviderReloaded · reloadAndWarmMailGroup · bootstrapSparkleMailProvider · loadCurrentMailProxies · runSparkleMailProbeExclusive · startSparkleMailProbeLoop
 // [POS] 邮件 provider 的全量探测与同步：对订阅叶子执行真实 993/465 校验，把结果写入 `sparkle-mail-proxies.yaml`；成员集合变化时热重载 `📧 邮件专用`，
@@ -25,6 +26,7 @@ import { mihomoGroupDelay, mihomoUpdateProxyProviders } from './mihomoApi'
 import { extractProxies } from './provider'
 import { resolveEffectiveRegionPriority } from './regionPriority'
 import { probeSingleNodeMailPorts } from './sparkleMailPortProbe'
+import { getSystemPowerEpoch, isPowerEpochStillValid, isSystemPowerReady } from './systemPowerGuard'
 import {
   buildSparkleMailProviderDocument,
   isPreferredMailCandidateType,
@@ -204,6 +206,10 @@ export async function bootstrapSparkleMailProvider(): Promise<void> {
 }
 
 async function runBootstrapSparkleMailProvider(): Promise<void> {
+  const startEpoch = getSystemPowerEpoch()
+  if (!isPowerEpochStillValid(startEpoch)) {
+    return
+  }
   try {
     const proxies = await loadCurrentMailProxies()
     if (proxies.length === 0) {
@@ -235,8 +241,14 @@ async function runBootstrapSparkleMailProvider(): Promise<void> {
 
     let newlyAlive = 0
     for (const proxy of preferredUnprobed) {
+      if (!isPowerEpochStillValid(startEpoch)) {
+        return
+      }
       const name = String(proxy.name ?? '').trim()
       const res = await probeSingleNodeMailPorts(name)
+      if (!isPowerEpochStillValid(startEpoch)) {
+        return
+      }
       cache.set(computeProxyNodeFingerprint(proxy), {
         alive: res.alive,
         rttMs: res.rttMs,
@@ -258,8 +270,14 @@ async function runBootstrapSparkleMailProvider(): Promise<void> {
 
     let bgAlive = 0
     for (const proxy of remainingUnprobed) {
+      if (!isPowerEpochStillValid(startEpoch)) {
+        return
+      }
       const name = String(proxy.name ?? '').trim()
       const res = await probeSingleNodeMailPorts(name)
+      if (!isPowerEpochStillValid(startEpoch)) {
+        return
+      }
       cache.set(computeProxyNodeFingerprint(proxy), {
         alive: res.alive,
         rttMs: res.rttMs,
@@ -293,6 +311,9 @@ export function startSparkleMailProbeLoop(isEnabled: DedicatedGroupGate): void {
     return
   }
   mailProbeTimer = setInterval(() => {
+    if (!isSystemPowerReady()) {
+      return
+    }
     runWhenEnabled(isEnabled, bootstrapSparkleMailProvider).catch(() => undefined)
   }, RECHECK_INTERVAL_MS)
   mailProbeTimer.unref()

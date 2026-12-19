@@ -11,6 +11,7 @@
 //         sparkleFastLatencyOrderCore::collectNodeDelays (POS: 历史折算与迟滞) ·
 //         sparkleFastProviderCore::FAST_NODE_PROVIDER_FILENAME/FAST_NODE_PROVIDER_ID/NodeDelayMap (POS: sparkle-fast provider 文件生成) ·
 //         subscriptionQuotaCore::filterHealthySubscriptionEntries/formatExcludedSubscriptions/resolveSubscriptionOwners (POS: 订阅余量与到期健康判定) ·
+//         systemPowerGuard::isSystemPowerReady (POS: 全局电源与网络就绪守卫) ·
 //         overrideProfile::overrideProfile (POS: 覆写层) · provider::extractProxies (POS: provider 文件热刷新) ·
 //         mihomoApi::mihomoGetConnections/mihomoGroupDetail/mihomoProxies/mihomoProxyDelay/mihomoProxyProviders/mihomoProviderLeafDelay (POS: mihomo 控制器访问层) ·
 //         mihomoProbeCoordinator::withMihomoDelayProbeSlot (POS: 全局 delay 并发槽) ·
@@ -78,6 +79,7 @@ import {
   formatExcludedSubscriptions,
   resolveSubscriptionOwners
 } from './subscriptionQuotaCore'
+import { isSystemPowerReady } from './systemPowerGuard'
 
 export { classifyCursorProbeError, probeCursorThroughput }
 
@@ -442,7 +444,7 @@ function clearDeadRecheck(): void {
 
 /** 重入时直接跳过：一轮可能含探测等待，长于周期时下一个周期不应叠加。永不抛出。 */
 export async function runCursorStablePoolMaintenance(): Promise<void> {
-  if (running) {
+  if (running || !isSystemPowerReady()) {
     return
   }
   running = true

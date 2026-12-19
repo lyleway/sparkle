@@ -4,6 +4,7 @@
 //         mihomoApi::mihomoGroupDetail/mihomoProxyProviders/mihomoUnfixedProxy/mihomoUpdateProxyProviders (POS: mihomo 控制器访问层) ·
 //         providerLeafProbe::probeProviderLeavesGently (POS: provider 叶子低并发拨测) ·
 //         sparkleFastProviderExclusions::loadFastProviderExclusions (POS: sparkle-fast 剔除/沉底依据) ·
+//         systemPowerGuard::isSystemPowerReady (POS: 全局电源与网络就绪守卫) ·
 //         utils/dirs::dataDir/profilesDir (POS: 应用目录与路径常量) ·
 //         utils/log::appendAppLog (POS: 应用日志与内核日志)
 // [OUTPUT] bootstrapSparkleFastLatencyOrder · loadSparkleFastDelaySnapshot · startSparkleFastLatencyOrderLoop
@@ -28,6 +29,7 @@ import {
   mihomoUpdateProxyProviders
 } from './mihomoApi'
 import { probeProviderLeavesGently } from './providerLeafProbe'
+import { isSystemPowerReady } from './systemPowerGuard'
 import {
   hasSufficientSnapshotCoverage,
   parseSparkleFastDelaySnapshot,
@@ -239,6 +241,9 @@ export function startSparkleFastLatencyOrderLoop(): void {
     return
   }
   refreshTimer = setInterval(() => {
+    if (!isSystemPowerReady()) {
+      return
+    }
     recheckSparkleFastLatencyOrder().catch(() => undefined)
   }, REFRESH_INTERVAL_MS)
   refreshTimer.unref()

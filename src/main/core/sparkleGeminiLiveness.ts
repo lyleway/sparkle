@@ -8,6 +8,7 @@
 //         sparkleGeminiExitRotation::createGeminiExitRotation (POS: gemini专用 降级轮换) ·
 //         sparkleManagedPins::clearSparkleManagedPin/getSparkleManagedPin (POS: Sparkle 带宽守护托管固定表) ·
 //         sparkleGeminiProviderCore::GEMINI_NODE_PROVIDER_ID (POS: gemini provider 与分组配置) ·
+//         systemPowerGuard::isSystemPowerReady (POS: 全局电源与网络就绪守卫) ·
 //         tcpDialFailureCore::createTcpDialFailureWatch (POS: 内核「TCP 拨号失败」告警的纯解析与按组观察) ·
 //         utils/bestEffortLog::bestEffortLog · utils/errorMessage::describeError (POS: 失败路径上的异常文本化) ·
 //         utils/log::appendAppLog (POS: 应用日志与内核日志)
@@ -48,6 +49,7 @@ import { isMihomoApiResourceNotFoundError } from './mihomoProxyDelayCore'
 import { createGeminiExitRotation } from './sparkleGeminiExitRotation'
 import { clearSparkleManagedPin, getSparkleManagedPin } from './sparkleManagedPins'
 import { GEMINI_NODE_PROVIDER_ID } from './sparkleGeminiProviderCore'
+import { isSystemPowerReady } from './systemPowerGuard'
 import { createTcpDialFailureWatch } from './tcpDialFailureCore'
 
 let started = false
@@ -168,7 +170,7 @@ export function startSparkleGeminiLiveness(isEnabled: DedicatedGroupGate): void 
     `[SparkleGeminiLiveness]: watching dial failures group=${GEMINI_DEDICATED_GROUP_NAME} cooldown=${LIVENESS_COOLDOWN_MS / 1000}s degraded=${DEGRADED_FAILURE_THRESHOLD}/${DEGRADED_WINDOW_MS / 1000}s\n`
   )
   subscribeMihomoAlerts((log) => {
-    if (!failures.observe(log, Date.now()) || refreshing) {
+    if (!isSystemPowerReady() || !failures.observe(log, Date.now()) || refreshing) {
       return
     }
     refreshing = true

@@ -11,6 +11,7 @@
 //         sparkleAgyRepair::repairPin (POS: agy 修复扫描) · sparkleAgyRound::openRound/recordPinRejection/recordPinStall/AgyRound (POS: agy 一轮巡检上下文) ·
 //         sparkleAgyStallCore::discountHealthyByStalls/judgeAgyStall (POS: agy 出口卡死证据) ·
 //         sparkleAgyUpgrade::upgradePinToPreferredRegion (POS: agy 首选地区升级) ·
+//         systemPowerGuard::isSystemPowerReady (POS: 全局电源与网络就绪守卫) ·
 //         tcpDialFailureCore::createTcpDialFailureWatch (POS: 内核「TCP 拨号失败」告警的纯解析与按组观察) ·
 //         utils/errorMessage::describeError (POS: 失败路径上的异常文本化) ·
 //         utils/log::appendAppLog (POS: 应用日志与内核日志)
@@ -34,6 +35,7 @@
 // pin 复测可用且不在首选地区时，限频尝试把出口迁到首选地区（sparkleAgyUpgrade）：粘性的 pin 不会自己换过去。
 
 import { appendAppLog } from '../utils/log'
+import { isSystemPowerReady } from './systemPowerGuard'
 import { describeError } from '../utils/errorMessage'
 import { AGY_DEDICATED_GROUP_NAME } from './cursorProxyGroup'
 import { runWhenEnabled, type DedicatedGroupGate } from './dedicatedGroups'
@@ -351,6 +353,9 @@ export function startSparkleAgyProbeLoop(isEnabled: DedicatedGroupGate): void {
     return
   }
   agyProbeTimer = setInterval(() => {
+    if (!isSystemPowerReady()) {
+      return
+    }
     runWhenEnabled(isEnabled, () => runSparkleAgyDueDuty({ reviveOnStall: true })).catch(
       () => undefined
     )
@@ -361,6 +366,9 @@ export function startSparkleAgyProbeLoop(isEnabled: DedicatedGroupGate): void {
     `[SparkleAgyLiveness]: watching dial failures group=${AGY_DEDICATED_GROUP_NAME} cooldown=${LIVENESS_COOLDOWN_MS / 1000}s degraded=${DEGRADED_FAILURE_THRESHOLD}/${DEGRADED_WINDOW_MS / 1000}s\n`
   ).catch(() => undefined)
   subscribeMihomoAlerts((log) => {
+    if (!isSystemPowerReady()) {
+      return
+    }
     if (dialFailureWatch.observe(log, Date.now())) {
       runWhenEnabled(isEnabled, () => reviveAndVerify(isEnabled)).catch(() => undefined)
     }

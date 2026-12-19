@@ -1,6 +1,6 @@
 import { electronApp, optimizer, is } from '@electron-toolkit/utils'
 import { registerIpcMainHandlers } from './utils/ipc'
-import { app, shell, BrowserWindow, Menu } from 'electron'
+import { app, shell, BrowserWindow, Menu, net, powerMonitor } from 'electron'
 import { getAppConfig } from './config'
 import { quitWithoutCore, stopCore } from './core/manager'
 import { disableSysProxySync, triggerSysProxy } from './sys/sysproxy'
@@ -11,6 +11,7 @@ import { init } from './utils/init'
 import { join } from 'path'
 import { initShortcut } from './resolve/shortcut'
 import { runPostCoreBootstrap } from './core/postCoreBootstrap'
+import { startSystemPowerGuard } from './core/systemPowerGuard'
 import { startMonitor } from './resolve/trafficMonitor'
 import { showFloatingWindow } from './resolve/floatingWindow'
 import { getAppConfigSync } from './config/app'
@@ -232,6 +233,13 @@ if (!gotTheLock) {
     }
 
     registerIpcMainHandlers()
+    startSystemPowerGuard({
+      powerMonitor,
+      net,
+      onLog: (message) => {
+        void appendAppLog(`[SystemPowerGuard]: ${message}\n`).catch(() => undefined)
+      }
+    })
 
     const createWindowPromise = createWindow(appConfig)
 
