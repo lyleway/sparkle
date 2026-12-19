@@ -10,6 +10,7 @@ import {
   planCursorPoolPinDedup,
   type GroupPinSnapshot
 } from './cursorStablePoolCollisionCore'
+import type { NodeEvidence } from './cursorNodeEvidenceCore'
 import { poolNodeNameOf } from './cursorStablePoolCore'
 
 const A = poolNodeNameOf('日本 02')
@@ -119,6 +120,62 @@ describe('cursorStablePoolCollisionCore', () => {
     assert.equal(
       hasPotentialUnoccupiedTarget(quarantinedOnly, (node) => node === A || node === D),
       false
+    )
+  })
+
+  it('prefers higher-evidence idle seats over static all order when rebalancing collisions', () => {
+    const KR_01 = poolNodeNameOf('🇰🇷 韩国 01')
+    const KR_HY2 = poolNodeNameOf('韩国KR-HY2')
+    const JP_V0 = poolNodeNameOf('🇯🇵 日本 V0 | 移动优化 | 2x')
+    const snapshots: GroupPinSnapshot[] = [
+      {
+        group: CURSOR_DEDICATED_GROUP_NAME,
+        fixed: JP_V0,
+        all: [A, JP_V0, KR_01, KR_HY2],
+        sinceMs: 9_000
+      },
+      {
+        group: CURSOR_LATEST_DEDICATED_GROUP_NAME,
+        fixed: JP_V0,
+        all: [JP_V0, KR_01, KR_HY2, A],
+        sinceMs: 1_000
+      }
+    ]
+    const evidence = new Map<string, NodeEvidence>([
+      [
+        '🇰🇷 韩国 01',
+        {
+          tier: 'unknown',
+          failureRate: 0.00462,
+          upperBound: 0.00848,
+          attempts: 2165.6,
+          evictions24h: 1,
+          evictions72h: 1,
+          shortLivedEvictions24h: 1
+        }
+      ],
+      [
+        '韩国KR-HY2',
+        {
+          tier: 'unknown',
+          failureRate: 0.0008,
+          upperBound: 0.00122,
+          attempts: 26508.8,
+          evictions24h: 1,
+          evictions72h: 2,
+          shortLivedEvictions24h: 0
+        }
+      ]
+    ])
+
+    // Without evidence, static all order picks 🇰🇷 韩国 01; with evidence, picks solid 韩国KR-HY2.
+    assert.deepEqual(
+      planCursorPoolPinDedup(snapshots, (node) => node !== A),
+      [{ group: CURSOR_DEDICATED_GROUP_NAME, from: JP_V0, to: KR_01 }]
+    )
+    assert.deepEqual(
+      planCursorPoolPinDedup(snapshots, (node) => node !== A, evidence),
+      [{ group: CURSOR_DEDICATED_GROUP_NAME, from: JP_V0, to: KR_HY2 }]
     )
   })
 })

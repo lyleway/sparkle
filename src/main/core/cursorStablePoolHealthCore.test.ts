@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
+import type { NodeEvidence } from './cursorNodeEvidenceCore'
 import { poolNodeNameOf } from './cursorStablePoolCore'
 import {
   createCursorPoolHealthTracker,
@@ -10,7 +11,8 @@ import {
   CURSOR_HEALTH_QUARANTINE_MS,
   CURSOR_HEALTH_SETTLE_MS,
   CURSOR_HEALTH_WINDOW_MS,
-  formatContinuousDuration
+  formatContinuousDuration,
+  sortPoolMembersByEvidence
 } from './cursorStablePoolHealthCore'
 
 const START = 1_700_000_000_000
@@ -194,6 +196,112 @@ describe('createCursorPoolHealthTracker', () => {
 
     tracker.quarantine(D, START + 20_000)
     assert.deepEqual(tracker.pickReplacements(all, A, START + 60_000, siblings), [B, C, D])
+  })
+
+  it('orders non-degraded replacements by live evidence (solid/proven before short-lived Bucket 3) while keeping bad last', () => {
+    const SG = poolNodeNameOf('新加坡SG-HY2')
+    const JP_V0 = poolNodeNameOf('🇯🇵 日本 V0 | 移动优化 | 2x')
+    const KR_01 = poolNodeNameOf('🇰🇷 韩国 01')
+    const KR_HY2 = poolNodeNameOf('韩国KR-HY2')
+    const US_02 = poolNodeNameOf('🇺🇸 美国 02')
+    const tracker = createCursorPoolHealthTracker()
+    const evidence = new Map<string, NodeEvidence>([
+      [
+        '新加坡SG-HY2',
+        {
+          tier: 'unknown',
+          failureRate: 0.00297,
+          upperBound: 0.0051,
+          attempts: 4318,
+          evictions24h: 1,
+          evictions72h: 1,
+          shortLivedEvictions24h: 1,
+          clientDisconnects24h: 0,
+          clientDisconnects72h: 0
+        }
+      ],
+      [
+        '🇰🇷 韩国 01',
+        {
+          tier: 'unknown',
+          failureRate: 0.00462,
+          upperBound: 0.00848,
+          attempts: 2165.6,
+          evictions24h: 1,
+          evictions72h: 1,
+          shortLivedEvictions24h: 1,
+          clientDisconnects24h: 0,
+          clientDisconnects72h: 0
+        }
+      ],
+      [
+        '韩国KR-HY2',
+        {
+          tier: 'unknown',
+          failureRate: 0.0008,
+          upperBound: 0.00122,
+          attempts: 26508.8,
+          evictions24h: 1,
+          evictions72h: 2,
+          shortLivedEvictions24h: 0,
+          clientDisconnects24h: 0,
+          clientDisconnects72h: 0
+        }
+      ],
+      [
+        '🇺🇸 美国 02',
+        {
+          tier: 'unknown',
+          failureRate: 0.00082,
+          upperBound: 0.00267,
+          attempts: 2997.7,
+          evictions24h: 0,
+          evictions72h: 0,
+          shortLivedEvictions24h: 0,
+          clientDisconnects24h: 0,
+          clientDisconnects72h: 0
+        }
+      ],
+      [
+        '🇯🇵 日本 V0 | 移动优化 | 2x',
+        {
+          tier: 'proven',
+          failureRate: 0.00039,
+          upperBound: 0.00143,
+          attempts: 5109.2,
+          evictions24h: 0,
+          evictions72h: 0,
+          shortLivedEvictions24h: 0,
+          clientDisconnects24h: 0,
+          clientDisconnects72h: 0
+        }
+      ]
+    ])
+
+    // Static all order puts 🇰🇷 韩国 01 ahead of 韩国KR-HY2; evidence order must prefer 韩国KR-HY2 & 🇺🇸 美国 02 first.
+    const all = [SG, JP_V0, KR_01, KR_HY2, US_02]
+    assert.deepEqual(sortPoolMembersByEvidence(all, evidence), [JP_V0, KR_HY2, US_02, SG, KR_01])
+    assert.deepEqual(
+      tracker.pickReplacements(
+        all,
+        SG,
+        START + 60_000,
+        new Set([JP_V0, US_02]),
+        new Set(),
+        evidence
+      ),
+      [KR_HY2, KR_01, JP_V0, US_02]
+    )
+
+    // Bad nodes stay strictly last in sortPoolMembersByEvidence (never dropped by runtime fallback).
+    const withBad = new Map(evidence)
+    withBad.set('🇰🇷 韩国 01', {
+      ...evidence.get('🇰🇷 韩国 01')!,
+      tier: 'bad',
+      failureRate: 0.02,
+      upperBound: 0.03
+    })
+    assert.equal(sortPoolMembersByEvidence([KR_01, SG, KR_HY2], withBad).at(-1), KR_01)
   })
 })
 

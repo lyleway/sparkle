@@ -1,13 +1,17 @@
-// [INPUT] cursorProxyGroup::CursorDedicatedGroupName (POS: Sparkle 分组命名常量) ·
-//         cursorStablePoolCore::originalNodeNameOf (POS: Cursor 稳定池纯逻辑)
+// [INPUT] cursorNodeEvidenceCore::NodeEvidence (POS: 节点稳定度台账证据类型) ·
+//         cursorProxyGroup::CursorDedicatedGroupName (POS: Sparkle 分组命名常量) ·
+//         cursorStablePoolCore::originalNodeNameOf (POS: Cursor 稳定池纯逻辑) ·
+//         cursorStablePoolHealthCore::sortPoolMembersByEvidence (POS: 池成员按稳定度证据重排纯逻辑)
 // [OUTPUT] GroupPinSnapshot · PinRebalanceMove · hasPotentialUnoccupiedTarget · planCursorPoolPinDedup
 // [POS] Cursor 稳定池三组跨组防撞与碰撞自动散开的纯决策逻辑（零 IO、零时钟）：
 //       发现两个 Cursor 专用组钉在同一个物理节点时，按「先来后到」优先保留连续在位起点（sinceMs）更早的老住户
 //       （未知或相同时回退首选首位 all[0] 与组序靠前），为其余冲突组按其自身优先级挑选未被任何组占用且存活、未隔离的空闲池席位；
 //       并在拉取全量 `/proxies` 之前提供零 I/O 快筛 `hasPotentialUnoccupiedTarget`，稳态零开销。
 
+import type { NodeEvidence } from './cursorNodeEvidenceCore'
 import type { CursorDedicatedGroupName } from './cursorProxyGroup'
 import { originalNodeNameOf } from './cursorStablePoolCore'
+import { sortPoolMembersByEvidence } from './cursorStablePoolHealthCore'
 
 export interface GroupPinSnapshot {
   readonly group: CursorDedicatedGroupName
@@ -101,12 +105,13 @@ export function hasPotentialUnoccupiedTarget(
 }
 
 /**
- * 为所有重复钉住的冲突组规划无碰撞改钉目标：按每组自身 `all` 优先级（热备优先）挑选首个
+ * 为所有重复钉住的冲突组规划无碰撞改钉目标：按稳定度证据优先（同档保持每组自身 `all` 错峰序）挑选
  * 属于池副本、未被其它组占用且通过 `isEligibleTarget`（存活且未隔离）的节点，并即时占位防二次撞车。
  */
 export function planCursorPoolPinDedup(
   snapshots: readonly GroupPinSnapshot[],
-  isEligibleTarget: (poolNode: string) => boolean
+  isEligibleTarget: (poolNode: string) => boolean,
+  evidence?: ReadonlyMap<string, NodeEvidence>
 ): PinRebalanceMove[] {
   const { displaced, claimed } = collectCollisions(snapshots)
   if (displaced.length === 0) {
@@ -114,10 +119,11 @@ export function planCursorPoolPinDedup(
   }
   const moves: PinRebalanceMove[] = []
   for (const snap of displaced) {
-    const target = snap.all.find(
+    const candidates = snap.all.filter(
       (node) =>
         originalNodeNameOf(node) !== undefined && !claimed.has(node) && isEligibleTarget(node)
     )
+    const target = sortPoolMembersByEvidence(candidates, evidence)[0]
     if (!target) {
       continue
     }

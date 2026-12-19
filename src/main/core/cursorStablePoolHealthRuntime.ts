@@ -1,5 +1,6 @@
 // [INPUT] cursorStablePoolHealthCore::createCursorPoolHealthTracker/CursorPoolHealthTracker (POS: Cursor 稳定池实时数据面自愈与连续时长纯逻辑) ·
-//         cursorNodeEvidenceStore::getCachedCursorNodeEvidence (POS: 节点稳定度台账内存只读缓存) ·
+//         cursorNodeEvidenceCore::EVICTION_CORROBORATION_WINDOW_MS/NodeEvidence (POS: 后验佐证窗口常量与证据类型) ·
+//         cursorNodeEvidenceStore::getCachedCursorNodeEvidence/refreshCursorNodeEvidence (POS: 节点稳定度台账内存只读缓存与增量刷新) ·
 //         cursorStablePoolRetireCore::isFrequentDeadEvidence (POS: 节点稳定度确凿劣化判定单一事实源) ·
 //         cursorProxyGroup::CURSOR_DEDICATED_GROUP_NAMES/CURSOR_DELAY_TEST_URL (POS: Sparkle 分组命名与探测目标) ·
 //         cursorStablePoolCore::POOL_HEALTH_CHECK/originalNodeNameOf (POS: Cursor 稳定池纯逻辑) ·
@@ -10,7 +11,7 @@
 //         tcpDialFailureCore::parseTcpDialFailureGroup (POS: 内核拨号失败告警纯解析) ·
 //         mihomoApi::mihomoChangeProxy/mihomoGroupDetail/mihomoProxyDelay/subscribeMihomoAlerts (POS: mihomo 控制器访问层) ·
 //         config::getAppConfig · utils/errorMessage::describeError · utils/log::appendAppLog
-// [OUTPUT] LOST_PIN_REPROBE_DELAY_MS · PoolNodeProbeStatus · observeCursorActiveNode · getCursorActiveSinceMs · quarantineCursorNode · isCursorNodeQuarantined · isCursorNodeEvidenceDegraded · registerCursorHealthSwitchListener · resetCursorHealthTracker · getCursorPoolStatus · probePoolNodeOnce · probePoolNodeTwoRounds · failoverCursorGroup · startCursorStablePoolHealthGuard
+// [OUTPUT] LOST_PIN_REPROBE_DELAY_MS · EVICTION_REFRESH_DELAY_MS · PoolNodeProbeStatus · observeCursorActiveNode · getCursorActiveSinceMs · quarantineCursorNode · isCursorNodeQuarantined · isCursorNodeEvidenceDegraded · getCursorEvidenceMap · registerCursorHealthSwitchListener · resetCursorHealthTracker · cancelPostFailoverEvidenceRefresh · getCursorPoolStatus · probePoolNodeOnce · probePoolNodeTwoRounds · failoverCursorGroup · startCursorStablePoolHealthGuard
 // [POS] Cursor 稳定池三组独立单控制面故障切换执行器与实时拨号守卫运行时（零写盘零定时器）：
 //       1) 监听 mihomo 独立告警流（过滤本机无路由/断网）：单 15s 突发窗 ≥ 2 次拨号失败即触发非阻塞两轮独立复测（间隔 3s，瞬抖原地不动、双挂秒切）；2 分钟内跨 ≥ 3 个独立突发窗持续失败即直接判劣化切换；
 //       2) 向慢路径 60s 探活与快路径拨号守卫提供唯一互斥的 `failoverCursorGroup` 执行器：结合离线台账劣化名单、15 分钟隔离与兄弟组占用挑选健康替补并实测存活后再无重载改选（全池不可达如本机静默断网时原地保底不误切、不隔离）；
@@ -20,7 +21,8 @@ import { getAppConfig } from '../config'
 import { isServiceConnectionError } from '../service/serviceErrors'
 import { describeError } from '../utils/errorMessage'
 import { appendAppLog } from '../utils/log'
-import { getCachedCursorNodeEvidence } from './cursorNodeEvidenceStore'
+import { EVICTION_CORROBORATION_WINDOW_MS, type NodeEvidence } from './cursorNodeEvidenceCore'
+import { getCachedCursorNodeEvidence, refreshCursorNodeEvidence } from './cursorNodeEvidenceStore'
 import {
   CURSOR_DEDICATED_GROUP_NAMES,
   CURSOR_DELAY_TEST_URL,
@@ -48,6 +50,9 @@ const LOCAL_NETWORK_FAILURE = /network is unreachable|no route to host|network i
 /** 独立复测首次失败后间隔 3 秒补测 1 次：过滤 2–3 秒瞬抖误切，仅持续断流（≥ 8–13 秒）双挂才切换。 */
 export const LOST_PIN_REPROBE_DELAY_MS = 3000
 
+/** failover 后跨过 60 秒后验佐证窗再增量补刷一次台账（+5 秒日志落盘余量），把实损感知盲窗从 30 分钟压到 65 秒。 */
+export const EVICTION_REFRESH_DELAY_MS = EVICTION_CORROBORATION_WINDOW_MS + 5_000
+
 const trackers = new Map<CursorDedicatedGroupName, CursorPoolHealthTracker>(
   CURSOR_DEDICATED_GROUP_NAMES.map((group) => [group, createCursorPoolHealthTracker()])
 )
@@ -56,6 +61,8 @@ const verifyingGroups = new Set<CursorDedicatedGroupName>()
 
 let started = false
 let switchListener: ((group: CursorDedicatedGroupName, toNode: string) => void) | undefined
+let postFailoverRefreshTimer: NodeJS.Timeout | undefined
+let postFailoverRefreshDirty = false
 
 const logGroup = (group: CursorDedicatedGroupName, message: string): Promise<void> =>
   appendAppLog(`[CursorStablePool]: [${group}] ${message}\n`)
@@ -159,6 +166,44 @@ export function isCursorNodeQuarantined(node: string, nowMs: number = Date.now()
   return false
 }
 
+/** 读取主进程内存中已缓存的节点稳定度证据（零磁盘 IO），供同轮防撞与选路复用同一快照。 */
+export function getCursorEvidenceMap(
+  nowMs: number = Date.now()
+): ReadonlyMap<string, NodeEvidence> {
+  return getCachedCursorNodeEvidence(nowMs)
+}
+
+/** 取消尚未触发的 failover 后证据补刷定时器（供测试收尾清理）。 */
+export function cancelPostFailoverEvidenceRefresh(): void {
+  if (postFailoverRefreshTimer) {
+    clearTimeout(postFailoverRefreshTimer)
+    postFailoverRefreshTimer = undefined
+  }
+  postFailoverRefreshDirty = false
+}
+
+function schedulePostFailoverEvidenceRefresh(): void {
+  if (postFailoverRefreshTimer) {
+    // 窗口期内再次切换时标记 dirty，确保当前补刷结束后再补一轮覆盖新切换的 60 秒观察窗
+    postFailoverRefreshDirty = true
+    return
+  }
+  postFailoverRefreshTimer = setTimeout(() => {
+    postFailoverRefreshTimer = undefined
+    const needsFollowUp = postFailoverRefreshDirty
+    postFailoverRefreshDirty = false
+    void refreshCursorNodeEvidence(Date.now())
+      .catch(() => undefined)
+      .finally(() => {
+        if (needsFollowUp || postFailoverRefreshDirty) {
+          postFailoverRefreshDirty = false
+          schedulePostFailoverEvidenceRefresh()
+        }
+      })
+  }, EVICTION_REFRESH_DELAY_MS)
+  postFailoverRefreshTimer.unref()
+}
+
 /** 查询池节点在离线稳定度台账中是否已确凿劣化（纯内存 O(1) 读，供三组防撞协调跳过待淘汰坏席位）。 */
 export function isCursorNodeEvidenceDegraded(
   poolNode: string,
@@ -216,9 +261,11 @@ export function getCursorPoolStatus(nowMs: number = Date.now()): CursorPoolStatu
   return result
 }
 
-function collectDegradedOriginalNames(nowMs: number): ReadonlySet<string> {
+function collectDegradedOriginalNames(
+  evidence: ReadonlyMap<string, NodeEvidence>
+): ReadonlySet<string> {
   const degraded = new Set<string>()
-  for (const [name, ev] of getCachedCursorNodeEvidence(nowMs)) {
+  for (const [name, ev] of evidence) {
     if (isFrequentDeadEvidence(ev)) {
       degraded.add(name)
     }
@@ -262,12 +309,14 @@ export async function failoverCursorGroup(
       }
     }
     const nowMs = Date.now()
+    const evidence = getCachedCursorNodeEvidence(nowMs)
     const candidates = tracker.pickReplacements(
       detail.all,
       failedNode,
       nowMs,
       siblingOccupied,
-      collectDegradedOriginalNames(nowMs)
+      collectDegradedOriginalNames(evidence),
+      evidence
     )
     for (const candidate of candidates) {
       if (!isPowerEpochStillValid(startEpoch)) {
@@ -305,6 +354,7 @@ export async function failoverCursorGroup(
           `degraded switch ${displayName(failedNode)} -> ${displayName(candidate)} (${trigger.kind}, count=${trigger.count})`
         )
       }
+      schedulePostFailoverEvidenceRefresh()
       return true
     }
     return false

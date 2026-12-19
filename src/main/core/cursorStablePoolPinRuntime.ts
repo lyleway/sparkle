@@ -1,7 +1,9 @@
 // [INPUT] cursorStablePoolPin::createStablePoolPin (POS: Cursor 稳定池 `select` 单控制面在位守卫控制器) ·
 //         cursorStablePoolCollisionCore::hasPotentialUnoccupiedTarget/planCursorPoolPinDedup/GroupPinSnapshot (POS: 三组跨组防撞与碰撞自动散开纯逻辑) ·
 //         cursorStablePoolCore::POOL_HEALTH_CHECK/originalNodeNameOf (POS: Cursor 稳定池的纯逻辑) ·
-//         cursorStablePoolHealthRuntime::LOST_PIN_REPROBE_DELAY_MS/observeCursorActiveNode/getCursorActiveSinceMs/isCursorNodeQuarantined/isCursorNodeEvidenceDegraded/registerCursorHealthSwitchListener/resetCursorHealthTracker/probePoolNodeOnce/probePoolNodeTwoRounds/failoverCursorGroup (POS: Cursor 稳定池统一故障切换执行器与连续时长追踪) ·
+//         cursorStablePoolHealthRuntime::LOST_PIN_REPROBE_DELAY_MS/observeCursorActiveNode/getCursorActiveSinceMs/isCursorNodeQuarantined/getCursorEvidenceMap/registerCursorHealthSwitchListener/resetCursorHealthTracker/probePoolNodeOnce/probePoolNodeTwoRounds/failoverCursorGroup (POS: Cursor 稳定池统一故障切换执行器与连续时长追踪) ·
+//         cursorStablePoolHealthCore::sortPoolMembersByEvidence (POS: 池成员按稳定度证据重排纯逻辑) ·
+//         cursorStablePoolRetireCore::isFrequentDeadEvidence (POS: 确凿劣化判定单一事实源) ·
 //         cursorProxyGroup::CURSOR_DEDICATED_GROUP_NAMES (POS: Sparkle 分组命名的唯一出处) ·
 //         mihomoApi::mihomoGroupDetail/mihomoChangeProxy (POS: mihomo 控制器访问层) ·
 //         systemPowerGuard::isSystemPowerReady (POS: 全局电源与网络就绪守卫) ·
@@ -20,10 +22,11 @@ import {
   type GroupPinSnapshot
 } from './cursorStablePoolCollisionCore'
 import { originalNodeNameOf, POOL_HEALTH_CHECK } from './cursorStablePoolCore'
+import { sortPoolMembersByEvidence } from './cursorStablePoolHealthCore'
 import {
   failoverCursorGroup,
   getCursorActiveSinceMs,
-  isCursorNodeEvidenceDegraded,
+  getCursorEvidenceMap,
   isCursorNodeQuarantined,
   LOST_PIN_REPROBE_DELAY_MS,
   observeCursorActiveNode,
@@ -33,6 +36,7 @@ import {
   resetCursorHealthTracker
 } from './cursorStablePoolHealthRuntime'
 import { createStablePoolPin, type StablePoolPin } from './cursorStablePoolPin'
+import { isFrequentDeadEvidence } from './cursorStablePoolRetireCore'
 import { mihomoChangeProxy, mihomoGroupDetail } from './mihomoApi'
 import { isSystemPowerReady } from './systemPowerGuard'
 
@@ -56,15 +60,24 @@ function pickHealthyInitialSeat(
   all: readonly string[]
 ): string | undefined {
   const nowMs = Date.now()
+  const evidence = getCursorEvidenceMap(nowMs)
   const occupied = new Set<string>()
   for (const [other, snap] of roundSnapshots) {
     if (other !== group && snap.fixed) {
       occupied.add(snap.fixed)
     }
   }
-  const poolMembers = all.filter((node) => originalNodeNameOf(node) !== undefined)
-  const isHealthy = (node: string): boolean =>
-    !isCursorNodeQuarantined(node, nowMs) && !isCursorNodeEvidenceDegraded(node, nowMs)
+  const poolMembers = sortPoolMembersByEvidence(
+    all.filter((node) => originalNodeNameOf(node) !== undefined),
+    evidence
+  )
+  const isHealthy = (node: string): boolean => {
+    const originalName = originalNodeNameOf(node)
+    return (
+      !isCursorNodeQuarantined(node, nowMs) &&
+      !(originalName !== undefined && isFrequentDeadEvidence(evidence.get(originalName)))
+    )
+  }
   return (
     poolMembers.find((node) => isHealthy(node) && !occupied.has(node)) ??
     poolMembers.find((node) => isHealthy(node)) ??
@@ -123,8 +136,14 @@ async function rebalanceSharedPins(): Promise<void> {
       return [{ ...snap, sinceMs: getCursorActiveSinceMs(group, snap.fixed) }]
     })
     const nowMs = Date.now()
-    const isAvoided = (node: string): boolean =>
-      isCursorNodeQuarantined(node, nowMs) || isCursorNodeEvidenceDegraded(node, nowMs)
+    const evidence = getCursorEvidenceMap(nowMs)
+    const isAvoided = (node: string): boolean => {
+      const originalName = originalNodeNameOf(node)
+      return (
+        isCursorNodeQuarantined(node, nowMs) ||
+        (originalName !== undefined && isFrequentDeadEvidence(evidence.get(originalName)))
+      )
+    }
     if (ordered.length < 2 || !hasPotentialUnoccupiedTarget(ordered, isAvoided)) {
       return
     }
@@ -138,7 +157,8 @@ async function rebalanceSharedPins(): Promise<void> {
     for (;;) {
       const moves = planCursorPoolPinDedup(
         ordered,
-        (node) => !isAvoided(node) && !deadCandidates.has(node)
+        (node) => !isAvoided(node) && !deadCandidates.has(node),
+        evidence
       )
       if (moves.length === 0) {
         return

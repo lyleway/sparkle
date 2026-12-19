@@ -1,11 +1,13 @@
-// [INPUT] cursorStablePoolCore::originalNodeNameOf (POS: Cursor 稳定池的纯逻辑)
-// [OUTPUT] CURSOR_HEALTH_SETTLE_MS · CURSOR_HEALTH_WINDOW_MS · CURSOR_HEALTH_DIAL_BURST_WINDOW_MS · CURSOR_HEALTH_DIAL_BURST_THRESHOLD · CURSOR_HEALTH_MIN_DEGRADED_FAILURES · CURSOR_HEALTH_FAST_PROBE_FAILURES · CURSOR_HEALTH_QUARANTINE_MS · CursorDegradedReason · CursorHealthVerdict · CursorActiveSnapshot · CursorPoolHealthTracker · createCursorPoolHealthTracker · formatContinuousDuration
+// [INPUT] cursorNodeEvidenceCore::sortByEvidence/NodeEvidence (POS: 节点稳定度台账证据排序纯逻辑) ·
+//         cursorStablePoolCore::originalNodeNameOf (POS: Cursor 稳定池的纯逻辑)
+// [OUTPUT] CURSOR_HEALTH_SETTLE_MS · CURSOR_HEALTH_WINDOW_MS · CURSOR_HEALTH_DIAL_BURST_WINDOW_MS · CURSOR_HEALTH_DIAL_BURST_THRESHOLD · CURSOR_HEALTH_MIN_DEGRADED_FAILURES · CURSOR_HEALTH_FAST_PROBE_FAILURES · CURSOR_HEALTH_QUARANTINE_MS · CursorDegradedReason · CursorHealthVerdict · CursorActiveSnapshot · CursorPoolHealthTracker · sortPoolMembersByEvidence · createCursorPoolHealthTracker · formatContinuousDuration
 // [POS] Cursor 稳定池三组独立实时数据面自愈与连续运行时长纯逻辑（零 IO、零时钟、全内存）：
 //       1) 跟踪各 Cursor 专用组当前激活出口的连续在位起点（换节点或内核重置即归零）；
 //       2) 在站稳期（60s）后对内核拨号失败按 15 秒突发窗去重：单次突发 ≥ 2 条时立刻下发 `probe-now` 触发两轮独立复测（2–3 秒瞬抖零误切，真死秒切），
 //          2 分钟内同时满足跨 ≥ 3 个独立突发窗且累计 ≥ 6 条原始失败时下发 `degraded` 绕过探针兜底（既防 3 条零星分散失败误切，又防单次并发放大，同时捕获探针绿灯但数据面黑洞）；
 //       3) 结合离线台账劣化名单与 15 分钟隔离期优先挑选健康且未被兄弟组占用的池内备选供无重载改选（永不死锁）。
 
+import { sortByEvidence, type NodeEvidence } from './cursorNodeEvidenceCore'
 import { originalNodeNameOf } from './cursorStablePoolCore'
 
 /** 新出口上岗后的站稳期：旧出口在途连接拖到超时才记下的拨号失败不应算到新出口头上。 */
@@ -77,7 +79,8 @@ export interface CursorPoolHealthTracker {
     failedNode: string,
     nowMs: number,
     occupiedBySiblings?: ReadonlySet<string>,
-    degradedOriginalNames?: ReadonlySet<string>
+    degradedOriginalNames?: ReadonlySet<string>,
+    evidence?: ReadonlyMap<string, NodeEvidence>
   ) => string[]
   /** 判断某节点当前是否处于 15 分钟隔离期内（顺带清理过期或时钟回拨条目）。 */
   isQuarantined: (node: string, nowMs: number) => boolean
@@ -97,6 +100,36 @@ function pruneTimestamps(timestamps: number[], nowMs: number, maxLen: number): v
   if (timestamps.length > maxLen) {
     timestamps.splice(0, timestamps.length - maxLen)
   }
+}
+
+/** 按订阅原名复用 {@link sortByEvidence} 重排带 `稳定池·` 前缀的成员列表；无证据时保持原错峰序，永不丢元素。 */
+export function sortPoolMembersByEvidence(
+  members: readonly string[],
+  evidence?: ReadonlyMap<string, NodeEvidence>
+): string[] {
+  if (!evidence || evidence.size === 0 || members.length < 2) {
+    return [...members]
+  }
+  const byOriginal = new Map<string, string[]>()
+  const originalNames: string[] = []
+  for (const member of members) {
+    const key = originalNodeNameOf(member) ?? member
+    const list = byOriginal.get(key)
+    if (list) {
+      list.push(member)
+    } else {
+      byOriginal.set(key, [member])
+      originalNames.push(key)
+    }
+  }
+  const ordered: string[] = []
+  for (const name of sortByEvidence(originalNames, evidence)) {
+    const list = byOriginal.get(name)
+    if (list) {
+      ordered.push(...list)
+    }
+  }
+  return ordered
 }
 
 export function createCursorPoolHealthTracker(): CursorPoolHealthTracker {
@@ -201,7 +234,8 @@ export function createCursorPoolHealthTracker(): CursorPoolHealthTracker {
     failedNode: string,
     nowMs: number,
     occupiedBySiblings?: ReadonlySet<string>,
-    degradedOriginalNames?: ReadonlySet<string>
+    degradedOriginalNames?: ReadonlySet<string>,
+    evidence?: ReadonlyMap<string, NodeEvidence>
   ): string[] {
     for (const [node, until] of quarantinedUntil) {
       // 时钟回拨（until 远超一个隔离期）或已到期一律清除
@@ -209,13 +243,18 @@ export function createCursorPoolHealthTracker(): CursorPoolHealthTracker {
         quarantinedUntil.delete(node)
       }
     }
+    const orderedMembers = sortPoolMembersByEvidence(allMembers, evidence)
+    const evidenceRank = new Map<string, number>()
+    for (let i = 0; i < orderedMembers.length; i += 1) {
+      evidenceRank.set(orderedMembers[i], i)
+    }
     const healthyFreshFree: string[] = []
     const healthyFreshOccupied: string[] = []
     const degradedFreshFree: string[] = []
     const degradedFreshOccupied: string[] = []
     const coolingFree: { node: string; until: number; degraded: boolean }[] = []
     const coolingOccupied: { node: string; until: number; degraded: boolean }[] = []
-    for (const member of allMembers) {
+    for (const member of orderedMembers) {
       const originalName = originalNodeNameOf(member)
       if (member === failedNode || originalName === undefined) {
         continue
@@ -234,9 +273,12 @@ export function createCursorPoolHealthTracker(): CursorPoolHealthTracker {
       }
     }
     const sortCooling = (
-      a: { until: number; degraded: boolean },
-      b: { until: number; degraded: boolean }
-    ): number => Number(a.degraded) - Number(b.degraded) || a.until - b.until
+      a: { node: string; until: number; degraded: boolean },
+      b: { node: string; until: number; degraded: boolean }
+    ): number =>
+      Number(a.degraded) - Number(b.degraded) ||
+      a.until - b.until ||
+      (evidenceRank.get(a.node) ?? 0) - (evidenceRank.get(b.node) ?? 0)
     coolingFree.sort(sortCooling)
     coolingOccupied.sort(sortCooling)
     return [

@@ -34,6 +34,7 @@ interface GroupDetail {
 const world = {
   cursorBidiOptimize: true,
   evidence: new Map<string, NodeEvidence>(),
+  refreshCalls: 0,
   groups: {} as Record<string, GroupDetail>,
   delays: new Map<string, number | Error>(),
   changeError: undefined as Error | undefined,
@@ -49,6 +50,7 @@ const world = {
 function resetWorld(): void {
   world.cursorBidiOptimize = true
   world.evidence = new Map()
+  world.refreshCalls = 0
   world.groups = {
     [CURSOR_DEDICATED_GROUP_NAME]: { type: 'Selector', now: JP, all: [JP, KR, US, SG_BAD] },
     [CURSOR_LATEST_DEDICATED_GROUP_NAME]: { type: 'Selector', now: KR, all: [KR, US, SG_BAD, JP] },
@@ -99,7 +101,11 @@ describe('cursorStablePoolHealthRuntime', () => {
     })
     mock.module('./cursorNodeEvidenceStore', {
       exports: {
-        getCachedCursorNodeEvidence: (): ReadonlyMap<string, NodeEvidence> => world.evidence
+        getCachedCursorNodeEvidence: (): ReadonlyMap<string, NodeEvidence> => world.evidence,
+        refreshCursorNodeEvidence: async (): Promise<ReadonlyMap<string, NodeEvidence>> => {
+          world.refreshCalls += 1
+          return world.evidence
+        }
       }
     })
     mock.module('./mihomoApi', {
@@ -158,9 +164,11 @@ describe('cursorStablePoolHealthRuntime', () => {
   beforeEach(() => {
     resetWorld()
     runtime.resetCursorHealthTracker()
+    runtime.cancelPostFailoverEvidenceRefresh()
   })
 
   afterEach(() => {
+    runtime.cancelPostFailoverEvidenceRefresh()
     mock.timers.reset()
   })
 
@@ -527,5 +535,66 @@ describe('cursorStablePoolHealthRuntime', () => {
     } finally {
       resetSystemPowerGuardForTests()
     }
+  })
+
+  it('refreshes evidence ledger 65s after failover and schedules a follow-up refresh when another failover happens mid-window', async () => {
+    mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1_700_000_000_000 })
+    world.groups[CURSOR_DEDICATED_GROUP_NAME] = {
+      type: 'Selector',
+      now: JP,
+      all: [JP, SG_BAD, KR, US]
+    }
+    // SG_BAD is not degraded yet, only worse evidence (shortLived=1) than solid KR -> failover must pick KR directly.
+    world.evidence.set('新加坡 I3', {
+      tier: 'unknown',
+      failureRate: 0.00462,
+      upperBound: 0.00848,
+      attempts: 2165,
+      evictions24h: 1,
+      evictions72h: 1,
+      shortLivedEvictions24h: 1
+    })
+    world.evidence.set('韩国KR-HY2', {
+      tier: 'unknown',
+      failureRate: 0.0008,
+      upperBound: 0.00122,
+      attempts: 26509,
+      evictions24h: 1,
+      evictions72h: 2,
+      shortLivedEvictions24h: 0
+    })
+    runtime.observeCursorActiveNode(CURSOR_DEDICATED_GROUP_NAME, JP, Date.now() - 120_000)
+
+    assert.equal(
+      await runtime.failoverCursorGroup(CURSOR_DEDICATED_GROUP_NAME, JP, {
+        kind: 'confirmed-dead'
+      }),
+      true
+    )
+    assert.equal(world.groups[CURSOR_DEDICATED_GROUP_NAME].now, KR)
+    assert.equal(world.refreshCalls, 0)
+
+    // Second failover 40s later sets dirty flag instead of dropping its 60s corroboration window.
+    mock.timers.tick(40_000)
+    assert.equal(
+      await runtime.failoverCursorGroup(CURSOR_LATEST_DEDICATED_GROUP_NAME, KR, {
+        kind: 'confirmed-dead'
+      }),
+      true
+    )
+    assert.equal(world.refreshCalls, 0)
+
+    // At t=65s: first refresh executes, then schedules one follow-up refresh 65s later.
+    mock.timers.tick(runtime.EVICTION_REFRESH_DELAY_MS - 40_000)
+    await flushAsync()
+    assert.equal(world.refreshCalls, 1)
+
+    mock.timers.tick(runtime.EVICTION_REFRESH_DELAY_MS - 1_000)
+    await flushAsync()
+    assert.equal(world.refreshCalls, 1)
+
+    mock.timers.tick(1_000)
+    await flushAsync()
+    assert.equal(world.refreshCalls, 2)
   })
 })

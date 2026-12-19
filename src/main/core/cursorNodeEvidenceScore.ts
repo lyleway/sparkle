@@ -1,5 +1,5 @@
 // [INPUT] cursorNodeEvidenceSchema::EvidenceLedger/PoolEvictionRecord (POS: 节点稳定度台账的数据结构)
-// [OUTPUT] EvidenceTier · NodeEvidence · BAD_RECENT_DAYS · PROVEN_EVICTION_COOLDOWN_DAYS · EVICTION_FAILURE_WEIGHT · MIN_EVICTION_EVENTS_FOR_BAD · SHORT_LIVED_UPTIME_MS · SHORT_LIVED_EVICTION_WINDOW_MS · SHORT_LIVED_EVICTION_THRESHOLD · DAILY_EVICTION_THRESHOLD · SOLID_MAX_EVICTIONS_72H · ISOLATED_DISCONNECT_RETIRE_THRESHOLD · ISOLATED_DISCONNECT_DEGRADED_THRESHOLD · EVICTION_RETENTION_MS · GOOD_MAX_FAILURE_RATE · SINGLE_FAILURE_BUCKET2_MAX_RATE · scoreNodeEvidence · isSolidEvidence · isHealthyReplacementEvidence · rankByEvidence
+// [OUTPUT] EvidenceTier · NodeEvidence · BAD_RECENT_DAYS · PROVEN_EVICTION_COOLDOWN_DAYS · EVICTION_FAILURE_WEIGHT · MIN_EVICTION_EVENTS_FOR_BAD · SHORT_LIVED_UPTIME_MS · SHORT_LIVED_EVICTION_WINDOW_MS · SHORT_LIVED_EVICTION_THRESHOLD · DAILY_EVICTION_THRESHOLD · SOLID_MAX_EVICTIONS_72H · ISOLATED_DISCONNECT_RETIRE_THRESHOLD · ISOLATED_DISCONNECT_DEGRADED_THRESHOLD · EVICTION_RETENTION_MS · GOOD_MAX_FAILURE_RATE · SINGLE_FAILURE_BUCKET2_MAX_RATE · scoreNodeEvidence · isSolidEvidence · isHealthyReplacementEvidence · rankByEvidence · sortByEvidence
 // [POS] 节点稳定度台账的双尺度评分与排序纯逻辑：
 //       1) 长期口碑：把强换按等效失败权重并入半衰期 7 天加权 95% Wilson 区间连续排序（有分母、无悬崖、消除暴露偏差，单次故障不硬判 bad、薄样本单次偶发失败不沉底埋没，且准稳健档附带近 72 小时强换 ≤ 3 次与孤立真实断连 < 3 次门槛防频断老节点霸榜或 24h 后回流）；
 //       2) 短期漂移：按滚动 24 小时真实在位短命死亡（存活 < 45 分钟即挂）≥ 2 次、任意在位时长累计强换 ≥ 4 次，或经跨节点群体波动免责及与强换 5 分钟联合去重后的单节点孤立真实客户端断连 ≥ 3 次触发短期 bad 熔断，突破大样本老节点惯性与短连接分母稀释盲区。不碰 IO 与时钟。
@@ -341,6 +341,46 @@ export function isHealthyReplacementEvidence(ev: NodeEvidence | undefined): bool
   return ev?.tier !== 'bad' && stabilityBucket(ev) <= 2
 }
 
+function compareRankedEntries(a: RankedEntry, b: RankedEntry): number {
+  if (a.bucket !== b.bucket) {
+    return a.bucket - b.bucket
+  }
+  if (a.bucket === 2) {
+    return a.index - b.index
+  }
+  if ((a.bucket === 3 || a.bucket === 4) && a.failureRate !== b.failureRate) {
+    return a.failureRate - b.failureRate
+  }
+  if (a.upperBound !== b.upperBound) {
+    return a.upperBound - b.upperBound
+  }
+  return a.index - b.index
+}
+
+function orderByEvidenceInternal(
+  names: readonly string[],
+  evidence: ReadonlyMap<string, NodeEvidence>,
+  excludeBad: boolean
+): string[] {
+  const entries: RankedEntry[] = []
+  for (let index = 0; index < names.length; index += 1) {
+    const name = names[index]
+    const ev = evidence.get(name)
+    if (excludeBad && ev?.tier === 'bad') {
+      continue
+    }
+    entries.push({
+      name,
+      index,
+      bucket: ev?.tier === 'bad' ? 4 : stabilityBucket(ev),
+      failureRate: ev?.failureRate ?? 0,
+      upperBound: ev?.upperBound ?? 1
+    })
+  }
+  entries.sort(compareRankedEntries)
+  return entries.map((entry) => entry.name)
+}
+
 /**
  * 按稳定度证据重排座位候选（严格最稳优先、剔除 bad，统一以 Wilson 95% 上界衡量）：
  * 1. `proven`（7 天无真实故障强换、72h 零强换与零孤立真实断连，且上界 ≤ 0.2%，按上界由低到高）；
@@ -352,35 +392,13 @@ export function rankByEvidence(
   names: readonly string[],
   evidence: ReadonlyMap<string, NodeEvidence>
 ): string[] {
-  const entries: RankedEntry[] = []
-  for (let index = 0; index < names.length; index += 1) {
-    const name = names[index]
-    const ev = evidence.get(name)
-    if (ev?.tier === 'bad') {
-      continue
-    }
-    entries.push({
-      name,
-      index,
-      bucket: stabilityBucket(ev),
-      failureRate: ev?.failureRate ?? 0,
-      upperBound: ev?.upperBound ?? 1
-    })
-  }
-  entries.sort((a, b) => {
-    if (a.bucket !== b.bucket) {
-      return a.bucket - b.bucket
-    }
-    if (a.bucket === 2) {
-      return a.index - b.index
-    }
-    if (a.bucket === 3 && a.failureRate !== b.failureRate) {
-      return a.failureRate - b.failureRate
-    }
-    if (a.upperBound !== b.upperBound) {
-      return a.upperBound - b.upperBound
-    }
-    return a.index - b.index
-  })
-  return entries.map((entry) => entry.name)
+  return orderByEvidenceInternal(names, evidence, true)
+}
+
+/** 与 {@link rankByEvidence} 同源排序，但保留 `bad` 节点在最末兜底（Bucket 4），供运行时替补与防撞散开确保永不死锁。 */
+export function sortByEvidence(
+  names: readonly string[],
+  evidence: ReadonlyMap<string, NodeEvidence>
+): string[] {
+  return orderByEvidenceInternal(names, evidence, false)
 }

@@ -7,7 +7,8 @@ import {
   CURSOR_DEDICATED_GROUP_NAMES,
   CURSOR_LATEST_DEDICATED_GROUP_NAME
 } from './cursorProxyGroup'
-import { poolNodeNameOf } from './cursorStablePoolCore'
+import type { NodeEvidence } from './cursorNodeEvidenceCore'
+import { originalNodeNameOf, poolNodeNameOf } from './cursorStablePoolCore'
 import type * as PinRuntime from './cursorStablePoolPinRuntime'
 
 const A = poolNodeNameOf('日本 02')
@@ -28,6 +29,7 @@ const world = {
   unavailable: new Set<string>(),
   quarantined: new Set<string>(),
   degraded: new Set<string>(),
+  evidence: new Map<string, NodeEvidence>(),
   healthSwitchListener: undefined as ((group: string, toNode: string) => void) | undefined,
   activeSince: new Map<string, { node: string; sinceMs: number }>(),
   detailError: undefined as Error | undefined,
@@ -48,6 +50,7 @@ function resetWorld(): void {
   world.unavailable = new Set()
   world.quarantined = new Set()
   world.degraded = new Set()
+  world.evidence = new Map()
   world.activeSince = new Map()
   world.detailError = undefined
   world.detailCalls = 0
@@ -71,7 +74,19 @@ function installMocks(): void {
         return cur && cur.node === node ? cur.sinceMs : 0
       },
       isCursorNodeQuarantined: (node: string): boolean => world.quarantined.has(node),
-      isCursorNodeEvidenceDegraded: (node: string): boolean => world.degraded.has(node),
+      getCursorEvidenceMap: (): ReadonlyMap<string, NodeEvidence> => {
+        const merged = new Map<string, NodeEvidence>(world.evidence)
+        for (const node of world.degraded) {
+          const key = originalNodeNameOf(node) ?? node
+          merged.set(key, {
+            tier: 'bad',
+            failureRate: 0.02,
+            upperBound: 0.03,
+            attempts: 500
+          })
+        }
+        return merged
+      },
       registerCursorHealthSwitchListener: (
         listener: ((group: string, toNode: string) => void) | undefined
       ): void => {
@@ -250,5 +265,39 @@ describe('cursorStablePoolPinRuntime (select single-arbitrator)', () => {
     world.detailError = new Error('timeout')
     await runtime.pollStablePoolPinNow()
     assert.equal(world.failoverCalls.length, 0)
+  })
+
+  it('rebalances colliding groups to the highest-evidence idle seat instead of static all order', async () => {
+    world.groups[CURSOR_DEDICATED_GROUP_NAME].now = A
+    world.groups[CURSOR_LATEST_DEDICATED_GROUP_NAME].now = A
+    world.groups[CURSOR_3_DEDICATED_GROUP_NAME].now = B
+    world.activeSince.set(CURSOR_DEDICATED_GROUP_NAME, { node: A, sinceMs: 5_000 })
+    world.activeSince.set(CURSOR_LATEST_DEDICATED_GROUP_NAME, { node: A, sinceMs: 1_000 })
+    // C sits ahead of D in all, but C had a short-lived eviction whereas D is solid.
+    world.evidence.set(originalNodeNameOf(C) ?? C, {
+      tier: 'unknown',
+      failureRate: 0.00462,
+      upperBound: 0.00848,
+      attempts: 2165,
+      evictions24h: 1,
+      evictions72h: 1,
+      shortLivedEvictions24h: 1
+    })
+    world.evidence.set(originalNodeNameOf(D) ?? D, {
+      tier: 'unknown',
+      failureRate: 0.0008,
+      upperBound: 0.00122,
+      attempts: 26509,
+      evictions24h: 1,
+      evictions72h: 2,
+      shortLivedEvictions24h: 0
+    })
+
+    await runtime.pollStablePoolPinNow()
+
+    assert.equal(world.groups[CURSOR_LATEST_DEDICATED_GROUP_NAME].now, A)
+    assert.equal(world.groups[CURSOR_DEDICATED_GROUP_NAME].now, D)
+    assert.ok(!world.calls.includes(`probeOnce:${C}`))
+    assert.ok(world.calls.includes(`probeOnce:${D}`))
   })
 })
