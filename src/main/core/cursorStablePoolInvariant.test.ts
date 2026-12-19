@@ -217,7 +217,7 @@ describe('Cursor stable pool cross-module golden invariants', () => {
     assert.equal(order[0], poolNodeNameOf(KRHY))
   })
 
-  it('Invariant 4: short-lived frequent-dead bad node and single-line confirmed-dead switch logs are accurately retired', () => {
+  it('Invariant 4: corroborated short-lived frequent-dead bad node is accurately retired while uncorroborated probe-only evictions incur zero blame', () => {
     const ledger = emptyEvidenceLedger()
     const win = openEventWindow(ledger, NOW)
     const line1 =
@@ -229,10 +229,32 @@ describe('Cursor stable pool cross-module golden invariants', () => {
     const line4 =
       '2026-12-18T07:15:00.000Z [CursorStablePool]: [🎯 Cursor 3 专用] pin lost on 新加坡SG-A, confirmed dead; switched to 韩国KR-HY2'
 
-    for (const line of [line1, line2, line3, line4]) {
-      const parsed = parseCursorAppLogLine(line)
-      assert.ok(parsed, `failed to parse: ${line}`)
-      recordCursorLogEvent(ledger, parsed, win)
+    // 真实故障佐证的两次短命死亡必须精准退役
+    const events = [
+      parseCursorAppLogLine(line1)!,
+      {
+        kind: 'route' as const,
+        atMs: Date.parse('2026-12-18T06:09:40.000Z'),
+        group: CURSOR_3_DEDICATED_GROUP_NAME,
+        leaf: poolNodeNameOf(SG_BAD)
+      },
+      {
+        kind: 'failure' as const,
+        atMs: Date.parse('2026-12-18T06:09:50.000Z'),
+        group: CURSOR_3_DEDICATED_GROUP_NAME,
+        connection: '198.18.0.1:50001>api2.cursor.sh'
+      },
+      parseCursorAppLogLine(line2)!,
+      parseCursorAppLogLine(line3)!,
+      {
+        kind: 'client-disconnect' as const,
+        atMs: Date.parse('2026-12-18T07:14:55.000Z'),
+        group: CURSOR_3_DEDICATED_GROUP_NAME
+      },
+      parseCursorAppLogLine(line4)!
+    ]
+    for (const event of events) {
+      recordCursorLogEvent(ledger, event, win)
     }
 
     const parsedSwitch = parseCursorAppLogLine(line2)
@@ -245,6 +267,17 @@ describe('Cursor stable pool cross-module golden invariants', () => {
 
     const ev = scoreNodeEvidence(ledger, NOW).get(SG_BAD)
     assert.ok(ev)
+    assert.equal(ev.shortLivedEvictions24h, 2)
     assert.equal(isFrequentDeadEvidence(ev), true)
+
+    // 无真实断连/拨号故障佐证的纯探针切换绝不污蔑或淘汰健康节点
+    const probeOnlyLedger = emptyEvidenceLedger()
+    const probeWin = openEventWindow(probeOnlyLedger, NOW)
+    for (const line of [line1, line2, line3, line4]) {
+      recordCursorLogEvent(probeOnlyLedger, parseCursorAppLogLine(line)!, probeWin)
+    }
+    const probeOnlyEv = scoreNodeEvidence(probeOnlyLedger, NOW).get(SG_BAD)
+    assert.equal(probeOnlyEv, undefined)
+    assert.equal(isFrequentDeadEvidence(probeOnlyEv), false)
   })
 })

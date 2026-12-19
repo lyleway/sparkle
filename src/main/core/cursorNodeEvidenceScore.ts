@@ -194,7 +194,6 @@ export function scoreNodeEvidence(
   const allNodes = new Set<string>([
     ...routed.keys(),
     ...Object.keys(ledger.poolEvictions),
-    ...Object.keys(ledger.shortLivedProbeEvictions),
     ...Object.keys(ledger.clientDisconnects)
   ])
   const scores = new Map<string, NodeEvidence>()
@@ -207,18 +206,12 @@ export function scoreNodeEvidence(
     const effectiveBad = dialBad + evictWeight * EVICTION_FAILURE_WEIGHT
     const attempts = ok + effectiveBad
     const failureEvents = dialCount + evictCount
-    const shortLivedEvictions24h =
-      countRecentEvictions(
-        ledger.poolEvictions[node],
-        nowMs,
-        SHORT_LIVED_EVICTION_WINDOW_MS,
-        true
-      ) +
-      countRecentTimestamps(
-        ledger.shortLivedProbeEvictions[node],
-        nowMs,
-        SHORT_LIVED_EVICTION_WINDOW_MS
-      )
+    const shortLivedEvictions24h = countRecentEvictions(
+      ledger.poolEvictions[node],
+      nowMs,
+      SHORT_LIVED_EVICTION_WINDOW_MS,
+      true
+    )
     const evictions24h = countRecentEvictions(
       ledger.poolEvictions[node],
       nowMs,

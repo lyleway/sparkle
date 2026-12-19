@@ -1,9 +1,9 @@
 // [INPUT] cursorRuleInjection::CURSOR_RULE_HOST_MARKERS (POS: Cursor 路由规则注入)
-// [OUTPUT] RouteEvent · FailureEvent · StartupEvent · ClientDisconnectEvent · PoolPinEvent · PoolEvictionEvent · CursorLogEvent · parseCursorLogLine · parseCursorClientLogLine · parseCursorMoltenLogLine · extractMoltenDaemonLogPaths · parseCursorAppLogLine
+// [OUTPUT] RouteEvent · FailureEvent · StartupEvent · LocalNetworkDownEvent · ClientDisconnectEvent · PoolPinEvent · PoolEvictionEvent · CursorLogEvent · parseCursorLogLine · parseCursorClientLogLine · parseCursorMoltenLogLine · extractMoltenDaemonLogPaths · parseCursorAppLogLine
 // [POS] 节点稳定度台账的日志解析：把四类日志解析成事件——
-// ① mihomo 核心日志里的 Cursor 成功路由(info)、拨号失败(warning)与内核启动行(info，剔除重启后 60 秒宽限窗失败)；
-// ② Cursor 客户端 `Cursor Agent Host.*.log` 与 Cursor 3.34+ `agent-host-daemon/daemon.log` 里的真实传输断连（`[AGENT_ERROR_DIAGNOSTICS]` 中 `countAsTransportError=true` 或关闭自动重试时的 `decision=THROW RetriableError`，且 `socket_reset` / `stallAborted:true`，兼容本地与 UTC ISO 行头时间戳，排除非 stall 的 `connectCode="Canceled"`（99.6% 为服务端 H2 CANCEL 0x8 流回收）、用户取消、配额、本机断网/DNS 与服务端单流 H2 RST）；
-// ③ Cursor 3.34+ Molten 引擎 `molten/logs/molten.log*` 中的代理传输断连（`agent.turn.outcome` 且 `outcome=error` + `transport_error=timeout|reset`，严格排除 `http2`、`unreach`、`dns`、`resource_exhausted`）及其 `spawned agent-host-daemon` 日志路径提取；
+// ① mihomo 核心日志里的 Cursor 成功路由(info)、拨号失败(warning)、本机 IPv4 路由中断(warning，触发 30 秒本机网络恢复宽限窗)与内核启动行(info，触发 60 秒重启宽限窗)；
+// ② Cursor 客户端 `Cursor Agent Host.*.log` 与 Cursor 3.34+ `agent-host-daemon/daemon.log` 里的真实传输断连（`[AGENT_ERROR_DIAGNOSTICS]` 中 `countAsTransportError=true` 或关闭自动重试时的 `decision=THROW RetriableError`，且 `socket_reset` / `stallAborted:true`，兼容本地与 UTC ISO 行头时间戳，排除非 stall 的 `connectCode="Canceled"`、用户取消、配额、本机断网/DNS 与服务端单流关闭/重置）；
+// ③ Cursor 3.34+ Molten 引擎 `molten/logs/molten.log*` 中的代理传输断连（`agent.turn.outcome` 且 `outcome=error` + `transport_error=timeout|reset`，严格排除 `http2`、`unreach`、`dns`、`resource_exhausted` 与 `ERR_STREAM_PREMATURE_CLOSE`）及其 `spawned agent-host-daemon` 日志路径提取；
 // ④ Sparkle `app-*.log` 里的 `[CursorStablePool]` 钉住起算与强制换出事件（探针确认死亡、冷却放弃或数据面自愈切换），用于统一并入 Wilson 评分并核算真实在位存活时长。纯函数，不碰 IO。
 
 import { CURSOR_RULE_HOST_MARKERS } from './cursorRuleInjection'
@@ -25,6 +25,12 @@ export interface FailureEvent {
 
 export interface StartupEvent {
   readonly kind: 'startup'
+  readonly atMs: number
+}
+
+/** 本机 IPv4 路由中断事件：用于触发 30 秒恢复宽限窗，屏蔽网卡半恢复期的滞后超时。 */
+export interface LocalNetworkDownEvent {
+  readonly kind: 'local-network-down'
   readonly atMs: number
 }
 
@@ -63,6 +69,7 @@ export type CursorLogEvent =
   | RouteEvent
   | FailureEvent
   | StartupEvent
+  | LocalNetworkDownEvent
   | ClientDisconnectEvent
   | PoolPinEvent
   | PoolEvictionEvent
@@ -73,11 +80,15 @@ const CURSOR_HOST = new RegExp(
 )
 
 const LOCAL_NETWORK_FAILURE = /network is unreachable|no route to host|network is down/i
+/** 仅匹配目标地址为 IPv6 的拨号失败（如纯 IPv4 Wi-Fi 拨 IPv6 入口），避免误触发全局断网宽限；源地址 `[::]:port->IPv4:port` 仍视为本机 IPv4 断网。 */
+const IPV6_DIAL_DESTINATION = /(?:dial (?:tcp|udp)\d* |->)\[[0-9a-fA-F:]+\]:\d+/i
+const LOG_TIME_PREFIX = /^time="([^"]+)" /
 /** Cursor 客户端日志里的本机无路由/网卡断开/本机 DNS 失败（如 macOS `configd` 崩溃清路由）：非代理节点故障，不计入节点台账。 */
 const LOCAL_CLIENT_NETWORK_FAILURE =
   /"code":"(?:EHOSTUNREACH|ENETUNREACH|ENETDOWN|ENOTFOUND|EAI_AGAIN)"/i
-/** 远端 TLS 对端（Cloudflare / Cursor 服务端）在存活 H2 会话上发出的单流 RST_STREAM：非代理节点故障，避免误切或误导上层归因。 */
-const SERVER_STREAM_RESET_FAILURE = /ERR_HTTP2_STREAM_ERROR|NGHTTP2_INTERNAL_ERROR/i
+/** 远端 TLS 对端（Cloudflare / Cursor 服务端）在存活 H2 会话上发出的单流关闭/重置（含滚动排水提前关流）：非代理节点故障，严禁误记。 */
+const SERVER_STREAM_RESET_FAILURE =
+  /ERR_HTTP2_STREAM_ERROR|NGHTTP2_INTERNAL_ERROR|NGHTTP2_REFUSED_STREAM|ERR_STREAM_PREMATURE_CLOSE/i
 
 /** 内核启动 / 配置初始加载标记：启动后 60 秒宽限窗内的拨号失败属于重启或装包冲击，不记到节点头上。 */
 const STARTUP_LINE =
@@ -102,6 +113,22 @@ export function parseCursorLogLine(line: string): CursorLogEvent | undefined {
     }
     const atMs = Date.parse(startup[1])
     return Number.isNaN(atMs) ? undefined : { kind: 'startup', atMs }
+  }
+
+  if (
+    line.includes('level=warning') &&
+    line.includes('[TCP] dial ') &&
+    LOCAL_NETWORK_FAILURE.test(line)
+  ) {
+    if (IPV6_DIAL_DESTINATION.test(line)) {
+      return undefined
+    }
+    const timeMatch = LOG_TIME_PREFIX.exec(line)
+    if (!timeMatch) {
+      return undefined
+    }
+    const atMs = Date.parse(timeMatch[1])
+    return Number.isNaN(atMs) ? undefined : { kind: 'local-network-down', atMs }
   }
 
   // 绝大多数行与 Cursor 的 TCP 连接无关，先用廉价子串判断挡掉
@@ -208,14 +235,15 @@ export function extractMoltenDaemonLogPaths(text: string): string[] {
 /**
  * 解析 Cursor 3.34+ Molten 引擎 `molten/logs/molten.log*` 中的真实代理传输断连事件。
  * 对齐 Cursor3 `engine.cjs` 分类器白名单：仅认 `transport_error="timeout"`（ETIMEDOUT / PING timed out / H2 peer not answering）
- * 与 `transport_error="reset"`（ECONNRESET / ECONNABORTED / EPIPE / socket hang up / Premature close），
- * 严格排除 `http2` 远端单流 RST、`unreach` 本机无路由、`dns` 本机解析与 `resource_exhausted` 配额错。
+ * 与 `transport_error="reset"`（ECONNRESET / ECONNABORTED / EPIPE / socket hang up），
+ * 严格排除 `http2` 远端单流 RST、`ERR_STREAM_PREMATURE_CLOSE` 服务端排水、`unreach` 本机无路由、`dns` 本机解析与 `resource_exhausted` 配额错。
  */
 export function parseCursorMoltenLogLine(line: string): ClientDisconnectEvent | undefined {
   if (
     !line.includes('agent.turn.outcome') ||
     !line.includes('"outcome":"error"') ||
     line.includes('"error_code":"resource_exhausted"') ||
+    line.includes('ERR_STREAM_PREMATURE_CLOSE') ||
     (!line.includes('"transport_error":"timeout"') && !line.includes('"transport_error":"reset"'))
   ) {
     return undefined

@@ -3,13 +3,13 @@
 //         cursorNodeEvidenceParse::CursorLogEvent (POS: 节点稳定度台账的日志解析) ·
 //         cursorNodeEvidenceRoute::ATTRIBUTION_WINDOW_MS/POST_SWITCH_SETTLE_GRACE_MS/resolveClientDisconnectLeaf/updateGroupLastRoute/pruneExpiredRouteGrace (POS: 分组路由追踪与客户端断连归属纯逻辑) ·
 //         cursorNodeEvidenceSchema (POS: 节点稳定度台账的数据结构与反序列化校验) ·
-//         cursorNodeEvidenceScore::EVICTION_RETENTION_MS/SHORT_LIVED_EVICTION_WINDOW_MS/scoreNodeEvidence/isSolidEvidence/isHealthyReplacementEvidence/rankByEvidence (POS: 节点稳定度台账的双尺度评分与排序纯逻辑) ·
+//         cursorNodeEvidenceScore::EVICTION_RETENTION_MS/scoreNodeEvidence/isSolidEvidence/isHealthyReplacementEvidence/rankByEvidence (POS: 节点稳定度台账的双尺度评分与排序纯逻辑) ·
 //         cursorProxyGroup::CURSOR_DEDICATED_GROUP_NAME/CURSOR_DEDICATED_GROUP_NAMES/isCursorDedicatedGroupName/SINGLE_CURSOR_DEDICATED_GROUP_NAME (POS: Sparkle 分组命名唯一出处) ·
 //         cursorStablePoolCore::originalNodeNameOf (POS: Cursor 稳定池的纯逻辑)
 // [OUTPUT] EvidenceLedger · NodeTally · DialBurstState · GroupLastRoute · ActivePoolPin · PendingConfirmedDead · PendingProbeEviction · PoolEvictionRecord · RecentClientDisconnect · ScanPosition · EventWindow · EvidenceTier · NodeEvidence ·
-//          BAD_RECENT_DAYS · CORRELATED_DISCONNECT_WINDOW_MS · DIAL_BURST_CAP_PER_WINDOW · EVICTION_FAILURE_WEIGHT · MIN_EVICTION_EVENTS_FOR_BAD · POST_SWITCH_SETTLE_GRACE_MS · EVICTION_CORROBORATION_WINDOW_MS · SAME_NODE_REPIN_FALSE_EVICTION_MS · SHORT_LIVED_UPTIME_MS · SHORT_LIVED_EVICTION_WINDOW_MS · SHORT_LIVED_EVICTION_THRESHOLD · DAILY_EVICTION_THRESHOLD · SOLID_MAX_EVICTIONS_72H · ISOLATED_DISCONNECT_RETIRE_THRESHOLD · ISOLATED_DISCONNECT_DEGRADED_THRESHOLD · GOOD_MAX_FAILURE_RATE · SINGLE_FAILURE_BUCKET2_MAX_RATE ·
+//          BAD_RECENT_DAYS · CORRELATED_DISCONNECT_WINDOW_MS · DIAL_BURST_CAP_PER_WINDOW · EVICTION_FAILURE_WEIGHT · LOCAL_NETWORK_GRACE_MS · MIN_EVICTION_EVENTS_FOR_BAD · POST_SWITCH_SETTLE_GRACE_MS · EVICTION_CORROBORATION_WINDOW_MS · SAME_NODE_REPIN_FALSE_EVICTION_MS · SHORT_LIVED_UPTIME_MS · SHORT_LIVED_EVICTION_WINDOW_MS · SHORT_LIVED_EVICTION_THRESHOLD · DAILY_EVICTION_THRESHOLD · SOLID_MAX_EVICTIONS_72H · ISOLATED_DISCONNECT_RETIRE_THRESHOLD · ISOLATED_DISCONNECT_DEGRADED_THRESHOLD · GOOD_MAX_FAILURE_RATE · SINGLE_FAILURE_BUCKET2_MAX_RATE ·
 //          emptyEvidenceLedger · openEventWindow · recordCursorLogEvent · pruneEvidenceLedger · scoreNodeEvidence · isSolidEvidence · isHealthyReplacementEvidence · rankByEvidence · parseEvidenceLedger
-// [POS] 节点稳定度台账的事件分发与窗口门禁纯逻辑（v15）：把路由、拨号失败（30 秒单窗限额防并发端口放大误杀）、客户端断连（委托 cursorNodeEvidenceRoute 按组隔离并守卫 60 秒切叶站稳期，委托 cursorNodeEvidenceDisconnect 记录 ±60 秒跨节点群体波动免责且与强换 5 分钟联合去重的单节点孤立真实业务断连）与稳定池钉住/强换事件（委托 cursorNodeEvidenceEviction 严格按真实故障佐证分流）写入按日/滚动窗台账，并统一转出 schema 与 score 入口。
+// [POS] 节点稳定度台账的事件分发与窗口门禁纯逻辑（v16）：把路由、拨号失败（30 秒单窗限额防并发端口放大误杀，并守卫本机 IPv4 断网后 30 秒恢复宽限窗）、客户端断连（委托 cursorNodeEvidenceRoute 按组隔离并守卫 60 秒切叶站稳期，委托 cursorNodeEvidenceDisconnect 记录 ±60 秒跨节点群体波动免责且与强换 5 分钟联合去重的单节点孤立真实业务断连）与稳定池钉住/强换事件（委托 cursorNodeEvidenceEviction 严格按真实故障佐证记账、未佐证纯探针零记账）写入按日/滚动窗台账，并统一转出 schema 与 score 入口。
 
 import {
   noteCorrelatedClientDisconnect,
@@ -33,7 +33,7 @@ import {
   updateGroupLastRoute
 } from './cursorNodeEvidenceRoute'
 import type { DialBurstState, EvidenceLedger, NodeTally } from './cursorNodeEvidenceSchema'
-import { EVICTION_RETENTION_MS, SHORT_LIVED_EVICTION_WINDOW_MS } from './cursorNodeEvidenceScore'
+import { EVICTION_RETENTION_MS } from './cursorNodeEvidenceScore'
 import { CURSOR_DEDICATED_GROUP_NAME, isCursorDedicatedGroupName } from './cursorProxyGroup'
 import { originalNodeNameOf } from './cursorStablePoolCore'
 
@@ -83,6 +83,8 @@ export {
 const DAY_MS = 24 * 60 * 60_000
 const FAILURE_DEDUPE_MS = 30_000
 const STARTUP_GRACE_MS = 60_000
+/** 本机 IPv4 路由中断后的恢复宽限窗（30 秒）：屏蔽网卡半恢复期滞后 `i/o timeout` 与误触发强换，避免污蔑在位节点。 */
+export const LOCAL_NETWORK_GRACE_MS = 30_000
 const RETENTION_DAYS = 21
 const FAILURE_MEMORY_PRUNE_SIZE = 128
 const FUTURE_TOLERANCE_MS = 5 * 60_000
@@ -188,6 +190,11 @@ export function recordCursorLogEvent(
     return
   }
 
+  if (event.kind === 'local-network-down') {
+    ledger.lastLocalNetworkDownAtMs = Math.max(ledger.lastLocalNetworkDownAtMs, event.atMs)
+    return
+  }
+
   if (event.kind === 'route') {
     const poolLeaf = originalNodeNameOf(event.leaf)
     const leaf = poolLeaf ?? event.leaf
@@ -238,6 +245,11 @@ export function recordCursorLogEvent(
     ledger.lastStartupAtMs > 0 &&
     event.atMs >= ledger.lastStartupAtMs &&
     event.atMs - ledger.lastStartupAtMs <= STARTUP_GRACE_MS
+  const inLocalNetworkGrace =
+    ledger.lastLocalNetworkDownAtMs > 0 &&
+    event.atMs >= ledger.lastLocalNetworkDownAtMs &&
+    event.atMs - ledger.lastLocalNetworkDownAtMs <= LOCAL_NETWORK_GRACE_MS
+  const inGrace = inStartupGrace || inLocalNetworkGrace
 
   if (event.kind === 'pool-eviction') {
     const pinGroup = event.group ?? CURSOR_DEDICATED_GROUP_NAME
@@ -246,7 +258,7 @@ export function recordCursorLogEvent(
       ? (originalNodeNameOf(event.nextNode) ?? event.nextNode)
       : undefined
     delete ledger.pendingConfirmedDeads[pinGroup]
-    if (!inStartupGrace) {
+    if (!inGrace) {
       recordPoolEvictionEvent(ledger, pinGroup, leaf, event.atMs, {
         degraded: event.degraded,
         confirmedDead: event.confirmedDead,
@@ -262,7 +274,7 @@ export function recordCursorLogEvent(
     return
   }
 
-  if (inStartupGrace) {
+  if (inGrace) {
     return
   }
 
@@ -314,13 +326,7 @@ export function pruneEvidenceLedger(ledger: EvidenceLedger, nowMs: number): void
       delete ledger.days[day]
     }
   }
-  pruneEvictionState(
-    ledger,
-    nowMs,
-    EVICTION_RETENTION_MS,
-    SHORT_LIVED_EVICTION_WINDOW_MS,
-    FUTURE_TOLERANCE_MS
-  )
+  pruneEvictionState(ledger, nowMs, EVICTION_RETENTION_MS, FUTURE_TOLERANCE_MS)
   pruneClientDisconnects(ledger, nowMs, EVICTION_RETENTION_MS, FUTURE_TOLERANCE_MS)
   pruneExpiredRouteGrace(ledger.lastRoute, nowMs)
   const minBucket = Math.floor((nowMs - FAILURE_DEDUPE_MS * 2) / FAILURE_DEDUPE_MS)

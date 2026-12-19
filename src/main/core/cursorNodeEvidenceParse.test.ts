@@ -71,13 +71,32 @@ describe('parseCursorLogLine', () => {
       })
     })
 
-    it('drops failures caused by the local network', () => {
+    it('emits local-network-down for IPv4/host local network failures (any group) and drops IPv6-only unreachable targets', () => {
       for (const error of [
         'connect: network is unreachable',
         'dial tcp: connect: no route to host',
-        'Network is down'
+        'Network is down',
+        'write udp [::]:54321->35.78.85.68:27004: sendmsg: network is unreachable'
       ]) {
-        assert.equal(parseCursorLogLine(failure('api2.cursor.sh', error)), undefined, error)
+        assert.deepEqual(
+          parseCursorLogLine(failure('api2.cursor.sh', error)),
+          { kind: 'local-network-down', atMs: AT_MS },
+          error
+        )
+      }
+      // 非 Cursor 分组的本机 IPv4 无路由同样标志整机断网，触发 30 秒恢复宽限窗
+      const grokUnreach = `time="${TIME}" level=warning msg="[TCP] dial grok 专用 (match DomainSuffix/grok.com) 127.0.0.1:49748(Sparkle) --> grok.com:443 error: dial tcp 1.2.3.4:443: connect: network is unreachable"`
+      assert.deepEqual(parseCursorLogLine(grokUnreach), {
+        kind: 'local-network-down',
+        atMs: AT_MS
+      })
+      // 纯 IPv6 目标地址不可达不代表本机 IPv4 断网，仅丢弃不触发全局宽限
+      for (const ipv6Error of [
+        'dial tcp [2606:4700::1]:443: connect: network is unreachable',
+        'dial tcp6 [2606:4700::1]:443: connect: no route to host',
+        'write udp [::]:54321->[2606:4700::1]:443: sendmsg: network is unreachable'
+      ]) {
+        assert.equal(parseCursorLogLine(failure('api2.cursor.sh', ipv6Error)), undefined, ipv6Error)
       }
     })
 
@@ -154,6 +173,8 @@ describe('parseCursorClientLogLine', () => {
       '2026-12-15 20:58:04.968 [warning] [AGENT_ERROR_DIAGNOSTICS] decision=THROW RetriableError {"transportFailureKind":"socket_reset","connectCause":{"code":"EAI_AGAIN","name":"Error"}}',
       '2026-12-16 10:34:24.214 [warning] [AGENT_ERROR_DIAGNOSTICS] decision=THROW RetriableError {"transportFailureKind":"socket_reset","connectCause":{"code":"ERR_HTTP2_STREAM_ERROR","name":"Error"}}',
       '2026-12-16 10:34:24.214 [warning] [AGENT_ERROR_DIAGNOSTICS] countAsTransportError=true {"transportFailureKind":"socket_reset","errorMessage":"NGHTTP2_INTERNAL_ERROR"}',
+      '2026-12-16 10:34:24.214 [warning] [AGENT_ERROR_DIAGNOSTICS] decision=THROW RetriableError {"transportFailureKind":"socket_reset","errorMessage":"NGHTTP2_REFUSED_STREAM"}',
+      '2026-12-19 11:03:44.204 [warning] [AGENT_ERROR_DIAGNOSTICS] decision=THROW RetriableError {"transportFailureKind":"socket_reset","stallAborted":false,"abortOrigin":"none","connectCause":{"code":"ERR_STREAM_PREMATURE_CLOSE","name":"Error"},"connectCode":"Unknown"}',
       'not-a-timestamp [warning] [AGENT_ERROR_DIAGNOSTICS] countAsTransportError=true {"transportFailureKind":"socket_reset"}'
     ]) {
       assert.equal(parseCursorClientLogLine(line), undefined, line)
@@ -165,18 +186,19 @@ describe('parseCursorMoltenLogLine', () => {
   const ts = '2026-12-16T08:16:20.705Z'
   const expectedMs = Date.parse(ts)
 
-  it('parses timeout and reset agent.turn.outcome lines from Molten logs', () => {
+  it('parses timeout and reset agent.turn.outcome lines from Molten logs while excluding ERR_STREAM_PREMATURE_CLOSE', () => {
     const timeoutLine = `${ts} [engine] info [composer] agent.turn.outcome {"outcome":"error","error_type":"non_retriable","error_code":"unavailable","transport_error":"timeout"}`
     const resetLine = `${ts} [engine] info [composer] agent.turn.outcome {"outcome":"error","error_type":"non_retriable","error_code":"aborted","transport_error":"reset","transport_code":"ECONNRESET"}`
     const prematureLine = `${ts} [engine] info [composer] agent.turn.outcome {"outcome":"error","error_type":"non_retriable","error_code":"unknown","transport_error":"reset","transport_code":"ERR_STREAM_PREMATURE_CLOSE"}`
 
-    for (const line of [timeoutLine, resetLine, prematureLine]) {
+    for (const line of [timeoutLine, resetLine]) {
       assert.deepEqual(
         parseCursorMoltenLogLine(line),
         { kind: 'client-disconnect', atMs: expectedMs },
         line
       )
     }
+    assert.equal(parseCursorMoltenLogLine(prematureLine), undefined)
   })
 
   it('ignores server H2 resets, local unreach/dns, refused, quota errors, and successful Molten outcomes', () => {

@@ -6,9 +6,9 @@
 // [OUTPUT] EVICTION_DEDUPE_MS · SAME_NODE_REPIN_FALSE_EVICTION_MS · EVICTION_CORROBORATION_WINDOW_MS ·
 //          hasRecentNodeFailure · recordPoolEvictionEvent · escalatePendingProbeEviction ·
 //          tryEscalateDisconnectEviction · rollbackPoolEviction · pruneEvictionState
-// [POS] 节点稳定度台账的稳定池强换状态机纯逻辑：严格区分真实业务故障佐证强换与未佐证纯探针强换——
+// [POS] 节点稳定度台账的稳定池强换状态机纯逻辑：严格以真实业务故障损失为准——
 //       仅经真实故障（degraded switch 或 ±60 秒内真实客户端断连/拨号失败）佐证的强换才落入 `poolEvictions` 并计 10x；
-//       未佐证纯探针强换仅按 1x 轻权记账并挂 60 秒后验佐证窗（其中短命探针死另记 24h 短命警戒时间戳以保留连死熔断，不污染实损强换计数）；
+//       未佐证纯探针强换零预扣分、零短命记账，仅挂 60 秒后验佐证窗（窗内命中真实故障即补升为实损，否则静默过期）；
 //       同时负责 5 分钟成对日志去重、30 秒同节点回钉误报回滚及状态窗裁剪。
 
 import { removeNearbyClientDisconnects } from './cursorNodeEvidenceDisconnect'
@@ -31,7 +31,7 @@ export const EVICTION_DEDUPE_MS = 5 * 60_000
 /** `pin lost on X, confirmed dead` 后 30 秒内未切走而立刻重新 `pinned X`，属于本机断网/清路由误报，撤销该次强换记账。 */
 export const SAME_NODE_REPIN_FALSE_EVICTION_MS = 30_000
 
-/** 纯探针强换的前后真实业务佐证窗口（±60 秒，与切叶站稳期对齐）：窗口内有真实断连或拨号失败即从 1x 升级为 10x 并正式写入 `poolEvictions`。 */
+/** 纯探针强换的前后真实业务佐证窗口（±60 秒，与切叶站稳期对齐）：窗口内有真实断连或拨号失败即升格为实损强换（`tally[2] += 1`）并写入 `poolEvictions`。 */
 export const EVICTION_CORROBORATION_WINDOW_MS = POST_SWITCH_SETTLE_GRACE_MS
 
 const dayKey = (atMs: number): string => new Date(atMs).toISOString().slice(0, 10)
@@ -55,35 +55,6 @@ function appendCorroboratedEviction(
   return true
 }
 
-function appendShortLivedProbeEviction(
-  probes: Record<string, number[]>,
-  node: string,
-  atMs: number
-): void {
-  const list = (probes[node] ??= [])
-  if (list.some((prevAtMs) => Math.abs(atMs - prevAtMs) < EVICTION_DEDUPE_MS)) {
-    return
-  }
-  list.push(atMs)
-}
-
-function removeShortLivedProbeEviction(
-  probes: Record<string, number[]>,
-  node: string,
-  atMs: number
-): void {
-  const list = probes[node]
-  if (!list) {
-    return
-  }
-  const kept = list.filter((ts) => ts !== atMs)
-  if (kept.length > 0) {
-    probes[node] = kept
-  } else {
-    delete probes[node]
-  }
-}
-
 function findRecentPendingProbeGroup(
   ledger: EvidenceLedger,
   node: string,
@@ -99,14 +70,7 @@ function findRecentPendingProbeGroup(
 
 function isDuplicateEviction(ledger: EvidenceLedger, node: string, atMs: number): boolean {
   const recorded = ledger.poolEvictions[node]
-  if (recorded?.some(([prevAtMs]) => Math.abs(atMs - prevAtMs) < EVICTION_DEDUPE_MS)) {
-    return true
-  }
-  const shortProbes = ledger.shortLivedProbeEvictions[node]
-  if (shortProbes?.some((prevAtMs) => Math.abs(atMs - prevAtMs) < EVICTION_DEDUPE_MS)) {
-    return true
-  }
-  return false
+  return Boolean(recorded?.some(([prevAtMs]) => Math.abs(atMs - prevAtMs) < EVICTION_DEDUPE_MS))
 }
 
 export function hasRecentNodeFailure(ledger: EvidenceLedger, node: string, atMs: number): boolean {
@@ -118,7 +82,7 @@ export function hasRecentNodeFailure(ledger: EvidenceLedger, node: string, atMs:
   )
 }
 
-/** 60 秒后验佐证命中：把 1x 纯探针强换升格为 10x 实损并正式写入 `poolEvictions`（幂等，单次强换只升格一次）。 */
+/** 60 秒后验佐证命中：把未佐证纯探针强换升格为实损强换（`tally[2] += 1`）并写入 `poolEvictions`（幂等，单次强换只升格一次）。 */
 export function escalatePendingProbeEviction(
   ledger: EvidenceLedger,
   group: string,
@@ -148,12 +112,7 @@ export function escalatePendingProbeEviction(
     return undefined
   }
   if (!pending.escalated) {
-    const tally = tallyOf(ledger, pending.atMs, pending.node)
-    if (tally[1] > 0) {
-      tally[1] -= 1
-    }
-    tally[2] += 1
-    removeShortLivedProbeEviction(ledger.shortLivedProbeEvictions, pending.node, pending.atMs)
+    tallyOf(ledger, pending.atMs, pending.node)[2] += 1
     appendCorroboratedEviction(ledger.poolEvictions, pending.node, pending.atMs, pending.shortLived)
     removeNearbyClientDisconnects(
       ledger.clientDisconnects,
@@ -194,7 +153,7 @@ export interface PoolEvictionBookingOptions {
 
 /**
  * 记账一条稳定池强换事件（含成对日志去重、佐证分流与回钉撤销追踪）。
- * 只有经过真实故障佐证的强换才落入 `poolEvictions` 与 10x；纯探针强换仅记 1x 并挂 60 秒观察窗。
+ * 只有经过真实故障佐证的强换才落入 `poolEvictions` 与 10x；纯探针强换零预扣分，仅挂 60 秒观察窗。
  */
 export function recordPoolEvictionEvent(
   ledger: EvidenceLedger,
@@ -227,11 +186,7 @@ export function recordPoolEvictionEvent(
     tallyOf(ledger, atMs, leaf)[2] += 1
     delete ledger.pendingProbeEvictions[pinGroup]
   } else {
-    tallyOf(ledger, atMs, leaf)[1] += 1
     ledger.pendingProbeEvictions[pinGroup] = { node: leaf, atMs, shortLived }
-    if (shortLived === 1) {
-      appendShortLivedProbeEviction(ledger.shortLivedProbeEvictions, leaf, atMs)
-    }
   }
 
   if (options.confirmedDead && !options.hasNextLeaf) {
@@ -243,17 +198,19 @@ export function recordPoolEvictionEvent(
   }
 }
 
-/** 30 秒内同组同节点回钉（本机断网/清路由误报）：对称回滚已实损或未升格的纯探针强换记账。 */
+/** 30 秒内同组同节点回钉（本机断网/清路由误报）：撤销已入账的实损强换或待观察的纯探针窗口。 */
 export function rollbackPoolEviction(
   ledger: EvidenceLedger,
   pinGroup: string,
   pending: PendingConfirmedDead
 ): void {
+  let removedCorroborated = false
   const list = ledger.poolEvictions[pending.node]
   if (list) {
     for (let i = list.length - 1; i >= 0; i -= 1) {
       if (list[i][0] === pending.atMs) {
         list.splice(i, 1)
+        removedCorroborated = true
         break
       }
     }
@@ -261,26 +218,16 @@ export function rollbackPoolEviction(
       delete ledger.poolEvictions[pending.node]
     }
   }
-  removeShortLivedProbeEviction(ledger.shortLivedProbeEvictions, pending.node, pending.atMs)
 
   const probe = ledger.pendingProbeEvictions[pinGroup]
-  const wasUnescalatedLight =
-    probe !== undefined &&
-    probe.node === pending.node &&
-    probe.atMs === pending.atMs &&
-    !probe.escalated
   if (probe && probe.node === pending.node && probe.atMs === pending.atMs) {
     delete ledger.pendingProbeEvictions[pinGroup]
   }
-  const tally = ledger.days[dayKey(pending.atMs)]?.[pending.node]
-  if (!tally) {
+  if (!removedCorroborated) {
     return
   }
-  if (wasUnescalatedLight) {
-    if (tally[1] > 0) {
-      tally[1] -= 1
-    }
-  } else if (tally[2] > 0) {
+  const tally = ledger.days[dayKey(pending.atMs)]?.[pending.node]
+  if (tally && tally[2] > 0) {
     tally[2] -= 1
   }
 }
@@ -289,7 +236,6 @@ export function pruneEvictionState(
   ledger: EvidenceLedger,
   nowMs: number,
   evictionRetentionMs: number,
-  shortLivedWindowMs: number,
   futureToleranceMs: number
 ): void {
   const evictionFloor = nowMs - evictionRetentionMs
@@ -300,15 +246,6 @@ export function pruneEvictionState(
       ledger.poolEvictions[node] = kept
     } else {
       delete ledger.poolEvictions[node]
-    }
-  }
-  const shortFloor = nowMs - shortLivedWindowMs
-  for (const [node, records] of Object.entries(ledger.shortLivedProbeEvictions)) {
-    const kept = records.filter((atMs) => atMs >= shortFloor && atMs <= ceiling)
-    if (kept.length > 0) {
-      ledger.shortLivedProbeEvictions[node] = kept
-    } else {
-      delete ledger.shortLivedProbeEvictions[node]
     }
   }
   for (const [group, pending] of Object.entries(ledger.pendingConfirmedDeads)) {

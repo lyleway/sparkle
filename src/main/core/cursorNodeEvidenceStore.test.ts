@@ -512,7 +512,12 @@ describe('cursorNodeEvidenceStore', () => {
       const daemonLog = path.join(daemonDir, 'daemon.log')
       const daemonDisconnect = `${new Date(start + 80_000).toISOString()} WARN @anysphere/agent-client:turn-runner: [AGENT_ERROR_DIAGNOSTICS] requestId=r1 decision=THROW RetriableError {"decision":"THROW RetriableError","transportFailureKind":"socket_reset","stallAborted":false,"abortOrigin":"none","connectCode":"Unavailable"}`
       const daemonCanceled = `${new Date(start + 130_000).toISOString()} WARN @anysphere/agent-client:turn-runner: [AGENT_ERROR_DIAGNOSTICS] requestId=r2 decision=THROW RetriableError {"decision":"THROW RetriableError","transportFailureKind":"socket_reset","stallAborted":false,"abortOrigin":"none","connectCode":"Canceled"}`
-      writeFileSync(daemonLog, `${daemonDisconnect}\n${daemonCanceled}\n`, 'utf8')
+      const daemonPrematureClose = `${new Date(start + 180_000).toISOString()} WARN @anysphere/agent-client:turn-runner: [AGENT_ERROR_DIAGNOSTICS] requestId=r3 decision=THROW RetriableError {"decision":"THROW RetriableError","transportFailureKind":"socket_reset","stallAborted":false,"abortOrigin":"none","connectCause":{"code":"ERR_STREAM_PREMATURE_CLOSE","name":"Error"},"connectCode":"Unknown"}`
+      writeFileSync(
+        daemonLog,
+        `${daemonDisconnect}\n${daemonCanceled}\n${daemonPrematureClose}\n`,
+        'utf8'
+      )
       utimesSync(daemonLog, NOW / 1000, NOW / 1000)
 
       const moltenDir = path.join(root, 'Cursor3-data', 'molten', 'logs')
@@ -526,20 +531,34 @@ describe('cursorNodeEvidenceStore', () => {
       utimesSync(moltenLog, NOW / 1000, NOW / 1000)
 
       const evidence = await refresh()
-      // 2 条成功路由 + 1 条来自 daemon.log 的真实 Unavailable 断连（Canceled 已被排除）
+      // 2 条成功路由 + 1 条来自 daemon.log 的真实 Unavailable 断连（Canceled 与 ERR_STREAM_PREMATURE_CLOSE 均已排除）
       assert.equal(evidence.get('荷兰 JMS-s5')?.attempts, 3)
       assert.ok(Math.abs((evidence.get('荷兰 JMS-s5')?.failureRate ?? 0) - 1 / 3) < 1e-6)
     })
   })
 
   describe('Sparkle app-*.log pool evictions', () => {
-    it('reads [CursorStablePool] pin & eviction history from app logs: bans repeated short-lived (<45m) deaths while sparing long-lived veterans', async () => {
+    it('reads [CursorStablePool] pin & eviction history from app logs: bans corroborated short-lived (<45m) deaths while sparing uncorroborated probe-only evictions and local-network-down recovery storms', async () => {
       const start = NOW - 600_000
+      const usEv1Ms = NOW - 30 * 60_000
+      const usEv2Ms = NOW - 10 * 60_000
+      const netDownMs = NOW - 5 * 60_000
+      const formatCoreTs = (ms: number): string => new Date(ms).toISOString()
       writeLog(
         'core-2026-12-14.log',
         [
           ...traffic('美国 02', start, 3500, 0).lines,
-          ...traffic('日本JP-HY2', start + 1000, 12_000, 0).lines
+          ...traffic('日本JP-HY2', start + 1000, 12_000, 0).lines,
+          ...traffic('韩国 01', start + 2000, 4000, 0).lines,
+          // 美国 02 两次短命死亡均有真实拨号失败佐证
+          `time="${formatCoreTs(usEv1Ms - 10_000)}" level=info msg="[TCP] 198.18.0.1:41001(Cursor) --> api2.cursor.sh:443 match ProcessPathRegex(/Applications/Cursor主\\\\.app/) using 🎯 Cursor 主专用[稳定池·美国 02]"`,
+          `time="${formatCoreTs(usEv1Ms - 5_000)}" level=warning msg="[TCP] dial 🎯 Cursor 主专用 (match ProcessPathRegex) 198.18.0.1:41002(Cursor) --> api2.cursor.sh:443 error: dial tcp: connection reset by peer"`,
+          `time="${formatCoreTs(usEv2Ms - 10_000)}" level=info msg="[TCP] 198.18.0.1:41003(Cursor) --> api2.cursor.sh:443 match ProcessPathRegex(/Applications/Cursor主\\\\.app/) using 🎯 Cursor 主专用[稳定池·美国 02]"`,
+          `time="${formatCoreTs(usEv2Ms - 5_000)}" level=warning msg="[TCP] dial 🎯 Cursor 主专用 (match ProcessPathRegex) 198.18.0.1:41004(Cursor) --> api2.cursor.sh:443 error: dial tcp: connection reset by peer"`,
+          // 韩国 01 遭遇本机 IPv4 断网后 4 秒的滞后 i/o timeout，必须被 30s 宽限窗完全免疫
+          `time="${formatCoreTs(netDownMs - 5_000)}" level=info msg="[TCP] 198.18.0.1:42001(Cursor) --> api2.cursor.sh:443 match ProcessPathRegex(/Applications/Cursor主\\\\.app/) using 🎯 Cursor 主专用[稳定池·韩国 01]"`,
+          `time="${formatCoreTs(netDownMs)}" level=warning msg="[TCP] dial grok 专用 (match DomainSuffix/grok.com) 127.0.0.1:49748(Sparkle) --> grok.com:443 error: dial tcp 1.2.3.4:443: connect: network is unreachable"`,
+          `time="${formatCoreTs(netDownMs + 4_000)}" level=warning msg="[TCP] dial 🎯 Cursor 主专用 (match ProcessPathRegex) 198.18.0.1:42002(Cursor) --> api2.cursor.sh:443 error: dial tcp 5.6.7.8:443: i/o timeout"`
         ],
         NOW / 1000
       )
@@ -547,11 +566,16 @@ describe('cursorNodeEvidenceStore', () => {
       const vetEv1 = new Date(NOW - 3 * 60 * 60_000).toISOString()
       const vetPin2 = new Date(NOW - 2 * 60 * 60_000).toISOString()
       const vetEv2 = new Date(NOW - 60 * 60_000).toISOString()
+      const krPin1 = new Date(NOW - 95 * 60_000).toISOString()
+      const krEv1 = new Date(NOW - 85 * 60_000).toISOString()
+      const krPin2 = new Date(NOW - 75 * 60_000).toISOString()
+      const krEv2 = new Date(NOW - 65 * 60_000).toISOString()
       const usPin1 = new Date(NOW - 45 * 60_000).toISOString()
-      const ev1 = new Date(NOW - 30 * 60_000).toISOString()
-      const ev1Dup = new Date(NOW - 30 * 60_000 + 1000).toISOString()
+      const ev1 = new Date(usEv1Ms).toISOString()
+      const ev1Dup = new Date(usEv1Ms + 1000).toISOString()
       const usPin2 = new Date(NOW - 20 * 60_000).toISOString()
-      const ev2 = new Date(NOW - 10 * 60_000).toISOString()
+      const ev2 = new Date(usEv2Ms).toISOString()
+      const netDownEv = new Date(netDownMs + 12_000).toISOString()
       writeLog(
         'app-2026-12-14.log',
         [
@@ -559,11 +583,16 @@ describe('cursorNodeEvidenceStore', () => {
           `${vetEv1} [CursorStablePool]: pin lost on 日本JP-HY2, confirmed dead; following the pool's fallback`,
           `${vetPin2} [CursorStablePool]: pinned 日本JP-HY2`,
           `${vetEv2} [CursorStablePool]: pin lost on 日本JP-HY2, confirmed dead; following the pool's fallback`,
-          `${usPin1} [CursorStablePool]: pinned 美国 02`,
-          `${ev1} [CursorStablePool]: pin lost on 美国 02, confirmed dead; following the pool's fallback`,
-          `${ev1Dup} [CursorStablePool]: pinned 日本 01 (left 美国 02)`,
-          `${usPin2} [CursorStablePool]: pinned 美国 02`,
-          `${ev2} [CursorStablePool]: pinned 日本 01 (left 美国 02)`
+          `${krPin1} [CursorStablePool]: [🎯 Cursor Latest 专用] pinned 韩国 01`,
+          `${krEv1} [CursorStablePool]: [🎯 Cursor Latest 专用] pin lost on 韩国 01, confirmed dead; switched to 日本JP-HY2`,
+          `${krPin2} [CursorStablePool]: [🎯 Cursor Latest 专用] pinned 韩国 01`,
+          `${krEv2} [CursorStablePool]: [🎯 Cursor Latest 专用] pin lost on 韩国 01, confirmed dead; switched to 日本JP-HY2`,
+          `${usPin1} [CursorStablePool]: [🎯 Cursor 主专用] pinned 美国 02`,
+          `${ev1} [CursorStablePool]: [🎯 Cursor 主专用] pin lost on 美国 02, confirmed dead; following the pool's fallback`,
+          `${ev1Dup} [CursorStablePool]: [🎯 Cursor 主专用] pinned 日本 01 (left 美国 02)`,
+          `${usPin2} [CursorStablePool]: [🎯 Cursor 主专用] pinned 美国 02`,
+          `${ev2} [CursorStablePool]: [🎯 Cursor 主专用] pinned 日本 01 (left 美国 02)`,
+          `${netDownEv} [CursorStablePool]: [🎯 Cursor 主专用] pin lost on 韩国 01, confirmed dead; switched to 日本JP-HY2`
         ],
         NOW / 1000
       )
@@ -571,12 +600,17 @@ describe('cursorNodeEvidenceStore', () => {
       const evidence = await refresh()
       assert.equal(evidence.get('美国 02')?.tier, 'bad')
       assert.equal(evidence.get('美国 02')?.shortLivedEvictions24h, 2)
+      assert.equal(persisted().poolEvictions['美国 02']?.length, 2)
+      // 无真实故障佐证的长寿/短命纯探针强换与断网宽限期内事件均零污蔑
       assert.equal(evidence.get('日本JP-HY2')?.tier, 'proven')
       assert.equal(evidence.get('日本JP-HY2')?.shortLivedEvictions24h, 0)
       assert.equal(evidence.get('日本JP-HY2')?.evictions72h, 0)
-      assert.equal(persisted().shortLivedProbeEvictions['美国 02']?.length, 2)
-      assert.equal(persisted().poolEvictions['美国 02'], undefined)
+      assert.equal(evidence.get('日本JP-HY2')?.failureRate, 0)
+      assert.equal(evidence.get('韩国 01')?.tier, 'proven')
+      assert.equal(evidence.get('韩国 01')?.shortLivedEvictions24h, 0)
+      assert.equal(evidence.get('韩国 01')?.failureRate, 0)
       assert.equal(persisted().poolEvictions['日本JP-HY2'], undefined)
+      assert.equal(persisted().poolEvictions['韩国 01'], undefined)
     })
   })
 })

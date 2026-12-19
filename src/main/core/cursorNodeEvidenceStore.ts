@@ -66,6 +66,7 @@ interface LogSourceFile {
 
 const EVENT_KIND_ORDER: Readonly<Record<CursorLogEvent['kind'], number>> = {
   startup: 0,
+  'local-network-down': 0,
   route: 1,
   failure: 2,
   'client-disconnect': 3,

@@ -4,6 +4,7 @@ import {
   BAD_RECENT_DAYS,
   DIAL_BURST_CAP_PER_WINDOW,
   emptyEvidenceLedger,
+  LOCAL_NETWORK_GRACE_MS,
   openEventWindow,
   parseEvidenceLedger,
   pruneEvidenceLedger,
@@ -308,7 +309,7 @@ describe('the event window', () => {
       { kind: 'pool-eviction', atMs: NOON + 125_000, node: 'US02', degraded: true },
       // 1 秒后的 (left US02) 去重不重复记强换，同时把下一任 JP01 设为 activePoolPin
       eviction(NOON + 126_000, 'US02', 'JP01'),
-      // JP01 存活 60 分钟（>= 45 分钟）且无真实业务故障 → 纯探针无损强换：不入 poolEvictions，仅记 1x 轻权
+      // JP01 存活 60 分钟（>= 45 分钟）且无真实业务故障 → 纯探针无损强换：零扣分、不入 poolEvictions
       eviction(NOON + 126_000 + 60 * 60_000, 'JP01', 'US02'),
       // 无前序 pin（被 startup 清空）时的真实 degraded 强换不误判短命 (shortLived=0)
       startup(NOON + 3 * 60 * 60_000),
@@ -326,7 +327,7 @@ describe('the event window', () => {
       [NOON + 3 * 60 * 60_000 + 120_000, 0]
     ])
     assert.equal(ledger.poolEvictions['JP01'], undefined)
-    assert.deepEqual(ledger.days['2026-12-14'], { US02: [0, 0, 2], JP01: [0, 1, 0] })
+    assert.deepEqual(ledger.days['2026-12-14'], { US02: [0, 0, 2] })
   })
 
   it('bootstraps activePoolPin from first pool route after restart without overwriting an already-pinned node during failover', () => {
@@ -341,12 +342,57 @@ describe('the event window', () => {
       eviction(t0 + 10 * 60_000 + 1_000, 'JP02', 'TW02')
     )
 
+    // 纯探针无真实故障佐证不落 poolEvictions、不扣分，但保留 shortLived=1 的 60s 后验观察窗
     assert.equal(ledger.poolEvictions['JP02'], undefined)
-    assert.deepEqual(ledger.shortLivedProbeEvictions['JP02'], [t0 + 10 * 60_000])
+    assert.deepEqual(ledger.pendingProbeEvictions[GROUP], {
+      node: 'JP02',
+      atMs: t0 + 10 * 60_000,
+      shortLived: 1
+    })
+    assert.deepEqual(ledger.days['2026-12-14'], { JP02: [1, 0, 0], TW02: [1, 0, 0] })
     assert.deepEqual(ledger.activePoolPins['🎯 Cursor 主专用'], {
       node: 'TW02',
       atMs: t0 + 10 * 60_000 + 1_000
     })
+    // 若 60 秒内收到真实断连，立刻升格为短命实损强换（shortLived=1）
+    recordCursorLogEvent(
+      ledger,
+      { kind: 'client-disconnect', atMs: t0 + 10 * 60_000 + 5_000, group: GROUP },
+      ANYTIME
+    )
+    assert.deepEqual(ledger.poolEvictions['JP02'], [[t0 + 10 * 60_000, 1]])
+    assert.deepEqual(ledger.days['2026-12-14']['JP02'], [1, 0, 1])
+  })
+
+  it('exempts dial failures, client disconnects, and evictions during LOCAL_NETWORK_GRACE_MS (30s) after IPv4 local-network-down', () => {
+    const t0 = NOON
+    const ledger = ledgerOf(
+      pin(t0 - 10 * 60_000, 'JP02'),
+      route(t0 - 1_000, poolNodeNameOf('JP02')),
+      { kind: 'local-network-down', atMs: t0 },
+      // 4s 后网卡半恢复期滞后 i/o timeout 与 12s 后 DarkWake confirmed dead 均必须免责，但仍更新 activePoolPins 到下一任
+      failure(t0 + 4_000, '198.18.0.1:50001>api2.cursor.sh'),
+      { kind: 'client-disconnect', atMs: t0 + 8_000, group: GROUP },
+      {
+        kind: 'pool-eviction',
+        atMs: t0 + 12_000,
+        group: GROUP,
+        node: 'JP02',
+        nextNode: 'KR01',
+        confirmedDead: true
+      },
+      // 过 30s 宽限后，真正的拨号失败恢复正常记账
+      route(t0 + LOCAL_NETWORK_GRACE_MS + 1_000, poolNodeNameOf('KR01')),
+      failure(t0 + LOCAL_NETWORK_GRACE_MS + 2_000, '198.18.0.1:50002>api2.cursor.sh')
+    )
+
+    assert.deepEqual(ledger.days['2026-12-14'], {
+      JP02: [1, 0, 0],
+      KR01: [1, 1, 0]
+    })
+    assert.equal(ledger.poolEvictions['JP02'], undefined)
+    assert.equal(ledger.clientDisconnects['JP02'], undefined)
+    assert.deepEqual(ledger.activePoolPins[GROUP], { node: 'KR01', atMs: t0 + 12_000 })
   })
 })
 
@@ -488,24 +534,62 @@ describe('scoreNodeEvidence', () => {
     assert.equal(score(emptyEvidenceLedger(), 'A'), undefined)
   })
 
-  it('scores evictions into Wilson smoothly, bans 2+ short-lived (<45m) evictions in 24h, and never misbans high-volume veterans or single-eviction novices', () => {
-    // 1) 短命连死节点（哪怕老本很厚，连续 2 次在位不足 45 分钟即挂）→ 突破历史惯性判 bad
+  it('scores evictions into Wilson smoothly, bans 2+ corroborated short-lived (<45m) evictions in 24h, and never misbans high-volume veterans or single-eviction novices', () => {
+    // 1) 短命连死节点（经真实故障佐证，哪怕老本很厚，连续 2 次在位不足 45 分钟即挂）→ 突破历史惯性判 bad
     const shortLived = withTally(emptyEvidenceLedger(), NOON, 'JP01', 25_000, 0)
     recordCursorLogEvent(shortLived, pin(NOON - 50 * 60_000, 'JP01'), ANYTIME)
-    recordCursorLogEvent(shortLived, eviction(NOON - 35 * 60_000, 'JP01', 'Backup'), ANYTIME)
+    recordCursorLogEvent(
+      shortLived,
+      {
+        kind: 'pool-eviction',
+        atMs: NOON - 35 * 60_000,
+        node: 'JP01',
+        nextNode: 'Backup',
+        degraded: true
+      },
+      ANYTIME
+    )
     recordCursorLogEvent(shortLived, pin(NOON - 25 * 60_000, 'JP01'), ANYTIME)
-    recordCursorLogEvent(shortLived, eviction(NOON - 15 * 60_000, 'JP01', 'Backup'), ANYTIME)
+    recordCursorLogEvent(
+      shortLived,
+      {
+        kind: 'pool-eviction',
+        atMs: NOON - 15 * 60_000,
+        node: 'JP01',
+        nextNode: 'Backup',
+        degraded: true
+      },
+      ANYTIME
+    )
     const shortLivedEv = scoreNodeEvidence(shortLived, NOON).get('JP01')
     assert.equal(shortLivedEv?.tier, 'bad')
     assert.equal(shortLivedEv?.shortLivedEvictions24h, 2)
 
-    // 2) 跨 UTC 零点连续 2 次短命死亡仍命中滚动 24h 熔断判 bad
+    // 2) 跨 UTC 零点连续 2 次经真实故障佐证的短命死亡仍命中滚动 24h 熔断判 bad
     const crossMidnightNow = Date.parse('2026-12-15T01:00:00Z')
     const cross = withTally(emptyEvidenceLedger(), crossMidnightNow, 'Cross', 3000, 0)
     recordCursorLogEvent(cross, pin(Date.parse('2026-12-14T23:40:00Z'), 'Cross'), ANYTIME)
-    recordCursorLogEvent(cross, eviction(Date.parse('2026-12-14T23:55:00Z'), 'Cross'), ANYTIME)
+    recordCursorLogEvent(
+      cross,
+      {
+        kind: 'pool-eviction',
+        atMs: Date.parse('2026-12-14T23:55:00Z'),
+        node: 'Cross',
+        degraded: true
+      },
+      ANYTIME
+    )
     recordCursorLogEvent(cross, pin(Date.parse('2026-12-15T00:00:00Z'), 'Cross'), ANYTIME)
-    recordCursorLogEvent(cross, eviction(Date.parse('2026-12-15T00:10:00Z'), 'Cross'), ANYTIME)
+    recordCursorLogEvent(
+      cross,
+      {
+        kind: 'pool-eviction',
+        atMs: Date.parse('2026-12-15T00:10:00Z'),
+        node: 'Cross',
+        degraded: true
+      },
+      ANYTIME
+    )
     assert.equal(scoreNodeEvidence(cross, crossMidnightNow).get('Cross')?.tier, 'bad')
 
     // 3) 25,000 路由级劳模：每次真实在位 >= 45 分钟，24h 偶发 3 次真实故障强换不误杀为 bad 且保留准稳健前列
@@ -602,47 +686,31 @@ describe('scoreNodeEvidence', () => {
     assert.equal(jmsEv?.shortLivedEvictions24h, 0)
     assert.equal(jmsEv?.evictions72h, 1)
 
-    // 5) 超过 24 小时无新短命死亡自动解除短命 bad（有真实故障强换时 24h 回退 unknown，72h 恢复 proven；纯探针短命 24h 后即自动解禁）
-    const realShortLived = withTally(emptyEvidenceLedger(), NOON, 'JP-REAL-SHORT', 25_000, 0)
-    recordCursorLogEvent(realShortLived, pin(NOON - 50 * 60_000, 'JP-REAL-SHORT'), ANYTIME)
-    recordCursorLogEvent(
-      realShortLived,
-      {
-        kind: 'pool-eviction',
-        atMs: NOON - 35 * 60_000,
-        node: 'JP-REAL-SHORT',
-        nextNode: 'Backup',
-        degraded: true
-      },
-      ANYTIME
-    )
-    recordCursorLogEvent(realShortLived, pin(NOON - 25 * 60_000, 'JP-REAL-SHORT'), ANYTIME)
-    recordCursorLogEvent(
-      realShortLived,
-      {
-        kind: 'pool-eviction',
-        atMs: NOON - 15 * 60_000,
-        node: 'JP-REAL-SHORT',
-        nextNode: 'Backup',
-        degraded: true
-      },
-      ANYTIME
-    )
+    // 5) 超过 24 小时无新短命死亡自动解除短命 bad（24h 回退 unknown，72h 恢复 proven）；无真实故障佐证的纯探针短命当即零污蔑
     assert.equal(
-      scoreNodeEvidence(realShortLived, NOON + SHORT_LIVED_EVICTION_WINDOW_MS + 1000).get(
-        'JP-REAL-SHORT'
-      )?.tier,
+      scoreNodeEvidence(shortLived, NOON + SHORT_LIVED_EVICTION_WINDOW_MS + 1000).get('JP01')?.tier,
       'unknown'
     )
     assert.equal(
-      scoreNodeEvidence(realShortLived, NOON + BAD_RECENT_DAYS * DAY + 1000).get('JP-REAL-SHORT')
-        ?.tier,
+      scoreNodeEvidence(shortLived, NOON + BAD_RECENT_DAYS * DAY + 1000).get('JP01')?.tier,
       'proven'
     )
-    assert.equal(
-      scoreNodeEvidence(shortLived, NOON + SHORT_LIVED_EVICTION_WINDOW_MS + 1000).get('JP01')?.tier,
-      'proven'
+    const probeOnlyShort = withTally(emptyEvidenceLedger(), NOON, 'JP-PROBE-SHORT', 25_000, 0)
+    recordCursorLogEvent(probeOnlyShort, pin(NOON - 50 * 60_000, 'JP-PROBE-SHORT'), ANYTIME)
+    recordCursorLogEvent(
+      probeOnlyShort,
+      eviction(NOON - 35 * 60_000, 'JP-PROBE-SHORT', 'Backup'),
+      ANYTIME
     )
+    recordCursorLogEvent(probeOnlyShort, pin(NOON - 25 * 60_000, 'JP-PROBE-SHORT'), ANYTIME)
+    recordCursorLogEvent(
+      probeOnlyShort,
+      eviction(NOON - 15 * 60_000, 'JP-PROBE-SHORT', 'Backup'),
+      ANYTIME
+    )
+    const probeOnlyEv = scoreNodeEvidence(probeOnlyShort, NOON).get('JP-PROBE-SHORT')
+    assert.equal(probeOnlyEv?.tier, 'proven')
+    assert.equal(probeOnlyEv?.shortLivedEvictions24h, 0)
   })
 
   it('keeps exact-threshold bad verdicts intact past UTC 12:01 half-life decay until BAD_RECENT_DAYS expires', () => {
@@ -836,7 +904,8 @@ describe('parseEvidenceLedger', () => {
       { ...valid, version: 12 },
       { ...valid, version: 13 },
       { ...valid, version: 14 },
-      { ...valid, version: 16 },
+      { ...valid, version: 15 },
+      { ...valid, version: 17 },
       { ...valid, days: [] },
       { ...valid, days: { '2026-12-14': { A: [1, 0] } } },
       { ...valid, days: { '2026-12-14': { A: [1, -1, 0] } } },
@@ -854,8 +923,6 @@ describe('parseEvidenceLedger', () => {
       { ...valid, lastNodeFailureAtMs: { A: -1 } },
       { ...valid, poolEvictions: { A: 'bad' } },
       { ...valid, poolEvictions: { A: [[1000, 2]] } },
-      { ...valid, shortLivedProbeEvictions: { A: 'bad' } },
-      { ...valid, shortLivedProbeEvictions: { A: [-1] } },
       { ...valid, clientDisconnects: { A: 'bad' } },
       { ...valid, clientDisconnects: { A: [-1] } },
       { ...valid, recentClientDisconnects: 'bad' },
@@ -865,6 +932,8 @@ describe('parseEvidenceLedger', () => {
       { ...valid, recentFailures: { c: 'x' } },
       { ...valid, lastStartupAtMs: -1 },
       { ...valid, lastStartupAtMs: 'x' },
+      { ...valid, lastLocalNetworkDownAtMs: -1 },
+      { ...valid, lastLocalNetworkDownAtMs: 'x' },
       { ...valid, watermarkMs: -1 },
       { ...valid, watermarkMs: 'x' },
       { ...valid, watermarkMs: undefined },
@@ -885,18 +954,17 @@ describe('parseEvidenceLedger', () => {
       { kind: 'pool-eviction', atMs: NOON, node: '🇯🇵 日本 02', confirmedDead: true },
       ANYTIME
     )
-    // 长寿无佐证纯探针强换先按 1x 轻权记入 tally[1]，绝不写入 poolEvictions
-    assert.equal(ledger.days['2026-12-14']['🇯🇵 日本 02'][1], 1)
-    assert.equal(ledger.days['2026-12-14']['🇯🇵 日本 02'][2], 0)
+    // 无佐证纯探针强换零预扣分，绝不写入 days 或 poolEvictions，仅挂 pendingProbeEvictions
+    assert.equal(ledger.days['2026-12-14'], undefined)
     assert.equal(ledger.poolEvictions['🇯🇵 日本 02'], undefined)
+    assert.ok(ledger.pendingProbeEvictions[GROUP])
 
     // Persist across scans and re-pin the same node 15s later (configd / Wi-Fi local outage)
     const reloaded = parseEvidenceLedger(JSON.parse(JSON.stringify(ledger)))
     assert.ok(reloaded)
     recordCursorLogEvent(reloaded, pin(NOON + 15_000, '🇯🇵 日本 02'), ANYTIME)
 
-    assert.equal(reloaded.days['2026-12-14']['🇯🇵 日本 02'][1], 0)
-    assert.equal(reloaded.days['2026-12-14']['🇯🇵 日本 02'][2], 0)
+    assert.equal(reloaded.days['2026-12-14'], undefined)
     assert.equal(reloaded.poolEvictions['🇯🇵 日本 02'], undefined)
     assert.deepEqual(reloaded.activePoolPins['🎯 Cursor 主专用'], {
       node: '🇯🇵 日本 02',
@@ -905,32 +973,43 @@ describe('parseEvidenceLedger', () => {
     assert.deepEqual(reloaded.pendingConfirmedDeads, {})
     assert.deepEqual(reloaded.pendingProbeEvictions, {})
 
-    // 短命无佐证纯探针强换在 30s 内同节点回钉时，同步撤销 shortLivedProbeEvictions 与 tally[1]
-    const shortRollback = emptyEvidenceLedger()
-    recordCursorLogEvent(shortRollback, pin(NOON - 5 * 60_000, 'ShortNode'), ANYTIME)
+    // 有真实故障佐证的 confirmed-dead 在 30s 内同节点回钉时，对称撤销 poolEvictions 与 tally[2]（保留原有 tally[1] 不误减）
+    const corroboratedRollback = emptyEvidenceLedger()
+    recordCursorLogEvent(corroboratedRollback, pin(NOON - 5 * 60_000, 'ShortNode'), ANYTIME)
     recordCursorLogEvent(
-      shortRollback,
+      corroboratedRollback,
+      route(NOON - 20_000, poolNodeNameOf('ShortNode')),
+      ANYTIME
+    )
+    recordCursorLogEvent(corroboratedRollback, failure(NOON - 10_000, 'c-fail'), ANYTIME)
+    recordCursorLogEvent(
+      corroboratedRollback,
       { kind: 'pool-eviction', atMs: NOON, node: 'ShortNode', confirmedDead: true },
       ANYTIME
     )
-    assert.deepEqual(shortRollback.shortLivedProbeEvictions['ShortNode'], [NOON])
-    recordCursorLogEvent(shortRollback, pin(NOON + 10_000, 'ShortNode'), ANYTIME)
-    assert.equal(shortRollback.shortLivedProbeEvictions['ShortNode'], undefined)
-    assert.equal(shortRollback.days['2026-12-14'].ShortNode[1], 0)
+    assert.deepEqual(corroboratedRollback.poolEvictions['ShortNode'], [[NOON, 1]])
+    assert.deepEqual(corroboratedRollback.days['2026-12-14'].ShortNode, [1, 1, 1])
+    recordCursorLogEvent(corroboratedRollback, pin(NOON + 10_000, 'ShortNode'), ANYTIME)
+    assert.equal(corroboratedRollback.poolEvictions['ShortNode'], undefined)
+    assert.deepEqual(corroboratedRollback.days['2026-12-14'].ShortNode, [1, 1, 0])
   })
 
-  it('keeps confirmed-dead eviction when re-pinned after 30s or after failing over to another node', () => {
+  it('keeps corroborated confirmed-dead eviction when re-pinned after 30s or after failing over to another node', () => {
     const late = emptyEvidenceLedger()
+    recordCursorLogEvent(late, route(NOON - 15_000, poolNodeNameOf('A')), ANYTIME)
+    recordCursorLogEvent(late, failure(NOON - 10_000, 'c1'), ANYTIME)
     recordCursorLogEvent(
       late,
       { kind: 'pool-eviction', atMs: NOON, node: 'A', confirmedDead: true },
       ANYTIME
     )
     recordCursorLogEvent(late, pin(NOON + 31_000, 'A'), ANYTIME)
-    assert.equal(late.days['2026-12-14'].A[1], 1)
-    assert.equal(late.poolEvictions.A, undefined)
+    assert.equal(late.days['2026-12-14'].A[2], 1)
+    assert.equal(late.poolEvictions.A?.length, 1)
 
     const failedOver = emptyEvidenceLedger()
+    recordCursorLogEvent(failedOver, route(NOON - 15_000, poolNodeNameOf('A')), ANYTIME)
+    recordCursorLogEvent(failedOver, failure(NOON - 10_000, 'c1'), ANYTIME)
     recordCursorLogEvent(
       failedOver,
       { kind: 'pool-eviction', atMs: NOON, node: 'A', confirmedDead: true },
@@ -938,8 +1017,8 @@ describe('parseEvidenceLedger', () => {
     )
     recordCursorLogEvent(failedOver, route(NOON + 5_000, '稳定池·B'), ANYTIME)
     recordCursorLogEvent(failedOver, pin(NOON + 15_000, 'A'), ANYTIME)
-    assert.equal(failedOver.days['2026-12-14'].A[1], 1)
-    assert.equal(failedOver.poolEvictions.A, undefined)
+    assert.equal(failedOver.days['2026-12-14'].A[2], 1)
+    assert.equal(failedOver.poolEvictions.A?.length, 1)
 
     const degraded = emptyEvidenceLedger()
     recordCursorLogEvent(
@@ -1051,14 +1130,14 @@ describe('parseEvidenceLedger', () => {
     })
   })
 
-  it('scores uncorroborated long-lived probe evictions at 1x, escalates to 10x on ±60s real failures (even across scans), and preserves good nodes in Bucket 1', () => {
+  it('incurs zero penalty on uncorroborated probe evictions, escalates to 10x on ±60s real failures (preserving prior real failures), and keeps healthy nodes clean', () => {
     const disconnect = (atMs: number, group: string): CursorLogEvent => ({
       kind: 'client-disconnect',
       atMs,
       group
     })
 
-    // 场景 A：I3 连续在位 79 分钟、1707 次成功路由、0 真实断连，仅发生 1 次纯探针强换 → 记 1x 轻权，稳留 Bucket 1（上界 ≤ 0.5%）
+    // 场景 A：I3 连续在位 79 分钟、1707 次成功路由、0 真实断连，仅发生 1 次纯探针强换 → 零扣分、零强换，稳留 Bucket 1（上界 ≤ 0.5%）
     const i3Ledger = emptyEvidenceLedger()
     withTally(i3Ledger, NOON, '🇸🇬 新加坡 I3', 1707, 0, 0)
     recordCursorLogEvent(
@@ -1093,10 +1172,11 @@ describe('parseEvidenceLedger', () => {
       },
       ANYTIME
     )
-    assert.deepEqual(i3Ledger.days['2026-12-14']['🇸🇬 新加坡 I3'], [1707, 1, 0])
+    assert.deepEqual(i3Ledger.days['2026-12-14']['🇸🇬 新加坡 I3'], [1707, 0, 0])
     assert.equal(i3Ledger.poolEvictions['🇸🇬 新加坡 I3'], undefined)
     const i3Evidence = scoreNodeEvidence(i3Ledger, NOON + 70_000)
     assert.equal(i3Evidence.get('🇸🇬 新加坡 I3')?.evictions72h, 0)
+    assert.equal(i3Evidence.get('🇸🇬 新加坡 I3')?.failureRate, 0)
     assert.ok((i3Evidence.get('🇸🇬 新加坡 I3')?.upperBound ?? 1) <= 0.005)
     assert.deepEqual(rankByEvidence(['未测节点A', '🇸🇬 新加坡 I3', '未测节点B'], i3Evidence), [
       '🇸🇬 新加坡 I3',
@@ -1104,8 +1184,29 @@ describe('parseEvidenceLedger', () => {
       '未测节点B'
     ])
 
-    // 场景 B：强换后 +4s 与 +5s 爆发多条真实 client-disconnect（跨扫描持久化后到达）→ 仅升级 1 次为 10x 并正式写入 poolEvictions（绝不重复升级）
+    // 场景 A2：哪怕 24h 内发生 2 次无真实故障佐证的短命（<45m）纯探针强换（如夜间 DarkWake），仍零扣分、零短命计数、绝不误判 bad
+    const probeOnlyShort = emptyEvidenceLedger()
+    withTally(probeOnlyShort, NOON, 'JP-HY2', 5000, 0, 0)
+    recordCursorLogEvent(probeOnlyShort, pin(NOON - 60 * 60_000, 'JP-HY2'), ANYTIME)
+    recordCursorLogEvent(
+      probeOnlyShort,
+      { kind: 'pool-eviction', atMs: NOON - 50 * 60_000, node: 'JP-HY2', confirmedDead: true },
+      ANYTIME
+    )
+    recordCursorLogEvent(probeOnlyShort, pin(NOON - 20 * 60_000, 'JP-HY2'), ANYTIME)
+    recordCursorLogEvent(
+      probeOnlyShort,
+      { kind: 'pool-eviction', atMs: NOON - 10 * 60_000, node: 'JP-HY2', confirmedDead: true },
+      ANYTIME
+    )
+    const probeShortScore = scoreNodeEvidence(probeOnlyShort, NOON).get('JP-HY2')
+    assert.equal(probeShortScore?.tier, 'proven')
+    assert.equal(probeShortScore?.shortLivedEvictions24h, 0)
+    assert.equal(probeShortScore?.failureRate, 0)
+
+    // 场景 B：强换后 +4s 与 +5s 爆发多条真实 client-disconnect（跨扫描持久化后到达）→ 仅升级 1 次为 10x 并正式写入 poolEvictions，且不误减同日早先的真实失败
     const massacre = emptyEvidenceLedger()
+    withTally(massacre, NOON, '🇯🇵 日本 02', 0, 1, 0)
     recordCursorLogEvent(
       massacre,
       {
@@ -1146,7 +1247,7 @@ describe('parseEvidenceLedger', () => {
     recordCursorLogEvent(persistedMassacre, disconnect(NOON + 4_000, GROUP), ANYTIME)
     recordCursorLogEvent(persistedMassacre, disconnect(NOON + 5_000, GROUP), ANYTIME)
     assert.deepEqual(persistedMassacre.days['2026-12-14'], {
-      '🇯🇵 日本 02': [0, 0, 1]
+      '🇯🇵 日本 02': [0, 1, 1]
     })
     assert.deepEqual(persistedMassacre.poolEvictions['🇯🇵 日本 02'], [[NOON, 0]])
 

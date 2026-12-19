@@ -1,8 +1,8 @@
 // [INPUT] 无外部模块依赖（纯数据结构与反序列化校验）
 // [OUTPUT] EVIDENCE_LEDGER_VERSION · NodeTally · DialBurstState · PoolEvictionRecord · RecentClientDisconnect · GroupLastRoute · ActivePoolPin · PendingConfirmedDead · PendingProbeEviction · ScanPosition · EvidenceLedger · emptyEvidenceLedger · parseEvidenceLedger
-// [POS] 节点稳定度台账的数据结构、空台账构造与落盘反序列化校验（v15：区分真实业务故障佐证强换与未佐证纯探针强换，短命探针警戒仅用于 24 小时短命连死熔断），供 cursorNodeEvidenceCore、cursorNodeEvidenceEviction、cursorNodeEvidenceDisconnect 与 cursorNodeEvidenceScore 共用。
+// [POS] 节点稳定度台账的数据结构、空台账构造与落盘反序列化校验（v16：纯探针无真实故障佐证零记账，仅实损佐证强换写入 `poolEvictions`，并跟踪本机 IPv4 断网 30 秒宽限起点），供 cursorNodeEvidenceCore、cursorNodeEvidenceEviction、cursorNodeEvidenceDisconnect 与 cursorNodeEvidenceScore 共用。
 
-export const EVIDENCE_LEDGER_VERSION = 15
+export const EVIDENCE_LEDGER_VERSION = 16
 
 export type NodeTally = [routed: number, failed: number, evictions: number]
 export type DialBurstState = [bucket: number, count: number]
@@ -33,8 +33,9 @@ export interface PendingConfirmedDead {
 }
 
 /**
- * 未获真实业务故障佐证的纯探针强换：先按 1x 轻权记入 `tally[1]` 并挂 60 秒后验佐证窗（不计入 `poolEvictions`）；
- * 窗口内若本组出现真实客户端断连或该节点拨号失败，立即补升为 10x（`tally[1] -= 1, tally[2] += 1`）并按原 `shortLived` 落入 `poolEvictions`。
+ * 未获真实业务故障佐证的纯探针强换：不预扣失败分、不写入 `poolEvictions`，仅挂 60 秒后验佐证窗；
+ * 窗口内若本组出现真实客户端断连或该节点拨号失败，立即升格为实损强换（`tally[2] += 1`）并按原 `shortLived` 落入 `poolEvictions`；
+ * 窗口过期仍零真实故障则静默清除，零污蔑。
  */
 export interface PendingProbeEviction {
   readonly node: string
@@ -65,20 +66,20 @@ export interface EvidenceLedger {
   activePoolPins: Record<string, ActivePoolPin>
   /** 分组名 → 刚入账的 `confirmed dead` 强换暂存：用于跨增量扫描窗口识别 30 秒内同节点回钉的本机断网误报并回滚。 */
   pendingConfirmedDeads: Record<string, PendingConfirmedDead>
-  /** 分组名 → 未佐证纯探针强换的 60 秒后验佐证窗：跨增量扫描保留，期间若收到真实断连/拨号失败即从 1x 升级为 10x 并正式写入 `poolEvictions`。 */
+  /** 分组名 → 未佐证纯探针强换的 60 秒后验佐证窗：跨增量扫描保留，期间若收到真实断连/拨号失败即升格为实损强换（`tally[2] += 1`）并写入 `poolEvictions`。 */
   pendingProbeEvictions: Record<string, PendingProbeEviction>
   /** 订阅原名 → 最近一次真实拨号失败或客户端断连时间戳（毫秒），供强换发生时判断前 60 秒内是否已有真实业务故障佐证。 */
   lastNodeFailureAtMs: Record<string, number>
   /** 订阅原名 → 近 72 小时经真实业务故障佐证的稳定池强换记录 `[毫秒时间戳, 是否短命(0|1)]`（5 分钟去重，供实损评分、72h 稳健档与淘汰判定）。 */
   poolEvictions: Record<string, PoolEvictionRecord[]>
-  /** 订阅原名 → 近 24 小时未获真实故障佐证的短命（<45 分钟）探针死亡时间戳列表（5 分钟去重，仅用于 24h 短命连死熔断，不污染 72h 实损强换计数）。 */
-  shortLivedProbeEvictions: Record<string, number[]>
   /** 订阅原名 → 近 72 小时经 ±60 秒跨节点波动免责及与强换 5 分钟联合去重后的单节点孤立真实客户端断连时间戳列表。 */
   clientDisconnects: Record<string, number[]>
   /** 近 2 分钟内的原始客户端断连节点滑动窗，用于跨增量扫描识别 ±60 秒跨节点群体波动并回溯免责。 */
   recentClientDisconnects: RecentClientDisconnect[]
-  /** 最近一次内核启动时间戳（毫秒）：之后 60 秒内的失败属于重启冲击，不记到节点头上。 */
+  /** 最近一次内核启动时间戳（毫秒）：之后 60 秒内的失败与强换属于重启冲击，不记到节点头上。 */
   lastStartupAtMs: number
+  /** 最近一次本机 IPv4 路由中断时间戳（毫秒）：之后 30 秒内的滞后超时与强换属于断网恢复余波，不记到节点头上。 */
+  lastLocalNetworkDownAtMs: number
   /** 已入账事件的最晚时间戳（毫秒）：不晚于它的事件都记过账，重读日志时据此跳过。 */
   watermarkMs: number
   /** 日志文件名 → 读取位置。 */
@@ -97,10 +98,10 @@ export function emptyEvidenceLedger(): EvidenceLedger {
     pendingProbeEvictions: {},
     lastNodeFailureAtMs: {},
     poolEvictions: {},
-    shortLivedProbeEvictions: {},
     clientDisconnects: {},
     recentClientDisconnects: [],
     lastStartupAtMs: 0,
+    lastLocalNetworkDownAtMs: 0,
     watermarkMs: 0,
     scanned: {}
   }
@@ -173,10 +174,10 @@ export function parseEvidenceLedger(value: unknown): EvidenceLedger | undefined 
     pendingProbeEvictions,
     lastNodeFailureAtMs,
     poolEvictions,
-    shortLivedProbeEvictions,
     clientDisconnects,
     recentClientDisconnects,
     lastStartupAtMs,
+    lastLocalNetworkDownAtMs,
     watermarkMs,
     scanned
   } = value
@@ -199,13 +200,12 @@ export function parseEvidenceLedger(value: unknown): EvidenceLedger | undefined 
     Object.values(lastNodeFailureAtMs).every(isCount) &&
     isRecord(poolEvictions) &&
     Object.values(poolEvictions).every(isEvictionRecordList) &&
-    isRecord(shortLivedProbeEvictions) &&
-    Object.values(shortLivedProbeEvictions).every(isTimestampList) &&
     isRecord(clientDisconnects) &&
     Object.values(clientDisconnects).every(isTimestampList) &&
     Array.isArray(recentClientDisconnects) &&
     recentClientDisconnects.every(isRecentClientDisconnect) &&
     isCount(lastStartupAtMs) &&
+    isCount(lastLocalNetworkDownAtMs) &&
     isCount(watermarkMs) &&
     isRecord(scanned) &&
     Object.values(scanned).every(isScanPosition)
