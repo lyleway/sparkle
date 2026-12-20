@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # [INPUT] scripts/docDrift/docDriftCli.mts (POS: 文档与代码一致性对账的命令行入口，有漂移退出 1) ·
+#         scripts/active-session-guard.mts (POS: 运行会话硬门禁 CLI，有活跃会话退出 2，--force / SPARKLE_FORCE_UPGRADE=1 放行) ·
 #         scripts/sparkle-pre-install-hygiene.mts (POS: 装前清理：截断过大的生命周期日志、磁盘压力过高就拦下) ·
 #         scripts/test-gui-watchdog-fuse.sh (POS: 装前门禁：GUI 看门狗熔断台账不依赖 node 也能计数) ·
 #         scripts/evaluate-sparkle-dist-freshness.mts (POS: dist 与当前源码指纹一致退出 0，过期退出 1) ·
@@ -8,14 +9,14 @@
 #         scripts/sparkle-data-plane-readiness.mts (POS: 装后数据面就绪探测 SSOT) ·
 #         scripts/ciStatusCli.mts (POS: 远程分支 CI 状态提示的命令行入口，对 GitHub 状态徽章发一次限时请求，永远退出 0) ·
 #         SPARKLE_AGENT_FORCE_FULL_BUILD · SPARKLE_UPGRADE_ENTRY_LOCK_DIR · 本机 git 里已有的 upstream 引用（只读，不联网）
-# [OUTPUT] 一次完整的本地升级（先过文档门禁，必要时构建，再安装，再过装后门禁与订阅 due-check）· 日志行
+# [OUTPUT] 一次完整的本地升级（先过文档门禁与运行会话门禁，必要时构建，再安装，再过装后门禁与订阅 due-check）· 日志行
 #          AGENT_UPGRADE_RESULT: version=… data_plane=PASS | SKIPPED_ALREADY_HEALTHY · 非零退出 = 升级失败或被拒绝 ·
 #          日志行 Remote sync: 本地与远程同步 / 有未推送的提交 / 落后 / 分叉（只提示，不影响退出码）·
 #          日志行 CI status: 远程分支的 CI 是 passing / failing / 无状态，或「跳过」（只提示，不影响退出码）
-# [POS] Agent 本地升级的唯一入口（SSOT）：入口持原子锁，已有升级在跑就拒绝启动；文档与代码对不上就拒绝升级，
-#       这道门禁在所有清理、构建、安装之前；门禁之后先只读地提示本地与远程有没有分叉（不联网），
-#       再提示远程分支的 CI 是红是绿（构建与安装开始之前唯一联网的一步，限时、只警告）。
-# Usage: bash scripts/agent-sparkle-upgrade.sh
+# [POS] Agent 本地升级的唯一入口（SSOT）：入口持原子锁，已有升级在跑就拒绝启动；文档与代码对不上就拒绝升级；
+#       默认在清理/构建/安装前执行运行会话硬门禁（检测到 Cursor running 会话或活跃流即拒绝，传 --force 或 SPARKLE_FORCE_UPGRADE=1 可强制跳过）；
+#       门禁之后先只读地提示本地与远程有没有分叉（不联网），再提示远程分支的 CI 是红是绿（构建与安装开始之前唯一联网的一步，限时、只警告）。
+# Usage: bash scripts/agent-sparkle-upgrade.sh [--force]
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -23,6 +24,18 @@ cd "$ROOT"
 
 log() { echo "[agent-sparkle-upgrade] $*" >&2; }
 fail() { log "FAIL: $*"; exit 1; }
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --force)
+      export SPARKLE_FORCE_UPGRADE=1
+      shift
+      ;;
+    *)
+      fail "unknown argument: $1 (supported: --force)"
+      ;;
+  esac
+done
 
 # 入口互斥：两个 agent 升级同时跑会并发写 dist 与 /Applications。
 # 内部 upgrade-sparkle-local.sh 自己也有锁，但入口层先拦住可以避免「先做一半准备工作再失败」。
@@ -75,6 +88,11 @@ TSX="$ROOT/node_modules/.bin/tsx"
 log "Pre-install docs/code consistency gate..."
 if ! "$TSX" "$ROOT/scripts/docDrift/docDriftCli.mts"; then
   fail "docs drift from the code — fix what is listed above (see scripts/_ARCH.md, section 文档守护), then run again"
+fi
+
+log "Pre-install active session guard..."
+if ! "$TSX" "$ROOT/scripts/active-session-guard.mts"; then
+  fail "active session guard blocked upgrade (re-run with --force or SPARKLE_FORCE_UPGRADE=1 when safe)"
 fi
 
 # 本地与远程分叉会在每个工作段里悄悄加重，而每次装包都要经过这里，所以顺带提示。

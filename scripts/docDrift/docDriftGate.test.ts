@@ -84,6 +84,7 @@ describe('docDriftCli.mts', () => {
 const TSX_STUB = `#!/bin/bash
 case "$1" in
   */docDriftCli.mts) exec "$REAL_TSX" "$@" ;;
+  */active-session-guard.mts) exit 0 ;;
   *) echo "$1" >> "$CALLS_LOG"; exit 99 ;;
 esac
 `

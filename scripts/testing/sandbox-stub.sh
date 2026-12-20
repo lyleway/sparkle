@@ -311,6 +311,12 @@ case "$NAME" in
         stop_core
         echo "[core-stop] stopped (status=204)" ;;
       sparkle-stale-mihomo-socket-hygiene.mts) ;;
+      active-session-guard.mts)
+        if [[ "${SIM_ACTIVE_SESSION:-0}" == "1" ]]; then
+          echo "[active-session-guard] BLOCKED: simulated active session" >&2
+          exit 2
+        fi
+        echo "[active-session-guard] PASS (simulated)" >&2 ;;
       *) echo "sandbox: unexpected tsx script: $*" >&2; exit 99 ;;
     esac
     exit 0 ;;

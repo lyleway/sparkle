@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # [INPUT] dist/mac-arm64/Sparkle.app（SPARKLE_INSTALL_SRC 可覆盖；须已由 afterSign 深度签名）·
+#         scripts/active-session-guard.mts (POS: 运行会话硬门禁 CLI，quiesce 前防绕过) ·
 #         lib/install-transaction.sh (POS: 升级事务库：暂存校验 → 静默 → rename 换装 → 门禁通过才提交，否则回滚) ·
 #         lib/launchd-agent.sh (POS: LaunchAgent 幂等安装库) · lib/login-home.sh (POS: 把 HOME 钉到登录用户的
-#         真实家目录) · SPARKLE_FORCE_REINSTALL · SPARKLE_INSTALL_SHORT_CIRCUIT_MARKER · SPARKLE_NONINTERACTIVE ·
+#         真实家目录) · SPARKLE_FORCE_REINSTALL · SPARKLE_FORCE_UPGRADE (--force) · SPARKLE_INSTALL_SHORT_CIRCUIT_MARKER · SPARKLE_NONINTERACTIVE ·
 #         SPARKLE_LSREGISTER（LaunchServices 注销工具的路径，测试用桩替换）
 # [OUTPUT] 把新包装到 SPARKLE_INSTALL_DEST（默认 /Applications/Sparkle.app）· 退出码 0 成功（含幂等短路）/
 #          1 失败（系统未变或已恢复）/ 3 新包被门禁拒绝并已回滚 / 4 自动回滚失败需人工 ·
@@ -258,7 +259,28 @@ post_commit() {
   log "RESULT: Sparkle ${version} installed at ${DEST} (CDHash ${SRC_CDHASH}), health gate PASS"
 }
 
+active_session_guard() {
+  if [[ "${SPARKLE_FORCE_UPGRADE:-0}" == "1" ]]; then
+    log "WARN: active session guard bypassed via --force / SPARKLE_FORCE_UPGRADE=1 — active sessions may be interrupted"
+    return 0
+  fi
+  if ! run_captured active-session-guard "$ROOT/node_modules/.bin/tsx" "$ROOT/scripts/active-session-guard.mts"; then
+    fail "active session guard blocked install (re-run with --force or SPARKLE_FORCE_UPGRADE=1 when safe)"
+  fi
+}
+
 main() {
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --force)
+        export SPARKLE_FORCE_UPGRADE=1
+        shift
+        ;;
+      *)
+        fail "unknown argument: $1 (supported: --force)"
+        ;;
+    esac
+  done
   trap on_exit EXIT
   trap 'exit 130' INT TERM
   trap 'exit 129' HUP
@@ -272,6 +294,7 @@ main() {
   validate_source
   GATE_BASELINE_TRAFFIC="$(gate_probe_baseline)"
   short_circuit_if_healthy
+  active_session_guard
   ensure_background_workers
   preflight_checks
 
