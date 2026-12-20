@@ -1,6 +1,6 @@
 // [INPUT] cursorNodeEvidenceCore::sortByEvidence/NodeEvidence (POS: 节点稳定度台账证据排序纯逻辑) ·
 //         cursorStablePoolCore::originalNodeNameOf (POS: Cursor 稳定池的纯逻辑)
-// [OUTPUT] CURSOR_HEALTH_SETTLE_MS · CURSOR_HEALTH_WINDOW_MS · CURSOR_HEALTH_DIAL_BURST_WINDOW_MS · CURSOR_HEALTH_DIAL_BURST_THRESHOLD · CURSOR_HEALTH_MIN_DEGRADED_FAILURES · CURSOR_HEALTH_FAST_PROBE_FAILURES · CURSOR_HEALTH_QUARANTINE_MS · CursorDegradedReason · CursorHealthVerdict · CursorActiveSnapshot · CursorPoolHealthTracker · sortPoolMembersByEvidence · createCursorPoolHealthTracker · formatContinuousDuration
+// [OUTPUT] CURSOR_HEALTH_SETTLE_MS · CURSOR_HEALTH_WINDOW_MS · CURSOR_HEALTH_DIAL_BURST_WINDOW_MS · CURSOR_HEALTH_DIAL_BURST_THRESHOLD · CURSOR_HEALTH_MIN_DEGRADED_FAILURES · CURSOR_HEALTH_FAST_PROBE_FAILURES · CURSOR_HEALTH_QUARANTINE_MS · CURSOR_HEALTH_JITTER_QUARANTINE_MS · CursorDegradedReason · CursorHealthVerdict · CursorActiveSnapshot · CursorPoolHealthTracker · sortPoolMembersByEvidence · createCursorPoolHealthTracker · formatContinuousDuration
 // [POS] Cursor 稳定池三组独立实时数据面自愈与连续运行时长纯逻辑（零 IO、零时钟、全内存）：
 //       1) 跟踪各 Cursor 专用组当前激活出口的连续在位起点（换节点或内核重置即归零）；
 //       2) 在站稳期（60s）后对内核拨号失败按 15 秒突发窗去重：单次突发 ≥ 2 条时立刻下发 `probe-now` 触发两轮独立复测（2–3 秒瞬抖零误切，真死秒切），
@@ -30,6 +30,9 @@ export const CURSOR_HEALTH_FAST_PROBE_FAILURES = 2
 
 /** 被数据面守卫换下或双次复测判死的出口隔离 15 分钟，防止在席位之间乒乓震荡。 */
 export const CURSOR_HEALTH_QUARANTINE_MS = 15 * 60_000
+
+/** 跨组共享抖动期被迫避让的短隔离时长（3 分钟）：避免 26s 共享抖动误把健康节点打入 15 分钟冷宫。 */
+export const CURSOR_HEALTH_JITTER_QUARANTINE_MS = 3 * 60_000
 
 const MAX_BURST_WINDOWS = 16
 const MAX_RAW_FAILURES = 64
@@ -84,12 +87,12 @@ export interface CursorPoolHealthTracker {
   ) => string[]
   /** 判断某节点当前是否处于 15 分钟隔离期内（顺带清理过期或时钟回拨条目）。 */
   isQuarantined: (node: string, nowMs: number) => boolean
-  /** 标记某节点进入 15 分钟冷却隔离，避免兄弟组立刻切回刚挂掉的节点。 */
-  quarantine: (node: string, nowMs: number) => void
+  /** 标记某节点进入冷却隔离（默认 15 分钟；抖动期避让可传短隔离，上限钳制在 15 分钟），避免兄弟组立刻切回刚挂掉的节点。 */
+  quarantine: (node: string, nowMs: number, durationMs?: number) => void
   /** 抖动复核确认原节点已恢复时清空实时拨号突发窗，同时保留当前在位连续运行时长。 */
   clearDialFailures: () => void
-  /** 完成无重载切换后：隔离旧节点并立即把连续计时切到新节点。 */
-  markSwitched: (fromNode: string, toNode: string, nowMs: number) => void
+  /** 完成无重载切换后：隔离旧节点（默认 15 分钟，抖动期可传短隔离）并立即把连续计时切到新节点。 */
+  markSwitched: (fromNode: string, toNode: string, nowMs: number, quarantineMs?: number) => void
   /** 内核重启或控制器断联时清空当前连续计时与实时计数。 */
   reset: () => void
 }
@@ -293,14 +296,24 @@ export function createCursorPoolHealthTracker(): CursorPoolHealthTracker {
     ]
   }
 
-  function quarantine(node: string, nowMs: number): void {
+  function quarantine(
+    node: string,
+    nowMs: number,
+    durationMs: number = CURSOR_HEALTH_QUARANTINE_MS
+  ): void {
     if (node) {
-      quarantinedUntil.set(node, nowMs + CURSOR_HEALTH_QUARANTINE_MS)
+      const clampedMs = Math.min(Math.max(0, durationMs), CURSOR_HEALTH_QUARANTINE_MS)
+      quarantinedUntil.set(node, nowMs + clampedMs)
     }
   }
 
-  function markSwitched(fromNode: string, toNode: string, nowMs: number): void {
-    quarantine(fromNode, nowMs)
+  function markSwitched(
+    fromNode: string,
+    toNode: string,
+    nowMs: number,
+    quarantineMs?: number
+  ): void {
+    quarantine(fromNode, nowMs, quarantineMs)
     activeNode = toNode
     sinceMs = nowMs
     clearEvents()

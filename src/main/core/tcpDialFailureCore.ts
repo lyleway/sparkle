@@ -1,5 +1,5 @@
 // [INPUT] 内核 warning 告警（`ControllerLog.payload`）· 调用方注入的时钟（毫秒）
-// [OUTPUT] parseTcpDialFailureGroup · createTcpDialFailureWatch · TcpDialFailureWatch · TCP_DIAL_FAILURE_MEMORY
+// [OUTPUT] ParsedTcpDialLine · parseTcpDialLine · parseTcpDialFailureGroup · createTcpDialFailureWatch · TcpDialFailureWatch · TCP_DIAL_FAILURE_MEMORY
 // [POS] 内核逐连接「TCP 拨号失败」告警的纯解析与按组观察（无 I/O）：mihomo 对每条拨号失败的连接打一条
 // `[TCP] dial <出口组> (match <规则>) <来源> --> <目标> error: <原因>`，组名是规则指向的出口组。
 // agy 与 gemini 两个专用组靠它得知「真实流量正在这个出口上失败」，再去核实出口是失联还是降级——
@@ -7,14 +7,51 @@
 // select 组（agy）连这个信号都没有。
 // 告警文案是外部契约：升级或切换内核后，`pnpm run verify:failover` 会在真实内核上复核这条解析。
 
-const TCP_DIAL_FAILURE = /^\[TCP\] dial (.+?) \(match /
+const DIAL_BODY = /^\[TCP\] dial (.+?) --> \S+? error: (.*)$/
+const SOURCE_TAIL = /\s(?:\d{1,3}(?:\.\d{1,3}){3}|\[[0-9a-f:]+\]):\d+(?:\(.*\))?$/
+const MATCH_CLAUSE = ' (match '
+/** 兼容省略 `--> <host>:<port>` 的简化 `(match …) … error:` 告警格式（带必填 `(match `，不会发生空格截断）。 */
+const MATCH_ERROR_FALLBACK = /^\[TCP\] dial (.+?) \(match .+?\).*? error: (.*)$/
 
 /** 至多记住最近几条失败的时间：内存与失败规模无关；调用方用 `recentFailures` 比较的阈值不得超过它。 */
 export const TCP_DIAL_FAILURE_MEMORY = 8
 
+export interface ParsedTcpDialLine {
+  readonly group: string
+  readonly error: string
+}
+
+/**
+ * 解析 mihomo 逐连接「TCP 拨号失败」告警的唯一公共原语：
+ * `[TCP] dial <group> [(match <rule>)] <src>:<port>[(<proc>)] --> <host>:<port> error: <error>`。
+ * 完整支持带空格 / 中文 / emoji 的组名与含括号的进程名，拒绝 UDP 与非拨号失败告警。
+ */
+export function parseTcpDialLine(payload: string | undefined): ParsedTcpDialLine | undefined {
+  if (!payload || !payload.startsWith('[TCP] dial ')) {
+    return undefined
+  }
+  const dial = DIAL_BODY.exec(payload)
+  if (!dial) {
+    const fallback = MATCH_ERROR_FALLBACK.exec(payload)
+    const group = fallback?.[1].trim()
+    return group && fallback ? { group, error: fallback[2] } : undefined
+  }
+  const source = SOURCE_TAIL.exec(dial[1])
+  if (!source) {
+    return undefined
+  }
+  const routed = dial[1].slice(0, source.index)
+  const clause = routed.indexOf(MATCH_CLAUSE)
+  const group = (clause >= 0 ? routed.slice(0, clause) : routed).trim()
+  if (!group) {
+    return undefined
+  }
+  return { group, error: dial[2] }
+}
+
 /** 一条「TCP 拨号失败」告警所属的出口组；不是这类告警返回 undefined。 */
 export function parseTcpDialFailureGroup(log: { payload?: string }): string | undefined {
-  return TCP_DIAL_FAILURE.exec(log.payload ?? '')?.[1]
+  return parseTcpDialLine(log.payload)?.group
 }
 
 export interface TcpDialFailureWatch {

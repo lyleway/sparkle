@@ -183,6 +183,11 @@ const SECRET_ENV_NAMES = [
   'CLOUD_CODE_URL'
 ] as const
 
+const ISOLATED_ENV_NAMES = [
+  ...SECRET_ENV_NAMES,
+  'AGY_CLI_FORCE_FILE_TOKEN_STORAGE'
+] as const
+
 /** 本用例里当前的探针模块实例。 */
 let probe: typeof AgyProbe
 
@@ -201,9 +206,10 @@ export function useAgyRig(): () => typeof AgyProbe {
 
   before(() => {
     installMocks()
-    for (const name of ['HOME', ...SECRET_ENV_NAMES]) {
+    for (const name of ['HOME', ...ISOLATED_ENV_NAMES]) {
       savedEnv.set(name, process.env[name])
     }
+    delete process.env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE
     // 探测账号与授权页拦截只在 macOS 上生效：不论测试跑在哪个系统上，行为都按 macOS 验证。
     Object.defineProperty(process, 'platform', { value: 'darwin' })
   })

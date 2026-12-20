@@ -1,5 +1,6 @@
 // [INPUT] cursorProxyGroup::isCursorDedicatedGroupName (POS: Sparkle 分组命名的唯一出处) ·
-//         cursorStablePoolCore::originalNodeNameOf (POS: Cursor 稳定池的纯逻辑)
+//         cursorStablePoolCore::originalNodeNameOf (POS: Cursor 稳定池的纯逻辑) ·
+//         tcpDialFailureCore::parseTcpDialLine (POS: 内核拨号失败告警唯一公共解析原语)
 // [OUTPUT] CURSOR_CROSS_GROUP_JITTER_WINDOW_MS · CURSOR_CROSS_GROUP_MIN_DISTINCT · CursorCrossGroupJitterGuard · parseExternalDialTimeoutGroup · createCursorCrossGroupJitterGuard
 // [POS] Cursor 稳定池跨物理节点/跨外部代理组共享链路抖动检测纯逻辑（零 IO、零时钟、有界内存）：
 //       1) 记录 Cursor 专用组的实质性故障（突发复测/持续劣化/双轮探活失败），按剥离池前缀的物理节点去重，≥2 个不同物理节点在 30s 内同时失败即视为共享抖动；
@@ -8,6 +9,7 @@
 
 import { isCursorDedicatedGroupName } from './cursorProxyGroup'
 import { originalNodeNameOf } from './cursorStablePoolCore'
+import { parseTcpDialLine } from './tcpDialFailureCore'
 
 /** 跨节点/跨外部代理组并发故障观察窗口（30 秒）：覆盖典型 10–25 秒共享链路抖动波次。 */
 export const CURSOR_CROSS_GROUP_JITTER_WINDOW_MS = 30_000
@@ -17,10 +19,7 @@ export const CURSOR_CROSS_GROUP_MIN_DISTINCT = 2
 
 const MAX_TRACKED_KEYS = 32
 const DIRECT_GROUP = '🎯 全球直连'
-const MATCH_CLAUSE = ' (match '
 const SPARKLE_PROBE_GROUP = /^__sparkle.*__$/
-const DIAL_BODY = /^\[TCP\] dial (.+?) --> \S+? error: (.*)$/
-const SOURCE_TAIL = /\s(?:\d{1,3}(?:\.\d{1,3}){3}|\[[0-9a-f:]+\]):\d+(?:\(.*\))?$/
 const REAL_TIMEOUT_ERROR = /(?:context deadline exceeded|i\/o timeout)/i
 const NON_TIMEOUT_ERROR =
   /dns resolve failed|couldn't find ip|no such host|network is unreachable|no route to host|network is down|connection refused|connection reset by peer|\bEOF\b/i
@@ -43,21 +42,11 @@ export interface CursorCrossGroupJitterGuard {
  * 严格排除 Cursor 专用组、DIRECT / 全球直连、Sparkle 定时探针，以及 DNS / 无路由 / EOF / RST / refused。
  */
 export function parseExternalDialTimeoutGroup(payload: string | undefined): string | undefined {
-  if (!payload || !payload.startsWith('[TCP] dial ')) {
+  const parsed = parseTcpDialLine(payload)
+  if (!parsed) {
     return undefined
   }
-  const dial = DIAL_BODY.exec(payload)
-  if (!dial) {
-    return undefined
-  }
-  const source = SOURCE_TAIL.exec(dial[1])
-  if (!source) {
-    return undefined
-  }
-  const routed = dial[1].slice(0, source.index)
-  const clause = routed.indexOf(MATCH_CLAUSE)
-  const group = (clause >= 0 ? routed.slice(0, clause) : routed).trim()
-  const error = dial[2]
+  const { group, error } = parsed
   if (
     !group ||
     group === 'DIRECT' ||

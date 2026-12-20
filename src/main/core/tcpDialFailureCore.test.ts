@@ -9,6 +9,7 @@ import { describe, it } from 'node:test'
 import {
   createTcpDialFailureWatch,
   parseTcpDialFailureGroup,
+  parseTcpDialLine,
   TCP_DIAL_FAILURE_MEMORY,
   type TcpDialFailureWatch
 } from './tcpDialFailureCore'
@@ -31,6 +32,13 @@ describe('parseTcpDialFailureGroup', () => {
     assert.equal(
       groupOf(line('gemini专用', '198.18.0.1:59188(Google Chrome Helper (Aperitif))')),
       'gemini专用'
+    )
+    assert.equal(groupOf(line('📲 电报信息', '198.18.0.1:53785(Telegram Lite)')), '📲 电报信息')
+    assert.deepEqual(
+      parseTcpDialLine(
+        '[TCP] dial __sparkle_mail_probe__ 127.0.0.1:53962 --> dl.google.com:443 error: i/o timeout'
+      ),
+      { group: '__sparkle_mail_probe__', error: 'i/o timeout' }
     )
   })
 

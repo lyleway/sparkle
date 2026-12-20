@@ -36,6 +36,8 @@ import {
 import { originalNodeNameOf, POOL_HEALTH_CHECK } from './cursorStablePoolCore'
 import {
   createCursorPoolHealthTracker,
+  CURSOR_HEALTH_JITTER_QUARANTINE_MS,
+  CURSOR_HEALTH_QUARANTINE_MS,
   type CursorPoolHealthTracker
 } from './cursorStablePoolHealthCore'
 import { classifyCursorProbeError } from './cursorStablePoolProbe'
@@ -343,27 +345,15 @@ export async function failoverCursorGroup(
       if (status !== 'alive') {
         continue
       }
-      // 跨不同物理节点或跨多个外部代理组并发超时时：先给 3s 平复期再复核原节点，
-      // 恢复则原地保底（不误切、不隔离、不写 confirmed dead）；仍挂且替补刚测活则照常切走，永不死锁。
+      let duringCrossGroupJitter = false
       if (jitterGuard.isActive(Date.now())) {
         await sleepUnref(LOST_PIN_REPROBE_DELAY_MS)
-        if (!isPowerEpochStillValid(startEpoch) || tracker.snapshot().activeNode !== failedNode) {
-          return false
-        }
+        if (!isPowerEpochStillValid(startEpoch) || tracker.snapshot().activeNode !== failedNode) return false
         const recheck = await probePoolNodeOnce(failedNode)
-        if (
-          recheck === 'unavailable' ||
-          !isPowerEpochStillValid(startEpoch) ||
-          tracker.snapshot().activeNode !== failedNode
-        ) {
-          return false
-        }
+        if (recheck === 'unavailable' || !isPowerEpochStillValid(startEpoch) || tracker.snapshot().activeNode !== failedNode) return false
         if (recheck === 'alive') {
           tracker.clearDialFailures()
-          await logGroup(
-            group,
-            `failover suppressed on ${displayName(failedNode)} (cross-group jitter, recovered on recheck)`
-          )
+          await logGroup(group, `failover suppressed on ${displayName(failedNode)} (cross-group jitter, recovered on recheck)`)
           return false
         }
         const latestDetail = await mihomoGroupDetail(group)
@@ -371,21 +361,21 @@ export async function failoverCursorGroup(
           tracker.observeActive(latestDetail.now, Date.now())
           return false
         }
+        duringCrossGroupJitter = true
       }
-      const switched = await mihomoChangeProxy(group, candidate, {
-        source: 'stable-pool-pin'
-      })
-      if (!switched) {
-        return false
-      }
+      const switched = await mihomoChangeProxy(group, candidate, { source: 'stable-pool-pin' })
+      if (!switched) return false
       const switchedAtMs = Date.now()
-      tracker.markSwitched(failedNode, candidate, switchedAtMs)
+      const quarantineMs = duringCrossGroupJitter ? CURSOR_HEALTH_JITTER_QUARANTINE_MS : CURSOR_HEALTH_QUARANTINE_MS
+      tracker.markSwitched(failedNode, candidate, switchedAtMs, quarantineMs)
       for (const [otherGroup, otherTracker] of trackers) {
-        if (otherGroup !== group) {
-          otherTracker.quarantine(failedNode, switchedAtMs)
-        }
+        if (otherGroup !== group) otherTracker.quarantine(failedNode, switchedAtMs, quarantineMs)
       }
       switchListener?.(group, candidate)
+      if (duringCrossGroupJitter) {
+        await logGroup(group, `switched ${displayName(failedNode)} -> ${displayName(candidate)} (cross-group jitter; short quarantine)`)
+        return true
+      }
       if (trigger.kind === 'confirmed-dead') {
         await logGroup(
           group,

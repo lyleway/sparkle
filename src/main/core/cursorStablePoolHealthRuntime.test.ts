@@ -12,6 +12,7 @@ import { POOL_HEALTH_CHECK, poolNodeNameOf } from './cursorStablePoolCore'
 import {
   CURSOR_HEALTH_DIAL_BURST_THRESHOLD,
   CURSOR_HEALTH_DIAL_BURST_WINDOW_MS,
+  CURSOR_HEALTH_JITTER_QUARANTINE_MS,
   CURSOR_HEALTH_QUARANTINE_MS,
   CURSOR_HEALTH_SETTLE_MS
 } from './cursorStablePoolHealthCore'
@@ -677,7 +678,22 @@ describe('cursorStablePoolHealthRuntime', () => {
     assert.deepEqual(world.switched, [
       { group: CURSOR_DEDICATED_GROUP_NAME, target: US, source: 'stable-pool-pin' }
     ])
+    // Short 3-minute quarantine, independent non-confirmed-dead log, and no 65s ledger refresh.
     assert.equal(runtime.isCursorNodeQuarantined(JP, Date.now()), true)
+    assert.equal(
+      runtime.isCursorNodeQuarantined(JP, Date.now() + CURSOR_HEALTH_JITTER_QUARANTINE_MS - 1),
+      true
+    )
+    assert.equal(
+      runtime.isCursorNodeQuarantined(JP, Date.now() + CURSOR_HEALTH_JITTER_QUARANTINE_MS),
+      false
+    )
+    assert.match(
+      world.logs.join('\n'),
+      /\[🎯 Cursor 主专用\] switched 日本 02 -> 美国 02 \(cross-group jitter; short quarantine\)/
+    )
+    assert.equal(world.logs.join('\n').includes('confirmed dead'), false)
+    assert.equal(world.refreshCalls, 0)
   })
 
   it('activates cross-group jitter when two distinct physical nodes fail 2-round probes concurrently (reproducing 00:02Z / 05:09Z)', async () => {
