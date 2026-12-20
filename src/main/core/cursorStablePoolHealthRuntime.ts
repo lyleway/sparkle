@@ -1,4 +1,5 @@
-// [INPUT] cursorStablePoolHealthCore::createCursorPoolHealthTracker/CursorPoolHealthTracker (POS: Cursor 稳定池实时数据面自愈与连续时长纯逻辑) ·
+// [INPUT] cursorCrossGroupJitterCore::createCursorCrossGroupJitterGuard/parseExternalDialTimeoutGroup (POS: 跨物理节点/跨外部代理组共享抖动检测纯逻辑) ·
+//         cursorStablePoolHealthCore::createCursorPoolHealthTracker/CursorPoolHealthTracker (POS: Cursor 稳定池实时数据面自愈与连续时长纯逻辑) ·
 //         cursorNodeEvidenceCore::EVICTION_CORROBORATION_WINDOW_MS/NodeEvidence (POS: 后验佐证窗口常量与证据类型) ·
 //         cursorNodeEvidenceStore::getCachedCursorNodeEvidence/refreshCursorNodeEvidence (POS: 节点稳定度台账内存只读缓存与增量刷新) ·
 //         cursorStablePoolRetireCore::isFrequentDeadEvidence (POS: 节点稳定度确凿劣化判定单一事实源) ·
@@ -22,6 +23,10 @@ import { isServiceConnectionError } from '../service/serviceErrors'
 import { describeError } from '../utils/errorMessage'
 import { appendAppLog } from '../utils/log'
 import { EVICTION_CORROBORATION_WINDOW_MS, type NodeEvidence } from './cursorNodeEvidenceCore'
+import {
+  createCursorCrossGroupJitterGuard,
+  parseExternalDialTimeoutGroup
+} from './cursorCrossGroupJitterCore'
 import { getCachedCursorNodeEvidence, refreshCursorNodeEvidence } from './cursorNodeEvidenceStore'
 import {
   CURSOR_DEDICATED_GROUP_NAMES,
@@ -56,6 +61,7 @@ export const EVICTION_REFRESH_DELAY_MS = EVICTION_CORROBORATION_WINDOW_MS + 5_00
 const trackers = new Map<CursorDedicatedGroupName, CursorPoolHealthTracker>(
   CURSOR_DEDICATED_GROUP_NAMES.map((group) => [group, createCursorPoolHealthTracker()])
 )
+const jitterGuard = createCursorCrossGroupJitterGuard()
 const switchingGroups = new Set<CursorDedicatedGroupName>()
 const verifyingGroups = new Set<CursorDedicatedGroupName>()
 
@@ -125,7 +131,13 @@ export async function probePoolNodeTwoRounds(
     return 'unavailable'
   }
   const second = await probePoolNodeOnce(poolNode)
-  return stillValid() ? second : 'unavailable'
+  if (!stillValid()) {
+    return 'unavailable'
+  }
+  if (second === 'failed') {
+    jitterGuard.recordNodeFailure(poolNode, Date.now())
+  }
+  return second
 }
 
 export function observeCursorActiveNode(
@@ -228,6 +240,7 @@ export function resetCursorHealthTracker(group?: CursorDedicatedGroupName): void
     trackers.get(group)?.reset()
     return
   }
+  jitterGuard.reset()
   for (const tracker of trackers.values()) {
     tracker.reset()
   }
@@ -301,6 +314,7 @@ export async function failoverCursorGroup(
       tracker.observeActive(detail.now, Date.now())
       return false
     }
+    jitterGuard.recordNodeFailure(failedNode, Date.now())
     const siblingOccupied = new Set<string>()
     for (const [otherGroup, otherTracker] of trackers) {
       const active = otherGroup !== group ? otherTracker.snapshot().activeNode : ''
@@ -328,6 +342,35 @@ export async function failoverCursorGroup(
       }
       if (status !== 'alive') {
         continue
+      }
+      // 跨不同物理节点或跨多个外部代理组并发超时时：先给 3s 平复期再复核原节点，
+      // 恢复则原地保底（不误切、不隔离、不写 confirmed dead）；仍挂且替补刚测活则照常切走，永不死锁。
+      if (jitterGuard.isActive(Date.now())) {
+        await sleepUnref(LOST_PIN_REPROBE_DELAY_MS)
+        if (!isPowerEpochStillValid(startEpoch) || tracker.snapshot().activeNode !== failedNode) {
+          return false
+        }
+        const recheck = await probePoolNodeOnce(failedNode)
+        if (
+          recheck === 'unavailable' ||
+          !isPowerEpochStillValid(startEpoch) ||
+          tracker.snapshot().activeNode !== failedNode
+        ) {
+          return false
+        }
+        if (recheck === 'alive') {
+          tracker.clearDialFailures()
+          await logGroup(
+            group,
+            `failover suppressed on ${displayName(failedNode)} (cross-group jitter, recovered on recheck)`
+          )
+          return false
+        }
+        const latestDetail = await mihomoGroupDetail(group)
+        if (latestDetail.now !== failedNode) {
+          tracker.observeActive(latestDetail.now, Date.now())
+          return false
+        }
       }
       const switched = await mihomoChangeProxy(group, candidate, {
         source: 'stable-pool-pin'
@@ -416,20 +459,31 @@ export function startCursorStablePoolHealthGuard(): void {
     if (!isSystemPowerReady() || LOCAL_NETWORK_FAILURE.test(entry.payload)) {
       return
     }
+    const nowMs = Date.now()
+    const externalGroup = parseExternalDialTimeoutGroup(entry.payload)
+    if (externalGroup) {
+      jitterGuard.recordExternalDialTimeout(externalGroup, nowMs)
+      return
+    }
     const dialGroup = parseTcpDialFailureGroup(entry) as CursorDedicatedGroupName | undefined
     const tracker = dialGroup ? trackers.get(dialGroup) : undefined
     if (!dialGroup || !tracker) {
       return
     }
-    const verdict = tracker.recordDialFailure(Date.now())
+    const verdict = tracker.recordDialFailure(nowMs)
     if (!verdict) {
       return
     }
+    jitterGuard.recordNodeFailure(verdict.node, nowMs)
     if (verdict.kind === 'degraded') {
-      void failoverCursorGroup(dialGroup, verdict.node, {
-        kind: 'dial-failures',
-        count: verdict.count
-      })
+      if (jitterGuard.isActive(nowMs)) {
+        void verifyAndFailoverOnBurst(dialGroup, verdict.node)
+      } else {
+        void failoverCursorGroup(dialGroup, verdict.node, {
+          kind: 'dial-failures',
+          count: verdict.count
+        })
+      }
     } else {
       void verifyAndFailoverOnBurst(dialGroup, verdict.node)
     }

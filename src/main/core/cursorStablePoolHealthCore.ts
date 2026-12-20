@@ -86,6 +86,8 @@ export interface CursorPoolHealthTracker {
   isQuarantined: (node: string, nowMs: number) => boolean
   /** 标记某节点进入 15 分钟冷却隔离，避免兄弟组立刻切回刚挂掉的节点。 */
   quarantine: (node: string, nowMs: number) => void
+  /** 抖动复核确认原节点已恢复时清空实时拨号突发窗，同时保留当前在位连续运行时长。 */
+  clearDialFailures: () => void
   /** 完成无重载切换后：隔离旧节点并立即把连续计时切到新节点。 */
   markSwitched: (fromNode: string, toNode: string, nowMs: number) => void
   /** 内核重启或控制器断联时清空当前连续计时与实时计数。 */
@@ -310,6 +312,10 @@ export function createCursorPoolHealthTracker(): CursorPoolHealthTracker {
     clearEvents()
   }
 
+  function clearDialFailures(): void {
+    clearEvents()
+  }
+
   return {
     observeActive,
     snapshot,
@@ -317,6 +323,7 @@ export function createCursorPoolHealthTracker(): CursorPoolHealthTracker {
     pickReplacements,
     isQuarantined,
     quarantine,
+    clearDialFailures,
     markSwitched,
     reset
   }

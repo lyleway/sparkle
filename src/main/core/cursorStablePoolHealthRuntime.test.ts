@@ -597,4 +597,117 @@ describe('cursorStablePoolHealthRuntime', () => {
     await flushAsync()
     assert.equal(world.refreshCalls, 2)
   })
+
+  it('suppresses failover, keeps continuous uptime, and skips quarantine when cross-group jitter recovers after 3s recheck', async () => {
+    mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1_700_100_000_000 })
+    const startMs = Date.now() - CURSOR_HEALTH_SETTLE_MS - 10_000
+    runtime.observeCursorActiveNode(CURSOR_DEDICATED_GROUP_NAME, JP, startMs)
+    runtime.observeCursorActiveNode(CURSOR_LATEST_DEDICATED_GROUP_NAME, KR, startMs)
+
+    // Two distinct external proxy groups hit real timeouts (reproducing 18:26 / 23:29 wave).
+    world.alertHandler?.(dialAlert('gemini专用', 'context deadline exceeded'))
+    world.alertHandler?.(dialAlert('🔍 Google', 'i/o timeout'))
+
+    // Candidate US is unoccupied (KR is held by Latest); JP initially failed but recovers by the 3s recheck.
+    world.delays.set(JP, 48)
+    world.delays.set(US, 52)
+    world.probed = []
+    world.switched = []
+    world.logs = []
+
+    const failoverPromise = runtime.failoverCursorGroup(CURSOR_DEDICATED_GROUP_NAME, JP, {
+      kind: 'confirmed-dead'
+    })
+    await flushAsync()
+    mock.timers.tick(runtime.LOST_PIN_REPROBE_DELAY_MS)
+    const switched = await failoverPromise
+
+    assert.equal(switched, false)
+    assert.deepEqual(world.probed, [US, JP])
+    assert.equal(world.switched.length, 0)
+    assert.equal(runtime.isCursorNodeQuarantined(JP, Date.now()), false)
+    assert.equal(runtime.getCursorActiveSinceMs(CURSOR_DEDICATED_GROUP_NAME, JP), startMs)
+    assert.match(
+      world.logs.join('\n'),
+      /\[🎯 Cursor 主专用\] failover suppressed on 日本 02 \(cross-group jitter, recovered on recheck\)/
+    )
+  })
+
+  it('still fails over (zero deadlock) when a node remains dead on 3s recheck during cross-group jitter, and avoids bypassing probe on degraded bursts', async () => {
+    mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1_700_200_000_000 })
+    const startMs = Date.now() - CURSOR_HEALTH_SETTLE_MS - 10_000
+    runtime.observeCursorActiveNode(CURSOR_DEDICATED_GROUP_NAME, JP, startMs)
+    runtime.observeCursorActiveNode(CURSOR_LATEST_DEDICATED_GROUP_NAME, KR, startMs)
+
+    // 1. Two distinct external groups time out -> 3rd dial burst on JP must probe rather than blindly switch.
+    world.delays.set(JP, 45)
+    world.probed = []
+    world.switched = []
+    for (let i = 0; i < CURSOR_HEALTH_DIAL_BURST_THRESHOLD; i += 1) {
+      if (i > 0) {
+        mock.timers.tick(CURSOR_HEALTH_DIAL_BURST_WINDOW_MS + 1_000)
+      }
+      // Keep external jitter active within the 30s window through the 3rd burst (t=32s).
+      world.alertHandler?.(dialAlert('📲 电报信息', 'i/o timeout'))
+      world.alertHandler?.(dialAlert('🐟 漏网之鱼', 'context deadline exceeded'))
+      world.alertHandler?.(dialAlert(CURSOR_DEDICATED_GROUP_NAME))
+      world.alertHandler?.(dialAlert(CURSOR_DEDICATED_GROUP_NAME))
+    }
+    await flushAsync()
+    assert.equal(world.probed.includes(JP), true)
+    assert.equal(world.switched.length, 0)
+    assert.equal(runtime.isCursorNodeQuarantined(JP, Date.now()), false)
+
+    // 2. Refresh external jitter window; JP genuinely stays dead on 3s recheck while unoccupied US is alive -> must switch!
+    world.alertHandler?.(dialAlert('📲 电报信息', 'i/o timeout'))
+    world.alertHandler?.(dialAlert('🐟 漏网之鱼', 'context deadline exceeded'))
+    world.delays.set(JP, new Error('timeout'))
+    world.delays.set(US, 50)
+    world.probed = []
+    world.switched = []
+    const promise = runtime.failoverCursorGroup(CURSOR_DEDICATED_GROUP_NAME, JP, {
+      kind: 'confirmed-dead'
+    })
+    await flushAsync()
+    mock.timers.tick(runtime.LOST_PIN_REPROBE_DELAY_MS)
+    const switched = await promise
+
+    assert.equal(switched, true)
+    assert.deepEqual(world.probed, [US, JP])
+    assert.deepEqual(world.switched, [
+      { group: CURSOR_DEDICATED_GROUP_NAME, target: US, source: 'stable-pool-pin' }
+    ])
+    assert.equal(runtime.isCursorNodeQuarantined(JP, Date.now()), true)
+  })
+
+  it('activates cross-group jitter when two distinct physical nodes fail 2-round probes concurrently (reproducing 00:02Z / 05:09Z)', async () => {
+    mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1_700_300_000_000 })
+    const startMs = Date.now() - CURSOR_HEALTH_SETTLE_MS - 10_000
+    runtime.observeCursorActiveNode(CURSOR_DEDICATED_GROUP_NAME, JP, startMs)
+    runtime.observeCursorActiveNode(CURSOR_LATEST_DEDICATED_GROUP_NAME, KR, startMs)
+    runtime.observeCursorActiveNode(CURSOR_3_DEDICATED_GROUP_NAME, US, startMs)
+
+    world.delays.set(JP, new Error('timeout'))
+    world.delays.set(KR, new Error('timeout'))
+    const p1 = runtime.probePoolNodeTwoRounds(JP)
+    const p2 = runtime.probePoolNodeTwoRounds(KR)
+    await flushAsync()
+    mock.timers.tick(runtime.LOST_PIN_REPROBE_DELAY_MS)
+    assert.deepEqual(await Promise.all([p1, p2]), ['failed', 'failed'])
+
+    // Now the jitter ends: unoccupied candidate SG_BAD is alive (KR held by Latest, US by Cursor 3) and JP recovers on the 3s recheck -> suppressed!
+    world.delays.set(JP, 40)
+    world.delays.set(SG_BAD, 55)
+    world.probed = []
+    world.switched = []
+    const fp = runtime.failoverCursorGroup(CURSOR_DEDICATED_GROUP_NAME, JP, {
+      kind: 'confirmed-dead'
+    })
+    await flushAsync()
+    mock.timers.tick(runtime.LOST_PIN_REPROBE_DELAY_MS)
+    assert.equal(await fp, false)
+    assert.deepEqual(world.probed, [SG_BAD, JP])
+    assert.equal(world.switched.length, 0)
+    assert.equal(runtime.isCursorNodeQuarantined(JP, Date.now()), false)
+  })
 })
