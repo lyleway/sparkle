@@ -113,7 +113,10 @@ describe('cursorStablePoolHealthRuntime', () => {
         refreshCursorNodeEvidence: async (): Promise<ReadonlyMap<string, NodeEvidence>> => {
           world.refreshCalls += 1
           return world.evidence
-        }
+        },
+        listCursorClientLogs: async () => [],
+        readLogFileTailInit: async () => undefined,
+        scanLogFile: async (_source: unknown, known: unknown) => ({ position: known, events: [] })
       }
     })
     mock.module('./mihomoApi', {
@@ -945,5 +948,61 @@ describe('cursorStablePoolHealthRuntime', () => {
     world.groups[CURSOR_DEDICATED_GROUP_NAME].now = KR
     mock.timers.tick(runtime.LOST_PIN_REPROBE_DELAY_MS)
     assert.equal(await pDrift, false)
+  })
+
+  it('skips 3s jitter probe recheck on client-disconnects, enforces 15m quarantine and alive replacement, and logs degraded switch', async () => {
+    mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1_700_700_000_000 })
+    const startMs = Date.now() - CURSOR_HEALTH_SETTLE_MS - 10_000
+    runtime.observeCursorActiveNode(CURSOR_DEDICATED_GROUP_NAME, JP, startMs)
+    runtime.observeCursorActiveNode(CURSOR_LATEST_DEDICATED_GROUP_NAME, KR, startMs)
+
+    // 即使跨组抖动激活且原节点延迟探活仍为绿灯（静默黑洞典型特征），client-disconnects 仍跳过 3s 复测直接切到 alive 替补
+    world.alertHandler?.(dialAlert('📲 电报信息', 'i/o timeout'))
+    world.alertHandler?.(dialAlert('🐟 漏网之鱼', 'context deadline exceeded'))
+    world.delays.set(JP, 40)
+    world.delays.set(US, 55)
+    world.probed = []
+    world.switched = []
+    world.logs = []
+
+    const switched = await runtime.failoverCursorGroup(CURSOR_DEDICATED_GROUP_NAME, JP, {
+      kind: 'client-disconnects',
+      count: 10
+    })
+    assert.equal(switched, true)
+    assert.deepEqual(world.probed, [US])
+    assert.deepEqual(world.switched, [
+      { group: CURSOR_DEDICATED_GROUP_NAME, target: US, source: 'stable-pool-pin' }
+    ])
+    assert.equal(
+      runtime.isCursorNodeQuarantined(JP, Date.now() + CURSOR_HEALTH_JITTER_QUARANTINE_MS + 1_000),
+      true
+    )
+    assert.equal(
+      runtime.isCursorNodeQuarantined(JP, Date.now() + CURSOR_HEALTH_QUARANTINE_MS - 1),
+      true
+    )
+    assert.match(
+      world.logs.join('\n'),
+      /\[🎯 Cursor 主专用\] degraded switch 日本 02 -> 美国 02 \(client-disconnects, count=10\)/
+    )
+
+    // 全部替补探活失败（本机断网 / ISP 全挂）→ 原地保底不切换、不隔离（用尚未被隔离的 US 验证隔离未被误写）
+    runtime.resetCursorHealthTracker()
+    world.groups[CURSOR_DEDICATED_GROUP_NAME].now = US
+    runtime.observeCursorActiveNode(CURSOR_DEDICATED_GROUP_NAME, US, startMs)
+    for (const node of [JP, KR, US, SG_BAD]) {
+      world.delays.set(node, new Error('timeout'))
+    }
+    world.switched = []
+    assert.equal(
+      await runtime.failoverCursorGroup(CURSOR_DEDICATED_GROUP_NAME, US, {
+        kind: 'client-disconnects',
+        count: 6
+      }),
+      false
+    )
+    assert.deepEqual(world.switched, [])
+    assert.equal(runtime.isCursorNodeQuarantined(US, Date.now()), false)
   })
 })

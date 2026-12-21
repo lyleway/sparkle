@@ -163,6 +163,12 @@ describe('parseCursorClientLogLine', () => {
       kind: 'client-disconnect',
       atMs: expectedMs
     })
+    const withHexReqId = `${localTs} [warning] [AGENT_ERROR_DIAGNOSTICS] requestId=1a2b3c4d-5678 decision=RETRY (countAsServerError=false, countAsTransportError=true) {"transportFailureKind":"socket_reset","stallAborted":false}`
+    assert.deepEqual(parseCursorClientLogLine(withHexReqId), {
+      kind: 'client-disconnect',
+      atMs: expectedMs,
+      requestId: '1a2b3c4d-5678'
+    })
   })
 
   it('ignores non-stall Canceled (H2 CANCEL 0x8), ResourceExhausted, owner aborts, local network/DNS errors, and server H2 stream resets', () => {
@@ -205,6 +211,12 @@ describe('parseCursorMoltenLogLine', () => {
         line
       )
     }
+    const resetWithId = `${ts} [engine] info [composer] agent.turn.outcome {"outcome":"error","error_type":"non_retriable","error_code":"aborted","transport_error":"reset","transport_code":"ECONNRESET","request_id":"648eb40c-1234"}`
+    assert.deepEqual(parseCursorMoltenLogLine(resetWithId), {
+      kind: 'client-disconnect',
+      atMs: expectedMs,
+      requestId: '648eb40c-1234'
+    })
     assert.equal(parseCursorMoltenLogLine(prematureLine), undefined)
   })
 
@@ -345,7 +357,8 @@ describe('Cursor3 agent-host-daemon log support', () => {
     const pingTimeout = `${isoTs} WARN @anysphere/agent-client:turn-runner: [AGENT_ERROR_DIAGNOSTICS] requestId=905aad35 decision=THROW RetriableError {"decision":"THROW RetriableError","transportFailureKind":"socket_reset","stallAborted":false,"abortOrigin":"none","connectCode":"Unavailable"}`
     assert.deepEqual(parseCursorClientLogLine(pingTimeout), {
       kind: 'client-disconnect',
-      atMs: Date.parse(isoTs)
+      atMs: Date.parse(isoTs),
+      requestId: '905aad35'
     })
 
     const canceled = `${isoTs} WARN @anysphere/agent-client:turn-runner: [AGENT_ERROR_DIAGNOSTICS] requestId=bbe5c9aa decision=THROW RetriableError {"decision":"THROW RetriableError","transportFailureKind":"socket_reset","stallAborted":false,"abortOrigin":"none","connectCode":"Canceled"}`

@@ -42,6 +42,8 @@ export interface ClientDisconnectEvent {
   readonly atMs: number
   /** 由客户端应用数据目录解析出的所属 Cursor 专用组（可选，缺省回退活跃专用组）。 */
   readonly group?: string
+  /** 业务请求唯一标识（可选）：跨 `daemon.log` 与 `molten.log` 对同一断流去重。 */
+  readonly requestId?: string
 }
 
 /** 稳定池新钉住起算事件：记录节点开始实际在位服务的时间，供后续强换核算真实存活时长。 */
@@ -156,6 +158,12 @@ const CLIENT_TIMESTAMP = /^(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}:\d{2}(?:\.\d+)?)\s/
 /** Cursor 3.34+ Molten / `agent-host-daemon` 日志行头 UTC ISO 时间戳：`2026-12-16T08:16:20.705Z …` */
 const MOLTEN_TIMESTAMP = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2}))\s/
 const MOLTEN_DAEMON_LOG_PATH = /spawned agent-host-daemon\b[^\n]*\blog=([^\s]+)/g
+const CLIENT_REQUEST_ID = /\brequestId=([0-9a-f-]{8,})\b|"request_?id":"([0-9a-f-]{8,})"/i
+
+function extractClientRequestId(line: string): string | undefined {
+  const match = CLIENT_REQUEST_ID.exec(line)
+  return match?.[1] ?? match?.[2]
+}
 
 function parseClientTimestampMs(line: string): number | undefined {
   const local = CLIENT_TIMESTAMP.exec(line)
@@ -204,7 +212,11 @@ export function parseCursorClientLogLine(line: string): ClientDisconnectEvent | 
     return undefined
   }
   const atMs = parseClientTimestampMs(line)
-  return atMs === undefined ? undefined : { kind: 'client-disconnect', atMs }
+  if (atMs === undefined) {
+    return undefined
+  }
+  const requestId = extractClientRequestId(line)
+  return { kind: 'client-disconnect', atMs, ...(requestId ? { requestId } : {}) }
 }
 
 /** 从 `molten.log*` 中提取 Cursor 3.34+ `agent-host-daemon` 的日志绝对路径（去重，仅收绝对路径）。 */
@@ -240,7 +252,11 @@ export function parseCursorMoltenLogLine(line: string): ClientDisconnectEvent | 
     return undefined
   }
   const atMs = Date.parse(match[1])
-  return Number.isNaN(atMs) ? undefined : { kind: 'client-disconnect', atMs }
+  if (Number.isNaN(atMs)) {
+    return undefined
+  }
+  const requestId = extractClientRequestId(line)
+  return { kind: 'client-disconnect', atMs, ...(requestId ? { requestId } : {}) }
 }
 
 const APP_POOL_LINE =

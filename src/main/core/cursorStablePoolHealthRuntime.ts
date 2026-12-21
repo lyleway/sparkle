@@ -1,5 +1,6 @@
 // [INPUT] cursorCrossGroupJitterCore::createCursorCrossGroupJitterGuard/parseExternalDialTimeoutGroup (POS: 跨物理节点/跨外部代理组共享抖动检测纯逻辑) ·
 //         cursorStablePoolHealthCore::createCursorPoolHealthTracker/CursorPoolHealthTracker (POS: Cursor 稳定池实时数据面自愈与连续时长纯逻辑) ·
+//         cursorStablePoolHealthDisconnect::clearClientDisconnectGroup/resetClientDisconnectGuard/startClientDisconnectGuard (POS: 实时客户端业务断流波次快路径) ·
 //         cursorProxyGroup::CURSOR_DEDICATED_GROUP_NAMES (POS: Sparkle 分组命名唯一出处) ·
 //         cursorRuleInjection::isCursorTrafficHost (POS: Cursor 域名判定唯一出处) ·
 //         cursorStablePoolCore::originalNodeNameOf (POS: Cursor 稳定池纯逻辑) ·
@@ -12,11 +13,12 @@
 //         mihomoApi::mihomoChangeProxy/mihomoGroupDetail/subscribeMihomoAlerts (POS: mihomo 控制器访问层) ·
 //         config::getAppConfig · utils/errorMessage::describeError · utils/log::appendAppLog
 // [OUTPUT] LOST_PIN_REPROBE_DELAY_MS · EVICTION_REFRESH_DELAY_MS · PoolNodeProbeStatus · observeCursorActiveNode · getCursorActiveSinceMs · quarantineCursorNode · isCursorNodeQuarantined · isCursorNodeEvidenceDegraded · getCursorEvidenceMap · registerCursorHealthSwitchListener · resetCursorHealthTracker · cancelPostFailoverEvidenceRefresh · getCursorPoolStatus · probePoolNodeOnce · probePoolNodeTwoRounds · failoverCursorGroup · startCursorStablePoolHealthGuard
-// [POS] Cursor 稳定池三组独立单控制面故障切换执行器与实时拨号守卫运行时（零写盘零定时器）：
+// [POS] Cursor 稳定池三组独立单控制面故障切换执行器与实时数据面守卫运行时（零写盘）：
 //       1) 监听 mihomo 独立告警流，与离线台账共用 `isLocalIpv4NetworkDown` + `LOCAL_NETWORK_GRACE_MS`（30 秒恢复宽限窗）及 `parseTcpDialTarget` + `isCursorTrafficHost`（仅认 Cursor 官方域名）；
 //          单 15s 突发窗 ≥ 2 次拨号失败即触发非阻塞两轮独立复测（间隔 3s，瞬抖原地不动、双挂记 `dial-burst switch` 切走）；2 分钟内跨 ≥ 3 个独立突发窗且累计 ≥ 6 次失败即判劣化切换（记 `degraded switch`，抖动期转复测并保留原 `trigger`）；
-//       2) 仅对真实 Cursor 拨号失败触发的快路径提供唯一互斥的 `failoverCursorGroup` 执行器：结合离线台账劣化名单、15 分钟隔离与兄弟组占用挑选健康替补并实测存活后再无重载改选（全池不可达或处于本机断网宽限窗时原地保底不误切、不隔离）；
-//       3) 零磁盘读提供主进程三组独立内存快照 `getCursorPoolStatus` 供代理页展示各组连续运行时长与台账实绩。
+//       2) 挂载 `cursorStablePoolHealthDisconnect` 每 10s 轻量尾读近 10 分钟热日志，按 `requestId` 去重、经 15s 跨组防抖拦截共享波动后，对单节点静默黑洞批量断流（`client-disconnects`）跳过 3s 探针复测直入 `failoverCursorGroup`（仍要求替补实测 `alive`，防本机断网误切）并记 `degraded switch`；
+//       3) 对真实拨号失败与真实客户端断流波次提供唯一互斥的 `failoverCursorGroup` 执行器：结合离线台账劣化名单、15 分钟隔离与兄弟组占用挑选健康替补并实测存活后再无重载改选（全池不可达或处于本机断网宽限窗时原地保底不误切、不隔离）；
+//       4) 零磁盘读提供主进程三组独立内存快照 `getCursorPoolStatus` 供代理页展示各组连续运行时长与台账实绩。
 
 import { getAppConfig } from '../config'
 import { isServiceConnectionError } from '../service/serviceErrors'
@@ -35,6 +37,11 @@ import {
   CURSOR_HEALTH_QUARANTINE_MS,
   type CursorPoolHealthTracker
 } from './cursorStablePoolHealthCore'
+import {
+  clearClientDisconnectGroup,
+  resetClientDisconnectGuard,
+  startClientDisconnectGuard
+} from './cursorStablePoolHealthDisconnect'
 import {
   buildCursorPoolStatus,
   cancelPostFailoverEvidenceRefresh,
@@ -87,7 +94,7 @@ const logGroup = (group: CursorDedicatedGroupName, message: string): Promise<voi
 const displayName = (poolNode: string): string => originalNodeNameOf(poolNode) ?? poolNode
 
 export type CursorFailoverTrigger = {
-  readonly kind: 'dial-burst' | 'dial-failures'
+  readonly kind: 'dial-burst' | 'dial-failures' | 'client-disconnects'
   readonly count: number
 }
 
@@ -120,7 +127,11 @@ export function observeCursorActiveNode(
   node: string,
   nowMs: number = Date.now()
 ): void {
+  const prev = trackers.get(group)?.snapshot().activeNode
   trackers.get(group)?.observeActive(node, nowMs)
+  if (prev && prev !== node) {
+    clearClientDisconnectGroup(group)
+  }
 }
 
 /** 读取指定组在指定节点上的连续在位起点时间戳（纯内存 O(1) 读；不匹配或未知返回 0），供跨组碰撞裁决保留老住户。 */
@@ -163,10 +174,12 @@ export function registerCursorHealthSwitchListener(
 export function resetCursorHealthTracker(group?: CursorDedicatedGroupName): void {
   if (group) {
     trackers.get(group)?.reset()
+    clearClientDisconnectGroup(group)
     return
   }
   jitterGuard.reset()
   lastLocalNetworkDownAtMs = 0
+  resetClientDisconnectGuard()
   for (const tracker of trackers.values()) {
     tracker.reset()
   }
@@ -235,7 +248,7 @@ export async function failoverCursorGroup(
         continue
       }
       let duringCrossGroupJitter = false
-      if (jitterGuard.isActive(Date.now())) {
+      if (trigger.kind !== 'client-disconnects' && jitterGuard.isActive(Date.now())) {
         await sleepUnref(LOST_PIN_REPROBE_DELAY_MS)
         if (
           !isPowerEpochStillValid(startEpoch) ||
@@ -270,6 +283,7 @@ export async function failoverCursorGroup(
       const switchedAtMs = Date.now()
       const quarantineMs = duringCrossGroupJitter ? CURSOR_HEALTH_JITTER_QUARANTINE_MS : CURSOR_HEALTH_QUARANTINE_MS
       tracker.markSwitched(failedNode, candidate, switchedAtMs, quarantineMs)
+      clearClientDisconnectGroup(group)
       for (const [otherGroup, otherTracker] of trackers) {
         if (otherGroup !== group) otherTracker.quarantine(failedNode, switchedAtMs, quarantineMs)
       }
@@ -342,7 +356,7 @@ async function verifyAndFailoverOnBurst(
   }
 }
 
-/** 幂等启动实时数据面自愈守卫：仅订阅 mihomo 独立告警拨号流（零磁盘读、零定时器）。 */
+/** 幂等启动实时数据面自愈守卫：订阅 mihomo 独立告警拨号流，并挂载 10s 热文件真实客户端断流巡检（零写盘）。 */
 export function startCursorStablePoolHealthGuard(): void {
   if (started) {
     return
@@ -391,6 +405,23 @@ export function startCursorStablePoolHealthGuard(): void {
     } else {
       void verifyAndFailoverOnBurst(dialGroup, verdict.node, {
         kind: 'dial-burst',
+        count: verdict.count
+      })
+    }
+  })
+  startClientDisconnectGuard({
+    getActiveNode: (group) => trackers.get(group)?.snapshot().activeNode ?? '',
+    getActiveSinceMs: getCursorActiveSinceMs,
+    isInLocalNetworkGrace,
+    onWave: async (verdict) => {
+      if (!isSystemPowerReady() || isInLocalNetworkGrace(Date.now())) {
+        return
+      }
+      if (trackers.get(verdict.group)?.snapshot().activeNode !== verdict.node) {
+        return
+      }
+      await failoverCursorGroup(verdict.group, verdict.node, {
+        kind: 'client-disconnects',
         count: verdict.count
       })
     }

@@ -4,7 +4,7 @@
 //         utils/dirs::dataDir/logDir ·
 //         cursorNodeEvidenceParse::extractMoltenDaemonLogPaths/parseCursorLogLine/parseCursorClientLogLine/parseCursorMoltenLogLine/parseCursorAppLogLine/CursorLogEvent (POS: 节点稳定度台账的日志解析) ·
 //         cursorNodeEvidenceCore (POS: 节点稳定度台账的纯逻辑)
-// [OUTPUT] refreshCursorNodeEvidence · getCachedCursorNodeEvidence
+// [OUTPUT] LogSourceFile · listCursorClientLogs · scanLogFile · readLogFileTailInit · refreshCursorNodeEvidence · getCachedCursorNodeEvidence
 // [POS] 节点稳定度台账的 IO：增量读取 mihomo 核心日志、Cursor 客户端 `Cursor Agent Host.*.log`、`molten/logs/molten.log*`、其派生的 `agent-host-daemon/daemon.log` 与 Sparkle `app-*.log` 中的稳定池钉住起算与强制换出记录，
 // 合并按时间排序后并入台账并落盘，给出每个节点的稳定度证据。
 // 首次运行会回填现存核心日志与近 21 天活跃 Cursor 客户端日志，之后每次只读各文件新增的完整行。
@@ -56,7 +56,7 @@ const READ_CHUNK_BYTES = 1024 * 1024
 const HEAD_FINGERPRINT_BYTES = 64
 const NEWLINE = 0x0a
 
-interface LogSourceFile {
+export interface LogSourceFile {
   readonly key: string
   readonly filePath: string
   readonly size: number
@@ -153,12 +153,15 @@ async function listAppLogs(nowMs: number): Promise<LogSourceFile[]> {
   }
 }
 
-// 扫描与 Sparkle 同级的应用数据目录下的 Cursor* 实例：
+// 扫描与 Sparkle 同级的应用数据目录下的 Cursor* 实例（可指定 `maxAgeMs` 仅枚举近期热文件）：
 // 1) logs/<session>/window*/exthost/anysphere.cursor-agent-host/Cursor Agent Host.*.log
 // 2) molten/logs/molten.log*（Cursor 3.34+ Molten 引擎）
-async function listCursorClientLogs(nowMs: number): Promise<LogSourceFile[]> {
+export async function listCursorClientLogs(
+  nowMs: number,
+  maxAgeMs: number = CLIENT_LOG_MAX_AGE_MS
+): Promise<LogSourceFile[]> {
   const appDataRoot = path.dirname(dataDir())
-  const cutoffMs = nowMs - CLIENT_LOG_MAX_AGE_MS
+  const cutoffMs = nowMs - maxAgeMs
   const found: LogSourceFile[] = []
   const topEntries = await readdir(appDataRoot).catch(() => [])
   for (const appDir of topEntries) {
@@ -298,12 +301,29 @@ async function readEvents(
   return { consumed, events }
 }
 
+/** 仅捕获文件当前末尾偏移与 64B 文件头指纹（零历史回放），供实时尾读首次接入热文件时跳过旧记录。 */
+export async function readLogFileTailInit(
+  source: Pick<LogSourceFile, 'filePath' | 'size'>
+): Promise<ScanPosition | undefined> {
+  const handle = await open(source.filePath, 'r').catch(() => undefined)
+  if (!handle) {
+    return undefined
+  }
+  try {
+    return { offset: source.size, head: await readHead(handle) }
+  } catch {
+    return undefined
+  } finally {
+    await handle.close().catch(() => undefined)
+  }
+}
+
 /**
  * 续读一份日志文件，返回新的读取位置与本文件已校验无撕裂的新增事件；读不了就原样返回旧位置，别连累其余文件。
  * 开头与上次不同、或文件比上次读到的位置还短，说明它被裁剪、截断或同名重建过，旧位置已不可信，只能从头读。
  * 读取结束后复核开头：若中途恰好撞上原地裁剪，不提交撕裂结果，立即按新开头重读一次。
  */
-async function scanFile(
+export async function scanLogFile(
   source: LogSourceFile,
   known: ScanPosition | undefined
 ): Promise<{ position: ScanPosition | undefined; events: CursorLogEvent[] }> {
@@ -346,7 +366,7 @@ async function absorbNewLogLines(ledger: EvidenceLedger, nowMs: number): Promise
   const batch: CursorLogEvent[] = []
   for (const source of sources) {
     const known = ledger.scanned[source.key]
-    const { position, events } = await scanFile(source, known)
+    const { position, events } = await scanLogFile(source, known)
     for (const event of events) {
       batch.push(event)
     }
