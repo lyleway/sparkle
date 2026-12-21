@@ -193,6 +193,44 @@ describe('parseCursorClientLogLine', () => {
       assert.equal(parseCursorClientLogLine(line), undefined, line)
     }
   })
+
+  it('admits non-stall Canceled only when it has a requestId and passes optional confirmCanceledAbruptFin corroboration', () => {
+    const canceledWithReqId = `${localTs} [warning] [AGENT_ERROR_DIAGNOSTICS] requestId=1a2b3c4d-5678-90ab decision=THROW RetriableError {"decision":"THROW RetriableError","transportFailureKind":"socket_reset","stallAborted":false,"abortOrigin":"none","connectCode":"Canceled"}`
+    const canceledNoReqId = `${localTs} [warning] [AGENT_ERROR_DIAGNOSTICS] decision=THROW RetriableError {"decision":"THROW RetriableError","transportFailureKind":"socket_reset","stallAborted":false,"abortOrigin":"none","connectCode":"Canceled"}`
+    const ownerCanceled = `${localTs} [warning] [AGENT_ERROR_DIAGNOSTICS] requestId=1a2b3c4d-5678-90ab decision=THROW RetriableError {"decision":"THROW RetriableError","transportFailureKind":"socket_reset","stallAborted":false,"abortOrigin":"owner","connectCode":"Canceled"}`
+
+    assert.equal(parseCursorClientLogLine(canceledWithReqId), undefined)
+    assert.equal(
+      parseCursorClientLogLine(canceledWithReqId, { confirmCanceledAbruptFin: () => false }),
+      undefined
+    )
+
+    const observedAtMs: number[] = []
+    assert.deepEqual(
+      parseCursorClientLogLine(canceledWithReqId, {
+        confirmCanceledAbruptFin: (atMs) => {
+          observedAtMs.push(atMs)
+          return true
+        }
+      }),
+      {
+        kind: 'client-disconnect',
+        atMs: expectedMs,
+        requestId: '1a2b3c4d-5678-90ab'
+      }
+    )
+    assert.deepEqual(observedAtMs, [expectedMs])
+
+    // 缺少合法 requestId 或用户主动取消即使回调返回 true 也严禁放行
+    assert.equal(
+      parseCursorClientLogLine(canceledNoReqId, { confirmCanceledAbruptFin: () => true }),
+      undefined
+    )
+    assert.equal(
+      parseCursorClientLogLine(ownerCanceled, { confirmCanceledAbruptFin: () => true }),
+      undefined
+    )
+  })
 })
 
 describe('parseCursorMoltenLogLine', () => {

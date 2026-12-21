@@ -1,4 +1,5 @@
 // [INPUT] cursorClientDisconnectGuardCore::createCursorClientDisconnectGuard/ClientDisconnectWaveVerdict (POS: 断流波次守卫纯逻辑) ·
+//         cursorH2CloseDiag::readCursorH2CloseDiag/CursorH2CloseDiagIndex (POS: 可选 HTTP/2 关流诊断协议层佐证) ·
 //         cursorNodeEvidenceParse::extractMoltenDaemonLogPaths/parseCursorClientLogLine/ClientDisconnectEvent (POS: 增量提取 molten 新增 daemon.log 路径与解析) ·
 //         cursorNodeEvidenceStore::listCursorClientLogs/readLogFileTailInit/scanLogFile/LogSourceFile (POS: 节点稳定度台账热文件枚举与防撕裂续读) ·
 //         cursorNodeEvidenceCore::ScanPosition (POS: 字节偏移 + 64B 文件头指纹类型) ·
@@ -9,11 +10,18 @@
 //         config::getAppConfig
 // [OUTPUT] CLIENT_DISCONNECT_POLL_INTERVAL_MS · CLIENT_DISCONNECT_HOT_FILE_MAX_AGE_MS · CLIENT_DISCONNECT_DISCOVERY_INTERVAL_MS · ClientDisconnectGuardDeps · pollClientDisconnectsOnce · clearClientDisconnectGroup · resetClientDisconnectGuard · stopClientDisconnectGuard · startClientDisconnectGuard
 // [POS] Cursor 稳定池实时业务断流快路径运行时（零写盘、不改离线台账偏移、不重扫 21 天历史）：
-//       每 10 秒仅续读近 10 分钟活跃热文件（首次遇存量文件直接定位 EOF 跳过历史），在 `molten.log` 增量行中顺手发现新 `daemon.log`（零重复整读），
+//       每 10 秒仅续读近 10 分钟活跃热文件（首次遇存量文件直接定位 EOF 跳过历史；空闲轮零 I/O，有文件增长时先按需刷新 `h2-close-diag.jsonl` 佐证未见 `GOAWAY` 的活跃 TCP FIN 强拆再扫增量行），
+//       在 `molten.log` 增量行中顺手发现新 `daemon.log`（零重复整读），
 //       按 `requestId` 去重、守 60s 站稳期与 15s 跨组防抖（待决波次精准单次定时唤醒，切成功才锁 60s 冷却），回调主切换执行器无重载切走并隔离。
 
+import type { Stats } from 'fs'
 import { stat } from 'fs/promises'
 import { getAppConfig } from '../config'
+import {
+  createCursorClientDisconnectGuard,
+  type ClientDisconnectWaveVerdict
+} from './cursorClientDisconnectGuardCore'
+import { readCursorH2CloseDiag, type CursorH2CloseDiagIndex } from './cursorH2CloseDiag'
 import type { ScanPosition } from './cursorNodeEvidenceCore'
 import {
   extractMoltenDaemonLogPaths,
@@ -33,10 +41,6 @@ import {
 } from './cursorProxyGroup'
 import { originalNodeNameOf } from './cursorStablePoolCore'
 import { CURSOR_HEALTH_SETTLE_MS } from './cursorStablePoolHealthCore'
-import {
-  createCursorClientDisconnectGuard,
-  type ClientDisconnectWaveVerdict
-} from './cursorClientDisconnectGuardCore'
 import { isSystemPowerReady } from './systemPowerGuard'
 
 /** 高频热文件尾读周期（10 秒）：轻量续读少量活跃文件新增字节，平衡响应速度与 CPU 开销。 */
@@ -56,11 +60,15 @@ export interface ClientDisconnectGuardDeps {
   readonly getActiveSinceMs: (group: CursorDedicatedGroupName, node: string) => number
   readonly isInLocalNetworkGrace: (nowMs: number) => boolean
   readonly onWave: (verdict: ClientDisconnectWaveVerdict) => Promise<boolean>
+  /** 可选 `h2-close-diag.jsonl` 路径覆盖（缺省读 `defaultCursorH2CloseDiagPath()`，测试可显式注入）。 */
+  readonly h2DiagPath?: string
 }
 
 const guard = createCursorClientDisconnectGuard()
 const positions = new Map<string, ScanPosition>()
+const scannedMtimeMs = new Map<string, number>()
 let cachedSources: LogSourceFile[] = []
+let currentH2Diag: CursorH2CloseDiagIndex | undefined
 let lastDiscoveryAtMs = 0
 let bootstrapped = false
 let resetEpoch = 0
@@ -68,10 +76,49 @@ let timer: NodeJS.Timeout | undefined
 let flushTimer: NodeJS.Timeout | undefined
 let polling = false
 
+async function safeStat(filePath: string): Promise<Stats | undefined> {
+  try {
+    return await stat(filePath)
+  } catch {
+    return undefined
+  }
+}
+
+async function isCursorBidiOptimizeEnabled(): Promise<boolean> {
+  try {
+    const { cursorBidiOptimize = true } = await getAppConfig()
+    return cursorBidiOptimize !== false
+  } catch {
+    return true
+  }
+}
+
+async function dispatchWave(
+  deps: ClientDisconnectGuardDeps,
+  verdict: ClientDisconnectWaveVerdict,
+  completionNow: () => number
+): Promise<void> {
+  let switched: boolean
+  try {
+    switched = await deps.onWave(verdict)
+  } catch {
+    switched = false
+  }
+  guard.completeWave(verdict, switched, completionNow())
+}
+
 function clearFlushTimer(): void {
   if (flushTimer) {
     clearTimeout(flushTimer)
     flushTimer = undefined
+  }
+}
+
+async function runScheduledPoll(deps: ClientDisconnectGuardDeps): Promise<void> {
+  try {
+    await pollClientDisconnectsOnce(deps)
+  } catch {
+    // 后台定时器兜底吞错，绝不中断主进程
   }
 }
 
@@ -87,7 +134,7 @@ function scheduleFlushWakeup(deps: ClientDisconnectGuardDeps, nowMs: number): vo
   flushTimer = setTimeout(
     () => {
       flushTimer = undefined
-      void pollClientDisconnectsOnce(deps).catch(() => undefined)
+      void runScheduledPoll(deps)
     },
     Math.max(MIN_FLUSH_TIMER_MS, delayMs)
   )
@@ -126,7 +173,9 @@ export function resetClientDisconnectGuard(): void {
   clearFlushTimer()
   guard.reset()
   positions.clear()
+  scannedMtimeMs.clear()
   cachedSources = []
+  currentH2Diag = undefined
   lastDiscoveryAtMs = 0
   bootstrapped = false
 }
@@ -144,7 +193,11 @@ export function stopClientDisconnectGuard(): void {
 export async function pollClientDisconnectsOnce(
   deps: ClientDisconnectGuardDeps,
   nowMs?: number,
-  listSources: (atMs: number, maxAgeMs: number) => Promise<LogSourceFile[]> = listCursorClientLogs
+  listSources: (
+    atMs: number,
+    maxAgeMs: number,
+    getH2Diag?: () => CursorH2CloseDiagIndex | undefined
+  ) => Promise<LogSourceFile[]> = listCursorClientLogs
 ): Promise<ClientDisconnectWaveVerdict[]> {
   if (polling || !isSystemPowerReady()) {
     return []
@@ -153,11 +206,10 @@ export async function pollClientDisconnectsOnce(
   const tickMs = nowMs ?? Date.now()
   polling = true
   const epoch = resetEpoch
+  const getH2Diag = (): CursorH2CloseDiagIndex | undefined => currentH2Diag
   try {
-    const { cursorBidiOptimize = true } = await getAppConfig().catch(() => ({
-      cursorBidiOptimize: true
-    }))
-    if (epoch !== resetEpoch || cursorBidiOptimize === false) {
+    const enabled = await isCursorBidiOptimizeEnabled()
+    if (epoch !== resetEpoch || !enabled) {
       return []
     }
     const needDiscovery =
@@ -166,7 +218,11 @@ export async function pollClientDisconnectsOnce(
       tickMs < lastDiscoveryAtMs ||
       tickMs - lastDiscoveryAtMs >= CLIENT_DISCONNECT_DISCOVERY_INTERVAL_MS
     if (needDiscovery) {
-      const discovered = await listSources(tickMs, CLIENT_DISCONNECT_HOT_FILE_MAX_AGE_MS)
+      const discovered = await listSources(
+        tickMs,
+        CLIENT_DISCONNECT_HOT_FILE_MAX_AGE_MS,
+        getH2Diag
+      )
       if (epoch !== resetEpoch) {
         return []
       }
@@ -176,6 +232,7 @@ export async function pollClientDisconnectsOnce(
       for (const key of positions.keys()) {
         if (!alive.has(key)) {
           positions.delete(key)
+          scannedMtimeMs.delete(key)
         }
       }
     }
@@ -190,14 +247,16 @@ export async function pollClientDisconnectsOnce(
       source: string
     }[] = []
     const discoveredDaemons: { appDir: string; daemonPath: string }[] = []
+    const toScan: { source: LogSourceFile; known: ScanPosition | undefined }[] = []
 
     for (const cached of cachedSources) {
-      const info = await stat(cached.filePath).catch(() => undefined)
+      const info = await safeStat(cached.filePath)
       if (epoch !== resetEpoch) {
         return []
       }
       if (!info) {
         positions.delete(cached.key)
+        scannedMtimeMs.delete(cached.key)
         continue
       }
       const source: LogSourceFile = { ...cached, size: info.size, mtimeMs: info.mtimeMs }
@@ -210,9 +269,23 @@ export async function pollClientDisconnectsOnce(
         }
         if (tail) {
           positions.set(source.key, tail)
+          scannedMtimeMs.set(source.key, info.mtimeMs)
         }
         continue
       }
+      if (!known || info.size !== known.offset || info.mtimeMs !== scannedMtimeMs.get(source.key)) {
+        toScan.push({ source, known })
+      }
+    }
+
+    if (toScan.length > 0) {
+      currentH2Diag = await readCursorH2CloseDiag(deps.h2DiagPath)
+      if (epoch !== resetEpoch) {
+        return []
+      }
+    }
+
+    for (const { source, known } of toScan) {
       const moltenAppDir = isMoltenKey(source.key) ? appDirFromSourceKey(source.key) : undefined
       const onLine = moltenAppDir
         ? (line: string): void => {
@@ -229,6 +302,7 @@ export async function pollClientDisconnectsOnce(
       }
       if (position) {
         positions.set(source.key, position)
+        scannedMtimeMs.set(source.key, source.mtimeMs)
       }
       for (const event of events) {
         if (event.kind !== 'client-disconnect' || !event.group) {
@@ -260,7 +334,7 @@ export async function pollClientDisconnectsOnce(
         if (knownKeys.has(key)) {
           continue
         }
-        const info = await stat(daemonPath).catch(() => undefined)
+        const info = await safeStat(daemonPath)
         if (epoch !== resetEpoch) {
           return []
         }
@@ -269,7 +343,9 @@ export async function pollClientDisconnectsOnce(
         }
         const group = resolveCursorDedicatedGroupForDataDir(appDir)
         const parse = (line: string): ClientDisconnectEvent | undefined => {
-          const event = parseCursorClientLogLine(line)
+          const event = parseCursorClientLogLine(line, {
+            confirmCanceledAbruptFin: (atMs) => currentH2Diag?.isAbruptFinAt(group, atMs) ?? false
+          })
           return event ? { ...event, group } : undefined
         }
         cachedSources.push({ key, filePath: daemonPath, size: info.size, mtimeMs: info.mtimeMs, parse })
@@ -293,14 +369,7 @@ export async function pollClientDisconnectsOnce(
     const verdicts = guard.flush(tickMs)
     const completionNow = hasExplicitNow ? (): number => tickMs : Date.now
     for (const verdict of verdicts) {
-      void deps
-        .onWave(verdict)
-        .then((switched) => {
-          guard.completeWave(verdict, switched, completionNow())
-        })
-        .catch(() => {
-          guard.completeWave(verdict, false, completionNow())
-        })
+      void dispatchWave(deps, verdict, completionNow)
     }
     scheduleFlushWakeup(deps, tickMs)
     return verdicts
@@ -315,7 +384,7 @@ export function startClientDisconnectGuard(deps: ClientDisconnectGuardDeps): voi
     return
   }
   timer = setInterval(() => {
-    void pollClientDisconnectsOnce(deps).catch(() => undefined)
+    void runScheduledPoll(deps)
   }, CLIENT_DISCONNECT_POLL_INTERVAL_MS)
   timer.unref()
 }

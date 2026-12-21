@@ -1,9 +1,9 @@
 // [INPUT] cursorRuleInjection::isCursorTrafficHost (POS: Cursor 域名判定唯一出处) ·
 //         tcpDialFailureCore::isLocalNetworkFailure/isLocalIpv4NetworkDown (POS: 本机断网与 IPv4 断网判定唯一出处)
-// [OUTPUT] RouteEvent · FailureEvent · StartupEvent · LocalNetworkDownEvent · ClientDisconnectEvent · PoolPinEvent · PoolEvictionEvent · CursorLogEvent · parseCursorLogLine · parseCursorClientLogLine · parseCursorMoltenLogLine · extractMoltenDaemonLogPaths · parseCursorAppLogLine
+// [OUTPUT] RouteEvent · FailureEvent · StartupEvent · LocalNetworkDownEvent · ClientDisconnectEvent · ClientLogParseOptions · PoolPinEvent · PoolEvictionEvent · CursorLogEvent · parseCursorLogLine · parseCursorClientLogLine · parseCursorMoltenLogLine · extractMoltenDaemonLogPaths · parseCursorAppLogLine
 // [POS] 节点稳定度台账的日志解析：把四类日志解析成事件——
 // ① mihomo 核心日志里的 Cursor 成功路由(info)、拨号失败(warning)、本机 IPv4 路由中断(warning，触发 30 秒本机网络恢复宽限窗)与内核启动行(info，触发 60 秒重启宽限窗)；
-// ② Cursor 客户端 `Cursor Agent Host.*.log` 与 Cursor 3.34+ `agent-host-daemon/daemon.log` 里的真实传输断连（`[AGENT_ERROR_DIAGNOSTICS]` 中 `countAsTransportError=true` 或关闭自动重试时的 `decision=THROW RetriableError`，且 `socket_reset` / `stallAborted:true`，兼容本地与 UTC ISO 行头时间戳，排除非 stall 的 `connectCode="Canceled"`、用户取消、配额、本机断网/DNS 与服务端单流关闭/重置）；
+// ② Cursor 客户端 `Cursor Agent Host.*.log` 与 Cursor 3.34+ `agent-host-daemon/daemon.log` 里的真实传输断连（`[AGENT_ERROR_DIAGNOSTICS]` 中 `countAsTransportError=true` 或关闭自动重试时的 `decision=THROW RetriableError`，且 `socket_reset` / `stallAborted:true`，兼容本地与 UTC ISO 行头时间戳，默认排除非 stall 的 `connectCode="Canceled"`，仅当调用方传入 `confirmCanceledAbruptFin` 协议层佐证且具备有效 `requestId` 时放行代理未发 `GOAWAY` 直接 TCP FIN 强拆，同步排除用户取消、配额、本机断网/DNS 与服务端单流关闭/重置）；
 // ③ Cursor 3.34+ Molten 引擎 `molten/logs/molten.log*` 中的代理传输断连（`agent.turn.outcome` 且 `outcome=error` + `transport_error=timeout|reset`，严格排除 `http2`、`unreach`、`dns`、`resource_exhausted` 与 `ERR_STREAM_PREMATURE_CLOSE`）及其 `spawned agent-host-daemon` 日志路径提取；
 // ④ Sparkle `app-*.log` 里的 `[CursorStablePool]` 钉住起算与强制换出事件（`dial-burst switch`、`degraded switch`、冷却放弃与历史 `confirmed dead`），用于统一并入 Wilson 评分并核算真实在位存活时长。纯函数，不碰 IO。
 
@@ -179,15 +179,24 @@ function parseClientTimestampMs(line: string): number | undefined {
   return Number.isNaN(atMs) ? undefined : atMs
 }
 
+/** 可选客户端日志解析参数：为非 stall `connectCode="Canceled"` 提供协议层 TCP FIN 强拆佐证回调。 */
+export interface ClientLogParseOptions {
+  /** 仅当同客户端在该时刻存在未见 `GOAWAY` 的活跃 TCP FIN 强拆（且无 `GOAWAY` 冲突）时返回 `true`。 */
+  readonly confirmCanceledAbruptFin?: (atMs: number) => boolean
+}
+
 /**
  * 解析 `Cursor Agent Host.*.log` 与 Cursor 3.34+ `agent-host-daemon/daemon.log` 中的真实传输断连事件。
  * - 同时覆盖开启自动重试（`countAsTransportError=true`）与关闭自动重试（`decision=THROW RetriableError`）两条诊断路径；
  * - 兼容扩展宿主本地时间戳与 `agent-host-daemon` UTC ISO 行头时间戳；
  * - 严格限定 `socket_reset` 或 `stallAborted:true` / `transportFailureKind="stall"`；
- * - 非 stall 的 `"connectCode":"Canceled"` 在全量日志中 99.6% 为服务端单流 H2 `CANCEL (0x8)` 正常流回收（如 111–112 分钟 age_cap），必须排除防误踢健康节点；
+ * - 非 stall 的 `"connectCode":"Canceled"` 默认排除（99.6% 为服务端 `GOAWAY` 正常排水），仅当具备 `requestId` 且通过 `options.confirmCanceledAbruptFin(atMs)` 协议层佐证时放行代理强拆；
  * - 同步排除 `ResourceExhausted` 配额错、用户主动取消（`"abortOrigin":"owner"`）、本机断网/DNS 与服务端单流 H2 RST。
  */
-export function parseCursorClientLogLine(line: string): ClientDisconnectEvent | undefined {
+export function parseCursorClientLogLine(
+  line: string,
+  options?: ClientLogParseOptions
+): ClientDisconnectEvent | undefined {
   if (
     !line.includes('[AGENT_ERROR_DIAGNOSTICS]') ||
     (!line.includes('countAsTransportError=true') &&
@@ -201,7 +210,8 @@ export function parseCursorClientLogLine(line: string): ClientDisconnectEvent | 
   if (!isStall && !isSocketReset) {
     return undefined
   }
-  if (!isStall && line.includes('"connectCode":"Canceled"')) {
+  const isNonStallCanceled = !isStall && line.includes('"connectCode":"Canceled"')
+  if (isNonStallCanceled && !options?.confirmCanceledAbruptFin) {
     return undefined
   }
   if (
@@ -216,6 +226,9 @@ export function parseCursorClientLogLine(line: string): ClientDisconnectEvent | 
     return undefined
   }
   const requestId = extractClientRequestId(line)
+  if (isNonStallCanceled && (!requestId || !options?.confirmCanceledAbruptFin?.(atMs))) {
+    return undefined
+  }
   return { kind: 'client-disconnect', atMs, ...(requestId ? { requestId } : {}) }
 }
 

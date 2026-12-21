@@ -19,6 +19,7 @@ import {
   type EvidenceLedger,
   type NodeEvidence
 } from './cursorNodeEvidenceCore'
+import { clearCursorH2CloseDiagCache } from './cursorH2CloseDiag'
 import type * as Store from './cursorNodeEvidenceStore'
 
 const GROUP = '🎯 Cursor 专用'
@@ -122,6 +123,7 @@ describe('cursorNodeEvidenceStore', () => {
 
   beforeEach(() => {
     afterRead = undefined
+    clearCursorH2CloseDiagCache()
     rmSync(root, { recursive: true, force: true })
     dataDir = path.join(root, 'data')
     logDir = path.join(root, 'logs')
@@ -548,6 +550,109 @@ describe('cursorNodeEvidenceStore', () => {
       const afterSecond = await refresh()
       assert.equal(afterSecond.get('荷兰 JMS-s5')?.attempts, 4)
       assert.ok(Math.abs((afterSecond.get('荷兰 JMS-s5')?.failureRate ?? 0) - 2 / 4) < 1e-6)
+    })
+
+    it('records Canceled abrupt TCP FIN corroborated by h2-close-diag.jsonl while ignoring GOAWAY, DarkWake, and missing diag file', async () => {
+      const start = NOW - 300_000
+      const latestRoute = (ms: number, leaf: string): string =>
+        `time="${stamp(ms)}" level=info msg="[TCP] 198.18.0.1:2100(Cursor Helper) --> api2.cursor.sh:443 match ProcessPathRegex(^/Applications/Cursor-Latest\\\\.app/) using 🎯 Cursor Latest 专用[${leaf}]"`
+      writeLog(
+        'core-2026-12-14.log',
+        [
+          latestRoute(start, '稳定池·日本-优化2'),
+          latestRoute(start + 70_000, '稳定池·日本-优化2')
+        ],
+        NOW / 1000
+      )
+      const hostDir = path.join(
+        root,
+        'Cursor-Latest-data',
+        'logs',
+        '20261214T120000',
+        'window1',
+        'exthost',
+        'anysphere.cursor-agent-host'
+      )
+      mkdirSync(hostDir, { recursive: true })
+      const clientLog = path.join(hostDir, 'Cursor Agent Host.wb3.log')
+      const canceledLine = (atMs: number, reqId: string): string =>
+        `${formatLocal(atMs)} [warning] [AGENT_ERROR_DIAGNOSTICS] requestId=${reqId} decision=THROW RetriableError {"decision":"THROW RetriableError","transportFailureKind":"socket_reset","stallAborted":false,"abortOrigin":"none","connectCode":"Canceled"}`
+
+      const abruptMs = start + 80_000
+      const goawayMs = start + 140_000
+      const darkwakeMs = start + 200_000
+      writeFileSync(
+        clientLog,
+        [
+          canceledLine(abruptMs, 'aaaa1111-0001'),
+          canceledLine(goawayMs, 'bbbb2222-0002'),
+          canceledLine(darkwakeMs, 'cccc3333-0003')
+        ].join('\n') + '\n',
+        'utf8'
+      )
+      utimesSync(clientLog, NOW / 1000, NOW / 1000)
+
+      const h2DiagFile = path.join(root, 'h2-close-diag.jsonl')
+      writeFileSync(
+        h2DiagFile,
+        [
+          JSON.stringify({
+            ts: abruptMs - 10,
+            pid: 76424,
+            home: '.cursor-latest',
+            event: 'socket_end',
+            openStreams: 1,
+            sawGoaway: false
+          }),
+          JSON.stringify({
+            ts: abruptMs - 9,
+            pid: 76424,
+            home: '.cursor-latest',
+            event: 'stream_rst',
+            rstCode: 8,
+            gotResponse: true
+          }),
+          JSON.stringify({
+            ts: goawayMs - 10,
+            pid: 76425,
+            home: '.cursor-latest',
+            event: 'socket_end',
+            openStreams: 1,
+            sawGoaway: true
+          }),
+          JSON.stringify({
+            ts: darkwakeMs - 10,
+            pid: 76426,
+            home: '.cursor-latest',
+            event: 'socket_end',
+            openStreams: 2,
+            sawGoaway: false
+          }),
+          JSON.stringify({
+            ts: darkwakeMs - 9,
+            pid: 76426,
+            home: '.cursor-latest',
+            event: 'stream_rst',
+            rstCode: 8,
+            gotResponse: false
+          })
+        ].join('\n') + '\n',
+        'utf8'
+      )
+
+      const evidence = await store.refreshCursorNodeEvidence(NOW, h2DiagFile)
+      // 2 条成功路由 + 仅 1 条经 abrupt_fin(gotResponse=true) 佐证的 Canceled 断连（GOAWAY 与 DarkWake 均忽略）
+      assert.equal(evidence.get('日本-优化2')?.attempts, 3)
+      assert.equal(evidence.get('日本-优化2')?.clientDisconnects72h, 1)
+      assert.ok(Math.abs((evidence.get('日本-优化2')?.failureRate ?? 0) - 1 / 3) < 1e-6)
+      assert.equal(store.getCachedCursorNodeEvidence(NOW).get('日本-优化2')?.attempts, 3)
+
+      // 诊断文件缺失时自动安全降级，新追加的 Canceled 不会被误记
+      const missingDiag = path.join(root, 'no-such-h2-diag.jsonl')
+      appendFileSync(clientLog, `${canceledLine(start + 250_000, 'dddd4444-0004')}\n`, 'utf8')
+      const degraded = await store.refreshCursorNodeEvidence(NOW, missingDiag)
+      assert.equal(degraded.get('日本-优化2')?.attempts, 3)
+      assert.equal(degraded.get('日本-优化2')?.clientDisconnects72h, 1)
     })
   })
 

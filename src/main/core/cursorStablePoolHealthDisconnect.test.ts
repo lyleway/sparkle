@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict'
-import { appendFileSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { appendFileSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { after, before, beforeEach, describe, it, mock } from 'node:test'
-import { setImmediate as nextMacrotask } from 'node:timers/promises'
+import { setImmediate as nextMacrotask, setTimeout as delay } from 'node:timers/promises'
 import type { ClientDisconnectWaveVerdict } from './cursorClientDisconnectGuardCore'
+import { clearCursorH2CloseDiagCache } from './cursorH2CloseDiag'
 import { parseCursorClientLogLine, parseCursorMoltenLogLine } from './cursorNodeEvidenceParse'
 import type { LogSourceFile } from './cursorNodeEvidenceStore'
 import {
@@ -22,6 +23,9 @@ const KR = poolNodeNameOf('韩国KR-HY2')
 
 const agentHostLine = (atMs: number, reqId: string): string =>
   `${new Date(atMs).toISOString()} WARN @anysphere/agent-client:turn-runner: [AGENT_ERROR_DIAGNOSTICS] requestId=${reqId} decision=THROW RetriableError {"decision":"THROW RetriableError","transportFailureKind":"socket_reset","stallAborted":false,"abortOrigin":"none","connectCode":"Unavailable"}`
+
+const agentHostCanceledLine = (atMs: number, reqId: string): string =>
+  `${new Date(atMs).toISOString()} WARN @anysphere/agent-client:turn-runner: [AGENT_ERROR_DIAGNOSTICS] requestId=${reqId} decision=THROW RetriableError {"decision":"THROW RetriableError","transportFailureKind":"socket_reset","stallAborted":false,"abortOrigin":"none","errorName":"ConnectError","connectCode":"Canceled"}`
 
 const moltenTimeoutLine = (atMs: number, reqId: string): string =>
   `${new Date(atMs).toISOString()} [engine] info [composer] agent.turn.outcome {"outcome":"error","error_code":"unavailable","transport_error":"timeout","request_id":"${reqId}"}`
@@ -73,6 +77,7 @@ describe('cursorStablePoolHealthDisconnect', () => {
   beforeEach(() => {
     cursorBidiOptimize = true
     powerReady = true
+    clearCursorH2CloseDiagCache()
     mod.stopClientDisconnectGuard()
   })
 
@@ -269,9 +274,244 @@ describe('cursorStablePoolHealthDisconnect', () => {
     assert.deepEqual(await Promise.all([p1, p2]), [[], []])
     assert.equal(calls, 1)
 
-    // startClientDisconnectGuard 幂等启动且不阻塞事件循环退出
-    mod.startClientDisconnectGuard(deps)
-    mod.startClientDisconnectGuard(deps)
+    // startClientDisconnectGuard 幂等启动并在待决波次临近到期时通过单次 flushTimer 精准唤醒
+    const liveDir = mkdtempSync(path.join(root, 'wakeup-'))
+    const liveLog = path.join(liveDir, 'agent.log')
+    writeFileSync(liveLog, '', 'utf8')
+    const liveNow = Date.now()
+    const liveWaves: ClientDisconnectWaveVerdict[] = []
+    const liveDeps: DisconnectRuntime.ClientDisconnectGuardDeps = {
+      getActiveNode: () => JP,
+      getActiveSinceMs: () => liveNow - CURSOR_HEALTH_SETTLE_MS - 30_000,
+      isInLocalNetworkGrace: () => false,
+      onWave: async (verdict) => {
+        liveWaves.push(verdict)
+        return true
+      },
+      h2DiagPath: path.join(liveDir, 'missing.jsonl')
+    }
+    const liveSources = async (): Promise<LogSourceFile[]> => [
+      makeSource('cursor-client:Cursor-Latest/logs/agent.log', liveLog, CURSOR_LATEST_DEDICATED_GROUP_NAME)
+    ]
+    mod.startClientDisconnectGuard(liveDeps)
+    mod.startClientDisconnectGuard(liveDeps)
+    assert.deepEqual(await mod.pollClientDisconnectsOnce(liveDeps, liveNow, liveSources), [])
+    // 写入距今 14.95s 前的 2 条断流，nextFlushDelayMs ≈ 50ms -> 触发 flushTimer 回调唤醒 runScheduledPoll
+    appendFileSync(
+      liveLog,
+      `${agentHostLine(liveNow - 14_960, 'aa111111-0001')}\n${agentHostLine(liveNow - 14_950, 'bb222222-0002')}\n`,
+      'utf8'
+    )
+    assert.deepEqual(await mod.pollClientDisconnectsOnce(liveDeps, liveNow, liveSources), [])
+    await delay(120)
+    assert.equal(liveWaves.length, 1)
     mod.stopClientDisconnectGuard()
+  })
+
+  it('corroborates Canceled abrupt TCP FIN (17:33:59) end-to-end while ignoring GOAWAY (16:24:47), missing diag file, and cross-group abrupt FIN waves', async () => {
+    const latestHost1 = path.join(
+      root,
+      'Cursor-Latest-data',
+      'logs',
+      '20261221T080000',
+      'window1',
+      'exthost',
+      'anysphere.cursor-agent-host'
+    )
+    const latestHost2 = path.join(
+      root,
+      'Cursor-Latest-data',
+      'logs',
+      '20261221T080000',
+      'window2',
+      'exthost',
+      'anysphere.cursor-agent-host'
+    )
+    const cursor3MoltenDir = path.join(root, 'Cursor3-data', 'molten', 'logs')
+    mkdirSync(latestHost1, { recursive: true })
+    mkdirSync(latestHost2, { recursive: true })
+    mkdirSync(cursor3MoltenDir, { recursive: true })
+
+    const wb3Log = path.join(latestHost1, 'Cursor Agent Host.wb3.log')
+    const wb4Log = path.join(latestHost2, 'Cursor Agent Host.wb4.log')
+    const moltenLog = path.join(cursor3MoltenDir, 'molten.log')
+    const cursor3DaemonLog = path.join(root, 'cursor3-live-daemon.log')
+    const h2DiagFile = path.join(root, 'h2-close-diag.jsonl')
+
+    writeFileSync(wb3Log, '', 'utf8')
+    writeFileSync(wb4Log, '', 'utf8')
+    writeFileSync(moltenLog, '', 'utf8')
+    utimesSync(wb3Log, T0 / 1000, T0 / 1000)
+    utimesSync(wb4Log, T0 / 1000, T0 / 1000)
+    utimesSync(moltenLog, T0 / 1000, T0 / 1000)
+
+    const waves: ClientDisconnectWaveVerdict[] = []
+    let diagPath = path.join(root, 'missing-h2-diag.jsonl')
+    const makeDeps = (): DisconnectRuntime.ClientDisconnectGuardDeps => ({
+      getActiveNode: (group) => (group === CURSOR_LATEST_DEDICATED_GROUP_NAME ? JP : KR),
+      getActiveSinceMs: () => T0 - CURSOR_HEALTH_SETTLE_MS - 10_000,
+      isInLocalNetworkGrace: () => false,
+      onWave: async (verdict) => {
+        waves.push(verdict)
+        return true
+      },
+      h2DiagPath: diagPath
+    })
+
+    // 1. 首次接入零历史回放（走真实默认 listCursorClientLogs）
+    assert.deepEqual(await mod.pollClientDisconnectsOnce(makeDeps(), T0), [])
+
+    // 2. h2-close-diag.jsonl 缺失时安全降级：两条 Canceled 均被忽略
+    appendFileSync(wb3Log, `${agentHostCanceledLine(T0 + 2_000, '11111111-0001')}\n`, 'utf8')
+    appendFileSync(wb4Log, `${agentHostCanceledLine(T0 + 2_100, '11111111-0002')}\n`, 'utf8')
+    assert.deepEqual(await mod.pollClientDisconnectsOnce(makeDeps(), T0 + 10_000), [])
+    assert.deepEqual(await mod.pollClientDisconnectsOnce(makeDeps(), T0 + 25_000), [])
+    assert.equal(waves.length, 0)
+
+    // 3. 16:24:47 服务端 GOAWAY 排水：sawGoaway=true -> 0 触发
+    diagPath = h2DiagFile
+    writeFileSync(
+      h2DiagFile,
+      [
+        JSON.stringify({
+          ts: T0 + 30_000,
+          pid: 5001,
+          home: '.cursor-latest',
+          event: 'socket_end',
+          openStreams: 1,
+          sawGoaway: true
+        }),
+        JSON.stringify({
+          ts: T0 + 30_002,
+          pid: 5001,
+          home: '.cursor-latest',
+          event: 'session_close',
+          sawGoaway: true,
+          socketEnd: true
+        })
+      ].join('\n') + '\n',
+      'utf8'
+    )
+    appendFileSync(wb3Log, `${agentHostCanceledLine(T0 + 30_010, '22222222-0001')}\n`, 'utf8')
+    appendFileSync(wb4Log, `${agentHostCanceledLine(T0 + 30_080, '22222222-0002')}\n`, 'utf8')
+    assert.deepEqual(await mod.pollClientDisconnectsOnce(makeDeps(), T0 + 35_000), [])
+    assert.deepEqual(await mod.pollClientDisconnectsOnce(makeDeps(), T0 + 50_000), [])
+    assert.equal(waves.length, 0)
+
+    // 4. 17:33:59 代理节点未发 GOAWAY 直接 TCP FIN 强拆（2 窗口同节点）：15s 防抖后触发切换
+    appendFileSync(
+      h2DiagFile,
+      [
+        JSON.stringify({
+          ts: T0 + 60_000,
+          pid: 76424,
+          home: '.cursor-latest',
+          event: 'socket_end',
+          openStreams: 1,
+          sawGoaway: false
+        }),
+        JSON.stringify({
+          ts: T0 + 60_001,
+          pid: 76424,
+          home: '.cursor-latest',
+          event: 'stream_rst',
+          rstCode: 8,
+          gotResponse: true
+        }),
+        JSON.stringify({
+          ts: T0 + 60_150,
+          pid: 73999,
+          home: '.cursor-latest',
+          event: 'socket_end',
+          openStreams: 1,
+          sawGoaway: false
+        }),
+        JSON.stringify({
+          ts: T0 + 60_151,
+          pid: 73999,
+          home: '.cursor-latest',
+          event: 'stream_rst',
+          rstCode: 8,
+          gotResponse: true
+        })
+      ].join('\n') + '\n',
+      'utf8'
+    )
+    utimesSync(h2DiagFile, (T0 + 60_500) / 1000, (T0 + 60_500) / 1000)
+    appendFileSync(wb3Log, `${agentHostCanceledLine(T0 + 60_010, '33333333-0001')}\n`, 'utf8')
+    appendFileSync(wb4Log, `${agentHostCanceledLine(T0 + 60_160, '33333333-0002')}\n`, 'utf8')
+    assert.deepEqual(await mod.pollClientDisconnectsOnce(makeDeps(), T0 + 65_000), [])
+    const fired = await mod.pollClientDisconnectsOnce(makeDeps(), T0 + 76_000)
+    assert.deepEqual(fired, [
+      {
+        group: CURSOR_LATEST_DEDICATED_GROUP_NAME,
+        node: JP,
+        count: 2,
+        atMs: T0 + 60_160
+      }
+    ])
+    assert.equal(waves.length, 1)
+    await nextMacrotask()
+
+    // 5. 跨组同时强拆（Latest on JP + Cursor3 通过 molten.log 增量行动态挂载的 daemon.log on KR 5s 内同断）-> 15s 跨组防抖拦截，零误切
+    // 先在 T0+126s 完成常规 60s 重枚举，确保 T0+145s 的 daemon.log 必须走增量 onLine 动态挂载路径
+    assert.deepEqual(await mod.pollClientDisconnectsOnce(makeDeps(), T0 + 126_000), [])
+    writeFileSync(cursor3DaemonLog, '', 'utf8')
+    appendFileSync(
+      moltenLog,
+      `${new Date(T0 + 140_000).toISOString()} [engine] info spawned agent-host-daemon pid=88 log=${cursor3DaemonLog}\n`,
+      'utf8'
+    )
+    assert.deepEqual(await mod.pollClientDisconnectsOnce(makeDeps(), T0 + 145_000), [])
+
+    appendFileSync(
+      h2DiagFile,
+      [
+        JSON.stringify({
+          ts: T0 + 150_000,
+          pid: 80001,
+          home: '.cursor-latest',
+          event: 'socket_end',
+          openStreams: 1,
+          sawGoaway: false
+        }),
+        JSON.stringify({
+          ts: T0 + 150_001,
+          pid: 80001,
+          home: '.cursor-latest',
+          event: 'stream_rst',
+          rstCode: 8,
+          gotResponse: true
+        }),
+        JSON.stringify({
+          ts: T0 + 153_000,
+          pid: 80002,
+          home: '.cursor3',
+          event: 'socket_end',
+          openStreams: 1,
+          sawGoaway: false
+        }),
+        JSON.stringify({
+          ts: T0 + 153_001,
+          pid: 80002,
+          home: '.cursor3',
+          event: 'stream_rst',
+          rstCode: 8,
+          gotResponse: true
+        })
+      ].join('\n') + '\n',
+      'utf8'
+    )
+    utimesSync(h2DiagFile, (T0 + 154_000) / 1000, (T0 + 154_000) / 1000)
+    appendFileSync(wb3Log, `${agentHostCanceledLine(T0 + 150_010, '44444444-0001')}\n`, 'utf8')
+    appendFileSync(wb4Log, `${agentHostCanceledLine(T0 + 150_050, '44444444-0002')}\n`, 'utf8')
+    appendFileSync(
+      cursor3DaemonLog,
+      `${agentHostCanceledLine(T0 + 153_010, '55555555-0001')}\n`,
+      'utf8'
+    )
+    assert.deepEqual(await mod.pollClientDisconnectsOnce(makeDeps(), T0 + 155_000), [])
+    assert.deepEqual(await mod.pollClientDisconnectsOnce(makeDeps(), T0 + 175_000), [])
+    assert.equal(waves.length, 1, 'cross-group simultaneous abrupt FIN must not trigger switch')
   })
 })
