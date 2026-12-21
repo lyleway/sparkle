@@ -81,6 +81,8 @@ let cachedLedger: EvidenceLedger | undefined
 /** 写盘串行化：重叠的写入会交错出损坏的 JSON；排队后最后一次快照即最终内容。 */
 let persisting: Promise<void> = Promise.resolve()
 let refreshing: Promise<ReadonlyMap<string, NodeEvidence>> | undefined
+/** `molten.log*` 增量 `daemon.log` 路径缓存（避免每次枚举重复整读数 MB 文件，同时解除 8MB 上限）。 */
+const moltenDaemonCache = new Map<string, { offset: number; head: string; paths: Set<string> }>()
 
 const ledgerPath = (): string => path.join(dataDir(), LEDGER_FILENAME)
 
@@ -228,11 +230,8 @@ export async function listCursorClientLogs(
         mtimeMs: info.mtimeMs,
         parse: parseMolten
       })
-      if (info.size <= 8 * 1024 * 1024) {
-        const text = await readFile(filePath, 'utf8').catch(() => '')
-        for (const daemonPath of extractMoltenDaemonLogPaths(text)) {
-          daemonPaths.add(daemonPath)
-        }
+      for (const daemonPath of await readMoltenDaemonPaths(filePath, info.size)) {
+        daemonPaths.add(daemonPath)
       }
     }
     for (const daemonPath of daemonPaths) {
@@ -258,18 +257,14 @@ async function readHead(handle: FileHandle): Promise<string> {
   return buffer.toString('hex', 0, bytesRead)
 }
 
-/**
- * 读 `[from, size)` 里的完整行并解析成事件列表，返回已消费到的字节位置（只落到最后一个换行）。
- * 先暂存事件、待外层复核文件开头未被中途裁剪后再统一归并入账，防止服务原地裁头与分块读取撞车造成撕裂提交。
- */
-async function readEvents(
+/** 分块读取 `[from, size)` 里的完整行，仅把消费偏移推进到最后一个换行，避免多字节字符与半行撕裂。 */
+async function readChunkedLines(
   handle: FileHandle,
   from: number,
   size: number,
-  parse: (line: string) => CursorLogEvent | undefined
-): Promise<{ consumed: number; events: CursorLogEvent[] }> {
+  onLine: (line: string) => void
+): Promise<number> {
   let consumed = from
-  const events: CursorLogEvent[] = []
   try {
     let position = from
     let carry = Buffer.alloc(0)
@@ -287,18 +282,51 @@ async function readEvents(
         continue
       }
       for (const line of data.toString('utf8', 0, lastNewline).split('\n')) {
-        const event = parse(line)
-        if (event) {
-          events.push(event)
-        }
+        onLine(line)
       }
       carry = Buffer.from(data.subarray(lastNewline + 1))
       consumed = position - carry.length
     }
   } catch {
-    // 读到一半出错：已解析的部分都在 consumed 之内，外层校验开头一致后才入账
+    // 读到一半出错：已处理的部分都在 consumed 之内，外层校验开头一致后才提交
   }
-  return { consumed, events }
+  return consumed
+}
+
+/** 增量扫描 `molten.log*` 中新增行的 `daemon.log` 路径（按 64B 文件头 + 偏移缓存，零重复整读、无 8MB 上限）。 */
+async function readMoltenDaemonPaths(filePath: string, size: number): Promise<string[]> {
+  const cached = moltenDaemonCache.get(filePath)
+  const handle = await open(filePath, 'r').catch(() => undefined)
+  if (!handle) {
+    moltenDaemonCache.delete(filePath)
+    return []
+  }
+  try {
+    const headBefore = await readHead(handle)
+    const sameFile = cached !== undefined && cached.head === headBefore && cached.offset <= size
+    if (sameFile && cached.offset === size) {
+      return [...cached.paths]
+    }
+    const paths = sameFile ? new Set(cached.paths) : new Set<string>()
+    const from = sameFile ? cached.offset : 0
+    const consumed = await readChunkedLines(handle, from, size, (line) => {
+      if (line.includes('spawned agent-host-daemon')) {
+        for (const found of extractMoltenDaemonLogPaths(line)) {
+          paths.add(found)
+        }
+      }
+    })
+    const headAfter = await readHead(handle)
+    if (headAfter === headBefore) {
+      moltenDaemonCache.set(filePath, { offset: consumed, head: headBefore, paths })
+      return [...paths]
+    }
+    return cached ? [...cached.paths] : []
+  } catch {
+    return cached ? [...cached.paths] : []
+  } finally {
+    await handle.close().catch(() => undefined)
+  }
 }
 
 /** 仅捕获文件当前末尾偏移与 64B 文件头指纹（零历史回放），供实时尾读首次接入热文件时跳过旧记录。 */
@@ -325,7 +353,8 @@ export async function readLogFileTailInit(
  */
 export async function scanLogFile(
   source: LogSourceFile,
-  known: ScanPosition | undefined
+  known: ScanPosition | undefined,
+  onLine?: (line: string) => void
 ): Promise<{ position: ScanPosition | undefined; events: CursorLogEvent[] }> {
   const handle = await open(source.filePath, 'r').catch(() => undefined)
   if (!handle) {
@@ -337,9 +366,22 @@ export async function scanLogFile(
       const headBefore = await readHead(handle)
       const from =
         attempt === 0 && known?.head === headBefore && known.offset <= size ? known.offset : 0
-      const { consumed, events } = await readEvents(handle, from, size, source.parse)
+      const events: CursorLogEvent[] = []
+      const pendingLines: string[] | undefined = onLine ? [] : undefined
+      const consumed = await readChunkedLines(handle, from, size, (line) => {
+        pendingLines?.push(line)
+        const event = source.parse(line)
+        if (event) {
+          events.push(event)
+        }
+      })
       const headAfter = await readHead(handle)
       if (headAfter === headBefore) {
+        if (pendingLines && onLine) {
+          for (const line of pendingLines) {
+            onLine(line)
+          }
+        }
         return { position: { offset: consumed, head: headBefore }, events }
       }
       // 读取途中发生了原地裁剪：丢弃本轮未提交的事件，用最新文件大小重读一次

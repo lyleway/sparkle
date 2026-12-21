@@ -103,22 +103,23 @@ describe('cursorStablePoolHealthDisconnect', () => {
       isInLocalNetworkGrace: () => false,
       onWave: async (verdict) => {
         waves.push(verdict)
+        return true
       }
     }
 
     assert.deepEqual(await mod.pollClientDisconnectsOnce(deps, T0, listSources), [])
     assert.equal(listCalls, 1)
 
-    // 同一 requestId（复现 648eb40c）双写 daemon + molten → 绝不误触发；且 10s 内不重枚举目录
+    // 同一 requestId（复现 648eb40c）双写 daemon + molten → 绝不误触发；且普通 molten 增长不触发额外目录重枚举
     appendFileSync(daemonFile, `${agentHostLine(T0 + 2_000, '648eb40c-0001')}\n`, 'utf8')
     appendFileSync(moltenFile, `${moltenTimeoutLine(T0 + 2_500, '648eb40c-0001')}\n`, 'utf8')
     assert.deepEqual(await mod.pollClientDisconnectsOnce(deps, T0 + 10_000, listSources), [])
     assert.equal(listCalls, 1)
 
-    // 上一轮 molten.log 有增长 → 本轮提前重新枚举目录以发现新 daemon.log！
+    // 再新增一条 molten 断流，仍不触发全目录重扫（listCalls 保持 1）
     appendFileSync(moltenFile, `${moltenTimeoutLine(T0 + 11_000, 'a1b2c3d4-0002')}\n`, 'utf8')
     assert.deepEqual(await mod.pollClientDisconnectsOnce(deps, T0 + 20_000, listSources), [])
-    assert.equal(listCalls, 2)
+    assert.equal(listCalls, 1)
 
     // 再过 15s 防抖期，波次落地触发回调（count=2）
     const fired = await mod.pollClientDisconnectsOnce(deps, T0 + 30_000, listSources)
@@ -126,6 +127,63 @@ describe('cursorStablePoolHealthDisconnect', () => {
       { group: CURSOR_3_DEDICATED_GROUP_NAME, node: JP, count: 2, atMs: T0 + 11_000 }
     ])
     assert.deepEqual(waves, fired)
+  })
+
+  it('discovers newly spawned daemon.log directly from molten.log delta lines without re-scanning dirs, and retries when onWave returns false', async () => {
+    const dir = mkdtempSync(path.join(root, 'delta-'))
+    const moltenFile = path.join(dir, 'molten.log')
+    const newDaemonFile = path.join(dir, 'daemon-new.log')
+    writeFileSync(moltenFile, '', 'utf8')
+
+    let listCalls = 0
+    const listSources = async (): Promise<LogSourceFile[]> => {
+      listCalls += 1
+      return [
+        makeSource('cursor-client:Cursor3-data/molten/logs/molten.log', moltenFile, CURSOR_3_DEDICATED_GROUP_NAME, true)
+      ]
+    }
+    const outcomes = [false, true]
+    const seen: ClientDisconnectWaveVerdict[] = []
+    const deps: DisconnectRuntime.ClientDisconnectGuardDeps = {
+      getActiveNode: () => JP,
+      getActiveSinceMs: () => T0 - CURSOR_HEALTH_SETTLE_MS - 10_000,
+      isInLocalNetworkGrace: () => false,
+      onWave: async (verdict) => {
+        seen.push(verdict)
+        return outcomes.shift() ?? true
+      }
+    }
+
+    assert.deepEqual(await mod.pollClientDisconnectsOnce(deps, T0, listSources), [])
+    assert.equal(listCalls, 1)
+
+    // 新 daemon.log 通过 molten.log 增量行直接挂载，零额外目录枚举
+    writeFileSync(
+      newDaemonFile,
+      `${agentHostLine(T0 + 2_000, 'd1d1d1d1-0001')}\n${agentHostLine(T0 + 2_500, 'd2d2d2d2-0002')}\n`,
+      'utf8'
+    )
+    appendFileSync(
+      moltenFile,
+      `${new Date(T0 + 2_000).toISOString()} [engine] info spawned agent-host-daemon pid=77 log=${newDaemonFile}\n`,
+      'utf8'
+    )
+    assert.deepEqual(await mod.pollClientDisconnectsOnce(deps, T0 + 10_000, listSources), [])
+    assert.equal(listCalls, 1)
+
+    // 下一轮（T0+20s，距 T0+2.5s 已满 15s 防抖）读取新 daemon.log 并触发第 1 次切换（返回 false → 10s 短退避）；listCalls 仍为 1
+    const first = await mod.pollClientDisconnectsOnce(deps, T0 + 20_000, listSources)
+    assert.equal(listCalls, 1)
+    assert.equal(first.length, 1)
+    await nextMacrotask()
+    // 退避 10s 内（T0+29s）不重放
+    assert.deepEqual(await mod.pollClientDisconnectsOnce(deps, T0 + 29_000, listSources), [])
+    // 10s 后重试并切换成功（返回 true → 锁 60s 冷却）
+    const retry = await mod.pollClientDisconnectsOnce(deps, T0 + 30_000, listSources)
+    assert.equal(retry.length, 1)
+    await nextMacrotask()
+    assert.equal(seen.length, 2)
+    assert.deepEqual(await mod.pollClientDisconnectsOnce(deps, T0 + 40_000, listSources), [])
   })
 
   it('respects 60s settle grace, ignores non-pool nodes, clears pending waves on local-network grace, and handles disabled/power/deleted files', async () => {
@@ -146,7 +204,7 @@ describe('cursorStablePoolHealthDisconnect', () => {
       getActiveNode: () => activeNode,
       getActiveSinceMs: () => activeSinceMs,
       isInLocalNetworkGrace: () => inLocalGrace,
-      onWave: async () => undefined
+      onWave: async () => true
     }
 
     // Bootstrap empty file
@@ -199,7 +257,7 @@ describe('cursorStablePoolHealthDisconnect', () => {
       getActiveNode: () => JP,
       getActiveSinceMs: () => 0,
       isInLocalNetworkGrace: () => false,
-      onWave: async () => undefined
+      onWave: async () => true
     }
 
     const p1 = mod.pollClientDisconnectsOnce(deps, T0, slowList)

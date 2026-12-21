@@ -413,14 +413,14 @@ export function startCursorStablePoolHealthGuard(): void {
     getActiveNode: (group) => trackers.get(group)?.snapshot().activeNode ?? '',
     getActiveSinceMs: getCursorActiveSinceMs,
     isInLocalNetworkGrace,
-    onWave: async (verdict) => {
+    onWave: async (verdict): Promise<boolean> => {
       if (!isSystemPowerReady() || isInLocalNetworkGrace(Date.now())) {
-        return
+        return false
       }
       if (trackers.get(verdict.group)?.snapshot().activeNode !== verdict.node) {
-        return
+        return false
       }
-      await failoverCursorGroup(verdict.group, verdict.node, {
+      return failoverCursorGroup(verdict.group, verdict.node, {
         kind: 'client-disconnects',
         count: verdict.count
       })

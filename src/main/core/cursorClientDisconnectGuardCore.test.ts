@@ -6,6 +6,8 @@ import {
   DISCONNECT_DEDUP_RETENTION_MS,
   DISCONNECT_FUTURE_TOLERANCE_MS,
   DISCONNECT_MAX_AGE_MS,
+  DISCONNECT_MAX_RETRY_ATTEMPTS,
+  DISCONNECT_RETRY_BACKOFF_MS,
   DISCONNECT_WAVE_WINDOW_MS,
   createCursorClientDisconnectGuard
 } from './cursorClientDisconnectGuardCore'
@@ -146,7 +148,7 @@ describe('cursorClientDisconnectGuardCore', () => {
   it('sorts out-of-order same-node burst events, enforces 60s cooldown, handles node switches, clearGroup, reset, and clock rollback', () => {
     const guard = createCursorClientDisconnectGuard()
 
-    // 1. 乱序同节点断流 + 60s 冷却
+    // 1. 乱序同节点断流 + 切成功才锁 60s 冷却
     guard.ingest({ group: CURSOR_DEDICATED_GROUP_NAME, node: '稳定池·日本 02', atMs: T0 + 4_000, requestId: 'o2' }, T0 + 4_000)
     guard.ingest({ group: CURSOR_DEDICATED_GROUP_NAME, node: '稳定池·日本 02', atMs: T0, requestId: 'o1' }, T0 + 4_500)
     const firedAt = T0 + 4_500 + DISCONNECT_CROSS_GROUP_WINDOW_MS
@@ -154,6 +156,7 @@ describe('cursorClientDisconnectGuardCore', () => {
     assert.deepEqual(first, [
       { group: CURSOR_DEDICATED_GROUP_NAME, node: '稳定池·日本 02', count: 2, atMs: T0 + 4_000 }
     ])
+    guard.completeWave(first[0], true, firedAt)
 
     // 冷却期内再攒 2 条被抑制
     guard.ingest({ group: CURSOR_DEDICATED_GROUP_NAME, node: '稳定池·日本 02', atMs: firedAt + 5_000, requestId: 'cd1' }, firedAt + 5_000)
@@ -190,5 +193,44 @@ describe('cursorClientDisconnectGuardCore', () => {
     g4.ingest({ group: CURSOR_DEDICATED_GROUP_NAME, node: '稳定池·日本 02', atMs: T0 + 500, requestId: 'rs2' }, T0 + 500)
     g4.reset()
     assert.deepEqual(g4.flush(T0 + 25_000), [])
+  })
+
+  it('backs off 10s (up to 3 attempts) when switch returns false, ignores stale completeWave, and reports exact nextFlushDelayMs', () => {
+    const guard = createCursorClientDisconnectGuard()
+    assert.equal(guard.nextFlushDelayMs(T0), undefined)
+
+    guard.ingest({ group: CURSOR_DEDICATED_GROUP_NAME, node: '稳定池·日本 02', atMs: T0, requestId: 'r1' }, T0)
+    guard.ingest({ group: CURSOR_DEDICATED_GROUP_NAME, node: '稳定池·日本 02', atMs: T0 + 1_000, requestId: 'r2' }, T0 + 1_000)
+    assert.equal(guard.nextFlushDelayMs(T0 + 6_000), DISCONNECT_CROSS_GROUP_WINDOW_MS - 5_000)
+
+    const readyAt = T0 + 1_000 + DISCONNECT_CROSS_GROUP_WINDOW_MS
+    let now = readyAt
+    for (let attempt = 1; attempt <= DISCONNECT_MAX_RETRY_ATTEMPTS; attempt += 1) {
+      const verdicts = guard.flush(now)
+      assert.equal(verdicts.length, 1, `attempt ${attempt}`)
+      // 在途期间不重复发射也不排唤醒
+      assert.deepEqual(guard.flush(now + 100), [])
+      assert.equal(guard.nextFlushDelayMs(now + 100), undefined)
+      guard.completeWave(verdicts[0], false, now)
+      if (attempt < DISCONNECT_MAX_RETRY_ATTEMPTS) {
+        assert.equal(guard.nextFlushDelayMs(now + 1_000), DISCONNECT_RETRY_BACKOFF_MS - 1_000)
+        assert.deepEqual(guard.flush(now + DISCONNECT_RETRY_BACKOFF_MS - 1), [])
+        now += DISCONNECT_RETRY_BACKOFF_MS
+      }
+    }
+    // 达重试上限后静默清理，避免全池断网反复空转
+    assert.equal(guard.nextFlushDelayMs(now + DISCONNECT_RETRY_BACKOFF_MS), undefined)
+    assert.deepEqual(guard.flush(now + DISCONNECT_RETRY_BACKOFF_MS), [])
+
+    // clearGroup 后的过期 completeWave 不能误写冷却
+    guard.ingest({ group: CURSOR_DEDICATED_GROUP_NAME, node: '稳定池·日本 02', atMs: now + 20_000, requestId: 's1' }, now + 20_000)
+    guard.ingest({ group: CURSOR_DEDICATED_GROUP_NAME, node: '稳定池·日本 02', atMs: now + 20_500, requestId: 's2' }, now + 20_500)
+    const stale = guard.flush(now + 20_500 + DISCONNECT_CROSS_GROUP_WINDOW_MS)
+    assert.equal(stale.length, 1)
+    guard.clearGroup(CURSOR_DEDICATED_GROUP_NAME)
+    guard.completeWave(stale[0], true, now + 40_000)
+    guard.ingest({ group: CURSOR_DEDICATED_GROUP_NAME, node: '稳定池·日本 02', atMs: now + 41_000, requestId: 's3' }, now + 41_000)
+    guard.ingest({ group: CURSOR_DEDICATED_GROUP_NAME, node: '稳定池·日本 02', atMs: now + 41_500, requestId: 's4' }, now + 41_500)
+    assert.equal(guard.flush(now + 41_500 + DISCONNECT_CROSS_GROUP_WINDOW_MS).length, 1)
   })
 })

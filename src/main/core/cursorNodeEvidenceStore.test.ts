@@ -534,6 +534,20 @@ describe('cursorNodeEvidenceStore', () => {
       // 2 条成功路由 + 1 条来自 daemon.log 的真实 Unavailable 断连（Canceled 与 ERR_STREAM_PREMATURE_CLOSE 均已排除）
       assert.equal(evidence.get('荷兰 JMS-s5')?.attempts, 3)
       assert.ok(Math.abs((evidence.get('荷兰 JMS-s5')?.failureRate ?? 0) - 1 / 3) < 1e-6)
+
+      // 增量追加第二个 daemon.log 路径时仅读新增字节即可发现（无需整文件重读）
+      const secondDaemon = path.join(daemonDir, 'daemon-2.log')
+      const secondDisconnect = `${new Date(start + 190_000).toISOString()} WARN @anysphere/agent-client:turn-runner: [AGENT_ERROR_DIAGNOSTICS] requestId=a1b2c3d4 decision=THROW RetriableError {"decision":"THROW RetriableError","transportFailureKind":"socket_reset","stallAborted":false,"abortOrigin":"none","connectCode":"Unavailable"}`
+      writeFileSync(secondDaemon, `${secondDisconnect}\n`, 'utf8')
+      utimesSync(secondDaemon, NOW / 1000, NOW / 1000)
+      appendFileSync(
+        moltenLog,
+        `${new Date(start + 185_000).toISOString()} [engine] info spawned agent-host-daemon pid=100 log=${secondDaemon}\n`,
+        'utf8'
+      )
+      const afterSecond = await refresh()
+      assert.equal(afterSecond.get('荷兰 JMS-s5')?.attempts, 4)
+      assert.ok(Math.abs((afterSecond.get('荷兰 JMS-s5')?.failureRate ?? 0) - 2 / 4) < 1e-6)
     })
   })
 
