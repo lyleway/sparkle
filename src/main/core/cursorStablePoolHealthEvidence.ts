@@ -1,15 +1,21 @@
 // [INPUT] cursorNodeEvidenceCore::EVICTION_CORROBORATION_WINDOW_MS/NodeEvidence (POS: 后验佐证窗口常量与证据类型) ·
-//         cursorNodeEvidenceStore::getCachedCursorNodeEvidence/refreshCursorNodeEvidence (POS: 节点稳定度台账内存只读缓存与增量刷新) ·
+//         cursorNodeEvidenceStore::getCachedCursorNodeEvidence/getCachedGroupLastSwitchAtMs/refreshCursorNodeEvidence (POS: 节点稳定度台账内存只读缓存与增量刷新) ·
 //         cursorProxyGroup::CursorDedicatedGroupName (POS: Sparkle 分组命名类型) ·
 //         cursorStablePoolCore::originalNodeNameOf (POS: Cursor 稳定池原名剥离) ·
 //         cursorStablePoolHealthCore::CursorPoolHealthTracker (POS: Cursor 稳定池单组状态追踪器) ·
 //         cursorStablePoolRetireCore::isFrequentDeadEvidence (POS: 节点稳定度确凿劣化判定单一事实源)
-// [OUTPUT] EVICTION_REFRESH_DELAY_MS · getCursorEvidenceMap · isCursorNodeEvidenceDegraded · collectDegradedOriginalNames · cancelPostFailoverEvidenceRefresh · schedulePostFailoverEvidenceRefresh · buildCursorPoolStatus
+// [OUTPUT] EVICTION_REFRESH_DELAY_MS · getCursorEvidenceMap · getCachedGroupLastSwitchAtMs · isCursorNodeEvidenceDegraded · collectDegradedOriginalNames · cancelPostFailoverEvidenceRefresh · schedulePostFailoverEvidenceRefresh · buildCursorPoolStatus
 // [POS] Cursor 稳定池运行时的离线台账只读视图与切换后去抖补刷辅助（稳态零写盘零定时器）：
 //       与 `cursorStablePoolHealthRuntime` 协作，把切换后 65 秒证据补刷与代理页零磁盘读快照从主切换执行器中解耦。
 
 import { EVICTION_CORROBORATION_WINDOW_MS, type NodeEvidence } from './cursorNodeEvidenceCore'
-import { getCachedCursorNodeEvidence, refreshCursorNodeEvidence } from './cursorNodeEvidenceStore'
+import {
+  getCachedCursorNodeEvidence,
+  getCachedGroupLastSwitchAtMs,
+  refreshCursorNodeEvidence
+} from './cursorNodeEvidenceStore'
+
+export { getCachedGroupLastSwitchAtMs }
 import type { CursorDedicatedGroupName } from './cursorProxyGroup'
 import { originalNodeNameOf } from './cursorStablePoolCore'
 import type { CursorPoolHealthTracker } from './cursorStablePoolHealthCore'

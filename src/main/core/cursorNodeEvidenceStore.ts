@@ -5,8 +5,9 @@
 //         cursorClientLogDiscovery::discoverCursorClientLogs/readLogFileHead/readLogFileChunkedLines/LogSourceFile/MoltenDaemonCacheEntry (POS: Cursor 客户端热日志枚举与安全分块续读) ·
 //         cursorH2CloseDiag::readCursorH2CloseDiag/CursorH2CloseDiagIndex (POS: 可选 HTTP/2 关流诊断协议层佐证) ·
 //         cursorNodeEvidenceParse::parseCursorLogLine/parseCursorAppLogLine/CursorLogEvent (POS: 节点稳定度台账的日志解析) ·
+//         cursorNodeEvidenceRoute::getGroupLastSwitchAtMs (POS: 分组最近切叶时间只读查询) ·
 //         cursorNodeEvidenceCore (POS: 节点稳定度台账的纯逻辑)
-// [OUTPUT] LogSourceFile · listCursorClientLogs · scanLogFile · readLogFileTailInit · refreshCursorNodeEvidence · getCachedCursorNodeEvidence
+// [OUTPUT] LogSourceFile · listCursorClientLogs · scanLogFile · readLogFileTailInit · refreshCursorNodeEvidence · getCachedCursorNodeEvidence · getCachedGroupLastSwitchAtMs
 // [POS] 节点稳定度台账的 IO：增量读取 mihomo 核心日志、Cursor 客户端 `Cursor Agent Host.*.log`、`molten/logs/molten.log*`、其派生的 `agent-host-daemon/daemon.log` 与 Sparkle `app-*.log` 中的稳定池钉住起算与强制换出记录（在存在未读客户端日志时可选加载 `h2-close-diag.jsonl` 佐证活跃 TCP FIN 强拆），
 // 合并按时间排序后并入台账并落盘，给出每个节点的稳定度证据。
 // 首次运行会回填现存核心日志与近 21 天活跃 Cursor 客户端日志，之后每次只读各文件新增的完整行。
@@ -43,6 +44,7 @@ import {
   parseCursorLogLine,
   type CursorLogEvent
 } from './cursorNodeEvidenceParse'
+import { getGroupLastSwitchAtMs } from './cursorNodeEvidenceRoute'
 
 export type { LogSourceFile }
 
@@ -72,6 +74,8 @@ let persisting: Promise<void> = Promise.resolve()
 let refreshing: Promise<ReadonlyMap<string, NodeEvidence>> | undefined
 /** `molten.log*` 增量 `daemon.log` 路径缓存（避免每次枚举重复整读数 MB 文件，同时解除 8MB 上限）。 */
 const moltenDaemonCache = new Map<string, MoltenDaemonCacheEntry>()
+/** 离线台账增量扫描的客户端请求启动时刻缓存（`generationUUID -> atMs`，供跨扫描补齐连接出生时刻）。 */
+const clientTurnStarts = new Map<string, number>()
 
 const ledgerPath = (): string => path.join(dataDir(), LEDGER_FILENAME)
 
@@ -146,18 +150,20 @@ async function listAppLogs(nowMs: number): Promise<LogSourceFile[]> {
   }
 }
 
-// 扫描与 Sparkle 同级的应用数据目录下的 Cursor* 实例（可指定 `maxAgeMs` 仅枚举近期热文件，并可注入实时 `h2-close-diag` getter）。
+// 扫描与 Sparkle 同级的应用数据目录下的 Cursor* 实例（可指定 `maxAgeMs` 仅枚举近期热文件，并可注入实时 `h2-close-diag` getter 与请求启动时刻映射）。
 export function listCursorClientLogs(
   nowMs: number,
   maxAgeMs: number = CLIENT_LOG_MAX_AGE_MS,
-  getH2Diag?: () => CursorH2CloseDiagIndex | undefined
+  getH2Diag?: () => CursorH2CloseDiagIndex | undefined,
+  turnStarts: Map<string, number> = clientTurnStarts
 ): Promise<LogSourceFile[]> {
   return discoverCursorClientLogs(
     path.dirname(dataDir()),
     nowMs,
     maxAgeMs,
     moltenDaemonCache,
-    getH2Diag
+    getH2Diag,
+    turnStarts
   )
 }
 
@@ -308,6 +314,11 @@ export function getCachedCursorNodeEvidence(
   nowMs: number = Date.now()
 ): ReadonlyMap<string, NodeEvidence> {
   return cachedLedger ? scoreNodeEvidence(cachedLedger, nowMs) : new Map()
+}
+
+/** 纯内存读取某分组最近一次切入当前在位节点的时刻（0 磁盘 I/O，未载入或无前任切叶时返回 0），供实时断流守卫跨重启识别滞留老连接。 */
+export function getCachedGroupLastSwitchAtMs(group: string, activeOriginalName: string): number {
+  return cachedLedger ? getGroupLastSwitchAtMs(cachedLedger.routeHistory, group, activeOriginalName) : 0
 }
 
 /** 并发调用共用同一次刷新：两次扫描叠在一起会把同一段日志记两遍。 */

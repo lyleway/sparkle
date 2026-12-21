@@ -4,6 +4,7 @@ import {
   extractMoltenDaemonLogPaths,
   parseCursorAppLogLine,
   parseCursorClientLogLine,
+  parseCursorClientTurnStartLine,
   parseCursorLogLine,
   parseCursorMoltenLogLine
 } from './cursorNodeEvidenceParse'
@@ -230,6 +231,38 @@ describe('parseCursorClientLogLine', () => {
       parseCursorClientLogLine(ownerCanceled, { confirmCanceledAbruptFin: () => true }),
       undefined
     )
+
+    // 合并 abrupt_fin 的 bornAtMs 与 turnStart 的 bornAtMs 时取更早合法值（兼容复用旧 H2 套接字与握手延迟）
+    assert.deepEqual(
+      parseCursorClientLogLine(canceledWithReqId, {
+        confirmCanceledAbruptFin: () => ({ bornAtMs: expectedMs - 1_001_000 }),
+        resolveBornAtMs: (_atMs, reqId) => (reqId === '1a2b3c4d-5678-90ab' ? expectedMs - 1_003_400 : undefined)
+      }),
+      {
+        kind: 'client-disconnect',
+        atMs: expectedMs,
+        requestId: '1a2b3c4d-5678-90ab',
+        bornAtMs: expectedMs - 1_003_400
+      }
+    )
+  })
+
+  it('parses Selected Agent Host turn runtime lines (local and UTC ISO timestamps) for per-request birth time', () => {
+    const localStart = `${localTs} [info] Selected Agent Host turn runtime {"runtime":"connect","generationUUID":"fe3b2ee6-9388-467d-840a-38e568b64fb9","actionCase":"resumeAction"}`
+    assert.deepEqual(parseCursorClientTurnStartLine(localStart), {
+      requestId: 'fe3b2ee6-9388-467d-840a-38e568b64fb9',
+      atMs: expectedMs
+    })
+    const isoStart = `2026-12-21T08:37:28.115Z INFO @anysphere/agent-host:turn-routing: Selected Agent Host turn runtime {"generationUUID":"df582f58-a523-40ce-be27-9c2dcb013f97"}`
+    assert.deepEqual(parseCursorClientTurnStartLine(isoStart), {
+      requestId: 'df582f58-a523-40ce-be27-9c2dcb013f97',
+      atMs: Date.parse('2026-12-21T08:37:28.115Z')
+    })
+    assert.equal(parseCursorClientTurnStartLine(`${localTs} [info] unrelated line`), undefined)
+    assert.equal(
+      parseCursorClientTurnStartLine(`${localTs} [info] Selected Agent Host turn runtime {"noId":true}`),
+      undefined
+    )
   })
 })
 
@@ -249,12 +282,25 @@ describe('parseCursorMoltenLogLine', () => {
         line
       )
     }
-    const resetWithId = `${ts} [engine] info [composer] agent.turn.outcome {"outcome":"error","error_type":"non_retriable","error_code":"aborted","transport_error":"reset","transport_code":"ECONNRESET","request_id":"648eb40c-1234"}`
+    const resetWithId = `${ts} [engine] info [composer] agent.turn.outcome {"outcome":"error","error_type":"non_retriable","error_code":"aborted","transport_error":"reset","transport_code":"ECONNRESET","request_id":"648eb40c-1234","duration_ms":"581771.8","pre_network_ms":"10964.8"}`
     assert.deepEqual(parseCursorMoltenLogLine(resetWithId), {
       kind: 'client-disconnect',
       atMs: expectedMs,
-      requestId: '648eb40c-1234'
+      requestId: '648eb40c-1234',
+      bornAtMs: expectedMs - 570_807
     })
+    // 若 h2-close-diag 指示底层复用更老套接字，取更早者
+    assert.deepEqual(
+      parseCursorMoltenLogLine(resetWithId, {
+        resolveBornAtMs: () => expectedMs - 3_031_228
+      }),
+      {
+        kind: 'client-disconnect',
+        atMs: expectedMs,
+        requestId: '648eb40c-1234',
+        bornAtMs: expectedMs - 3_031_228
+      }
+    )
     assert.equal(parseCursorMoltenLogLine(prematureLine), undefined)
   })
 

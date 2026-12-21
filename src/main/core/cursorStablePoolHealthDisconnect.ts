@@ -1,8 +1,9 @@
 // [INPUT] cursorClientDisconnectGuardCore::createCursorClientDisconnectGuard/ClientDisconnectWaveVerdict (POS: 断流波次守卫纯逻辑) ·
+//         cursorClientLogDiscovery::createCursorClientLineParser (POS: 共享按组客户端断连解析器与连接出生时刻溯源) ·
 //         cursorH2CloseDiag::readCursorH2CloseDiag/CursorH2CloseDiagIndex (POS: 可选 HTTP/2 关流诊断协议层佐证) ·
-//         cursorNodeEvidenceParse::extractMoltenDaemonLogPaths/parseCursorClientLogLine/ClientDisconnectEvent (POS: 增量提取 molten 新增 daemon.log 路径与解析) ·
+//         cursorNodeEvidenceParse::extractMoltenDaemonLogPaths (POS: 增量提取 molten 新增 daemon.log 路径) ·
 //         cursorNodeEvidenceStore::listCursorClientLogs/readLogFileTailInit/scanLogFile/LogSourceFile (POS: 节点稳定度台账热文件枚举与防撕裂续读) ·
-//         cursorNodeEvidenceCore::ScanPosition (POS: 字节偏移 + 64B 文件头指纹类型) ·
+//         cursorNodeEvidenceCore::CONNECTION_BIRTH_SWITCH_MARGIN_MS/ScanPosition (POS: 切叶握手重叠余量与扫描位置类型) ·
 //         cursorProxyGroup::CURSOR_DEDICATED_GROUP_NAMES/CursorDedicatedGroupName/resolveCursorDedicatedGroupForDataDir (POS: Sparkle 分组命名与客户端目录映射唯一出处) ·
 //         cursorStablePoolCore::originalNodeNameOf (POS: 稳定池原名剥离) ·
 //         cursorStablePoolHealthCore::CURSOR_HEALTH_SETTLE_MS (POS: 新出口 60 秒站稳期常量) ·
@@ -10,9 +11,9 @@
 //         config::getAppConfig
 // [OUTPUT] CLIENT_DISCONNECT_POLL_INTERVAL_MS · CLIENT_DISCONNECT_HOT_FILE_MAX_AGE_MS · CLIENT_DISCONNECT_DISCOVERY_INTERVAL_MS · ClientDisconnectGuardDeps · pollClientDisconnectsOnce · clearClientDisconnectGroup · resetClientDisconnectGuard · stopClientDisconnectGuard · startClientDisconnectGuard
 // [POS] Cursor 稳定池实时业务断流快路径运行时（零写盘、不改离线台账偏移、不重扫 21 天历史）：
-//       每 10 秒仅续读近 10 分钟活跃热文件（首次遇存量文件直接定位 EOF 跳过历史；空闲轮零 I/O，有文件增长时先按需刷新 `h2-close-diag.jsonl` 佐证未见 `GOAWAY` 的活跃 TCP FIN 强拆再扫增量行），
+//       每 10 秒仅续读近 10 分钟活跃热文件（首次遇存量文件直接定位 EOF 跳过历史；空闲轮零 I/O，有文件增长时先按需刷新 `h2-close-diag.jsonl` 佐证未见 `GOAWAY` 的活跃 TCP FIN 强拆与连接出生时刻再扫增量行），
 //       在 `molten.log` 增量行中顺手发现新 `daemon.log`（零重复整读），
-//       按 `requestId` 去重、守 60s 站稳期与 15s 跨组防抖（待决波次精准单次定时唤醒，切成功才锁 60s 冷却），回调主切换执行器无重载切走并隔离。
+//       按 `requestId` 去重、按连接出生时刻 `bornAtMs` 拦截前任节点的滞留老连接（`bornAtMs < switchedAtMs + 5s`）、守 60s 站稳期与 15s 跨组防抖（待决波次精准单次定时唤醒，切成功才锁 60s 冷却），回调主切换执行器无重载切走并隔离。
 
 import type { Stats } from 'fs'
 import { stat } from 'fs/promises'
@@ -21,13 +22,10 @@ import {
   createCursorClientDisconnectGuard,
   type ClientDisconnectWaveVerdict
 } from './cursorClientDisconnectGuardCore'
+import { createCursorClientLineParser } from './cursorClientLogDiscovery'
 import { readCursorH2CloseDiag, type CursorH2CloseDiagIndex } from './cursorH2CloseDiag'
-import type { ScanPosition } from './cursorNodeEvidenceCore'
-import {
-  extractMoltenDaemonLogPaths,
-  parseCursorClientLogLine,
-  type ClientDisconnectEvent
-} from './cursorNodeEvidenceParse'
+import { CONNECTION_BIRTH_SWITCH_MARGIN_MS, type ScanPosition } from './cursorNodeEvidenceCore'
+import { extractMoltenDaemonLogPaths } from './cursorNodeEvidenceParse'
 import {
   listCursorClientLogs,
   readLogFileTailInit,
@@ -58,6 +56,8 @@ const MIN_FLUSH_TIMER_MS = 50
 export interface ClientDisconnectGuardDeps {
   readonly getActiveNode: (group: CursorDedicatedGroupName) => string
   readonly getActiveSinceMs: (group: CursorDedicatedGroupName, node: string) => number
+  /** 最近一次切入当前节点的时刻（未发生切叶时为 0）：用于拦截前任节点滞留老连接断流嫁祸新节点。 */
+  readonly getActiveSwitchedAtMs?: (group: CursorDedicatedGroupName, node: string) => number
   readonly isInLocalNetworkGrace: (nowMs: number) => boolean
   readonly onWave: (verdict: ClientDisconnectWaveVerdict) => Promise<boolean>
   /** 可选 `h2-close-diag.jsonl` 路径覆盖（缺省读 `defaultCursorH2CloseDiagPath()`，测试可显式注入）。 */
@@ -67,6 +67,7 @@ export interface ClientDisconnectGuardDeps {
 const guard = createCursorClientDisconnectGuard()
 const positions = new Map<string, ScanPosition>()
 const scannedMtimeMs = new Map<string, number>()
+const turnStarts = new Map<string, number>()
 let cachedSources: LogSourceFile[] = []
 let currentH2Diag: CursorH2CloseDiagIndex | undefined
 let lastDiscoveryAtMs = 0
@@ -174,6 +175,7 @@ export function resetClientDisconnectGuard(): void {
   guard.reset()
   positions.clear()
   scannedMtimeMs.clear()
+  turnStarts.clear()
   cachedSources = []
   currentH2Diag = undefined
   lastDiscoveryAtMs = 0
@@ -196,7 +198,8 @@ export async function pollClientDisconnectsOnce(
   listSources: (
     atMs: number,
     maxAgeMs: number,
-    getH2Diag?: () => CursorH2CloseDiagIndex | undefined
+    getH2Diag?: () => CursorH2CloseDiagIndex | undefined,
+    turnStartsMap?: Map<string, number>
   ) => Promise<LogSourceFile[]> = listCursorClientLogs
 ): Promise<ClientDisconnectWaveVerdict[]> {
   if (polling || !isSystemPowerReady()) {
@@ -221,7 +224,8 @@ export async function pollClientDisconnectsOnce(
       const discovered = await listSources(
         tickMs,
         CLIENT_DISCONNECT_HOT_FILE_MAX_AGE_MS,
-        getH2Diag
+        getH2Diag,
+        turnStarts
       )
       if (epoch !== resetEpoch) {
         return []
@@ -317,6 +321,14 @@ export async function pollClientDisconnectsOnce(
         if (sinceMs > 0 && event.atMs - sinceMs < CURSOR_HEALTH_SETTLE_MS) {
           continue
         }
+        const switchedAtMs = deps.getActiveSwitchedAtMs?.(group, activeNode) ?? 0
+        if (
+          switchedAtMs > 0 &&
+          event.bornAtMs !== undefined &&
+          event.bornAtMs < switchedAtMs + CONNECTION_BIRTH_SWITCH_MARGIN_MS
+        ) {
+          continue
+        }
         collected.push({
           group,
           node: activeNode,
@@ -342,12 +354,7 @@ export async function pollClientDisconnectsOnce(
           continue
         }
         const group = resolveCursorDedicatedGroupForDataDir(appDir)
-        const parse = (line: string): ClientDisconnectEvent | undefined => {
-          const event = parseCursorClientLogLine(line, {
-            confirmCanceledAbruptFin: (atMs) => currentH2Diag?.isAbruptFinAt(group, atMs) ?? false
-          })
-          return event ? { ...event, group } : undefined
-        }
+        const parse = createCursorClientLineParser(group, getH2Diag, turnStarts)
         cachedSources.push({ key, filePath: daemonPath, size: info.size, mtimeMs: info.mtimeMs, parse })
         knownKeys.add(key)
       }

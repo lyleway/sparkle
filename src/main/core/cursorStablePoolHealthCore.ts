@@ -62,6 +62,8 @@ export interface CursorActiveSnapshot {
   readonly originalName: string
   /** 本次连续在位起始时间戳（毫秒）；0 表示尚未建立观测。 */
   readonly sinceMs: number
+  /** 最近一次真实换节点切入当前出口的时间戳（毫秒）；首次冷观测或重置后为 0（区别于 GUI 重启后的初始观测）。 */
+  readonly switchedAtMs: number
 }
 
 export interface CursorPoolHealthTracker {
@@ -140,6 +142,7 @@ export function sortPoolMembersByEvidence(
 export function createCursorPoolHealthTracker(): CursorPoolHealthTracker {
   let activeNode = ''
   let sinceMs = 0
+  let switchedAtMs = 0
   let burstWindows: number[] = []
   let rawFailures: number[] = []
   let currentBurstRawCount = 0
@@ -162,6 +165,9 @@ export function createCursorPoolHealthTracker(): CursorPoolHealthTracker {
       return
     }
     if (node !== activeNode) {
+      if (activeNode.length > 0) {
+        switchedAtMs = nowMs
+      }
       activeNode = node
       sinceMs = nowMs
       clearEvents()
@@ -172,7 +178,8 @@ export function createCursorPoolHealthTracker(): CursorPoolHealthTracker {
     return {
       activeNode,
       originalName: activeNode ? (originalNodeNameOf(activeNode) ?? activeNode) : '',
-      sinceMs
+      sinceMs,
+      switchedAtMs
     }
   }
 
@@ -316,12 +323,14 @@ export function createCursorPoolHealthTracker(): CursorPoolHealthTracker {
     quarantine(fromNode, nowMs, quarantineMs)
     activeNode = toNode
     sinceMs = nowMs
+    switchedAtMs = nowMs
     clearEvents()
   }
 
   function reset(): void {
     activeNode = ''
     sinceMs = 0
+    switchedAtMs = 0
     clearEvents()
   }
 

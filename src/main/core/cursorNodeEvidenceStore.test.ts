@@ -654,6 +654,86 @@ describe('cursorNodeEvidenceStore', () => {
       assert.equal(degraded.get('日本-优化2')?.attempts, 3)
       assert.equal(degraded.get('日本-优化2')?.clientDisconnects72h, 1)
     })
+
+    it('replays 17:33:59 end-to-end: credits pre-switch abrupt FIN back to 日本-优化2 instead of successor 韩国KR-HY2 and exposes getCachedGroupLastSwitchAtMs', async () => {
+      const start = NOW - 25 * 60_000
+      const switchAt = NOW - 16 * 60_000
+      const failAt = NOW - 5_000
+      const latestRoute = (ms: number, leaf: string): string =>
+        `time="${stamp(ms)}" level=info msg="[TCP] 198.18.0.1:2100(Cursor Helper) --> api2.cursor.sh:443 match ProcessPathRegex(^/Applications/Cursor-Latest\\\\.app/) using 🎯 Cursor Latest 专用[${leaf}]"`
+      writeLog(
+        'core-2026-12-14.log',
+        [
+          latestRoute(start, '稳定池·日本-优化2'),
+          latestRoute(switchAt + 2_000, '稳定池·韩国KR-HY2'),
+          latestRoute(failAt - 5_000, '稳定池·韩国KR-HY2')
+        ],
+        NOW / 1000
+      )
+      writeLog(
+        'app-2026-12-14.log',
+        [
+          `${new Date(switchAt).toISOString()} [CursorStablePool]: [🎯 Cursor Latest 专用] pin lost on 日本-优化2, confirmed dead; switched to 韩国KR-HY2`
+        ],
+        NOW / 1000
+      )
+      const hostDir = path.join(
+        root,
+        'Cursor-Latest-data',
+        'logs',
+        '20261214T120000',
+        'window1',
+        'exthost',
+        'anysphere.cursor-agent-host'
+      )
+      mkdirSync(hostDir, { recursive: true })
+      const clientLog = path.join(hostDir, 'Cursor Agent Host.wb3.log')
+      writeFileSync(
+        clientLog,
+        [
+          `${formatLocal(switchAt - 2_000)} [info] Selected Agent Host turn runtime {"generationUUID":"fe3b2ee6-9388-467d-840a-38e568b64fb9"}`,
+          `${formatLocal(failAt)} [warning] [AGENT_ERROR_DIAGNOSTICS] requestId=fe3b2ee6-9388-467d-840a-38e568b64fb9 decision=THROW RetriableError {"decision":"THROW RetriableError","transportFailureKind":"socket_reset","stallAborted":false,"abortOrigin":"none","connectCode":"Canceled"}`
+        ].join('\n') + '\n',
+        'utf8'
+      )
+      utimesSync(clientLog, NOW / 1000, NOW / 1000)
+
+      const h2DiagFile = path.join(root, 'h2-173359.jsonl')
+      writeFileSync(
+        h2DiagFile,
+        [
+          JSON.stringify({
+            ts: failAt - 6,
+            pid: 76424,
+            home: '.cursor-latest',
+            event: 'socket_end',
+            openStreams: 1,
+            sawGoaway: false,
+            ageMs: failAt - 6 - (switchAt + 307)
+          }),
+          JSON.stringify({
+            ts: failAt - 5,
+            pid: 76424,
+            home: '.cursor-latest',
+            event: 'stream_rst',
+            rstCode: 8,
+            gotResponse: true
+          })
+        ].join('\n') + '\n',
+        'utf8'
+      )
+
+      const evidence = await store.refreshCursorNodeEvidence(NOW, h2DiagFile)
+      // 17:33:59 滞留老连接必须归回原建连节点 日本-优化2，接盘新节点 韩国KR-HY2 零故障
+      assert.equal(evidence.get('日本-优化2')?.clientDisconnects72h, 1)
+      assert.equal(evidence.get('韩国KR-HY2')?.clientDisconnects72h, 0)
+      assert.equal(evidence.get('韩国KR-HY2')?.failureRate, 0)
+      assert.equal(
+        store.getCachedGroupLastSwitchAtMs('🎯 Cursor Latest 专用', '韩国KR-HY2'),
+        switchAt
+      )
+      assert.equal(store.getCachedGroupLastSwitchAtMs('🎯 Cursor Latest 专用', '日本-优化2'), 0)
+    })
   })
 
   describe('Sparkle app-*.log pool evictions', () => {

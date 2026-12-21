@@ -4,7 +4,7 @@
 //         cursorProxyGroup::CURSOR_DEDICATED_GROUP_NAMES (POS: Sparkle 分组命名唯一出处) ·
 //         cursorRuleInjection::isCursorTrafficHost (POS: Cursor 域名判定唯一出处) ·
 //         cursorStablePoolCore::originalNodeNameOf (POS: Cursor 稳定池纯逻辑) ·
-//         cursorStablePoolHealthEvidence::EVICTION_REFRESH_DELAY_MS/getCursorEvidenceMap/isCursorNodeEvidenceDegraded/collectDegradedOriginalNames/cancelPostFailoverEvidenceRefresh/schedulePostFailoverEvidenceRefresh/buildCursorPoolStatus (POS: 稳定池离线台账只读视图与去抖补刷) ·
+//         cursorStablePoolHealthEvidence::EVICTION_REFRESH_DELAY_MS/getCachedGroupLastSwitchAtMs/getCursorEvidenceMap/isCursorNodeEvidenceDegraded/collectDegradedOriginalNames/cancelPostFailoverEvidenceRefresh/schedulePostFailoverEvidenceRefresh/buildCursorPoolStatus (POS: 稳定池离线台账只读视图与去抖补刷) ·
 //         cursorStablePoolHealthProbe::LOST_PIN_REPROBE_DELAY_MS/PoolNodeProbeStatus/sleepUnref/probePoolNodeOnce/probePoolNodeTwoRounds (POS: Cursor 稳定池单点与两轮复测探测原语) ·
 //         mihomoProxyDelayCore::isMihomoApiResourceNotFoundError (POS: 节点延迟探测错误判定) ·
 //         service/serviceErrors::isServiceConnectionError (POS: service API 连接错误分类) ·
@@ -12,7 +12,7 @@
 //         tcpDialFailureCore::LOCAL_NETWORK_GRACE_MS/isLocalNetworkFailure/isLocalIpv4NetworkDown/parseTcpDialTarget (POS: 内核拨号失败与本机 IPv4 断网纯判定唯一出处) ·
 //         mihomoApi::mihomoChangeProxy/mihomoGroupDetail/subscribeMihomoAlerts (POS: mihomo 控制器访问层) ·
 //         config::getAppConfig · utils/errorMessage::describeError · utils/log::appendAppLog
-// [OUTPUT] LOST_PIN_REPROBE_DELAY_MS · EVICTION_REFRESH_DELAY_MS · PoolNodeProbeStatus · observeCursorActiveNode · getCursorActiveSinceMs · quarantineCursorNode · isCursorNodeQuarantined · isCursorNodeEvidenceDegraded · getCursorEvidenceMap · registerCursorHealthSwitchListener · resetCursorHealthTracker · cancelPostFailoverEvidenceRefresh · getCursorPoolStatus · probePoolNodeOnce · probePoolNodeTwoRounds · failoverCursorGroup · startCursorStablePoolHealthGuard
+// [OUTPUT] LOST_PIN_REPROBE_DELAY_MS · EVICTION_REFRESH_DELAY_MS · PoolNodeProbeStatus · observeCursorActiveNode · getCursorActiveSinceMs · getCursorActiveSwitchedAtMs · quarantineCursorNode · isCursorNodeQuarantined · isCursorNodeEvidenceDegraded · getCursorEvidenceMap · registerCursorHealthSwitchListener · resetCursorHealthTracker · cancelPostFailoverEvidenceRefresh · getCursorPoolStatus · probePoolNodeOnce · probePoolNodeTwoRounds · failoverCursorGroup · startCursorStablePoolHealthGuard
 // [POS] Cursor 稳定池三组独立单控制面故障切换执行器与实时数据面守卫运行时（零写盘）：
 //       1) 监听 mihomo 独立告警流，与离线台账共用 `isLocalIpv4NetworkDown` + `LOCAL_NETWORK_GRACE_MS`（30 秒恢复宽限窗）及 `parseTcpDialTarget` + `isCursorTrafficHost`（仅认 Cursor 官方域名）；
 //          单 15s 突发窗 ≥ 2 次拨号失败即触发非阻塞两轮独立复测（间隔 3s，瞬抖原地不动、双挂记 `dial-burst switch` 切走）；2 分钟内跨 ≥ 3 个独立突发窗且累计 ≥ 6 次失败即判劣化切换（记 `degraded switch`，抖动期转复测并保留原 `trigger`）；
@@ -47,6 +47,7 @@ import {
   cancelPostFailoverEvidenceRefresh,
   collectDegradedOriginalNames,
   EVICTION_REFRESH_DELAY_MS,
+  getCachedGroupLastSwitchAtMs,
   getCursorEvidenceMap,
   isCursorNodeEvidenceDegraded,
   schedulePostFailoverEvidenceRefresh
@@ -141,6 +142,21 @@ export function getCursorActiveSinceMs(group: CursorDedicatedGroupName, node: st
   }
   const snap = trackers.get(group)?.snapshot()
   return snap && snap.activeNode === node && snap.sinceMs > 0 ? snap.sinceMs : 0
+}
+
+/** 读取指定组最近一次切入指定节点的时刻（进程内切叶优先，冷重启后零 I/O 回退台账 `routeHistory`），用于拦截前任节点的滞留老连接断流。 */
+export function getCursorActiveSwitchedAtMs(group: CursorDedicatedGroupName, node: string): number {
+  if (!node) {
+    return 0
+  }
+  const snap = trackers.get(group)?.snapshot()
+  if (!snap || snap.activeNode !== node) {
+    return 0
+  }
+  if (snap.switchedAtMs > 0) {
+    return snap.switchedAtMs
+  }
+  return getCachedGroupLastSwitchAtMs(group, snap.originalName)
 }
 
 /** 物理节点确认死亡或劣化切出时，同步广播到全部 3 个 Cursor 专用组隔离 15 分钟（零写盘），防止兄弟组切入刚挂掉的坏节点。 */
@@ -412,6 +428,7 @@ export function startCursorStablePoolHealthGuard(): void {
   startClientDisconnectGuard({
     getActiveNode: (group) => trackers.get(group)?.snapshot().activeNode ?? '',
     getActiveSinceMs: getCursorActiveSinceMs,
+    getActiveSwitchedAtMs: getCursorActiveSwitchedAtMs,
     isInLocalNetworkGrace,
     onWave: async (verdict): Promise<boolean> => {
       if (!isSystemPowerReady() || isInLocalNetworkGrace(Date.now())) {

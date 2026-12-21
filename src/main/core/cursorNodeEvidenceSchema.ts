@@ -1,12 +1,14 @@
 // [INPUT] 无外部模块依赖（纯数据结构与反序列化校验）
-// [OUTPUT] EVIDENCE_LEDGER_VERSION · NodeTally · DialBurstState · PoolEvictionRecord · RecentClientDisconnect · GroupLastRoute · ActivePoolPin · PendingConfirmedDead · PendingProbeEviction · ScanPosition · EvidenceLedger · emptyEvidenceLedger · parseEvidenceLedger
-// [POS] 节点稳定度台账的数据结构、空台账构造与落盘反序列化校验（v16：纯探针无真实故障佐证零记账，仅实损佐证强换写入 `poolEvictions`，并跟踪本机 IPv4 断网 30 秒宽限起点），供 cursorNodeEvidenceCore、cursorNodeEvidenceEviction、cursorNodeEvidenceDisconnect 与 cursorNodeEvidenceScore 共用。
+// [OUTPUT] EVIDENCE_LEDGER_VERSION · NodeTally · DialBurstState · PoolEvictionRecord · RouteHistoryEntry · RecentClientDisconnect · GroupLastRoute · ActivePoolPin · PendingConfirmedDead · PendingProbeEviction · ScanPosition · EvidenceLedger · emptyEvidenceLedger · parseEvidenceLedger
+// [POS] 节点稳定度台账的数据结构、空台账构造与落盘反序列化校验（v17：新增按组有界切叶历史 `routeHistory` 按连接出生时刻归因滞留长连接断流，延续纯探针无真实故障佐证零记账与本机 IPv4 断网 30 秒宽限），供 cursorNodeEvidenceCore、cursorNodeEvidenceEviction、cursorNodeEvidenceDisconnect、cursorNodeEvidenceRoute 与 cursorNodeEvidenceScore 共用。
 
-export const EVIDENCE_LEDGER_VERSION = 16
+export const EVIDENCE_LEDGER_VERSION = 17
 
 export type NodeTally = [routed: number, failed: number, evictions: number]
 export type DialBurstState = [bucket: number, count: number]
 export type PoolEvictionRecord = [atMs: number, shortLived: 0 | 1]
+/** 分组切叶历史单条记录 `[生效时间戳, 订阅原名]`：仅在出口发生变化时追加，用于按连接出生时刻溯源真实建连节点。 */
+export type RouteHistoryEntry = [atMs: number, leaf: string]
 
 export interface RecentClientDisconnect {
   readonly node: string
@@ -58,6 +60,8 @@ export interface EvidenceLedger {
   days: Record<string, Record<string, NodeTally>>
   /** 分组名 → 它最近一次成功路由的节点、时间与最近切叶时间，失败与客户端断连归属各分组独立隔离。 */
   lastRoute: Record<string, GroupLastRoute>
+  /** 分组名 → 近 72 小时切叶历史（保留最晚一条早于 72h 的基线锚点，每组上限 64 条），供客户端断连按连接出生时刻回溯原建连节点。 */
+  routeHistory: Record<string, RouteHistoryEntry[]>
   /** 连接 → 最近一次记账的失败时间，用来合并同一连接的重复失败行。 */
   recentFailures: Record<string, number>
   /** 订阅原名 → 当前 30 秒突发窗 `[窗号, 已记账拨号失败数]`，避免并发多端口把单次闪断放大几十倍。 */
@@ -91,6 +95,7 @@ export function emptyEvidenceLedger(): EvidenceLedger {
     version: EVIDENCE_LEDGER_VERSION,
     days: {},
     lastRoute: {},
+    routeHistory: {},
     recentFailures: {},
     dialBurst: {},
     activePoolPins: {},
@@ -156,6 +161,16 @@ const isRoute = (value: unknown): boolean =>
   isCount(value.atMs) &&
   (value.switchedAtMs === undefined || isCount(value.switchedAtMs))
 
+const isRouteHistoryEntry = (value: unknown): value is RouteHistoryEntry =>
+  Array.isArray(value) &&
+  value.length === 2 &&
+  isCount(value[0]) &&
+  typeof value[1] === 'string' &&
+  value[1].length > 0
+
+const isRouteHistoryList = (value: unknown): value is RouteHistoryEntry[] =>
+  Array.isArray(value) && value.every(isRouteHistoryEntry)
+
 const isScanPosition = (value: unknown): value is ScanPosition =>
   isRecord(value) && isCount(value.offset) && typeof value.head === 'string'
 
@@ -167,6 +182,7 @@ export function parseEvidenceLedger(value: unknown): EvidenceLedger | undefined 
   const {
     days,
     lastRoute,
+    routeHistory,
     recentFailures,
     dialBurst,
     activePoolPins,
@@ -186,6 +202,8 @@ export function parseEvidenceLedger(value: unknown): EvidenceLedger | undefined 
     Object.values(days).every((nodes) => isRecord(nodes) && Object.values(nodes).every(isTally)) &&
     isRecord(lastRoute) &&
     Object.values(lastRoute).every(isRoute) &&
+    isRecord(routeHistory) &&
+    Object.values(routeHistory).every(isRouteHistoryList) &&
     isRecord(recentFailures) &&
     Object.values(recentFailures).every(isCount) &&
     isRecord(dialBurst) &&

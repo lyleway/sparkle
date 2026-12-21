@@ -514,4 +514,180 @@ describe('cursorStablePoolHealthDisconnect', () => {
     assert.deepEqual(await mod.pollClientDisconnectsOnce(makeDeps(), T0 + 175_000), [])
     assert.equal(waves.length, 1, 'cross-group simultaneous abrupt FIN must not trigger switch')
   })
+
+  it('blocks lingering pre-switch connections from blaming the successor node (17:33:59 regression, with and without h2-close-diag) while still switching on cold-boot pre-existing connections and genuine post-switch failures', async () => {
+    const latestHost = path.join(
+      root,
+      'Cursor-Latest-data',
+      'logs',
+      '20261221T090000',
+      'window1',
+      'exthost',
+      'anysphere.cursor-agent-host'
+    )
+    const cursor3MoltenDir = path.join(root, 'Cursor3-data', 'molten', 'logs')
+    mkdirSync(latestHost, { recursive: true })
+    mkdirSync(cursor3MoltenDir, { recursive: true })
+
+    const agentLog = path.join(latestHost, 'Cursor Agent Host.born.log')
+    const moltenLog = path.join(cursor3MoltenDir, 'molten.log')
+    const h2DiagFile = path.join(root, 'h2-born-diag.jsonl')
+    writeFileSync(agentLog, '', 'utf8')
+    writeFileSync(moltenLog, '', 'utf8')
+    writeFileSync(h2DiagFile, '', 'utf8')
+    utimesSync(agentLog, T0 / 1000, T0 / 1000)
+    utimesSync(moltenLog, T0 / 1000, T0 / 1000)
+
+    let switchedAtMs = T0 - 16 * 60_000
+    let diagPath = h2DiagFile
+    const waves: ClientDisconnectWaveVerdict[] = []
+    const makeDeps = (): DisconnectRuntime.ClientDisconnectGuardDeps => ({
+      getActiveNode: () => KR,
+      getActiveSinceMs: () => T0 - 16 * 60_000,
+      getActiveSwitchedAtMs: () => switchedAtMs,
+      isInLocalNetworkGrace: () => false,
+      onWave: async (verdict) => {
+        waves.push(verdict)
+        return true
+      },
+      h2DiagPath: diagPath
+    })
+
+    // 首次接入零历史回放
+    assert.deepEqual(await mod.pollClientDisconnectsOnce(makeDeps(), T0), [])
+
+    // 场景 1（复现 17:33:59）：16m 前由 日本-优化2 切到 KR；3 条连接分别出生在切叶前 7s、前 3s 与切叶后 307ms（<5s 握手重叠）-> 全部拦下，零误切 KR
+    const failAt = T0 + 1_000
+    writeFileSync(
+      h2DiagFile,
+      [
+        JSON.stringify({
+          ts: failAt - 6,
+          pid: 73999,
+          home: '.cursor-latest',
+          event: 'socket_end',
+          openStreams: 1,
+          sawGoaway: false,
+          ageMs: failAt - 6 - (switchedAtMs - 7_000)
+        }),
+        JSON.stringify({
+          ts: failAt - 5,
+          pid: 73999,
+          home: '.cursor-latest',
+          event: 'stream_rst',
+          rstCode: 8,
+          gotResponse: true
+        }),
+        JSON.stringify({
+          ts: failAt + 94,
+          pid: 34235,
+          home: '.cursor-latest',
+          event: 'socket_end',
+          openStreams: 1,
+          sawGoaway: false,
+          ageMs: failAt + 94 - (switchedAtMs - 3_000)
+        }),
+        JSON.stringify({
+          ts: failAt + 95,
+          pid: 34235,
+          home: '.cursor-latest',
+          event: 'stream_rst',
+          rstCode: 8,
+          gotResponse: true
+        }),
+        JSON.stringify({
+          ts: failAt + 194,
+          pid: 76424,
+          home: '.cursor-latest',
+          event: 'socket_end',
+          openStreams: 1,
+          sawGoaway: false,
+          ageMs: failAt + 194 - (switchedAtMs + 307)
+        }),
+        JSON.stringify({
+          ts: failAt + 195,
+          pid: 76424,
+          home: '.cursor-latest',
+          event: 'stream_rst',
+          rstCode: 8,
+          gotResponse: true
+        })
+      ].join('\n') + '\n',
+      'utf8'
+    )
+    utimesSync(h2DiagFile, (failAt + 500) / 1000, (failAt + 500) / 1000)
+    appendFileSync(
+      agentLog,
+      [
+        agentHostCanceledLine(failAt, 'aa173359-0001'),
+        agentHostCanceledLine(failAt + 100, 'aa173359-0002'),
+        agentHostCanceledLine(failAt + 200, 'aa173359-0003')
+      ].join('\n') + '\n',
+      'utf8'
+    )
+    assert.deepEqual(await mod.pollClientDisconnectsOnce(makeDeps(), T0 + 5_000), [])
+    assert.deepEqual(await mod.pollClientDisconnectsOnce(makeDeps(), T0 + 25_000), [])
+    assert.equal(waves.length, 0, 'pre-switch lingering connections must never blame successor KR')
+
+    // 场景 2（无 h2-close-diag 时）：靠 Selected Agent Host turn runtime 与 Molten duration_ms 照样拦截切叶前老连接
+    diagPath = path.join(root, 'absent-h2.jsonl')
+    switchedAtMs = T0 + 30_000
+    appendFileSync(
+      agentLog,
+      [
+        `${new Date(T0 + 28_000).toISOString()} INFO Selected Agent Host turn runtime {"generationUUID":"bb222222-0001"}`,
+        `${new Date(T0 + 29_000).toISOString()} INFO Selected Agent Host turn runtime {"generationUUID":"bb222222-0002"}`
+      ].join('\n') + '\n',
+      'utf8'
+    )
+    assert.deepEqual(await mod.pollClientDisconnectsOnce(makeDeps(), T0 + 35_000), [])
+    appendFileSync(
+      agentLog,
+      [
+        agentHostLine(T0 + 95_000, 'bb222222-0001'),
+        agentHostLine(T0 + 95_200, 'bb222222-0002')
+      ].join('\n') + '\n',
+      'utf8'
+    )
+    appendFileSync(
+      moltenLog,
+      `${new Date(T0 + 95_400).toISOString()} [engine] info [composer] agent.turn.outcome {"outcome":"error","error_code":"unavailable","transport_error":"timeout","request_id":"cc333333-0001","duration_ms":"80000","pre_network_ms":"5000"}\n` +
+        `${new Date(T0 + 95_600).toISOString()} [engine] info [composer] agent.turn.outcome {"outcome":"error","error_code":"unavailable","transport_error":"timeout","request_id":"cc333333-0002","duration_ms":"80000","pre_network_ms":"5000"}\n`,
+      'utf8'
+    )
+    assert.deepEqual(await mod.pollClientDisconnectsOnce(makeDeps(), T0 + 100_000), [])
+    assert.deepEqual(await mod.pollClientDisconnectsOnce(makeDeps(), T0 + 120_000), [])
+    assert.equal(waves.length, 0, 'turnStart and molten duration_ms must protect successor without h2 diag')
+
+    // 场景 3（GUI 冷启动未发生切叶：switchedAtMs = 0）：即使老连接出生在 1 小时前，真断流仍正常触发快切
+    switchedAtMs = 0
+    appendFileSync(
+      moltenLog,
+      `${new Date(T0 + 130_000).toISOString()} [engine] info [composer] agent.turn.outcome {"outcome":"error","error_code":"unavailable","transport_error":"timeout","request_id":"dd444444-0001","duration_ms":"3600000"}\n` +
+        `${new Date(T0 + 130_500).toISOString()} [engine] info [composer] agent.turn.outcome {"outcome":"error","error_code":"unavailable","transport_error":"timeout","request_id":"dd444444-0002","duration_ms":"3600000"}\n`,
+      'utf8'
+    )
+    assert.deepEqual(await mod.pollClientDisconnectsOnce(makeDeps(), T0 + 135_000), [])
+    const coldFired = await mod.pollClientDisconnectsOnce(makeDeps(), T0 + 150_000)
+    assert.equal(coldFired.length, 1)
+    assert.equal(coldFired[0].group, CURSOR_3_DEDICATED_GROUP_NAME)
+    await nextMacrotask()
+
+    // 场景 4（真实切叶后新建连接断流：bornAtMs >= switchedAtMs + 5s）：精准放行触发切换
+    switchedAtMs = T0 + 160_000
+    appendFileSync(
+      agentLog,
+      [
+        `${new Date(T0 + 170_000).toISOString()} INFO Selected Agent Host turn runtime {"generationUUID":"ee555555-0001"}`,
+        `${new Date(T0 + 171_000).toISOString()} INFO Selected Agent Host turn runtime {"generationUUID":"ee555555-0002"}`,
+        agentHostLine(T0 + 230_000, 'ee555555-0001'),
+        agentHostLine(T0 + 230_200, 'ee555555-0002')
+      ].join('\n') + '\n',
+      'utf8'
+    )
+    assert.deepEqual(await mod.pollClientDisconnectsOnce(makeDeps(), T0 + 235_000), [])
+    const postFired = await mod.pollClientDisconnectsOnce(makeDeps(), T0 + 250_000)
+    assert.equal(postFired.length, 1)
+    assert.equal(postFired[0].group, CURSOR_LATEST_DEDICATED_GROUP_NAME)
+  })
 })

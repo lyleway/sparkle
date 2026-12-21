@@ -1,10 +1,11 @@
 // [INPUT] cursorH2CloseDiag::CursorH2CloseDiagIndex (POS: 可选 HTTP/2 关流诊断协议层佐证索引) ·
-//         cursorNodeEvidenceParse::extractMoltenDaemonLogPaths/parseCursorClientLogLine/parseCursorMoltenLogLine/ClientDisconnectEvent/CursorLogEvent (POS: 节点稳定度台账的日志解析) ·
-//         cursorProxyGroup::resolveCursorDedicatedGroupForDataDir (POS: Cursor 客户端目录到专用组的映射)
-// [OUTPUT] LogSourceFile · MoltenDaemonCacheEntry · readLogFileHead · readLogFileChunkedLines · discoverCursorClientLogs
+//         cursorNodeEvidenceParse::extractMoltenDaemonLogPaths/parseCursorClientTurnStartLine/parseCursorClientLogLine/parseCursorMoltenLogLine/ClientDisconnectEvent/CursorLogEvent (POS: 节点稳定度台账的日志解析) ·
+//         cursorProxyGroup::CursorDedicatedGroupName/resolveCursorDedicatedGroupForDataDir (POS: Cursor 客户端目录到专用组的映射)
+// [OUTPUT] LogSourceFile · MoltenDaemonCacheEntry · readLogFileHead · readLogFileChunkedLines · createCursorClientLineParser · createCursorMoltenLineParser · discoverCursorClientLogs
 // [POS] Cursor 客户端日志枚举与安全分块读取工具（无全局状态、零 Electron 依赖）：
-//       提供 64B 文件头指纹读取、防多字节字符撕裂的按行分块读取、`molten.log*` 增量 `daemon.log` 路径提取，
-//       以及 `Cursor*/logs/.../Cursor Agent Host.*.log`、`molten/logs/molten.log*` 和其派生 `daemon.log` 的统一枚举与按组解析器装配（支持可选实时 `h2-close-diag` getter）。
+//       提供 64B 文件头指纹读取、防多字节字符撕裂的按行分块读取、`molten.log*` 增量 `daemon.log` 路径提取、
+//       共享按组客户端/Molten 断连解析器装配（合并 `h2-close-diag` 协议层连接出生时刻与 `Selected Agent Host turn runtime` 起始时刻），
+//       以及 `Cursor*/logs/.../Cursor Agent Host.*.log`、`molten/logs/molten.log*` 和其派生 `daemon.log` 的统一枚举。
 
 import type { Stats } from 'fs'
 import { open, readdir, stat } from 'fs/promises'
@@ -14,11 +15,15 @@ import type { CursorH2CloseDiagIndex } from './cursorH2CloseDiag'
 import {
   extractMoltenDaemonLogPaths,
   parseCursorClientLogLine,
+  parseCursorClientTurnStartLine,
   parseCursorMoltenLogLine,
   type ClientDisconnectEvent,
   type CursorLogEvent
 } from './cursorNodeEvidenceParse'
-import { resolveCursorDedicatedGroupForDataDir } from './cursorProxyGroup'
+import {
+  resolveCursorDedicatedGroupForDataDir,
+  type CursorDedicatedGroupName
+} from './cursorProxyGroup'
 
 const MOLTEN_LOG_NAME = /^molten\.log(?:\.\d+)?$/
 const CURSOR_CLIENT_DIR_PREFIX = 'Cursor'
@@ -29,6 +34,8 @@ const READ_CHUNK_BYTES = 1024 * 1024
 /** 文件开头取这么多字节做指纹：每行以高精度时间戳起头，这段足以把文件的任意两个开头区分开。 */
 const HEAD_FINGERPRINT_BYTES = 64
 const NEWLINE = 0x0a
+const MAX_TURN_START_ENTRIES = 2048
+const TURN_START_RETENTION_MS = 6 * 60 * 60_000
 
 export interface LogSourceFile {
   readonly key: string
@@ -158,18 +165,90 @@ async function readMoltenDaemonPaths(
   }
 }
 
+function rememberTurnStart(
+  turnStarts: Map<string, number>,
+  requestId: string,
+  atMs: number
+): void {
+  turnStarts.set(requestId, atMs)
+  if (turnStarts.size <= MAX_TURN_START_ENTRIES) {
+    return
+  }
+  const cutoffMs = atMs - TURN_START_RETENTION_MS
+  for (const [id, ts] of turnStarts) {
+    if (ts < cutoffMs) {
+      turnStarts.delete(id)
+    }
+  }
+  while (turnStarts.size > MAX_TURN_START_ENTRIES) {
+    const oldest = turnStarts.keys().next().value
+    if (oldest === undefined) {
+      break
+    }
+    turnStarts.delete(oldest)
+  }
+}
+
+/** 构造按组客户端日志行解析器：同步记录请求启动时刻，并合并 `h2-close-diag` 佐证与连接出生时刻。 */
+export function createCursorClientLineParser(
+  group: CursorDedicatedGroupName,
+  getH2Diag?: () => CursorH2CloseDiagIndex | undefined,
+  turnStarts?: Map<string, number>
+): (line: string) => ClientDisconnectEvent | undefined {
+  return (line: string): ClientDisconnectEvent | undefined => {
+    if (turnStarts) {
+      const start = parseCursorClientTurnStartLine(line)
+      if (start) {
+        rememberTurnStart(turnStarts, start.requestId, start.atMs)
+        return undefined
+      }
+    }
+    const h2Diag = getH2Diag?.()
+    const event = parseCursorClientLogLine(line, {
+      ...(h2Diag
+        ? { confirmCanceledAbruptFin: (atMs) => h2Diag.matchAbruptFinAt(group, atMs) }
+        : {}),
+      resolveBornAtMs: (atMs, requestId) => {
+        const h2Born = h2Diag?.findConnectionBornAt(group, atMs)
+        const turnBorn = requestId ? turnStarts?.get(requestId) : undefined
+        if (h2Born !== undefined && turnBorn !== undefined) {
+          return Math.min(h2Born, turnBorn)
+        }
+        return h2Born ?? turnBorn
+      }
+    })
+    return event ? { ...event, group } : undefined
+  }
+}
+
+/** 构造按组 Molten 日志行解析器：在 `duration_ms - pre_network_ms` 基础上叠加可选 `h2-close-diag` 协议层连接出生时刻。 */
+export function createCursorMoltenLineParser(
+  group: CursorDedicatedGroupName,
+  getH2Diag?: () => CursorH2CloseDiagIndex | undefined
+): (line: string) => ClientDisconnectEvent | undefined {
+  return (line: string): ClientDisconnectEvent | undefined => {
+    const h2Diag = getH2Diag?.()
+    const event = parseCursorMoltenLogLine(
+      line,
+      h2Diag ? { resolveBornAtMs: (atMs) => h2Diag.findConnectionBornAt(group, atMs) } : undefined
+    )
+    return event ? { ...event, group } : undefined
+  }
+}
+
 /**
  * 扫描应用数据根目录下的所有 Cursor* 实例热日志（按修改时间升序）：
  * 1) `logs/<session>/window*\/exthost/anysphere.cursor-agent-host/Cursor Agent Host.*.log`
  * 2) `molten/logs/molten.log*` 及其派生的 `agent-host-daemon/daemon.log`
- * 传入 `getH2Diag` 实时 getter 时，允许 `parseCursorClientLogLine` 对带 `requestId` 的 `connectCode="Canceled"` 执行协议层强拆佐证。
+ * 传入 `getH2Diag` 实时 getter 与 `turnStarts` 映射时，同步执行强拆佐证与连接出生时刻溯源。
  */
 export async function discoverCursorClientLogs(
   appDataRoot: string,
   nowMs: number,
   maxAgeMs: number,
   moltenDaemonCache: Map<string, MoltenDaemonCacheEntry>,
-  getH2Diag?: () => CursorH2CloseDiagIndex | undefined
+  getH2Diag?: () => CursorH2CloseDiagIndex | undefined,
+  turnStarts?: Map<string, number>
 ): Promise<LogSourceFile[]> {
   const cutoffMs = nowMs - maxAgeMs
   const found: LogSourceFile[] = []
@@ -179,18 +258,8 @@ export async function discoverCursorClientLogs(
       continue
     }
     const group = resolveCursorDedicatedGroupForDataDir(appDir)
-    const parseClient = (line: string): ClientDisconnectEvent | undefined => {
-      const h2Diag = getH2Diag?.()
-      const event = parseCursorClientLogLine(
-        line,
-        h2Diag ? { confirmCanceledAbruptFin: (atMs) => h2Diag.isAbruptFinAt(group, atMs) } : undefined
-      )
-      return event ? { ...event, group } : undefined
-    }
-    const parseMolten = (line: string): ClientDisconnectEvent | undefined => {
-      const event = parseCursorMoltenLogLine(line)
-      return event ? { ...event, group } : undefined
-    }
+    const parseClient = createCursorClientLineParser(group, getH2Diag, turnStarts)
+    const parseMolten = createCursorMoltenLineParser(group, getH2Diag)
     const logsRoot = path.join(appDataRoot, appDir, 'logs')
     const sessions = await safeReaddir(logsRoot)
     for (const session of sessions) {

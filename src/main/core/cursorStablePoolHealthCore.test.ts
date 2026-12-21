@@ -23,23 +23,48 @@ const C = poolNodeNameOf('新加坡 01')
 describe('createCursorPoolHealthTracker', () => {
   it('tracks continuous uptime for the active node and resets only when the node changes or resets', () => {
     const tracker = createCursorPoolHealthTracker()
-    assert.deepEqual(tracker.snapshot(), { activeNode: '', originalName: '', sinceMs: 0 })
+    assert.deepEqual(tracker.snapshot(), {
+      activeNode: '',
+      originalName: '',
+      sinceMs: 0,
+      switchedAtMs: 0
+    })
 
     tracker.observeActive(A, START)
-    assert.deepEqual(tracker.snapshot(), { activeNode: A, originalName: '美国 02', sinceMs: START })
+    assert.deepEqual(tracker.snapshot(), {
+      activeNode: A,
+      originalName: '美国 02',
+      sinceMs: START,
+      switchedAtMs: 0
+    })
 
     tracker.observeActive(A, START + 90_000)
     assert.equal(tracker.snapshot().sinceMs, START)
+    assert.equal(tracker.snapshot().switchedAtMs, 0)
 
     tracker.observeActive(B, START + 120_000)
     assert.deepEqual(tracker.snapshot(), {
       activeNode: B,
       originalName: '日本 01',
-      sinceMs: START + 120_000
+      sinceMs: START + 120_000,
+      switchedAtMs: START + 120_000
+    })
+
+    tracker.markSwitched(B, C, START + 240_000)
+    assert.deepEqual(tracker.snapshot(), {
+      activeNode: C,
+      originalName: '新加坡 01',
+      sinceMs: START + 240_000,
+      switchedAtMs: START + 240_000
     })
 
     tracker.reset()
-    assert.deepEqual(tracker.snapshot(), { activeNode: '', originalName: '', sinceMs: 0 })
+    assert.deepEqual(tracker.snapshot(), {
+      activeNode: '',
+      originalName: '',
+      sinceMs: 0,
+      switchedAtMs: 0
+    })
   })
 
   it('ignores failures during the post-switch settle period to avoid blaming the new node for stale timeouts', () => {

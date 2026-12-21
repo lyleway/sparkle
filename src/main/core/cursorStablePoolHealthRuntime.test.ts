@@ -16,6 +16,7 @@ import {
   CURSOR_HEALTH_QUARANTINE_MS,
   CURSOR_HEALTH_SETTLE_MS
 } from './cursorStablePoolHealthCore'
+import type { ClientDisconnectGuardDeps } from './cursorStablePoolHealthDisconnect'
 import type * as HealthRuntime from './cursorStablePoolHealthRuntime'
 import { ServiceAPIError } from '../service/serviceErrors'
 import { resetSystemPowerGuardForTests, setSystemPowerGuardForTests } from './systemPowerGuard'
@@ -36,6 +37,7 @@ interface GroupDetail {
 const world = {
   cursorBidiOptimize: true,
   evidence: new Map<string, NodeEvidence>(),
+  cachedLastSwitchAtMs: new Map<string, number>(),
   refreshCalls: 0,
   groups: {} as Record<string, GroupDetail>,
   delays: new Map<string, number | Error>(),
@@ -44,6 +46,9 @@ const world = {
   detailError: undefined as Error | undefined,
   subscribeCalls: 0,
   alertHandler: undefined as ((entry: { type: string; payload: string }) => void) | undefined,
+  disconnectDeps: undefined as ClientDisconnectGuardDeps | undefined,
+  disconnectClearedGroups: [] as string[],
+  disconnectResetCalls: 0,
   probed: [] as string[],
   switched: [] as Array<{ group: string; target: string; source?: string }>,
   logs: [] as string[],
@@ -53,6 +58,7 @@ const world = {
 function resetWorld(): void {
   world.cursorBidiOptimize = true
   world.evidence = new Map()
+  world.cachedLastSwitchAtMs = new Map()
   world.refreshCalls = 0
   world.groups = {
     [CURSOR_DEDICATED_GROUP_NAME]: { type: 'Selector', now: JP, all: [JP, KR, US, SG_BAD] },
@@ -71,6 +77,8 @@ function resetWorld(): void {
   world.probed = []
   world.switched = []
   world.logs = []
+  world.disconnectClearedGroups = []
+  world.disconnectResetCalls = 0
   world.holdChange = undefined
 }
 
@@ -107,9 +115,24 @@ describe('cursorStablePoolHealthRuntime', () => {
         }
       }
     })
+    mock.module('./cursorStablePoolHealthDisconnect', {
+      exports: {
+        startClientDisconnectGuard: (deps: ClientDisconnectGuardDeps): void => {
+          world.disconnectDeps = deps
+        },
+        clearClientDisconnectGroup: (group: string): void => {
+          world.disconnectClearedGroups.push(group)
+        },
+        resetClientDisconnectGuard: (): void => {
+          world.disconnectResetCalls += 1
+        }
+      }
+    })
     mock.module('./cursorNodeEvidenceStore', {
       exports: {
         getCachedCursorNodeEvidence: (): ReadonlyMap<string, NodeEvidence> => world.evidence,
+        getCachedGroupLastSwitchAtMs: (group: string, activeOriginalName: string): number =>
+          world.cachedLastSwitchAtMs.get(`${group}::${activeOriginalName}`) ?? 0,
         refreshCursorNodeEvidence: async (): Promise<ReadonlyMap<string, NodeEvidence>> => {
           world.refreshCalls += 1
           return world.evidence
@@ -246,6 +269,7 @@ describe('cursorStablePoolHealthRuntime', () => {
       attempts: 500
     })
     assert.equal(runtime.isCursorNodeEvidenceDegraded(SG_BAD, now), true)
+    assert.equal(runtime.getCursorEvidenceMap(now).get('日本 02')?.tier, 'proven')
   })
 
   it('absorbs transient 2-3s dial bursts when fast reprobe passes, and switches only when 2-round reprobe confirms dead', async () => {
@@ -1004,5 +1028,82 @@ describe('cursorStablePoolHealthRuntime', () => {
     )
     assert.deepEqual(world.switched, [])
     assert.equal(runtime.isCursorNodeQuarantined(US, Date.now()), false)
+  })
+
+  it('exposes getCursorActiveSwitchedAtMs with in-process priority and zero-IO ledger fallback across cold GUI restarts', () => {
+    const t0 = 1_700_800_000_000
+    assert.equal(runtime.getCursorActiveSwitchedAtMs(CURSOR_LATEST_DEDICATED_GROUP_NAME, ''), 0)
+    assert.equal(runtime.getCursorActiveSwitchedAtMs(CURSOR_LATEST_DEDICATED_GROUP_NAME, KR), 0)
+
+    // 1) 冷启动首次观测：switchedAtMs 为 0，无历史切叶时返回 0（不误伤 GUI 重启前的合法老连接）
+    runtime.observeCursorActiveNode(CURSOR_LATEST_DEDICATED_GROUP_NAME, KR, t0)
+    assert.equal(runtime.getCursorActiveSwitchedAtMs(CURSOR_LATEST_DEDICATED_GROUP_NAME, KR), 0)
+    assert.equal(runtime.getCursorActiveSwitchedAtMs(CURSOR_LATEST_DEDICATED_GROUP_NAME, JP), 0)
+
+    // 2) 冷启动但离线台账 routeHistory 记有跨重启切叶基线：零 I/O 回退返回缓存切叶时刻
+    world.cachedLastSwitchAtMs.set(`${CURSOR_LATEST_DEDICATED_GROUP_NAME}::韩国KR-HY2`, t0 - 300_000)
+    assert.equal(
+      runtime.getCursorActiveSwitchedAtMs(CURSOR_LATEST_DEDICATED_GROUP_NAME, KR),
+      t0 - 300_000
+    )
+
+    // 3) 进程内真正换节点：优先返回进程内 switchedAtMs 而非旧缓存
+    runtime.observeCursorActiveNode(CURSOR_LATEST_DEDICATED_GROUP_NAME, JP, t0 + 60_000)
+    assert.equal(
+      runtime.getCursorActiveSwitchedAtMs(CURSOR_LATEST_DEDICATED_GROUP_NAME, JP),
+      t0 + 60_000
+    )
+    assert.equal(runtime.getCursorActiveSwitchedAtMs(CURSOR_LATEST_DEDICATED_GROUP_NAME, KR), 0)
+  })
+
+  it('wires startClientDisconnectGuard callbacks with active node, switchedAtMs, power/local-network guards, and failover', async () => {
+    const deps = world.disconnectDeps
+    assert.ok(deps, 'startClientDisconnectGuard must be wired on guard startup')
+
+    const now = Date.now()
+    runtime.observeCursorActiveNode(CURSOR_DEDICATED_GROUP_NAME, JP, now - 120_000)
+    assert.equal(deps.getActiveNode(CURSOR_DEDICATED_GROUP_NAME), JP)
+    assert.equal(deps.getActiveNode(CURSOR_3_DEDICATED_GROUP_NAME), '')
+    assert.equal(deps.getActiveSinceMs(CURSOR_DEDICATED_GROUP_NAME, JP), now - 120_000)
+    assert.equal(deps.getActiveSwitchedAtMs?.(CURSOR_DEDICATED_GROUP_NAME, JP), 0)
+
+    const wave = {
+      group: CURSOR_DEDICATED_GROUP_NAME,
+      node: JP,
+      count: 3,
+      atMs: now
+    }
+    // 1) 节点已失配时直接拒绝，不误切
+    assert.equal(await deps.onWave({ ...wave, node: KR }), false)
+
+    // 2) 本机 IPv4 断网宽限期内拒绝
+    world.alertHandler?.(dialAlert(CURSOR_DEDICATED_GROUP_NAME, 'network is unreachable'))
+    assert.equal(deps.isInLocalNetworkGrace(Date.now()), true)
+    assert.equal(await deps.onWave(wave), false)
+
+    // 3) 暗唤醒未就绪时拒绝
+    runtime.resetCursorHealthTracker()
+    runtime.observeCursorActiveNode(CURSOR_DEDICATED_GROUP_NAME, JP, now - 120_000)
+    const powerGuard = createSystemPowerGuard({
+      nowWallMs: () => now,
+      nowMonoMs: () => 10_000,
+      isOnline: () => true,
+      getIdleTimeSec: () => 3600
+    })
+    powerGuard.onSuspend()
+    powerGuard.onResume()
+    setSystemPowerGuardForTests(powerGuard)
+    try {
+      assert.equal(await deps.onWave(wave), false)
+    } finally {
+      resetSystemPowerGuardForTests()
+    }
+
+    // 4) 正常就绪态下通过 failoverCursorGroup 无重载切走
+    world.delays.set(KR, 55)
+    world.switched = []
+    assert.equal(await deps.onWave(wave), true)
+    assert.equal(world.switched.length, 1)
+    assert.equal(world.switched[0]?.group, CURSOR_DEDICATED_GROUP_NAME)
   })
 })

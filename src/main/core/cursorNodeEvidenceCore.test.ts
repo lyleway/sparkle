@@ -2,24 +2,39 @@ import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import {
   BAD_RECENT_DAYS,
+  CONNECTION_BIRTH_SWITCH_MARGIN_MS,
+  CORRELATED_DISCONNECT_WINDOW_MS,
   DIAL_BURST_CAP_PER_WINDOW,
   emptyEvidenceLedger,
+  EVICTION_FAILURE_WEIGHT,
   isSolidEvidence,
   LOCAL_NETWORK_GRACE_MS,
+  MIN_EVICTION_EVENTS_FOR_BAD,
   openEventWindow,
   parseEvidenceLedger,
+  POST_SWITCH_SETTLE_GRACE_MS,
   PROVEN_EVICTION_COOLDOWN_DAYS,
   pruneEvidenceLedger,
   rankByEvidence,
   recordCursorLogEvent,
+  SAME_NODE_REPIN_FALSE_EVICTION_MS,
   scoreNodeEvidence,
   SHORT_LIVED_EVICTION_WINDOW_MS,
   SHORT_LIVED_UPTIME_MS,
+  SINGLE_FAILURE_BUCKET2_MAX_RATE,
   type EventWindow,
   type EvidenceLedger,
   type NodeEvidence
 } from './cursorNodeEvidenceCore'
 import type { CursorLogEvent } from './cursorNodeEvidenceParse'
+import {
+  getGroupLastSwitchAtMs,
+  isImmediatePreviousRouteLeaf,
+  MAX_ROUTE_HISTORY_PER_GROUP,
+  pruneRouteHistory,
+  recordRouteHistoryTransition,
+  resolveRouteAtBirth
+} from './cursorNodeEvidenceRoute'
 import {
   CURSOR_3_DEDICATED_GROUP_NAME,
   CURSOR_DEDICATED_GROUP_NAME,
@@ -900,6 +915,12 @@ describe('rankByEvidence', () => {
 
 describe('parseEvidenceLedger', () => {
   it('accepts what the ledger itself produces', () => {
+    assert.equal(CORRELATED_DISCONNECT_WINDOW_MS, 60_000)
+    assert.equal(EVICTION_FAILURE_WEIGHT, 10)
+    assert.equal(MIN_EVICTION_EVENTS_FOR_BAD, 2)
+    assert.equal(POST_SWITCH_SETTLE_GRACE_MS, 60_000)
+    assert.equal(SAME_NODE_REPIN_FALSE_EVICTION_MS, 30_000)
+    assert.equal(SINGLE_FAILURE_BUCKET2_MAX_RATE, 0.02)
     const ledger = ledgerOf(route(NOON, 'A'), failure(NOON + 1000))
     ledger.scanned['core-2026-12-8.log'] = { offset: 1234, head: '74696d65' }
 
@@ -926,7 +947,13 @@ describe('parseEvidenceLedger', () => {
       { ...valid, version: 13 },
       { ...valid, version: 14 },
       { ...valid, version: 15 },
-      { ...valid, version: 17 },
+      { ...valid, version: 16 },
+      { ...valid, version: 18 },
+      { ...valid, routeHistory: 'bad' },
+      { ...valid, routeHistory: { g: 'bad' } },
+      { ...valid, routeHistory: { g: [[-1, 'A']] } },
+      { ...valid, routeHistory: { g: [[1000, '']] } },
+      { ...valid, routeHistory: { g: [[1000, 'A', 'extra']] } },
       { ...valid, days: [] },
       { ...valid, days: { '2026-12-14': { A: [1, 0] } } },
       { ...valid, days: { '2026-12-14': { A: [1, -1, 0] } } },
@@ -1452,5 +1479,226 @@ describe('parseEvidenceLedger', () => {
     pruneEvidenceLedger(ledger, tTw + 80 * 60 * 60_000)
     assert.deepEqual(ledger.clientDisconnects, {})
     assert.deepEqual(ledger.recentClientDisconnects, [])
+  })
+
+  it('attributes lingering pre-switch disconnects back to the birth node instead of blaming the successor (17:33:59 regression)', () => {
+    const ledger = emptyEvidenceLedger()
+    const t0 = NOON
+    const switchAt = t0 + 10_000
+    const disconnectAt = switchAt + 16 * 60_000 + 41_000
+
+    // 1) Cursor Latest 在 日本-优化2 上建连，17:17:17 切到 韩国KR-HY2；+1.292s 在途旧路由完成不得倒写 routeHistory/lastRoute
+    recordCursorLogEvent(
+      ledger,
+      route(t0, poolNodeNameOf('日本-优化2'), CURSOR_LATEST_DEDICATED_GROUP_NAME),
+      ANYTIME
+    )
+    recordCursorLogEvent(
+      ledger,
+      {
+        kind: 'pool-eviction',
+        atMs: switchAt,
+        group: CURSOR_LATEST_DEDICATED_GROUP_NAME,
+        node: '日本-优化2',
+        nextNode: '韩国KR-HY2',
+        degraded: true
+      },
+      ANYTIME
+    )
+    recordCursorLogEvent(
+      ledger,
+      route(switchAt + 1_292, poolNodeNameOf('日本-优化2'), CURSOR_LATEST_DEDICATED_GROUP_NAME),
+      ANYTIME
+    )
+    assert.equal(ledger.lastRoute[CURSOR_LATEST_DEDICATED_GROUP_NAME]?.leaf, '韩国KR-HY2')
+    assert.equal(
+      getGroupLastSwitchAtMs(ledger.routeHistory, CURSOR_LATEST_DEDICATED_GROUP_NAME, '韩国KR-HY2'),
+      switchAt
+    )
+    assert.equal(
+      isImmediatePreviousRouteLeaf(
+        ledger.routeHistory,
+        CURSOR_LATEST_DEDICATED_GROUP_NAME,
+        '韩国KR-HY2',
+        '日本-优化2'
+      ),
+      true
+    )
+    assert.equal(
+      isImmediatePreviousRouteLeaf(ledger.routeHistory, 'unknown-group', '韩国KR-HY2', '日本-优化2'),
+      false
+    )
+
+    // 2) 16m41s 后，切前出生（t0 + 2s）的老连接被强拆 → 精确归回 日本-优化2，韩国KR-HY2 0 记账
+    recordCursorLogEvent(
+      ledger,
+      {
+        kind: 'client-disconnect',
+        atMs: disconnectAt,
+        group: CURSOR_LATEST_DEDICATED_GROUP_NAME,
+        bornAtMs: t0 + 2_000
+      },
+      ANYTIME
+    )
+    assert.deepEqual(ledger.clientDisconnects['日本-优化2'], [disconnectAt])
+    assert.equal(ledger.clientDisconnects['韩国KR-HY2'], undefined)
+
+    // 3) 切后 +307ms 才完成握手的在途连接（落在 5s 重叠区内）→ 保守丢弃，既不冤枉 韩国KR-HY2 也不重复记账
+    recordCursorLogEvent(
+      ledger,
+      {
+        kind: 'client-disconnect',
+        atMs: disconnectAt + 1_000,
+        group: CURSOR_LATEST_DEDICATED_GROUP_NAME,
+        bornAtMs: switchAt + 307
+      },
+      ANYTIME
+    )
+    assert.equal(ledger.clientDisconnects['韩国KR-HY2'], undefined)
+
+    // 4) 同一 30s 内真正出生在 韩国KR-HY2（switchAt + 10s）的新连接断连 → 按 (group, leaf) 去重独立记账给 韩国KR-HY2，不被旧节点断连吞掉
+    const krDisconnectAt = disconnectAt + 5_000
+    recordCursorLogEvent(
+      ledger,
+      {
+        kind: 'client-disconnect',
+        atMs: krDisconnectAt,
+        group: CURSOR_LATEST_DEDICATED_GROUP_NAME,
+        bornAtMs: switchAt + CONNECTION_BIRTH_SWITCH_MARGIN_MS + 5_000
+      },
+      ANYTIME
+    )
+    // ±60s 跨节点双向免责会把同一分钟内跨两节点的并发波动一起清掉；验证 2 分钟后的真实新节点独立断连仍能准确归属 韩国KR-HY2
+    const krIsolatedAt = disconnectAt + 2 * 60_000
+    recordCursorLogEvent(
+      ledger,
+      {
+        kind: 'client-disconnect',
+        atMs: krIsolatedAt,
+        group: CURSOR_LATEST_DEDICATED_GROUP_NAME,
+        bornAtMs: switchAt + CONNECTION_BIRTH_SWITCH_MARGIN_MS + 5_000
+      },
+      ANYTIME
+    )
+    assert.deepEqual(ledger.clientDisconnects['韩国KR-HY2'], [krIsolatedAt])
+  })
+
+  it('prevents a post-switch connection disconnect from escalating the evicted predecessor pendingProbeEviction', () => {
+    const ledger = emptyEvidenceLedger()
+    const switchAt = NOON
+    recordCursorLogEvent(ledger, pin(switchAt - 10 * 60_000, 'OldNode'), ANYTIME)
+    recordCursorLogEvent(
+      ledger,
+      {
+        kind: 'pool-eviction',
+        atMs: switchAt,
+        group: GROUP,
+        node: 'OldNode',
+        nextNode: 'NewNode',
+        confirmedDead: true
+      },
+      ANYTIME
+    )
+    assert.ok(ledger.pendingProbeEvictions[GROUP])
+
+    // 切后 +10s 出生在新节点 NewNode 上的连接在 +20s 断连 → 绝不误升 OldNode 的纯探针观察窗
+    const evictionsOf = (node: string): readonly [number, 0 | 1][] | undefined =>
+      ledger.poolEvictions[node]
+    recordCursorLogEvent(
+      ledger,
+      {
+        kind: 'client-disconnect',
+        atMs: switchAt + 20_000,
+        group: GROUP,
+        bornAtMs: switchAt + CONNECTION_BIRTH_SWITCH_MARGIN_MS + 5_000
+      },
+      ANYTIME
+    )
+    assert.equal(evictionsOf('OldNode'), undefined)
+    assert.deepEqual(ledger.clientDisconnects['NewNode'], [switchAt + 20_000])
+
+    // 反之，切前 5 分钟出生在 OldNode 上的老连接在 +25s 断连 → 正常佐证并升格 OldNode 的纯探针观察窗
+    recordCursorLogEvent(
+      ledger,
+      {
+        kind: 'client-disconnect',
+        atMs: switchAt + 25_000,
+        group: GROUP,
+        bornAtMs: switchAt - 5 * 60_000
+      },
+      ANYTIME
+    )
+    assert.equal(evictionsOf('OldNode')?.length, 1)
+  })
+
+  it('maintains bounded routeHistory anchors, handles lookup boundaries, and restores routeHistory on 30s eviction rollback', () => {
+    const history: Record<string, [number, string][]> = {}
+    assert.deepEqual(resolveRouteAtBirth(history, GROUP, NOON), { status: 'unmatched' })
+    assert.equal(getGroupLastSwitchAtMs(history, GROUP, 'A'), 0)
+
+    recordRouteHistoryTransition(history, GROUP, 'A', NOON)
+    // 重复同叶与逆序时间戳静默忽略
+    recordRouteHistoryTransition(history, GROUP, 'A', NOON + 1_000)
+    recordRouteHistoryTransition(history, GROUP, 'B', NOON - 1_000)
+    assert.deepEqual(history[GROUP], [[NOON, 'A']])
+    assert.deepEqual(resolveRouteAtBirth(history, GROUP, NOON - 5_000), { status: 'unmatched' })
+    assert.equal(getGroupLastSwitchAtMs(history, GROUP, 'A'), 0)
+
+    recordRouteHistoryTransition(history, GROUP, 'B', NOON + 10_000)
+    assert.deepEqual(resolveRouteAtBirth(history, GROUP, NOON - 5_000), { status: 'ambiguous' })
+    assert.deepEqual(
+      resolveRouteAtBirth(history, GROUP, NOON + 10_000 + CONNECTION_BIRTH_SWITCH_MARGIN_MS - 1),
+      { status: 'ambiguous' }
+    )
+    assert.deepEqual(
+      resolveRouteAtBirth(history, GROUP, NOON + 10_000 + CONNECTION_BIRTH_SWITCH_MARGIN_MS),
+      { status: 'resolved', leaf: 'B' }
+    )
+    assert.equal(getGroupLastSwitchAtMs(history, GROUP, 'B'), NOON + 10_000)
+    assert.equal(getGroupLastSwitchAtMs(history, GROUP, 'A'), 0)
+    assert.equal(getGroupLastSwitchAtMs(history, GROUP, ''), 0)
+
+    // 超过 MAX_ROUTE_HISTORY_PER_GROUP 时自动裁剪并保留尾部
+    for (let i = 0; i < MAX_ROUTE_HISTORY_PER_GROUP + 10; i += 1) {
+      recordRouteHistoryTransition(history, GROUP, i % 2 === 0 ? 'C' : 'D', NOON + 20_000 + i * 100)
+    }
+    assert.equal(history[GROUP].length, MAX_ROUTE_HISTORY_PER_GROUP)
+
+    // pruneRouteHistory 保留最晚一条 <= floorMs 的基线锚点，并清理超前于 futureTolerance 的脏记录
+    const pruneMap: Record<string, [number, string][]> = {
+      [GROUP]: [
+        [NOON - 5 * DAY, 'Old1'],
+        [NOON - 4 * DAY, 'Old2'],
+        [NOON - 1_000, 'Current'],
+        [NOON + 10 * 60_000, 'FutureDirty']
+      ],
+      FutureOnly: [[NOON + 10 * 60_000, 'Ghost']]
+    }
+    pruneRouteHistory(pruneMap, NOON, 3 * DAY, 5 * 60_000)
+    assert.deepEqual(pruneMap[GROUP], [
+      [NOON - 4 * DAY, 'Old2'],
+      [NOON - 1_000, 'Current']
+    ])
+    assert.equal(pruneMap['FutureOnly'], undefined)
+
+    // 30s 同节点回钉撤销带 nextNode 的 confirmed-dead 强换时，同步恢复 lastRoute 与 routeHistory
+    const rb = emptyEvidenceLedger()
+    recordCursorLogEvent(rb, pin(NOON - 60_000, 'KeepNode'), ANYTIME)
+    recordCursorLogEvent(
+      rb,
+      {
+        kind: 'pool-eviction',
+        atMs: NOON,
+        group: GROUP,
+        node: 'KeepNode',
+        nextNode: 'TempNode',
+        confirmedDead: true
+      },
+      ANYTIME
+    )
+    assert.equal(rb.lastRoute[GROUP]?.leaf, 'TempNode')
+    recordCursorLogEvent(rb, pin(NOON + 10_000, 'KeepNode'), ANYTIME)
+    assert.equal(rb.lastRoute[GROUP]?.leaf, 'KeepNode')
+    assert.equal(rb.routeHistory[GROUP]?.at(-1)?.[1], 'KeepNode')
   })
 })

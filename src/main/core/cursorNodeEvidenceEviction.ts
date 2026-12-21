@@ -1,5 +1,5 @@
 // [INPUT] cursorNodeEvidenceDisconnect::removeNearbyClientDisconnects (POS: 真实客户端孤立断连联合去重) ·
-//         cursorNodeEvidenceRoute::POST_SWITCH_SETTLE_GRACE_MS (POS: 切叶站稳与佐证窗口常量) ·
+//         cursorNodeEvidenceRoute::CONNECTION_BIRTH_SWITCH_MARGIN_MS/POST_SWITCH_SETTLE_GRACE_MS (POS: 切叶站稳、握手重叠与佐证窗口常量) ·
 //         cursorNodeEvidenceSchema::EvidenceLedger/NodeTally/PendingConfirmedDead/PoolEvictionRecord (POS: 节点稳定度台账的数据结构) ·
 //         cursorNodeEvidenceScore::SHORT_LIVED_UPTIME_MS (POS: 短命在位时长底线) ·
 //         cursorProxyGroup::CURSOR_DEDICATED_GROUP_NAMES/SINGLE_CURSOR_DEDICATED_GROUP_NAME (POS: Cursor 专用组清单)
@@ -12,7 +12,10 @@
 //       同时负责 5 分钟成对日志去重、30 秒同节点回钉误报回滚及状态窗裁剪。
 
 import { removeNearbyClientDisconnects } from './cursorNodeEvidenceDisconnect'
-import { POST_SWITCH_SETTLE_GRACE_MS } from './cursorNodeEvidenceRoute'
+import {
+  CONNECTION_BIRTH_SWITCH_MARGIN_MS,
+  POST_SWITCH_SETTLE_GRACE_MS
+} from './cursorNodeEvidenceRoute'
 import type {
   EvidenceLedger,
   NodeTally,
@@ -87,7 +90,8 @@ export function escalatePendingProbeEviction(
   ledger: EvidenceLedger,
   group: string,
   atMs: number,
-  node?: string
+  node?: string,
+  bornAtMs?: number
 ): string | undefined {
   const pending = ledger.pendingProbeEvictions[group]
   if (!pending) {
@@ -97,6 +101,15 @@ export function escalatePendingProbeEviction(
     return undefined
   }
   if (node && pending.node !== node) {
+    return undefined
+  }
+  // 若该断连明确出生在强换发生 5 秒之后，属于继任新节点的新连接，绝不能用来补升旧节点的纯探针强换。
+  if (
+    !node &&
+    bornAtMs !== undefined &&
+    Number.isFinite(bornAtMs) &&
+    bornAtMs > pending.atMs + CONNECTION_BIRTH_SWITCH_MARGIN_MS
+  ) {
     return undefined
   }
   // 若本组已切至其他节点且新节点已站稳（无站稳期标记或已过 60 秒站稳期），此刻的客户端断连归属新节点，绝不能被旧节点的残留佐证窗吞掉。
@@ -128,16 +141,23 @@ export function escalatePendingProbeEviction(
 export function tryEscalateDisconnectEviction(
   ledger: EvidenceLedger,
   atMs: number,
-  group?: string
+  group?: string,
+  bornAtMs?: number
 ): string | undefined {
   if (group) {
-    return escalatePendingProbeEviction(ledger, group, atMs)
+    return escalatePendingProbeEviction(ledger, group, atMs, undefined, bornAtMs)
   }
   for (const candidateGroup of [
     ...CURSOR_DEDICATED_GROUP_NAMES,
     SINGLE_CURSOR_DEDICATED_GROUP_NAME
   ]) {
-    const escalatedNode = escalatePendingProbeEviction(ledger, candidateGroup, atMs)
+    const escalatedNode = escalatePendingProbeEviction(
+      ledger,
+      candidateGroup,
+      atMs,
+      undefined,
+      bornAtMs
+    )
     if (escalatedNode) {
       return escalatedNode
     }

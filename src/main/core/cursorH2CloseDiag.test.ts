@@ -9,7 +9,10 @@ import {
   groupFromCursorH2Home,
   H2_DIAG_AFTER_MS,
   H2_DIAG_BEFORE_MS,
+  H2_DIAG_FAR_MS,
+  H2_DIAG_MAX_AGE_MS,
   H2_DIAG_MAX_READ_BYTES,
+  H2_DIAG_TIGHT_MS,
   parseCursorH2CloseDiag,
   readCursorH2CloseDiag
 } from './cursorH2CloseDiag'
@@ -37,6 +40,9 @@ describe('cursorH2CloseDiag', () => {
   })
 
   it('maps launcher HOME basenames and real user home basename to dedicated Cursor groups', () => {
+    assert.equal(H2_DIAG_TIGHT_MS, 150)
+    assert.equal(H2_DIAG_FAR_MS, 500)
+    assert.equal(H2_DIAG_MAX_AGE_MS, 7 * 24 * 60 * 60_000)
     assert.equal(groupFromCursorH2Home('.cursor-zhu', 'alice'), CURSOR_DEDICATED_GROUP_NAME)
     assert.equal(
       groupFromCursorH2Home('.cursor-latest', 'alice'),
@@ -87,7 +93,8 @@ describe('cursorH2CloseDiag', () => {
         home: '.cursor-latest',
         event: 'socket_end',
         openStreams: 1,
-        sawGoaway: false
+        sawGoaway: false,
+        ageMs: 1_001_133
       },
       {
         ts: T0 + 1,
@@ -174,7 +181,86 @@ describe('cursorH2CloseDiag', () => {
     assert.equal(index.isAbruptFinAt(CURSOR_3_DEDICATED_GROUP_NAME, T0 + 60_010), false)
     assert.equal(index.isAbruptFinAt(CURSOR_3_DEDICATED_GROUP_NAME, T0 + 120_010), true)
     assert.equal(index.isAbruptFinAt(CURSOR_DEDICATED_GROUP_NAME, T0 + 180_010), false)
-    assert.equal(index.isAbruptFinAt(CURSOR_LATEST_DEDICATED_GROUP_NAME, Number.NaN), false)
+    // 17:33:59 代理节点未发 GOAWAY 直接 TCP FIN 强拆（gotResponse=true，含 ageMs）：必须命中并还原连接出生时刻
+    assert.deepEqual(index.matchAbruptFinAt(CURSOR_LATEST_DEDICATED_GROUP_NAME, T0 + 10), {
+      bornAtMs: T0 - 1_001_133
+    })
+    assert.equal(index.findConnectionBornAt(CURSOR_LATEST_DEDICATED_GROUP_NAME, T0 + 10), T0 - 1_001_133)
+    // 夜间 DarkWake（gotResponse=false）在 matchAbruptFinAt 与 findConnectionBornAt 中均被过滤
+    assert.equal(index.findConnectionBornAt(CURSOR_3_DEDICATED_GROUP_NAME, T0 + 60_010), undefined)
+    // session_error 与非 goaway session_close（均不触发 abrupt_fin 放行，但供已放行断连溯源 bornAtMs）
+    const ageIndex = parseCursorH2CloseDiag(
+      jsonl([
+        {
+          ts: T0,
+          pid: 73516,
+          home: '.cursor3',
+          event: 'session_error',
+          sawGoaway: false,
+          ageMs: 517_906
+        },
+        {
+          ts: T0 + 10_000,
+          pid: 73517,
+          home: '.cursor3',
+          event: 'session_close',
+          sawGoaway: false,
+          socketEnd: false,
+          ageMs: 3_031_228
+        },
+        // 异常负数 / 超 7 天 ageMs 必须丢弃
+        {
+          ts: T0 + 20_000,
+          pid: 73518,
+          home: '.cursor3',
+          event: 'session_error',
+          sawGoaway: false,
+          ageMs: -100
+        },
+        {
+          ts: T0 + 30_000,
+          pid: 73519,
+          home: '.cursor3',
+          event: 'session_error',
+          sawGoaway: false,
+          ageMs: 99 * 24 * 60 * 60_000
+        },
+        // 同距平局优先取更早 bornAtMs（保守不嫁祸新节点）
+        {
+          ts: T0 + 40_000,
+          pid: 73520,
+          home: '.cursor-latest',
+          event: 'socket_end',
+          openStreams: 1,
+          sawGoaway: false,
+          ageMs: 10_000
+        },
+        {
+          ts: T0 + 40_000,
+          pid: 73521,
+          home: '.cursor-latest',
+          event: 'socket_end',
+          openStreams: 1,
+          sawGoaway: false,
+          ageMs: 600_000
+        }
+      ])
+    )
+    assert.equal(ageIndex.isAbruptFinAt(CURSOR_3_DEDICATED_GROUP_NAME, T0 + 10), false)
+    assert.equal(ageIndex.findConnectionBornAt(CURSOR_3_DEDICATED_GROUP_NAME, T0 + 10), T0 - 517_906)
+    assert.equal(
+      ageIndex.findConnectionBornAt(CURSOR_3_DEDICATED_GROUP_NAME, T0 + 10_020),
+      T0 + 10_000 - 3_031_228
+    )
+    assert.equal(ageIndex.findConnectionBornAt(CURSOR_3_DEDICATED_GROUP_NAME, T0 + 20_010), undefined)
+    assert.equal(ageIndex.findConnectionBornAt(CURSOR_3_DEDICATED_GROUP_NAME, T0 + 30_010), undefined)
+    assert.equal(
+      ageIndex.findConnectionBornAt(CURSOR_LATEST_DEDICATED_GROUP_NAME, T0 + 40_000),
+      T0 + 40_000 - 600_000
+    )
+    assert.deepEqual(ageIndex.matchAbruptFinAt(CURSOR_LATEST_DEDICATED_GROUP_NAME, T0 + 40_000), {
+      bornAtMs: T0 + 40_000 - 600_000
+    })
   })
 
   it('enforces [-3500ms, +250ms] matching bounds and fail-closed same-group conflict disambiguation', () => {
