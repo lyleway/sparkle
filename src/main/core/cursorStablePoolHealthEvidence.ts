@@ -1,0 +1,115 @@
+// [INPUT] cursorNodeEvidenceCore::EVICTION_CORROBORATION_WINDOW_MS/NodeEvidence (POS: 后验佐证窗口常量与证据类型) ·
+//         cursorNodeEvidenceStore::getCachedCursorNodeEvidence/refreshCursorNodeEvidence (POS: 节点稳定度台账内存只读缓存与增量刷新) ·
+//         cursorProxyGroup::CursorDedicatedGroupName (POS: Sparkle 分组命名类型) ·
+//         cursorStablePoolCore::originalNodeNameOf (POS: Cursor 稳定池原名剥离) ·
+//         cursorStablePoolHealthCore::CursorPoolHealthTracker (POS: Cursor 稳定池单组状态追踪器) ·
+//         cursorStablePoolRetireCore::isFrequentDeadEvidence (POS: 节点稳定度确凿劣化判定单一事实源)
+// [OUTPUT] EVICTION_REFRESH_DELAY_MS · getCursorEvidenceMap · isCursorNodeEvidenceDegraded · collectDegradedOriginalNames · cancelPostFailoverEvidenceRefresh · schedulePostFailoverEvidenceRefresh · buildCursorPoolStatus
+// [POS] Cursor 稳定池运行时的离线台账只读视图与切换后去抖补刷辅助（稳态零写盘零定时器）：
+//       与 `cursorStablePoolHealthRuntime` 协作，把切换后 65 秒证据补刷与代理页零磁盘读快照从主切换执行器中解耦。
+
+import { EVICTION_CORROBORATION_WINDOW_MS, type NodeEvidence } from './cursorNodeEvidenceCore'
+import { getCachedCursorNodeEvidence, refreshCursorNodeEvidence } from './cursorNodeEvidenceStore'
+import type { CursorDedicatedGroupName } from './cursorProxyGroup'
+import { originalNodeNameOf } from './cursorStablePoolCore'
+import type { CursorPoolHealthTracker } from './cursorStablePoolHealthCore'
+import { isFrequentDeadEvidence } from './cursorStablePoolRetireCore'
+
+/** failover 后跨过 60 秒后验佐证窗再增量补刷一次台账（+5 秒日志落盘余量），把实损感知盲窗从 30 分钟压到 65 秒。 */
+export const EVICTION_REFRESH_DELAY_MS = EVICTION_CORROBORATION_WINDOW_MS + 5_000
+
+let postFailoverRefreshTimer: NodeJS.Timeout | undefined
+let postFailoverRefreshDirty = false
+
+/** 读取主进程内存中已缓存的节点稳定度证据（零磁盘 IO），供同轮防撞与选路复用同一快照。 */
+export function getCursorEvidenceMap(
+  nowMs: number = Date.now()
+): ReadonlyMap<string, NodeEvidence> {
+  return getCachedCursorNodeEvidence(nowMs)
+}
+
+/** 查询池节点在离线稳定度台账中是否已确凿劣化（纯内存 O(1) 读，供三组防撞协调跳过待淘汰坏席位）。 */
+export function isCursorNodeEvidenceDegraded(
+  poolNode: string,
+  nowMs: number = Date.now()
+): boolean {
+  const originalName = originalNodeNameOf(poolNode)
+  if (!originalName) {
+    return false
+  }
+  return isFrequentDeadEvidence(getCachedCursorNodeEvidence(nowMs).get(originalName))
+}
+
+export function collectDegradedOriginalNames(
+  evidence: ReadonlyMap<string, NodeEvidence>
+): ReadonlySet<string> {
+  const degraded = new Set<string>()
+  for (const [name, ev] of evidence) {
+    if (isFrequentDeadEvidence(ev)) {
+      degraded.add(name)
+    }
+  }
+  return degraded
+}
+
+/** 取消尚未触发的 failover 后证据补刷定时器（供测试收尾清理）。 */
+export function cancelPostFailoverEvidenceRefresh(): void {
+  if (postFailoverRefreshTimer) {
+    clearTimeout(postFailoverRefreshTimer)
+    postFailoverRefreshTimer = undefined
+  }
+  postFailoverRefreshDirty = false
+}
+
+export function schedulePostFailoverEvidenceRefresh(): void {
+  if (postFailoverRefreshTimer) {
+    // 窗口期内再次切换时标记 dirty，确保当前补刷结束后再补一轮覆盖新切换的 60 秒观察窗
+    postFailoverRefreshDirty = true
+    return
+  }
+  postFailoverRefreshTimer = setTimeout(() => {
+    postFailoverRefreshTimer = undefined
+    const needsFollowUp = postFailoverRefreshDirty
+    postFailoverRefreshDirty = false
+    void refreshCursorNodeEvidence(Date.now())
+      .catch(() => undefined)
+      .finally(() => {
+        if (needsFollowUp || postFailoverRefreshDirty) {
+          postFailoverRefreshDirty = false
+          schedulePostFailoverEvidenceRefresh()
+        }
+      })
+  }, EVICTION_REFRESH_DELAY_MS)
+  postFailoverRefreshTimer.unref()
+}
+
+/** 代理页 IPC 零磁盘读快照组装：直接读取主进程内存中各 Cursor 专用组的连续运行时长与缓存台账实绩。 */
+export function buildCursorPoolStatus(
+  trackers: ReadonlyMap<CursorDedicatedGroupName, CursorPoolHealthTracker>,
+  nowMs: number = Date.now()
+): CursorPoolStatusMap {
+  const evidenceMap = getCachedCursorNodeEvidence(nowMs)
+  const result: CursorPoolStatusMap = {}
+  for (const [group, tracker] of trackers) {
+    const snap = tracker.snapshot()
+    if (!snap.activeNode || snap.sinceMs <= 0) {
+      result[group] = { activeNode: '', originalName: '', sinceMs: 0 }
+      continue
+    }
+    const ev = evidenceMap.get(snap.originalName)
+    result[group] = {
+      activeNode: snap.activeNode,
+      originalName: snap.originalName,
+      sinceMs: snap.sinceMs,
+      ...(ev
+        ? {
+            attempts: Math.round(ev.attempts),
+            failures: Math.round(ev.attempts * ev.failureRate),
+            failureRate: ev.failureRate,
+            tier: ev.tier
+          }
+        : {})
+    }
+  }
+  return result
+}

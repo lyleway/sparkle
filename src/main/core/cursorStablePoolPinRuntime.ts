@@ -222,7 +222,7 @@ let timer: NodeJS.Timeout | undefined
 
 async function pollGroupOnce(group: CursorDedicatedGroupName): Promise<void> {
   const pin = pins.get(group)
-  if (!pin || activeGroupPolls.has(group)) {
+  if (!pin) {
     return
   }
   activeGroupPolls.add(group)

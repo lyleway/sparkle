@@ -8,8 +8,12 @@ import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import {
   createTcpDialFailureWatch,
+  isLocalIpv4NetworkDown,
+  isLocalNetworkFailure,
+  LOCAL_NETWORK_GRACE_MS,
   parseTcpDialFailureGroup,
   parseTcpDialLine,
+  parseTcpDialTarget,
   TCP_DIAL_FAILURE_MEMORY,
   type TcpDialFailureWatch
 } from './tcpDialFailureCore'
@@ -54,6 +58,48 @@ describe('parseTcpDialFailureGroup', () => {
     for (const payload of unrelated) {
       assert.equal(groupOf(payload), undefined, String(payload))
     }
+  })
+
+  it('extracts target hosts cleanly in parseTcpDialTarget and classifies IPv4 local-network-down identically to the ledger', () => {
+    assert.deepEqual(
+      parseTcpDialTarget(
+        '[TCP] dial 🎯 Cursor 主专用 (match ProcessPathRegex/Cursor) 198.18.0.1:50000(Cursor Helper (Plugin)) --> api3.cursor.sh:443 error: context deadline exceeded'
+      ),
+      { group: '🎯 Cursor 主专用', error: 'context deadline exceeded', host: 'api3.cursor.sh' }
+    )
+    assert.deepEqual(
+      parseTcpDialTarget(
+        '[TCP] dial 🎯 Cursor 主专用 (match ProcessPathRegex/Cursor) 127.0.0.1:1234 --> [2001:db8::1]:443 error: no route to host'
+      ),
+      { group: '🎯 Cursor 主专用', error: 'no route to host', host: '[2001:db8::1]' }
+    )
+    assert.deepEqual(
+      parseTcpDialTarget('[TCP] dial foo (match bar) error: timeout'),
+      { group: 'foo', error: 'timeout' }
+    )
+    assert.deepEqual(
+      parseTcpDialTarget('[TCP] dial foo 127.0.0.1:1234 --> api2.cursor.sh error: i/o timeout'),
+      { group: 'foo', error: 'i/o timeout', host: 'api2.cursor.sh' }
+    )
+    assert.equal(LOCAL_NETWORK_GRACE_MS, 30_000)
+
+    const globalV4 =
+      '[TCP] dial 🎯 全球直连 (match DomainSuffix/qq.com) 192.168.1.5:1234(WeChat) --> 111.30.144.1:443 error: dial tcp 111.30.144.1:443: connect: network is unreachable'
+    const dualStackV4 =
+      '[TCP] dial 🎯 全球直连 (match DomainSuffix/qq.com) [::]:1234(WeChat) --> 111.30.144.1:443 error: connect: network is down'
+    const ipv6Only =
+      '[TCP] dial 🎯 全球直连 127.0.0.1:1234 --> [2001:db8::1]:443 error: dial tcp6 [2001:db8::1]:443: connect: no route to host'
+    const lanOnly =
+      '[TCP] dial DIRECT 127.0.0.1:1234 --> 192.168.1.50:22 error: dial tcp 192.168.1.50:22: connect: no route to host'
+
+    assert.equal(isLocalNetworkFailure(globalV4), true)
+    assert.equal(isLocalIpv4NetworkDown(globalV4), true)
+    assert.equal(isLocalIpv4NetworkDown(dualStackV4), true)
+    assert.equal(isLocalNetworkFailure(ipv6Only), true)
+    assert.equal(isLocalIpv4NetworkDown(ipv6Only), false)
+    assert.equal(isLocalNetworkFailure(lanOnly), true)
+    assert.equal(isLocalIpv4NetworkDown(lanOnly), false)
+    assert.equal(isLocalIpv4NetworkDown('[UDP] dial DIRECT --> 1.1.1.1:53 error: network is down'), false)
   })
 })
 

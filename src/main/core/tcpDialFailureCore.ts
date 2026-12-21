@@ -1,17 +1,24 @@
 // [INPUT] 内核 warning 告警（`ControllerLog.payload`）· 调用方注入的时钟（毫秒）
-// [OUTPUT] ParsedTcpDialLine · parseTcpDialLine · parseTcpDialFailureGroup · createTcpDialFailureWatch · TcpDialFailureWatch · TCP_DIAL_FAILURE_MEMORY
-// [POS] 内核逐连接「TCP 拨号失败」告警的纯解析与按组观察（无 I/O）：mihomo 对每条拨号失败的连接打一条
+// [OUTPUT] LOCAL_NETWORK_GRACE_MS · isLocalNetworkFailure · isLocalIpv4NetworkDown · ParsedTcpDialLine · ParsedTcpDialTarget · parseTcpDialTarget · parseTcpDialLine · parseTcpDialFailureGroup · createTcpDialFailureWatch · TcpDialFailureWatch · TCP_DIAL_FAILURE_MEMORY
+// [POS] 内核逐连接「TCP 拨号失败」告警的纯解析、本机 IPv4 断网判定与按组观察（无 I/O）：mihomo 对每条拨号失败的连接打一条
 // `[TCP] dial <出口组> (match <规则>) <来源> --> <目标> error: <原因>`，组名是规则指向的出口组。
-// agy 与 gemini 两个专用组靠它得知「真实流量正在这个出口上失败」，再去核实出口是失联还是降级——
-// 内核对 fallback / url-test 组只在失败密集时补一次体检，体检测的是组的测试地址，通过了就什么也不改；
-// select 组（agy）连这个信号都没有。
+// agy 与 gemini 两个专用组靠它得知「真实流量正在这个出口上失败」；Cursor 实时守卫与离线稳定度台账共用其中的
+// `parseTcpDialTarget`、`LOCAL_NETWORK_GRACE_MS` 与 `isLocalIpv4NetworkDown`，确保两层对同一条告警口径完全一致。
 // 告警文案是外部契约：升级或切换内核后，`pnpm run verify:failover` 会在真实内核上复核这条解析。
 
-const DIAL_BODY = /^\[TCP\] dial (.+?) --> \S+? error: (.*)$/
+const DIAL_BODY = /^\[TCP\] dial (.+?) --> (\S+?) error: (.*)$/
 const SOURCE_TAIL = /\s(?:\d{1,3}(?:\.\d{1,3}){3}|\[[0-9a-f:]+\]):\d+(?:\(.*\))?$/
+const HOST_WITH_PORT = /^(\[[0-9a-fA-F:]+\]|[^:\s]+):\d+$/
 const MATCH_CLAUSE = ' (match '
 /** 兼容省略 `--> <host>:<port>` 的简化 `(match …) … error:` 告警格式（带必填 `(match `，不会发生空格截断）。 */
 const MATCH_ERROR_FALLBACK = /^\[TCP\] dial (.+?) \(match .+?\).*? error: (.*)$/
+const LOCAL_NETWORK_FAILURE_PATTERN = /network is unreachable|no route to host|network is down/i
+/** 仅匹配目标地址为 IPv6 或私网/局域网 IPv4 的拨号失败（纯 IPv4 环境下拨 IPv6 入口或离线局域网主机 `no route to host` 不代表整机断网）；双栈 `[::]:port->公网IPv4:port` 仍视为本机 IPv4 断网。 */
+const NON_GLOBAL_IPV4_DIAL_DESTINATION =
+  /(?:dial (?:tcp|udp)\d* |->)(?:\[[0-9a-fA-F:]+\]:\d+|(?:10\.|127\.|169\.254\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.)\d)/i
+
+/** 本机 IPv4 路由中断后的恢复宽限窗（30 秒）：实时守卫与离线台账共用，屏蔽网卡半恢复期滞后 `i/o timeout` 误切与误记账。 */
+export const LOCAL_NETWORK_GRACE_MS = 30_000
 
 /** 至多记住最近几条失败的时间：内存与失败规模无关；调用方用 `recentFailures` 比较的阈值不得超过它。 */
 export const TCP_DIAL_FAILURE_MEMORY = 8
@@ -21,12 +28,34 @@ export interface ParsedTcpDialLine {
   readonly error: string
 }
 
+export interface ParsedTcpDialTarget extends ParsedTcpDialLine {
+  /** 从 `--> <目标> error:` 剥离端口后的目标主机名/字面量；简化 `(match …)` 回退格式为 `undefined`。 */
+  readonly host?: string
+}
+
+/** 是否为本机无路由/网卡断开类错误文本（含 IPv6 与私网局域网目标，仅用于跳过该条告警不记节点故障）。 */
+export function isLocalNetworkFailure(text: string): boolean {
+  return LOCAL_NETWORK_FAILURE_PATTERN.test(text)
+}
+
+/** 是否为针对公网 IPv4 的本机 TCP 断网告警（仅此类告警才开启 30 秒恢复宽限窗）。 */
+export function isLocalIpv4NetworkDown(text: string): boolean {
+  return (
+    text.includes('[TCP] dial ') &&
+    isLocalNetworkFailure(text) &&
+    !NON_GLOBAL_IPV4_DIAL_DESTINATION.test(text)
+  )
+}
+
+function stripTargetPort(target: string): string {
+  return HOST_WITH_PORT.exec(target)?.[1] ?? target
+}
+
 /**
- * 解析 mihomo 逐连接「TCP 拨号失败」告警的唯一公共原语：
- * `[TCP] dial <group> [(match <rule>)] <src>:<port>[(<proc>)] --> <host>:<port> error: <error>`。
+ * 解析 mihomo 逐连接「TCP 拨号失败」告警并保留目标主机名（若告警含 `--> <host>:<port>`）。
  * 完整支持带空格 / 中文 / emoji 的组名与含括号的进程名，拒绝 UDP 与非拨号失败告警。
  */
-export function parseTcpDialLine(payload: string | undefined): ParsedTcpDialLine | undefined {
+export function parseTcpDialTarget(payload: string | undefined): ParsedTcpDialTarget | undefined {
   if (!payload || !payload.startsWith('[TCP] dial ')) {
     return undefined
   }
@@ -46,7 +75,13 @@ export function parseTcpDialLine(payload: string | undefined): ParsedTcpDialLine
   if (!group) {
     return undefined
   }
-  return { group, error: dial[2] }
+  return { group, error: dial[3], host: stripTargetPort(dial[2]) }
+}
+
+/** 解析 mihomo 逐连接「TCP 拨号失败」告警的组名与错误原因（不含 `host` 字段，供仅关心组的调用方复用）。 */
+export function parseTcpDialLine(payload: string | undefined): ParsedTcpDialLine | undefined {
+  const parsed = parseTcpDialTarget(payload)
+  return parsed ? { group: parsed.group, error: parsed.error } : undefined
 }
 
 /** 一条「TCP 拨号失败」告警所属的出口组；不是这类告警返回 undefined。 */

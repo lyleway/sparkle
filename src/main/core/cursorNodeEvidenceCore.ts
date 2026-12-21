@@ -5,7 +5,8 @@
 //         cursorNodeEvidenceSchema (POS: 节点稳定度台账的数据结构与反序列化校验) ·
 //         cursorNodeEvidenceScore::EVICTION_RETENTION_MS/scoreNodeEvidence/isSolidEvidence/isHealthyReplacementEvidence/rankByEvidence/sortByEvidence (POS: 节点稳定度台账的双尺度评分与排序纯逻辑) ·
 //         cursorProxyGroup::CURSOR_DEDICATED_GROUP_NAME/CURSOR_DEDICATED_GROUP_NAMES/isCursorDedicatedGroupName/SINGLE_CURSOR_DEDICATED_GROUP_NAME (POS: Sparkle 分组命名唯一出处) ·
-//         cursorStablePoolCore::originalNodeNameOf (POS: Cursor 稳定池的纯逻辑)
+//         cursorStablePoolCore::originalNodeNameOf (POS: Cursor 稳定池的纯逻辑) ·
+//         tcpDialFailureCore::LOCAL_NETWORK_GRACE_MS (POS: 本机 IPv4 断网恢复宽限窗唯一出处)
 // [OUTPUT] EvidenceLedger · NodeTally · DialBurstState · GroupLastRoute · ActivePoolPin · PendingConfirmedDead · PendingProbeEviction · PoolEvictionRecord · RecentClientDisconnect · ScanPosition · EventWindow · EvidenceTier · NodeEvidence ·
 //          BAD_RECENT_DAYS · PROVEN_EVICTION_COOLDOWN_DAYS · CORRELATED_DISCONNECT_WINDOW_MS · DIAL_BURST_CAP_PER_WINDOW · EVICTION_FAILURE_WEIGHT · LOCAL_NETWORK_GRACE_MS · MIN_EVICTION_EVENTS_FOR_BAD · POST_SWITCH_SETTLE_GRACE_MS · EVICTION_CORROBORATION_WINDOW_MS · SAME_NODE_REPIN_FALSE_EVICTION_MS · SHORT_LIVED_UPTIME_MS · SHORT_LIVED_EVICTION_WINDOW_MS · SHORT_LIVED_EVICTION_THRESHOLD · DAILY_EVICTION_THRESHOLD · SOLID_MAX_EVICTIONS_72H · ISOLATED_DISCONNECT_RETIRE_THRESHOLD · ISOLATED_DISCONNECT_DEGRADED_THRESHOLD · GOOD_MAX_FAILURE_RATE · SINGLE_FAILURE_BUCKET2_MAX_RATE ·
 //          emptyEvidenceLedger · openEventWindow · recordCursorLogEvent · pruneEvidenceLedger · scoreNodeEvidence · isSolidEvidence · isHealthyReplacementEvidence · rankByEvidence · sortByEvidence · parseEvidenceLedger
@@ -36,6 +37,9 @@ import type { DialBurstState, EvidenceLedger, NodeTally } from './cursorNodeEvid
 import { EVICTION_RETENTION_MS } from './cursorNodeEvidenceScore'
 import { CURSOR_DEDICATED_GROUP_NAME, isCursorDedicatedGroupName } from './cursorProxyGroup'
 import { originalNodeNameOf } from './cursorStablePoolCore'
+import { LOCAL_NETWORK_GRACE_MS } from './tcpDialFailureCore'
+
+export { LOCAL_NETWORK_GRACE_MS }
 
 export { CORRELATED_DISCONNECT_WINDOW_MS } from './cursorNodeEvidenceDisconnect'
 export {
@@ -85,8 +89,6 @@ export {
 const DAY_MS = 24 * 60 * 60_000
 const FAILURE_DEDUPE_MS = 30_000
 const STARTUP_GRACE_MS = 60_000
-/** 本机 IPv4 路由中断后的恢复宽限窗（30 秒）：屏蔽网卡半恢复期滞后 `i/o timeout` 与误触发强换，避免污蔑在位节点。 */
-export const LOCAL_NETWORK_GRACE_MS = 30_000
 const RETENTION_DAYS = 21
 const FAILURE_MEMORY_PRUNE_SIZE = 128
 const FUTURE_TOLERANCE_MS = 5 * 60_000

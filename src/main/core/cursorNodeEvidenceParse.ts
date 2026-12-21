@@ -1,4 +1,5 @@
-// [INPUT] cursorRuleInjection::CURSOR_RULE_HOST_MARKERS (POS: Cursor 路由规则注入)
+// [INPUT] cursorRuleInjection::isCursorTrafficHost (POS: Cursor 域名判定唯一出处) ·
+//         tcpDialFailureCore::isLocalNetworkFailure/isLocalIpv4NetworkDown (POS: 本机断网与 IPv4 断网判定唯一出处)
 // [OUTPUT] RouteEvent · FailureEvent · StartupEvent · LocalNetworkDownEvent · ClientDisconnectEvent · PoolPinEvent · PoolEvictionEvent · CursorLogEvent · parseCursorLogLine · parseCursorClientLogLine · parseCursorMoltenLogLine · extractMoltenDaemonLogPaths · parseCursorAppLogLine
 // [POS] 节点稳定度台账的日志解析：把四类日志解析成事件——
 // ① mihomo 核心日志里的 Cursor 成功路由(info)、拨号失败(warning)、本机 IPv4 路由中断(warning，触发 30 秒本机网络恢复宽限窗)与内核启动行(info，触发 60 秒重启宽限窗)；
@@ -6,7 +7,8 @@
 // ③ Cursor 3.34+ Molten 引擎 `molten/logs/molten.log*` 中的代理传输断连（`agent.turn.outcome` 且 `outcome=error` + `transport_error=timeout|reset`，严格排除 `http2`、`unreach`、`dns`、`resource_exhausted` 与 `ERR_STREAM_PREMATURE_CLOSE`）及其 `spawned agent-host-daemon` 日志路径提取；
 // ④ Sparkle `app-*.log` 里的 `[CursorStablePool]` 钉住起算与强制换出事件（`dial-burst switch`、`degraded switch`、冷却放弃与历史 `confirmed dead`），用于统一并入 Wilson 评分并核算真实在位存活时长。纯函数，不碰 IO。
 
-import { CURSOR_RULE_HOST_MARKERS } from './cursorRuleInjection'
+import { isCursorTrafficHost } from './cursorRuleInjection'
+import { isLocalIpv4NetworkDown, isLocalNetworkFailure } from './tcpDialFailureCore'
 
 export interface RouteEvent {
   readonly kind: 'route'
@@ -74,15 +76,6 @@ export type CursorLogEvent =
   | PoolPinEvent
   | PoolEvictionEvent
 
-/** 目标可能是 CNAME 展开后的 `api2.cursor.sh.cdn.cloudflare.net`，所以标记后允许再跟 `.`。 */
-const CURSOR_HOST = new RegExp(
-  `(?:^|\\.)(?:${CURSOR_RULE_HOST_MARKERS.map((marker) => marker.replaceAll('.', '\\.')).join('|')})(?:\\.|$)`
-)
-
-const LOCAL_NETWORK_FAILURE = /network is unreachable|no route to host|network is down/i
-/** 仅匹配目标地址为 IPv6 或私网/局域网 IPv4 的拨号失败（纯 IPv4 环境下拨 IPv6 入口或离线局域网主机 `no route to host` 不代表整机断网）；双栈 `[::]:port->公网IPv4:port` 仍视为本机 IPv4 断网。 */
-const NON_GLOBAL_IPV4_DIAL_DESTINATION =
-  /(?:dial (?:tcp|udp)\d* |->)(?:\[[0-9a-fA-F:]+\]:\d+|(?:10\.|127\.|169\.254\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.)\d)/i
 const LOG_TIME_PREFIX = /^time="([^"]+)" /
 /** Cursor 客户端日志里的本机无路由/网卡断开/本机 DNS 失败（如 macOS `configd` 崩溃清路由）：非代理节点故障，不计入节点台账。 */
 const LOCAL_CLIENT_NETWORK_FAILURE =
@@ -116,14 +109,7 @@ export function parseCursorLogLine(line: string): CursorLogEvent | undefined {
     return Number.isNaN(atMs) ? undefined : { kind: 'startup', atMs }
   }
 
-  if (
-    line.includes('level=warning') &&
-    line.includes('[TCP] dial ') &&
-    LOCAL_NETWORK_FAILURE.test(line)
-  ) {
-    if (NON_GLOBAL_IPV4_DIAL_DESTINATION.test(line)) {
-      return undefined
-    }
+  if (line.includes('level=warning') && isLocalIpv4NetworkDown(line)) {
     const timeMatch = LOG_TIME_PREFIX.exec(line)
     if (!timeMatch) {
       return undefined
@@ -144,7 +130,7 @@ export function parseCursorLogLine(line: string): CursorLogEvent | undefined {
     }
     const [, time, host, group, leaf] = route
     const atMs = Date.parse(time)
-    return CURSOR_HOST.test(host) && !Number.isNaN(atMs)
+    return isCursorTrafficHost(host) && !Number.isNaN(atMs)
       ? { kind: 'route', atMs, group, leaf }
       : undefined
   }
@@ -158,7 +144,7 @@ export function parseCursorLogLine(line: string): CursorLogEvent | undefined {
   }
   const [, time, group, source, host] = failure
   const atMs = Date.parse(time)
-  if (!CURSOR_HOST.test(host) || Number.isNaN(atMs) || LOCAL_NETWORK_FAILURE.test(line)) {
+  if (!isCursorTrafficHost(host) || Number.isNaN(atMs) || isLocalNetworkFailure(line)) {
     return undefined
   }
   return { kind: 'failure', atMs, group, connection: `${source}>${host}` }

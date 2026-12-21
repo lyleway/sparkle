@@ -20,6 +20,7 @@ import type * as HealthRuntime from './cursorStablePoolHealthRuntime'
 import { ServiceAPIError } from '../service/serviceErrors'
 import { resetSystemPowerGuardForTests, setSystemPowerGuardForTests } from './systemPowerGuard'
 import { createSystemPowerGuard } from './systemPowerGuardCore'
+import { LOCAL_NETWORK_GRACE_MS } from './tcpDialFailureCore'
 
 const JP = poolNodeNameOf('日本 02')
 const KR = poolNodeNameOf('韩国KR-HY2')
@@ -38,6 +39,7 @@ const world = {
   refreshCalls: 0,
   groups: {} as Record<string, GroupDetail>,
   delays: new Map<string, number | Error>(),
+  changeResult: true,
   changeError: undefined as Error | undefined,
   detailError: undefined as Error | undefined,
   subscribeCalls: 0,
@@ -63,6 +65,7 @@ function resetWorld(): void {
     [US, 90],
     [SG_BAD, 60]
   ])
+  world.changeResult = true
   world.changeError = undefined
   world.detailError = undefined
   world.probed = []
@@ -71,10 +74,14 @@ function resetWorld(): void {
   world.holdChange = undefined
 }
 
-function dialAlert(group: string, detail = 'i/o timeout'): { type: string; payload: string } {
+function dialAlert(
+  group: string,
+  detail = 'i/o timeout',
+  target = 'api2.cursor.sh:443'
+): { type: string; payload: string } {
   return {
     type: 'warning',
-    payload: `[TCP] dial ${group} (match ProcessPath/Cursor) 127.0.0.1:1234 --> api2.cursor.sh:443 error: ${detail}`
+    payload: `[TCP] dial ${group} (match ProcessPath/Cursor) 127.0.0.1:1234 --> ${target} error: ${detail}`
   }
 }
 
@@ -148,6 +155,9 @@ describe('cursorStablePoolHealthRuntime', () => {
           }
           if (world.changeError) {
             throw world.changeError
+          }
+          if (!world.changeResult) {
+            return false
           }
           world.switched.push({ group, target, source: options?.source })
           world.groups[group].now = target
@@ -328,6 +338,8 @@ describe('cursorStablePoolHealthRuntime', () => {
     world.alertHandler?.(dialAlert(CURSOR_3_DEDICATED_GROUP_NAME, 'network is unreachable'))
     world.alertHandler?.(dialAlert('自动选择'))
     assert.equal(world.switched.length, 0)
+    // Wait past the 30s LOCAL_NETWORK_GRACE_MS opened by global IPv4 'network is unreachable'
+    mock.timers.tick(LOCAL_NETWORK_GRACE_MS + 1)
 
     const notified: Array<{ group: string; toNode: string }> = []
     runtime.registerCursorHealthSwitchListener((group, toNode) => {
@@ -735,5 +747,203 @@ describe('cursorStablePoolHealthRuntime', () => {
     assert.deepEqual(world.probed, [SG_BAD, JP])
     assert.equal(world.switched.length, 0)
     assert.equal(runtime.isCursorNodeQuarantined(JP, Date.now()), false)
+  })
+
+  it('ignores non-Cursor hosts and opens 30s grace only on global IPv4 local-network-down (not IPv6/LAN)', async () => {
+    mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1_700_400_000_000 })
+    const startMs = Date.now() - CURSOR_HEALTH_SETTLE_MS - 10_000
+    runtime.observeCursorActiveNode(CURSOR_DEDICATED_GROUP_NAME, JP, startMs)
+    world.delays.set(JP, 45)
+    world.delays.set(KR, 50)
+
+    // 1. Third-party extension hosts and hostless fallback alerts must never trigger failover or probes
+    for (let i = 0; i < 4; i += 1) {
+      world.alertHandler?.(dialAlert(CURSOR_DEDICATED_GROUP_NAME, 'i/o timeout', 'api.github.com:443'))
+      world.alertHandler?.({
+        type: 'warning',
+        payload: `[TCP] dial ${CURSOR_DEDICATED_GROUP_NAME} (match ProcessPath/Cursor) error: i/o timeout`
+      })
+    }
+    await flushAsync()
+    assert.deepEqual(world.probed, [])
+    assert.deepEqual(world.switched, [])
+
+    // 2. IPv6/LAN no route to host skips the line WITHOUT opening the 30s grace window
+    world.alertHandler?.(
+      dialAlert('🎯 全球直连', 'dial tcp6 [2001:db8::1]:443: connect: no route to host', '[2001:db8::1]:443')
+    )
+    world.alertHandler?.(
+      dialAlert('DIRECT', 'dial tcp 192.168.1.50:22: connect: no route to host', '192.168.1.50:22')
+    )
+    world.alertHandler?.(dialAlert(CURSOR_DEDICATED_GROUP_NAME, 'i/o timeout', 'api3.cursor.sh:443'))
+    world.alertHandler?.(dialAlert(CURSOR_DEDICATED_GROUP_NAME, 'i/o timeout', 'agentn.global.api5lat.cursor.sh:443'))
+    await flushAsync()
+    assert.deepEqual(world.probed, [JP])
+
+    // 3. Global IPv4 local-network-down opens 30s LOCAL_NETWORK_GRACE_MS (residual timeouts ignored)
+    runtime.resetCursorHealthTracker()
+    runtime.observeCursorActiveNode(CURSOR_DEDICATED_GROUP_NAME, JP, startMs)
+    world.probed = []
+    world.alertHandler?.({
+      type: 'warning',
+      payload:
+        '[TCP] dial 🎯 全球直连 (match DomainSuffix/qq.com) 192.168.1.5:1234(WeChat) --> 111.30.144.1:443 error: dial tcp 111.30.144.1:443: connect: network is unreachable'
+    })
+    world.alertHandler?.(dialAlert(CURSOR_DEDICATED_GROUP_NAME, 'i/o timeout', 'api2.cursor.sh:443'))
+    world.alertHandler?.(dialAlert(CURSOR_DEDICATED_GROUP_NAME, 'i/o timeout', 'api2.cursor.sh:443'))
+    await flushAsync()
+    assert.deepEqual(world.probed, [])
+
+    // 4. After 30s grace expires, real Cursor dial burst triggers normally
+    mock.timers.tick(LOCAL_NETWORK_GRACE_MS + 1)
+    world.alertHandler?.(dialAlert(CURSOR_DEDICATED_GROUP_NAME, 'i/o timeout', 'api2.cursor.sh:443'))
+    world.alertHandler?.(dialAlert(CURSOR_DEDICATED_GROUP_NAME, 'i/o timeout', 'api2.cursor.sh:443'))
+    await flushAsync()
+    assert.deepEqual(world.probed, [JP])
+
+    // 5. Clock rollback clears grace window immediately instead of freezing failover
+    runtime.resetCursorHealthTracker()
+    runtime.observeCursorActiveNode(CURSOR_DEDICATED_GROUP_NAME, JP, startMs - 60_000)
+    world.probed = []
+    world.alertHandler?.({
+      type: 'warning',
+      payload:
+        '[TCP] dial 🎯 全球直连 192.168.1.5:1234 --> 111.30.144.1:443 error: connect: network is down'
+    })
+    mock.timers.setTime(Date.now() - 10_000)
+    world.alertHandler?.(dialAlert(CURSOR_DEDICATED_GROUP_NAME, 'i/o timeout', 'api2.cursor.sh:443'))
+    world.alertHandler?.(dialAlert(CURSOR_DEDICATED_GROUP_NAME, 'i/o timeout', 'api2.cursor.sh:443'))
+    await flushAsync()
+    assert.deepEqual(world.probed, [JP])
+  })
+
+  it('preserves degraded dial-failures trigger when jitter ends during 3s reprobe', async () => {
+    mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1_700_500_000_000 })
+    const startMs = Date.now() - CURSOR_HEALTH_SETTLE_MS - 10_000
+    runtime.observeCursorActiveNode(CURSOR_DEDICATED_GROUP_NAME, JP, startMs)
+    runtime.observeCursorActiveNode(CURSOR_LATEST_DEDICATED_GROUP_NAME, KR, startMs)
+    runtime.observeCursorActiveNode(CURSOR_3_DEDICATED_GROUP_NAME, US, startMs)
+
+    world.delays.set(JP, 45)
+    world.delays.set(SG_BAD, 55)
+    // First 2 bursts pass fast reprobe cleanly
+    for (let i = 0; i < 2; i += 1) {
+      if (i > 0) {
+        mock.timers.tick(CURSOR_HEALTH_DIAL_BURST_WINDOW_MS + 1_000)
+      }
+      world.alertHandler?.(dialAlert(CURSOR_DEDICATED_GROUP_NAME))
+      world.alertHandler?.(dialAlert(CURSOR_DEDICATED_GROUP_NAME))
+      await flushAsync()
+    }
+
+    // 3rd burst arrives during external jitter (30s window); push clock 28s after external alert so jitter expires during the 3s reprobe
+    mock.timers.tick(CURSOR_HEALTH_DIAL_BURST_WINDOW_MS + 1_000)
+    world.alertHandler?.(dialAlert('📲 电报信息', 'i/o timeout'))
+    world.alertHandler?.(dialAlert('🐟 漏网之鱼', 'context deadline exceeded'))
+    mock.timers.tick(28_000)
+    world.delays.set(JP, new Error('timeout'))
+    world.logs = []
+    world.switched = []
+    world.alertHandler?.(dialAlert(CURSOR_DEDICATED_GROUP_NAME))
+    world.alertHandler?.(dialAlert(CURSOR_DEDICATED_GROUP_NAME))
+    await flushAsync()
+    mock.timers.tick(runtime.LOST_PIN_REPROBE_DELAY_MS)
+    await flushAsync()
+
+    assert.equal(world.switched.length, 1)
+    assert.match(
+      world.logs.join('\n'),
+      /\[🎯 Cursor 主专用\] degraded switch 日本 02 -> 新加坡 I3 \(dial-failures, count=6\)/
+    )
+    assert.equal(world.logs.join('\n').includes('dial-burst'), false)
+  })
+
+  it('covers remaining probe, burst-guard, and failover exit branches', async () => {
+    mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1_700_600_000_000 })
+    const startMs = Date.now() - CURSOR_HEALTH_SETTLE_MS - 10_000
+
+    // 1. delay: 0 maps to 'failed'; shouldContinue false aborts before round 1, between rounds, and after round 2
+    world.delays.set(JP, 0)
+    assert.equal(await runtime.probePoolNodeOnce(JP), 'failed')
+    assert.equal(await runtime.probePoolNodeTwoRounds(JP, () => false), 'unavailable')
+    let calls = 0
+    assert.equal(
+      await runtime.probePoolNodeTwoRounds(JP, () => {
+        calls += 1
+        return calls <= 1
+      }),
+      'unavailable'
+    )
+    calls = 0
+    const pMid = runtime.probePoolNodeTwoRounds(JP, () => {
+      calls += 1
+      return calls <= 2
+    })
+    await flushAsync()
+    mock.timers.tick(runtime.LOST_PIN_REPROBE_DELAY_MS)
+    assert.equal(await pMid, 'unavailable')
+
+    // 2. Non-pool manual node and cursorBidiOptimize === false skip verifyAndFailoverOnBurst cleanly
+    runtime.resetCursorHealthTracker()
+    world.probed = []
+    runtime.observeCursorActiveNode(CURSOR_DEDICATED_GROUP_NAME, 'manual-node', startMs)
+    world.alertHandler?.(dialAlert(CURSOR_DEDICATED_GROUP_NAME))
+    world.alertHandler?.(dialAlert(CURSOR_DEDICATED_GROUP_NAME))
+    await flushAsync()
+    assert.deepEqual(world.probed, [])
+
+    runtime.resetCursorHealthTracker()
+    runtime.observeCursorActiveNode(CURSOR_DEDICATED_GROUP_NAME, JP, startMs)
+    world.cursorBidiOptimize = false
+    world.alertHandler?.(dialAlert(CURSOR_DEDICATED_GROUP_NAME))
+    world.alertHandler?.(dialAlert(CURSOR_DEDICATED_GROUP_NAME))
+    await flushAsync()
+    assert.deepEqual(world.probed, [])
+    world.cursorBidiOptimize = true
+
+    // 3. Local IPv4 outage during the 3s dial-burst reprobe aborts before switching
+    runtime.resetCursorHealthTracker()
+    runtime.observeCursorActiveNode(CURSOR_DEDICATED_GROUP_NAME, JP, startMs)
+    world.delays.set(JP, new Error('timeout'))
+    world.switched = []
+    world.alertHandler?.(dialAlert(CURSOR_DEDICATED_GROUP_NAME))
+    world.alertHandler?.(dialAlert(CURSOR_DEDICATED_GROUP_NAME))
+    await flushAsync()
+    world.alertHandler?.({
+      type: 'warning',
+      payload:
+        '[TCP] dial 🎯 全球直连 192.168.1.5:1234 --> 111.30.144.1:443 error: connect: network is unreachable'
+    })
+    mock.timers.tick(runtime.LOST_PIN_REPROBE_DELAY_MS)
+    await flushAsync()
+    assert.equal(world.switched.length, 0)
+
+    // 4. mihomoChangeProxy returning false and jitter latestDetail.now drift return false without quarantining
+    runtime.resetCursorHealthTracker()
+    runtime.observeCursorActiveNode(CURSOR_DEDICATED_GROUP_NAME, JP, startMs)
+    world.delays.set(KR, 50)
+    world.changeResult = false
+    assert.equal(
+      await runtime.failoverCursorGroup(CURSOR_DEDICATED_GROUP_NAME, JP, {
+        kind: 'dial-burst',
+        count: 2
+      }),
+      false
+    )
+    assert.equal(runtime.isCursorNodeQuarantined(JP, Date.now()), false)
+    world.changeResult = true
+
+    world.alertHandler?.(dialAlert('📲 电报信息', 'i/o timeout'))
+    world.alertHandler?.(dialAlert('🐟 漏网之鱼', 'context deadline exceeded'))
+    world.delays.set(JP, new Error('timeout'))
+    world.delays.set(KR, 50)
+    const pDrift = runtime.failoverCursorGroup(CURSOR_DEDICATED_GROUP_NAME, JP, {
+      kind: 'dial-burst',
+      count: 2
+    })
+    await flushAsync()
+    world.groups[CURSOR_DEDICATED_GROUP_NAME].now = KR
+    mock.timers.tick(runtime.LOST_PIN_REPROBE_DELAY_MS)
+    assert.equal(await pDrift, false)
   })
 })

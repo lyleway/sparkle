@@ -34,6 +34,8 @@ const world = {
   evidence: new Map<string, NodeEvidence>(),
   healthSwitchListener: undefined as ((group: string, toNode: string) => void) | undefined,
   activeSince: new Map<string, { node: string; sinceMs: number }>(),
+  changeResult: true,
+  changeError: undefined as Error | undefined,
   detailError: undefined as Error | undefined,
   detailCalls: 0,
   calls: [] as string[],
@@ -55,6 +57,8 @@ function resetWorld(): void {
   world.evidence = new Map()
   world.activeSince = new Map()
   world.detailError = undefined
+  world.changeResult = true
+  world.changeError = undefined
   world.detailCalls = 0
   world.calls = []
   world.failoverCalls = []
@@ -144,7 +148,13 @@ function installMocks(): void {
         node: string,
         opts?: { source?: string }
       ): Promise<boolean> => {
+        if (world.changeError) {
+          throw world.changeError
+        }
         world.calls.push(`select:${group}:${node}:${opts?.source ?? 'auto'}`)
+        if (!world.changeResult) {
+          return false
+        }
         world.groups[group].now = node
         return true
       }
@@ -313,5 +323,75 @@ describe('cursorStablePoolPinRuntime (select single-arbitrator)', () => {
     assert.equal(world.groups[CURSOR_DEDICATED_GROUP_NAME].now, D)
     assert.ok(!world.calls.includes(`probeOnce:${C}`))
     assert.ok(world.calls.includes(`probeOnce:${D}`))
+  })
+
+  it('covers initial-seat fallbacks, rebalance write failure, health switch listener, and start idempotency', async () => {
+    // 1. All candidates degraded or quarantined -> falls back to unoccupied then first pool member
+    world.groups[CURSOR_DEDICATED_GROUP_NAME].now = ''
+    world.groups[CURSOR_LATEST_DEDICATED_GROUP_NAME].now = B
+    world.groups[CURSOR_3_DEDICATED_GROUP_NAME].now = C
+    for (const n of ALL_NODES) {
+      world.quarantined.add(n)
+    }
+    await runtime.pollStablePoolPinNow()
+    assert.equal(world.groups[CURSOR_DEDICATED_GROUP_NAME].now, A)
+    world.quarantined.clear()
+
+    // 1b. All healthy seats occupied -> picks healthy occupied seat over degraded free seat
+    world.groups[CURSOR_DEDICATED_GROUP_NAME].now = ''
+    world.groups[CURSOR_LATEST_DEDICATED_GROUP_NAME].now = B
+    world.groups[CURSOR_3_DEDICATED_GROUP_NAME].now = C
+    world.degraded.add(A)
+    world.degraded.add(D)
+    await runtime.pollStablePoolPinNow()
+    assert.ok([B, C].includes(world.groups[CURSOR_DEDICATED_GROUP_NAME].now))
+    world.degraded.clear()
+
+    // 1c. Concurrent pollStablePoolPinNow calls ignore overlapping groups safely
+    const p1 = runtime.pollStablePoolPinNow()
+    const p2 = runtime.pollStablePoolPinNow()
+    await Promise.all([p1, p2])
+
+    // 2. Rebalance when mihomoChangeProxy returns false or throws keeps previous pin cleanly
+    world.groups[CURSOR_DEDICATED_GROUP_NAME].now = A
+    world.groups[CURSOR_LATEST_DEDICATED_GROUP_NAME].now = A
+    world.groups[CURSOR_3_DEDICATED_GROUP_NAME].now = B
+    world.activeSince.set(CURSOR_DEDICATED_GROUP_NAME, { node: A, sinceMs: 1_000 })
+    world.activeSince.set(CURSOR_LATEST_DEDICATED_GROUP_NAME, { node: A, sinceMs: 5_000 })
+    world.changeResult = false
+    await runtime.pollStablePoolPinNow()
+    assert.equal(world.groups[CURSOR_LATEST_DEDICATED_GROUP_NAME].now, A)
+
+    world.changeResult = true
+    world.changeError = new Error('transient switch error')
+    await runtime.pollStablePoolPinNow()
+    assert.equal(world.groups[CURSOR_LATEST_DEDICATED_GROUP_NAME].now, A)
+    world.changeError = undefined
+
+    // 3. Health switch listener updates roundSnapshots without throwing
+    world.healthSwitchListener?.(CURSOR_LATEST_DEDICATED_GROUP_NAME, D)
+
+    // 4. startCursorStablePoolPin is idempotent and skips interval tick during dark wake
+    let wallMs = 1_700_000_000_000
+    const guard = createSystemPowerGuard({
+      nowWallMs: () => wallMs,
+      nowMonoMs: () => 10_000,
+      isOnline: () => true,
+      getIdleTimeSec: () => 3600
+    })
+    mock.timers.enable({ apis: ['setInterval', 'Date'], now: wallMs })
+    setSystemPowerGuardForTests(guard)
+    try {
+      runtime.startCursorStablePoolPin()
+      runtime.startCursorStablePoolPin()
+      await flush()
+      wallMs += 3600_000
+      world.detailCalls = 0
+      mock.timers.tick(runtime.PIN_ALIGN_INTERVAL_MS)
+      await flush()
+      assert.equal(world.detailCalls, 0)
+    } finally {
+      resetSystemPowerGuardForTests()
+    }
   })
 })

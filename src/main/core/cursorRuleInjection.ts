@@ -1,7 +1,7 @@
 // [INPUT] cursorAppBundlePathsCore::CURSOR_DEDICATED_PROCESS_PATH_PATTERNS/CURSOR_DIRECT_FALLBACK_APP_PATH_PREFIXES/CURSOR_NODE_SELECT_APP_PATH_PREFIXES (POS: Cursor 进程路径常量) ·
 //         cursorProxyGroup::CURSOR_DEDICATED_GROUP_NAME/LEGACY_CURSOR_DEDICATED_GROUP_NAMES/resolveCursorStableSelectorGroup/resolveGeneralProxySelectGroup (POS: Sparkle 分组名常量与判定谓词) ·
 //         ruleSyntax::parseRule (POS: 规则文本解析与策略改写)
-// [OUTPUT] CURSOR_LAN_DIRECT_RULES · CURSOR_RULE_HOST_MARKERS · stripUnscopedCursorDedicatedRules · injectCursorDomainRules
+// [OUTPUT] CURSOR_LAN_DIRECT_RULES · CURSOR_RULE_HOST_MARKERS · isCursorTrafficHost · stripUnscopedCursorDedicatedRules · injectCursorDomainRules
 // [POS] Cursor 路由规则注入：私网直连保底 + 进程路径正则规则 → `🎯 Cursor 专用`（命中进程的非局域网连接统一走专用组）；清理未限定路径的 Cursor 规则。规则文本一律经 `ruleSyntax` 读取。
 
 import {
@@ -68,7 +68,7 @@ const CURSOR_DEDICATED_GROUP_NAME_SET = new Set<string>([
   ...LEGACY_CURSOR_DEDICATED_GROUP_NAMES
 ])
 
-/** 判定「这是 Cursor 的域名」的标记：规则注入识别 Cursor 规则、稳定度台账识别 Cursor 流量共用。 */
+/** 判定「这是 Cursor 的域名」的标记：规则注入识别 Cursor 规则、稳定度台账与实时拨号守卫识别 Cursor 流量共用。 */
 export const CURSOR_RULE_HOST_MARKERS = [
   'cursor.sh',
   'cursor.com',
@@ -76,6 +76,16 @@ export const CURSOR_RULE_HOST_MARKERS = [
   'cursor-cdn.com',
   'gcpp.cursor'
 ] as const
+
+/** 目标可能是 CNAME 展开后的 `api2.cursor.sh.cdn.cloudflare.net`，所以标记后允许再跟 `.`。 */
+const CURSOR_TRAFFIC_HOST_PATTERN = new RegExp(
+  `(?:^|\\.)(?:${CURSOR_RULE_HOST_MARKERS.map((marker) => marker.replaceAll('.', '\\.')).join('|')})(?:\\.|$)`
+)
+
+/** 实时拨号守卫与离线稳定度台账共用的唯一 Cursor 域名判定谓词。 */
+export function isCursorTrafficHost(host: string): boolean {
+  return host.length > 0 && CURSOR_TRAFFIC_HOST_PATTERN.test(host.toLowerCase())
+}
 
 function isCursorDedicatedTrafficRuleParts(parts: readonly string[]): boolean {
   const ruleType = parts[0]
