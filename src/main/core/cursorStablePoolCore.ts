@@ -9,7 +9,7 @@
 //         regionPriority::isBlockedRegionNodeName (POS: 地区优先级与地区匹配)
 // [OUTPUT] CURSOR_STABLE_POOL_SIZE · MAX_UDP_POOL_SEATS · CURSOR_POOL_MAX_CANDIDATES · CURSOR_POOL_ADMISSION_PROBES · CURSOR_POOL_MAX_ADMISSION_DELAY_MS · CURSOR_POOL_MIN_THROUGHPUT_KBPS · CURSOR_POOL_MAX_UNMEASURED_FAILURES · POOL_HEALTH_CHECK · PoolCandidate · PoolCatalogEntry · PoolLiveness · AdmissionPlanInput · CursorProbeOutcome · CursorThroughputOutcome · DeferredSlowCandidate · PoolWalkOptions · PoolWalkOutcome · failureDomainOf · candidateDomainsOf · applyResolvedDomains · isCursorBlockedNodeName · isDynamicIpNodeName · toPoolCandidate · selectPoolCatalog · planPoolAdmissions · walkCursorPoolCandidates · resolveStablePoolMembers · buildGroupFallbackOrder · injectCursorStablePool · omitStablePoolNodes · poolNodeNameOf · originalNodeNameOf · resolvePoolLiveness
 // [POS] Cursor 稳定池的纯逻辑：候选建模（真实 IP 故障域去重 + 传输协议族 UDP/QUIC 软上限，排除封禁地区与动态 IP 节点，其余凭实战稳定度与延迟公平竞争）、
-//       补位候选规划（6 席 = 3 主用 + 3 专属热备，UDP/QUIC 软上限 2 席保底 ≥ 4 席独立 TCP，防运营商出国 UDP 黑洞导致多组选重撞车）、
+//       补位候选规划（6 席 = 3 主用 + 3 专属热备，UDP/QUIC 软上限 1 席保底 ≥ 5 席独立 TCP，防同一家裸 HY2 双双占满 Top 2 主位）、
 //       把成员以内联节点副本原地注入 `🎯 Cursor 主 / Latest / 3 专用` `select` 组（不建第二个池组、不放 DIRECT）、从控制器快照读出成员载入与存活状态。
 //       不碰 IO 与时钟，落盘在 cursorStablePoolStore，探测与编排在 cursorStablePoolMaintainer。
 
@@ -42,10 +42,10 @@ export const CURSOR_STABLE_POOL_SIZE = 6
 
 /**
  * UDP/QUIC 传输协议族（hysteria/hysteria2/tuic/wireguard 等）在池内的软上限：
- * 运营商出国 UDP 限流/黑洞会令跨机场 UDP 节点整批同时失联，限制 UDP 至多占 2 席可保底 ≥ 4 席独立 TCP，
- * 即使出国 UDP 全灭且同时再挂 1 条 TCP，3 个 Cursor 实例依然各自独占健康 TCP 零撞车；订阅缺健康 TCP 时软回退不留空席。
+ * 运营商出国 UDP 限流/黑洞或单家 HY2 静默断流会令 UDP 节点引发成批 PING timed out，限制 UDP 至多占 1 席可保底 ≥ 5 席独立 TCP，
+ * 确保 3 个 Cursor 实例中至少 2 个常驻健康 TCP，且避免同一组 HY2 双双占满 Top 2 主位；订阅缺健康 TCP 时软回退不留空席。
  */
-export const MAX_UDP_POOL_SEATS = 2
+export const MAX_UDP_POOL_SEATS = 1
 
 /** 单次补位最多顺次验证的候选数：足够覆盖优先档位，又避免坏网时漫无止境地扫描全量订阅。 */
 export const CURSOR_POOL_MAX_CANDIDATES = 8

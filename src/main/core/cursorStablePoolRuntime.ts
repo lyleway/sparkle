@@ -18,7 +18,7 @@
 //         runtimeConfigSync::regenerateAndSyncProfile (POS: 运行时配置对齐接线) · utils/dirs::profilesDir · utils/yaml::parseYaml · utils/log::appendAppLog
 // [OUTPUT] RankCandidateDeps · classifyCursorProbeError · probeCursorThroughput · loadFastDelays · rankPoolCandidates · readProtectedCursorPoolMembers · runCursorStablePoolMaintenance · startCursorStablePoolLoop
 // [POS] Cursor 稳定池维护的运行时接线：把订阅、真实 IP 故障域 DNS 解析、活跃连接保护、台账刷新、主 provider 双次直测 api2.cursor.sh + 独立下载吞吐底线、控制器与配置对齐装配成维护编排的端口；
-// 排序严格以稳定度台账优先、延迟次之，严禁按地区偏置，并配合真实 IP 去重与 UDP/QUIC 软上限 2 席防传输层团灭；常规 30 分钟一轮，冷启动缺实测样本 15 秒补查、成员首次判死 5 分钟复核淘汰；`cursorBidiOptimize` 关闭时池既不注入也不维护。
+// 排序严格以稳定度台账优先、延迟次之，严禁按地区偏置，并配合真实 IP 去重与 UDP/QUIC 软上限 1 席防传输层团灭；常规 30 分钟一轮，冷启动缺实测样本 15 秒补查、成员首次判死 5 分钟复核淘汰；`cursorBidiOptimize` 关闭时池既不注入也不维护。
 
 import { readFile } from 'fs/promises'
 import path from 'path'

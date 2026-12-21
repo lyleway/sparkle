@@ -228,7 +228,7 @@ describe('planPoolAdmissions', () => {
   })
 
   it('caps UDP/QUIC admissions at MAX_UDP_POOL_SEATS when strict, and relaxes as soft fallback', () => {
-    assert.equal(MAX_UDP_POOL_SEATS, 2)
+    assert.equal(MAX_UDP_POOL_SEATS, 1)
     const udp1: PoolCandidate = { name: 'hy2-1', domain: 'u1.com', transport: 'udp' }
     const udp2: PoolCandidate = { name: 'hy2-2', domain: 'u2.com', transport: 'udp' }
     const udp3: PoolCandidate = { name: 'hy2-3', domain: 'u3.com', transport: 'udp' }
@@ -238,18 +238,18 @@ describe('planPoolAdmissions', () => {
     assert.deepEqual(
       planPoolAdmissions({
         ranked: [udp1, udp2, udp3, tcp1, tcp2],
-        members: [udp1],
+        members: [],
         excluded: new Set(),
         relaxDomain: false
       }),
-      ['hy2-2', 'hy2-3', 'tcp-1', 'tcp-2'],
+      ['hy2-1', 'hy2-2', 'hy2-3', 'tcp-1', 'tcp-2'],
       'below UDP cap, UDP candidates keep their exact rank order'
     )
 
     assert.deepEqual(
       planPoolAdmissions({
         ranked: [udp1, udp2, udp3, tcp1, tcp2],
-        members: [udp1, udp2],
+        members: [udp1],
         excluded: new Set(),
         relaxDomain: false
       }),
@@ -260,11 +260,11 @@ describe('planPoolAdmissions', () => {
     assert.deepEqual(
       planPoolAdmissions({
         ranked: [udp1, udp2, udp3],
-        members: [udp1, udp2],
+        members: [udp1],
         excluded: new Set(),
         relaxDomain: true
       }),
-      ['hy2-3'],
+      ['hy2-2', 'hy2-3'],
       'relaxed pass falls back to UDP so UDP-only subscriptions never leave empty seats'
     )
   })

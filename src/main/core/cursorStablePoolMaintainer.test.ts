@@ -479,8 +479,8 @@ describe('maintainCursorStablePool: real-IP domain deduplication, protocol-agnos
     ])
   })
 
-  it('caps UDP/QUIC to 2 seats for 2 UDP + 4 TCP resilience while softly falling back on UDP-only subscriptions and seamless 5->6 upgrades', async () => {
-    // 1) Top 4 全是 HY2 时，仅收前 2 个 UDP，剩余 4 席自动补足独立 TCP（收敛为 2 UDP + 4 TCP）
+  it('caps UDP/QUIC to 1 seat for 1 UDP + 5 TCP resilience while softly falling back on UDP-only subscriptions and seamless 5->6 upgrades', async () => {
+    // 1) Top 4 全是 HY2 时，仅收第 1 个 UDP，剩余 5 席自动补足独立 TCP（收敛为 1 UDP + 5 TCP）
     const mixedWorld = worldOf({
       catalog: catalogOf(
         entry('日本 HY2-1', 'u1.example.com', 'hysteria2'),
@@ -490,7 +490,8 @@ describe('maintainCursorStablePool: real-IP domain deduplication, protocol-agnos
         entry('台湾 TCP-1', 't1.example.com', 'trojan'),
         entry('新加坡 TCP-2', 't2.example.com', 'vless'),
         entry('美国 TCP-3', 't3.example.com', 'anytls'),
-        entry('欧洲 TCP-4', 't4.example.com', 'trojan')
+        entry('欧洲 TCP-4', 't4.example.com', 'trojan'),
+        entry('澳洲 TCP-5', 't5.example.com', 'trojan')
       ),
       ranked: [
         '日本 HY2-1',
@@ -500,15 +501,16 @@ describe('maintainCursorStablePool: real-IP domain deduplication, protocol-agnos
         '台湾 TCP-1',
         '新加坡 TCP-2',
         '美国 TCP-3',
-        '欧洲 TCP-4'
+        '欧洲 TCP-4',
+        '澳洲 TCP-5'
       ]
     })
 
     await run(mixedWorld)
     assert.deepEqual(
       membersOf(mixedWorld),
-      ['日本 HY2-1', '韩国 HY2-2', '台湾 TCP-1', '新加坡 TCP-2', '美国 TCP-3', '欧洲 TCP-4'],
-      'admits at most 2 UDP/QUIC seats and guarantees 4 independent TCP seats'
+      ['日本 HY2-1', '台湾 TCP-1', '新加坡 TCP-2', '美国 TCP-3', '欧洲 TCP-4', '澳洲 TCP-5'],
+      'admits at most 1 UDP/QUIC seat and guarantees 5 independent TCP seats'
     )
 
     // 2) 纯 UDP 订阅软回退：无 TCP 可选时不留空席，照样凑满 6 席
