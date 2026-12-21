@@ -14,8 +14,8 @@
 //         config::getAppConfig · utils/errorMessage::describeError · utils/log::appendAppLog
 // [OUTPUT] LOST_PIN_REPROBE_DELAY_MS · EVICTION_REFRESH_DELAY_MS · PoolNodeProbeStatus · observeCursorActiveNode · getCursorActiveSinceMs · quarantineCursorNode · isCursorNodeQuarantined · isCursorNodeEvidenceDegraded · getCursorEvidenceMap · registerCursorHealthSwitchListener · resetCursorHealthTracker · cancelPostFailoverEvidenceRefresh · getCursorPoolStatus · probePoolNodeOnce · probePoolNodeTwoRounds · failoverCursorGroup · startCursorStablePoolHealthGuard
 // [POS] Cursor 稳定池三组独立单控制面故障切换执行器与实时拨号守卫运行时（零写盘零定时器）：
-//       1) 监听 mihomo 独立告警流（过滤本机无路由/断网）：单 15s 突发窗 ≥ 2 次拨号失败即触发非阻塞两轮独立复测（间隔 3s，瞬抖原地不动、双挂秒切）；2 分钟内跨 ≥ 3 个独立突发窗持续失败即直接判劣化切换；
-//       2) 向慢路径 60s 探活与快路径拨号守卫提供唯一互斥的 `failoverCursorGroup` 执行器：结合离线台账劣化名单、15 分钟隔离与兄弟组占用挑选健康替补并实测存活后再无重载改选（全池不可达如本机静默断网时原地保底不误切、不隔离）；
+//       1) 监听 mihomo 独立告警流（过滤本机无路由/断网）：单 15s 突发窗 ≥ 2 次拨号失败即触发非阻塞两轮独立复测（间隔 3s，瞬抖原地不动、双挂记 `dial-burst switch` 切走）；2 分钟内跨 ≥ 3 个独立突发窗持续失败即直接判劣化切换（记 `degraded switch`）；
+//       2) 仅对真实拨号失败触发的快路径提供唯一互斥的 `failoverCursorGroup` 执行器：结合离线台账劣化名单、15 分钟隔离与兄弟组占用挑选健康替补并实测存活后再无重载改选（全池不可达如本机静默断网时原地保底不误切、不隔离）；
 //       3) 零磁盘读提供主进程三组独立内存快照 `getCursorPoolStatus` 供代理页展示各组连续运行时长与台账实绩。
 
 import { getAppConfig } from '../config'
@@ -76,9 +76,10 @@ const logGroup = (group: CursorDedicatedGroupName, message: string): Promise<voi
   appendAppLog(`[CursorStablePool]: [${group}] ${message}\n`)
 const displayName = (poolNode: string): string => originalNodeNameOf(poolNode) ?? poolNode
 
-export type CursorFailoverTrigger =
-  | { readonly kind: 'confirmed-dead' }
-  | { readonly kind: 'dial-failures'; readonly count: number }
+export type CursorFailoverTrigger = {
+  readonly kind: 'dial-burst' | 'dial-failures'
+  readonly count: number
+}
 
 /** 单点探活三态：区分节点存活、节点实测失败与本地探测设施不可用（并发槽超时 / 控制器断连 / 鉴权或资源缺失），杜绝设施异常误判在位节点死亡。 */
 export type PoolNodeProbeStatus = 'alive' | 'failed' | 'unavailable'
@@ -376,10 +377,10 @@ export async function failoverCursorGroup(
         await logGroup(group, `switched ${displayName(failedNode)} -> ${displayName(candidate)} (cross-group jitter; short quarantine)`)
         return true
       }
-      if (trigger.kind === 'confirmed-dead') {
+      if (trigger.kind === 'dial-burst') {
         await logGroup(
           group,
-          `pin lost on ${displayName(failedNode)}, confirmed dead; switched to ${displayName(candidate)}`
+          `dial-burst switch ${displayName(failedNode)} -> ${displayName(candidate)} (${trigger.kind}, count=${trigger.count})`
         )
       } else {
         await logGroup(
@@ -406,7 +407,8 @@ export async function failoverCursorGroup(
 
 async function verifyAndFailoverOnBurst(
   group: CursorDedicatedGroupName,
-  node: string
+  node: string,
+  count: number
 ): Promise<void> {
   if (
     originalNodeNameOf(node) === undefined ||
@@ -433,7 +435,7 @@ async function verifyAndFailoverOnBurst(
     if (trackers.get(group)?.snapshot().activeNode !== node) {
       return
     }
-    await failoverCursorGroup(group, node, { kind: 'confirmed-dead' })
+    await failoverCursorGroup(group, node, { kind: 'dial-burst', count })
   } finally {
     verifyingGroups.delete(group)
   }
@@ -467,7 +469,7 @@ export function startCursorStablePoolHealthGuard(): void {
     jitterGuard.recordNodeFailure(verdict.node, nowMs)
     if (verdict.kind === 'degraded') {
       if (jitterGuard.isActive(nowMs)) {
-        void verifyAndFailoverOnBurst(dialGroup, verdict.node)
+        void verifyAndFailoverOnBurst(dialGroup, verdict.node, verdict.count)
       } else {
         void failoverCursorGroup(dialGroup, verdict.node, {
           kind: 'dial-failures',
@@ -475,7 +477,7 @@ export function startCursorStablePoolHealthGuard(): void {
         })
       }
     } else {
-      void verifyAndFailoverOnBurst(dialGroup, verdict.node)
+      void verifyAndFailoverOnBurst(dialGroup, verdict.node, verdict.count)
     }
   })
 }

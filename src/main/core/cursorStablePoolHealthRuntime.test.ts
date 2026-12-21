@@ -265,7 +265,7 @@ describe('cursorStablePoolHealthRuntime', () => {
     world.alertHandler?.(dialAlert(CURSOR_DEDICATED_GROUP_NAME))
     world.alertHandler?.(dialAlert(CURSOR_DEDICATED_GROUP_NAME))
     await flushAsync()
-    // 隔 3 秒补测第 2 次仍失败 → 触发 confirmed-dead 切换
+    // 隔 3 秒补测第 2 次仍失败 → 触发 dial-burst 切换（如实记录触发源，绝不写 confirmed dead）
     mock.timers.tick(runtime.LOST_PIN_REPROBE_DELAY_MS)
     await flushAsync()
 
@@ -276,8 +276,9 @@ describe('cursorStablePoolHealthRuntime', () => {
     assert.equal(runtime.isCursorNodeQuarantined(JP), true)
     assert.match(
       world.logs.join('\n'),
-      /\[🎯 Cursor 主专用\] pin lost on 日本 02, confirmed dead; switched to 韩国KR-HY2/
+      /\[🎯 Cursor 主专用\] dial-burst switch 日本 02 -> 韩国KR-HY2 \(dial-burst, count=2\)/
     )
+    assert.equal(world.logs.join('\n').includes('confirmed dead'), false)
   })
 
   it('stays put without switching or quarantining when all replacements fail (local Wi-Fi outage)', async () => {
@@ -287,7 +288,8 @@ describe('cursorStablePoolHealthRuntime', () => {
       world.delays.set(node, new Error('timeout'))
     }
     const switched = await runtime.failoverCursorGroup(CURSOR_DEDICATED_GROUP_NAME, JP, {
-      kind: 'confirmed-dead'
+      kind: 'dial-burst',
+      count: 2
     })
     assert.equal(switched, false)
     assert.equal(world.switched.length, 0)
@@ -416,7 +418,8 @@ describe('cursorStablePoolHealthRuntime', () => {
       count: 3
     })
     const p2 = runtime.failoverCursorGroup(CURSOR_DEDICATED_GROUP_NAME, seat1, {
-      kind: 'confirmed-dead'
+      kind: 'dial-burst',
+      count: 2
     })
     await nextMacrotask()
     releaseHold()
@@ -487,7 +490,8 @@ describe('cursorStablePoolHealthRuntime', () => {
     world.delays.set(KR, slotError)
     world.delays.set(US, 40)
     const switched = await runtime.failoverCursorGroup(CURSOR_DEDICATED_GROUP_NAME, JP, {
-      kind: 'confirmed-dead'
+      kind: 'dial-burst',
+      count: 2
     })
     assert.equal(switched, false)
     assert.deepEqual(world.probed, [KR])
@@ -518,7 +522,8 @@ describe('cursorStablePoolHealthRuntime', () => {
       assert.equal(await runtime.probePoolNodeTwoRounds(JP), 'unavailable')
       assert.equal(
         await runtime.failoverCursorGroup(CURSOR_DEDICATED_GROUP_NAME, JP, {
-          kind: 'confirmed-dead'
+          kind: 'dial-burst',
+          count: 2
         }),
         false
       )
@@ -568,7 +573,8 @@ describe('cursorStablePoolHealthRuntime', () => {
 
     assert.equal(
       await runtime.failoverCursorGroup(CURSOR_DEDICATED_GROUP_NAME, JP, {
-        kind: 'confirmed-dead'
+        kind: 'dial-burst',
+        count: 2
       }),
       true
     )
@@ -579,7 +585,8 @@ describe('cursorStablePoolHealthRuntime', () => {
     mock.timers.tick(40_000)
     assert.equal(
       await runtime.failoverCursorGroup(CURSOR_LATEST_DEDICATED_GROUP_NAME, KR, {
-        kind: 'confirmed-dead'
+        kind: 'dial-burst',
+        count: 2
       }),
       true
     )
@@ -617,7 +624,8 @@ describe('cursorStablePoolHealthRuntime', () => {
     world.logs = []
 
     const failoverPromise = runtime.failoverCursorGroup(CURSOR_DEDICATED_GROUP_NAME, JP, {
-      kind: 'confirmed-dead'
+      kind: 'dial-burst',
+      count: 2
     })
     await flushAsync()
     mock.timers.tick(runtime.LOST_PIN_REPROBE_DELAY_MS)
@@ -667,7 +675,8 @@ describe('cursorStablePoolHealthRuntime', () => {
     world.probed = []
     world.switched = []
     const promise = runtime.failoverCursorGroup(CURSOR_DEDICATED_GROUP_NAME, JP, {
-      kind: 'confirmed-dead'
+      kind: 'dial-burst',
+      count: 2
     })
     await flushAsync()
     mock.timers.tick(runtime.LOST_PIN_REPROBE_DELAY_MS)
@@ -717,7 +726,8 @@ describe('cursorStablePoolHealthRuntime', () => {
     world.probed = []
     world.switched = []
     const fp = runtime.failoverCursorGroup(CURSOR_DEDICATED_GROUP_NAME, JP, {
-      kind: 'confirmed-dead'
+      kind: 'dial-burst',
+      count: 2
     })
     await flushAsync()
     mock.timers.tick(runtime.LOST_PIN_REPROBE_DELAY_MS)

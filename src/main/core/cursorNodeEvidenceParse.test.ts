@@ -324,6 +324,18 @@ describe('parseCursorAppLogLine', () => {
         switched: true
       }
     )
+    assert.deepEqual(
+      parseCursorAppLogLine(
+        `${ts} [CursorStablePool]: [🎯 Cursor 主专用] dial-burst switch 🇯🇵 日本 02 -> 韩国KR-HY2 (dial-burst, count=2)`
+      ),
+      {
+        kind: 'pool-eviction',
+        atMs,
+        group: '🎯 Cursor 主专用',
+        node: '🇯🇵 日本 02',
+        nextNode: '韩国KR-HY2'
+      }
+    )
   })
 })
 

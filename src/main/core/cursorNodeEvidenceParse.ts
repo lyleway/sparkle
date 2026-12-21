@@ -4,7 +4,7 @@
 // ① mihomo 核心日志里的 Cursor 成功路由(info)、拨号失败(warning)、本机 IPv4 路由中断(warning，触发 30 秒本机网络恢复宽限窗)与内核启动行(info，触发 60 秒重启宽限窗)；
 // ② Cursor 客户端 `Cursor Agent Host.*.log` 与 Cursor 3.34+ `agent-host-daemon/daemon.log` 里的真实传输断连（`[AGENT_ERROR_DIAGNOSTICS]` 中 `countAsTransportError=true` 或关闭自动重试时的 `decision=THROW RetriableError`，且 `socket_reset` / `stallAborted:true`，兼容本地与 UTC ISO 行头时间戳，排除非 stall 的 `connectCode="Canceled"`、用户取消、配额、本机断网/DNS 与服务端单流关闭/重置）；
 // ③ Cursor 3.34+ Molten 引擎 `molten/logs/molten.log*` 中的代理传输断连（`agent.turn.outcome` 且 `outcome=error` + `transport_error=timeout|reset`，严格排除 `http2`、`unreach`、`dns`、`resource_exhausted` 与 `ERR_STREAM_PREMATURE_CLOSE`）及其 `spawned agent-host-daemon` 日志路径提取；
-// ④ Sparkle `app-*.log` 里的 `[CursorStablePool]` 钉住起算与强制换出事件（探针确认死亡、冷却放弃或数据面自愈切换），用于统一并入 Wilson 评分并核算真实在位存活时长。纯函数，不碰 IO。
+// ④ Sparkle `app-*.log` 里的 `[CursorStablePool]` 钉住起算与强制换出事件（`dial-burst switch`、`degraded switch`、冷却放弃与历史 `confirmed dead`），用于统一并入 Wilson 评分并核算真实在位存活时长。纯函数，不碰 IO。
 
 import { CURSOR_RULE_HOST_MARKERS } from './cursorRuleInjection'
 
@@ -261,6 +261,7 @@ const APP_POOL_LINE =
   /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z)\s+\[CursorStablePool\]:\s+(?:\[([^\]]+)\]\s+)?(.*)$/
 const CONFIRMED_DEAD_EVICTION = /^pin lost on (.+?), confirmed dead;(?: switched to (.+))?/
 const COOLDOWN_LEFT_EVICTION = /^pinned (.+?) \(left (.+)\)$/
+const DIAL_BURST_SWITCH_EVICTION = /^dial-burst switch (.+?) -> (.+) \(dial-burst, count=\d+\)$/
 const DEGRADED_SWITCH_EVICTION = /^degraded switch (.+?) -> (.+) \([^()]+, count=\d+\)$/
 const REBALANCED_PIN = /^rebalanced (.+?) -> (.+) \(avoid shared node\)$/
 const PLAIN_PIN = /^pinned (.+)$/
@@ -298,6 +299,20 @@ export function parseCursorAppLogLine(line: string): PoolPinEvent | PoolEviction
   if (cooldownLeft) {
     const nextNode = cooldownLeft[1].trim()
     const evicted = cooldownLeft[2].trim()
+    return evicted
+      ? {
+          kind: 'pool-eviction',
+          atMs,
+          node: evicted,
+          ...groupField,
+          ...(nextNode ? { nextNode } : {})
+        }
+      : undefined
+  }
+  const dialBurst = DIAL_BURST_SWITCH_EVICTION.exec(body)
+  if (dialBurst) {
+    const evicted = dialBurst[1].trim()
+    const nextNode = dialBurst[2].trim()
     return evicted
       ? {
           kind: 'pool-eviction',

@@ -64,14 +64,9 @@ describe('Cursor stable pool cross-module golden invariants', () => {
     const logs: string[] = []
     const pin = createStablePoolPin({
       loadGroup: async () => ({ now: current, all: groups[0].proxies }),
-      probe: async () => true, // 2-3s blip: independent reprobe succeeds
       select: async (n) => {
         current = n
         switches += 1
-      },
-      failover: async () => {
-        switches += 1
-        return true
       },
       log: async (m) => {
         logs.push(m)
@@ -97,9 +92,9 @@ describe('Cursor stable pool cross-module golden invariants', () => {
     )
     assert.equal(verdicts.filter((v) => v?.kind === 'probe-now').length, 2)
 
-    // Both fast-path & slow-path probes pass -> 0 switch, 0 eviction logs
-    await pin.pollOnce({ probeActive: true })
-    await pin.pollOnce({ probeActive: true })
+    // Alignment controller never probes, switches, or logs on valid active node
+    await pin.pollOnce()
+    await pin.pollOnce()
     assert.equal(current, active)
     assert.equal(switches, 0)
     assert.equal(logs.length, 0)
@@ -270,7 +265,11 @@ describe('Cursor stable pool cross-module golden invariants', () => {
     assert.equal(ev.shortLivedEvictions24h, 2)
     assert.equal(isFrequentDeadEvidence(ev), true)
 
-    // 无真实断连/拨号故障佐证的纯探针切换绝不污蔑或淘汰健康节点
+    // 无真实断连/拨号故障佐证的纯探针/未佐证 dial-burst 切换绝不污蔑或淘汰健康节点
+    const dialBurstLine1 =
+      '2026-12-18T06:10:00.000Z [CursorStablePool]: [🎯 Cursor 3 专用] dial-burst switch 新加坡SG-A -> 韩国KR-HY2 (dial-burst, count=2)'
+    const dialBurstLine2 =
+      '2026-12-18T07:15:00.000Z [CursorStablePool]: [🎯 Cursor 3 专用] dial-burst switch 新加坡SG-A -> 韩国KR-HY2 (dial-burst, count=2)'
     const probeOnlyLedger = emptyEvidenceLedger()
     const probeWin = openEventWindow(probeOnlyLedger, NOW)
     for (const line of [line1, line2, line3, line4]) {
@@ -279,6 +278,17 @@ describe('Cursor stable pool cross-module golden invariants', () => {
     const probeOnlyEv = scoreNodeEvidence(probeOnlyLedger, NOW).get(SG_BAD)
     assert.equal(probeOnlyEv, undefined)
     assert.equal(isFrequentDeadEvidence(probeOnlyEv), false)
+
+    const uncorroboratedBurstLedger = emptyEvidenceLedger()
+    const burstWin = openEventWindow(uncorroboratedBurstLedger, NOW)
+    for (const line of [line1, dialBurstLine1, line3, dialBurstLine2]) {
+      recordCursorLogEvent(uncorroboratedBurstLedger, parseCursorAppLogLine(line)!, burstWin)
+    }
+    assert.equal(scoreNodeEvidence(uncorroboratedBurstLedger, NOW).get(SG_BAD), undefined)
+    assert.equal(
+      isFrequentDeadEvidence(scoreNodeEvidence(uncorroboratedBurstLedger, NOW).get(SG_BAD)),
+      false
+    )
   })
 
   it('Invariant 5: 72h isolated disconnect retirement respects veteran upperBound guard without weakening 24h acute killer ban', () => {

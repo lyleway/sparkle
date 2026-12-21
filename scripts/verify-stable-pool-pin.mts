@@ -1,16 +1,15 @@
 #!/usr/bin/env tsx
-// [INPUT] cursorStablePoolPin::createStablePoolPin (POS: Cursor 稳定池 `select` 单控制面在位守卫控制器) ·
+// [INPUT] cursorStablePoolPin::createStablePoolPin (POS: Cursor 稳定池 `select` 单控制面在位对齐控制器) ·
 //         cursorStablePoolCore::poolNodeNameOf (POS: Cursor 稳定池的纯逻辑) ·
 //         cursorProxyGroup::CURSOR_DEDICATED_GROUP_NAME (POS: Sparkle 分组命名的唯一出处) ·
 //         mihomoIsolatedHarness::reserveFreePorts/startMihomo/startSocksNode… (POS: 隔离内核端到端夹具)
-// [OUTPUT] pnpm run verify:pool-pin [内核路径]: 退出码 0 = `select` 单控制面守卫与真实 mihomo 内核契约成立
-// [POS] Cursor 稳定池 `select` 单控制面在位守卫对真实 mihomo 内核的端到端校验（隔离实例，约 15 秒；只接触自己创建的进程、端口与目录）。
+// [OUTPUT] pnpm run verify:pool-pin [内核路径]: 退出码 0 = `select` 单控制面在位对齐与真实 mihomo 内核契约成立
+// [POS] Cursor 稳定池 `select` 单控制面在位对齐对真实 mihomo 内核的端到端校验（隔离实例，约 15 秒；只接触自己创建的进程、端口与目录）。
 
 import assert from 'node:assert/strict'
 import { rmSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import path from 'node:path'
-import { setTimeout as sleep } from 'node:timers/promises'
 import type { StablePoolPinDeps } from '../src/main/core/cursorStablePoolPin'
 import {
   closeServer,
@@ -90,30 +89,9 @@ const probeOnce = async (core: RunningCore, node: string): Promise<boolean> => {
 function createDeps(core: RunningCore, log: string[]): StablePoolPinDeps {
   return {
     loadGroup: () => groupState(core),
-    probe: async (node) => {
-      if (await probeOnce(core, node)) {
-        return true
-      }
-      await sleep(300)
-      return probeOnce(core, node)
-    },
     select: async (node) => {
       const result = await core.request('PUT', groupRoute, { name: node })
       assert.equal(result.status, 204, 'select 切换成员应返回 204')
-    },
-    failover: async (failedNode) => {
-      const state = await groupState(core)
-      for (const candidate of state.all) {
-        if (candidate === failedNode) continue
-        if (await probeOnce(core, candidate)) {
-          const result = await core.request('PUT', groupRoute, { name: candidate })
-          assert.equal(result.status, 204)
-          log.push(`confirmed-dead:${failedNode}->${candidate}`)
-          say(`控制器 确认死亡 ${failedNode} -> ${candidate}`)
-          return true
-        }
-      }
-      return false
     },
     log: async (message) => {
       log.push(message)
@@ -132,36 +110,33 @@ async function runScenario(
   const log: string[] = []
   const pin = createStablePoolPin(createDeps(core, log))
 
-  say('阶段 1：select 冷启动默认落首个成员，稳态探活无切换')
+  say('阶段 1：select 冷启动默认落首个成员，稳态对齐无切换')
   await waitFor(async () => (await groupState(core)).now === FIRST, STEP_TIMEOUT_MS, '默认首个成员')
-  await pin.pollOnce({ probeActive: true })
+  await pin.pollOnce()
   assert.equal((await groupState(core)).now, FIRST)
   assert.equal(log.length, 0)
 
-  say('阶段 2：持续死亡 → 两轮独立复测双挂 → 切换至存活备选乙')
+  say('阶段 2：无真实业务故障时，即便探活目标对甲失联，对齐控制器也绝不切走甲或写污蔑日志')
   alive.set(FIRST, false)
-  await pin.pollOnce({ probeActive: true })
-  assert.equal((await groupState(core)).now, SECOND)
-  assert.ok(log.includes(`confirmed-dead:${FIRST}->${SECOND}`))
+  assert.equal(await probeOnce(core, FIRST), false)
+  await pin.pollOnce()
+  assert.equal((await groupState(core)).now, FIRST)
+  assert.equal(log.length, 0)
 
-  say('阶段 3：原节点甲恢复，select 出口纹丝不动绝不回切')
+  say('阶段 3：模拟快路径真实拨号故障切到乙后，甲恢复时对齐控制器纹丝不动绝不回切')
+  const switchRes = await core.request('PUT', groupRoute, { name: SECOND })
+  assert.equal(switchRes.status, 204)
+  pin.adoptPin(SECOND)
   alive.set(FIRST, true)
   assert.equal(await probeOnce(core, FIRST), true)
-  await pin.pollOnce({ probeActive: true })
+  await pin.pollOnce()
   assert.equal((await groupState(core)).now, SECOND)
 
-  say('阶段 4：全池不可达（本机静默断网）→ 找不到健康替补时原地保底不乱切')
-  alive.set(FIRST, false)
-  alive.set(SECOND, false)
-  alive.set(THIRD, false)
-  await pin.pollOnce({ probeActive: true })
-  assert.equal((await groupState(core)).now, SECOND, '全灭时不得乱切')
-
-  say('阶段 5：移除当前选中成员乙并重载，自动对齐到存活成员丙')
-  alive.set(THIRD, true)
+  say('阶段 4：移除当前选中成员乙并重载，内核自动收敛至合法成员且对齐控制器零冗余写入')
   await reloadWithout(SECOND)
-  await pin.pollOnce({ probeActive: true })
-  assert.equal((await groupState(core)).now, THIRD)
+  await pin.pollOnce()
+  assert.equal((await groupState(core)).now, FIRST)
+  assert.equal(log.length, 0)
 }
 
 async function main(): Promise<void> {

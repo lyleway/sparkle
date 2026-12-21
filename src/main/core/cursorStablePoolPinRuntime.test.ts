@@ -10,6 +10,8 @@ import {
 import type { NodeEvidence } from './cursorNodeEvidenceCore'
 import { originalNodeNameOf, poolNodeNameOf } from './cursorStablePoolCore'
 import type * as PinRuntime from './cursorStablePoolPinRuntime'
+import { resetSystemPowerGuardForTests, setSystemPowerGuardForTests } from './systemPowerGuard'
+import { createSystemPowerGuard } from './systemPowerGuardCore'
 
 const A = poolNodeNameOf('日本 02')
 const B = poolNodeNameOf('台湾 01')
@@ -204,38 +206,50 @@ describe('cursorStablePoolPinRuntime (select single-arbitrator)', () => {
     assert.match(world.logs.join('\n'), /rebalanced 日本 02 -> 新加坡 02 \(avoid shared node\)/)
   })
 
-  it('probes only the 3 active seats every 60s and triggers failover only when 2-round probe fails', async () => {
+  it('aligns locally every 60s without ever probing, switching, or quarantining active seats absent real business failures', async () => {
     mock.timers.enable({ apis: ['setInterval', 'Date'], now: 1_700_000_000_000 })
     runtime.startCursorStablePoolPin()
     await flush()
-    // 冷启动立即对齐不发探测
-    assert.equal(world.calls.filter((c) => c.startsWith('probeTwo:')).length, 0)
+    assert.equal(world.calls.filter((c) => c.startsWith('probe')).length, 0)
 
-    // 60s 后仅探测当前 3 个在位节点（A, B, C），全部存活 → 0 切换
-    mock.timers.tick(runtime.ACTIVE_PROBE_INTERVAL_MS)
-    await flush()
-    assert.deepEqual(
-      world.calls.filter((c) => c.startsWith('probeTwo:')).sort(),
-      [`probeTwo:${A}`, `probeTwo:${B}`, `probeTwo:${C}`].sort()
-    )
-    assert.equal(world.failoverCalls.length, 0)
-
-    // 60s 后在位节点遭遇本地探测槽超时（unavailable）→ 绝不误判死亡、0 切换
+    // 即使模拟探针目标对 A 不通，无真实 Cursor 业务拨号失败时绝不探活、绝不切走、绝不打 confirmed dead
+    world.alive.delete(A)
     world.calls = []
-    world.unavailable.add(A)
-    mock.timers.tick(runtime.ACTIVE_PROBE_INTERVAL_MS)
+    mock.timers.tick(runtime.PIN_ALIGN_INTERVAL_MS)
     await flush()
+    mock.timers.tick(runtime.PIN_ALIGN_INTERVAL_MS)
+    await flush()
+
+    assert.equal(world.calls.filter((c) => c.startsWith('probe')).length, 0)
     assert.equal(world.failoverCalls.length, 0)
     assert.equal(world.groups[CURSOR_DEDICATED_GROUP_NAME].now, A)
-    world.unavailable.delete(A)
+    assert.equal(world.logs.length, 0)
+  })
 
-    // 再过 60s，A 真死 → 触发 failover 切到 D
-    world.calls = []
-    world.alive.delete(A)
-    mock.timers.tick(runtime.ACTIVE_PROBE_INTERVAL_MS)
-    await flush()
-    assert.deepEqual(world.failoverCalls, [{ group: CURSOR_DEDICATED_GROUP_NAME, failedNode: A }])
-    assert.equal(world.groups[CURSOR_DEDICATED_GROUP_NAME].now, D)
+  it('skips on-demand candidate probe in rebalanceSharedPins during dark-wake settling', async () => {
+    let wallMs = 1_700_000_000_000
+    const guard = createSystemPowerGuard({
+      nowWallMs: () => wallMs,
+      nowMonoMs: () => 10_000,
+      isOnline: () => true,
+      getIdleTimeSec: () => 3600
+    })
+    setSystemPowerGuardForTests(guard)
+    try {
+      wallMs += 3600_000
+      world.groups[CURSOR_DEDICATED_GROUP_NAME].now = A
+      world.groups[CURSOR_LATEST_DEDICATED_GROUP_NAME].now = A
+      world.groups[CURSOR_3_DEDICATED_GROUP_NAME].now = B
+      world.activeSince.set(CURSOR_DEDICATED_GROUP_NAME, { node: A, sinceMs: 1_000 })
+      world.activeSince.set(CURSOR_LATEST_DEDICATED_GROUP_NAME, { node: A, sinceMs: 5_000 })
+
+      await runtime.pollStablePoolPinNow()
+
+      assert.equal(world.calls.filter((c) => c.startsWith('probe')).length, 0)
+      assert.equal(world.groups[CURSOR_LATEST_DEDICATED_GROUP_NAME].now, A)
+    } finally {
+      resetSystemPowerGuardForTests()
+    }
   })
 
   it('aborts shared-seat rebalance without blacklisting standbys when probe facility is unavailable', async () => {

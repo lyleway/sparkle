@@ -223,6 +223,33 @@ async function main(): Promise<void> {
       )
       return r.status === 200 && ((JSON.parse(r.text) as { delay?: number }).delay ?? 0) > 0
     }
+    const failoverGroup = async (
+      g: (typeof CURSOR_DEDICATED_GROUP_NAMES)[number],
+      failedNode: string
+    ): Promise<boolean> => {
+      const d = await getGroup(g)
+      const siblingOccupied = new Set(
+        [...snaps.entries()].filter(([og]) => og !== g).map(([, s]) => s.fixed)
+      )
+      const candidates = [
+        ...d.all.filter((n) => n !== failedNode && !quarantined.has(n) && !siblingOccupied.has(n)),
+        ...d.all.filter((n) => n !== failedNode && !quarantined.has(n) && siblingOccupied.has(n))
+      ]
+      for (const candidate of candidates) {
+        if (!(await probeOnce(candidate))) continue
+        const r = await core!.request('PUT', `/proxies/${encodeURIComponent(g)}`, {
+          name: candidate
+        })
+        assert.equal(r.status, 204)
+        quarantined.add(failedNode)
+        pins.get(g)?.adoptPin(candidate)
+        observeActive(g, candidate)
+        const cur = snaps.get(g)
+        if (cur) snaps.set(g, { ...cur, fixed: candidate })
+        return true
+      }
+      return false
+    }
     const pins = new Map(
       CURSOR_DEDICATED_GROUP_NAMES.map((g) => [
         g,
@@ -232,11 +259,6 @@ async function main(): Promise<void> {
             snaps.set(g, { group: g, fixed: d.now ?? '', all: d.all })
             return d
           },
-          probe: async (node) => {
-            if (await probeOnce(node)) return true
-            await sleep(200)
-            return probeOnce(node)
-          },
           select: async (node) => {
             const r = await core!.request('PUT', `/proxies/${encodeURIComponent(g)}`, {
               name: node
@@ -244,33 +266,6 @@ async function main(): Promise<void> {
             assert.equal(r.status, 204)
             const cur = snaps.get(g)
             if (cur) snaps.set(g, { ...cur, fixed: node })
-          },
-          failover: async (failedNode) => {
-            const d = await getGroup(g)
-            const siblingOccupied = new Set(
-              [...snaps.entries()].filter(([og]) => og !== g).map(([, s]) => s.fixed)
-            )
-            const candidates = [
-              ...d.all.filter(
-                (n) => n !== failedNode && !quarantined.has(n) && !siblingOccupied.has(n)
-              ),
-              ...d.all.filter(
-                (n) => n !== failedNode && !quarantined.has(n) && siblingOccupied.has(n)
-              )
-            ]
-            for (const candidate of candidates) {
-              if (!(await probeOnce(candidate))) continue
-              const r = await core!.request('PUT', `/proxies/${encodeURIComponent(g)}`, {
-                name: candidate
-              })
-              assert.equal(r.status, 204)
-              quarantined.add(failedNode)
-              observeActive(g, candidate)
-              const cur = snaps.get(g)
-              if (cur) snaps.set(g, { ...cur, fixed: candidate })
-              return true
-            }
-            return false
           },
           onActiveNode: (node) => observeActive(g, node),
           log: async () => undefined
@@ -280,7 +275,7 @@ async function main(): Promise<void> {
 
     const pollOnce = async (): Promise<void> => {
       snaps.clear()
-      await Promise.all([...pins.values()].map((p) => p.pollOnce({ probeActive: true })))
+      await Promise.all([...pins.values()].map((p) => p.pollOnce()))
       const ordered = CURSOR_DEDICATED_GROUP_NAMES.flatMap((g) => {
         const s = snaps.get(g)
         if (!s) return []
@@ -319,13 +314,14 @@ async function main(): Promise<void> {
     const sLatest2 = await openSlowStream(mixedPort, 'latest.test')
     const sThird2 = await openSlowStream(mixedPort, 'third.test')
     alive.A = false
+    assert.equal(await failoverGroup(MAIN, nA), true)
     await waitFor(
       async () => {
         await pollOnce()
         return (await getGroup(MAIN)).now === nD
       },
       STEP_TIMEOUT,
-      '阶段 2: A 死亡后主组直切热备 D'
+      '阶段 2: A 故障后主组直切热备 D'
     )
     assert.equal((await getGroup(LATEST)).now, nB)
     assert.equal((await getGroup(THIRD)).now, nC)
@@ -337,13 +333,14 @@ async function main(): Promise<void> {
 
     // 阶段 3：双节点 A+D 同死 → 主组临时共用 B → D 恢复后自动散开回 D（在途长流零断连）
     alive.D = false
+    assert.equal(await failoverGroup(MAIN, nD), true)
     await waitFor(
       async () => {
         await pollOnce()
         return (await getGroup(MAIN)).now === nB
       },
       STEP_TIMEOUT,
-      '阶段 3a: 双节点死迫使主组共享 B'
+      '阶段 3a: 双节点故障迫使主组共享 B'
     )
     const sMain3 = await openSlowStream(mixedPort, 'main.test')
     alive.D = true
@@ -405,6 +402,7 @@ async function main(): Promise<void> {
 
     // 阶段 5：重载后 B 再挂掉 → 老住户（主=D、Cursor 3=C）纹丝不动，Latest 精准切到空闲 E
     alive.B = false
+    assert.equal(await failoverGroup(LATEST, nB), true)
     await waitFor(
       async () => {
         await pollOnce()
@@ -412,7 +410,7 @@ async function main(): Promise<void> {
         return g1.now === nD && g2.now === nE && g3.now === nC
       },
       STEP_TIMEOUT,
-      '阶段 5: B 死亡后老住户 D/C 纹丝不动，仅 Latest 迁去空闲 E'
+      '阶段 5: B 故障后老住户 D/C 纹丝不动，仅 Latest 迁去空闲 E'
     )
     say('PASS 阶段 5: 二次故障后老住户零误迁，Latest 精准落入空闲热备 E')
   } finally {

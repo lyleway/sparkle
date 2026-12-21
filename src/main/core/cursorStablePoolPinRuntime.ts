@@ -1,18 +1,17 @@
 // [INPUT] cursorStablePoolPin::createStablePoolPin (POS: Cursor 稳定池 `select` 单控制面在位守卫控制器) ·
 //         cursorStablePoolCollisionCore::hasPotentialUnoccupiedTarget/planCursorPoolPinDedup/GroupPinSnapshot (POS: 三组跨组防撞与碰撞自动散开纯逻辑) ·
 //         cursorStablePoolCore::POOL_HEALTH_CHECK/originalNodeNameOf (POS: Cursor 稳定池的纯逻辑) ·
-//         cursorStablePoolHealthRuntime::LOST_PIN_REPROBE_DELAY_MS/observeCursorActiveNode/getCursorActiveSinceMs/isCursorNodeQuarantined/getCursorEvidenceMap/registerCursorHealthSwitchListener/resetCursorHealthTracker/probePoolNodeOnce/probePoolNodeTwoRounds/failoverCursorGroup (POS: Cursor 稳定池统一故障切换执行器与连续时长追踪) ·
+//         cursorStablePoolHealthRuntime::LOST_PIN_REPROBE_DELAY_MS/observeCursorActiveNode/getCursorActiveSinceMs/isCursorNodeQuarantined/getCursorEvidenceMap/registerCursorHealthSwitchListener/resetCursorHealthTracker/probePoolNodeOnce (POS: Cursor 稳定池连续时长追踪与候选按需测活) ·
 //         cursorStablePoolHealthCore::sortPoolMembersByEvidence (POS: 池成员按稳定度证据重排纯逻辑) ·
 //         cursorStablePoolRetireCore::isFrequentDeadEvidence (POS: 确凿劣化判定单一事实源) ·
 //         cursorProxyGroup::CURSOR_DEDICATED_GROUP_NAMES (POS: Sparkle 分组命名的唯一出处) ·
 //         mihomoApi::mihomoGroupDetail/mihomoChangeProxy (POS: mihomo 控制器访问层) ·
 //         systemPowerGuard::isSystemPowerReady (POS: 全局电源与网络就绪守卫) ·
 //         utils/log::appendAppLog (POS: 应用日志)
-// [OUTPUT] LOST_PIN_REPROBE_DELAY_MS · ACTIVE_PROBE_INTERVAL_MS · startCursorStablePoolPin · notifyStablePoolUnfixed · pollStablePoolPinNow
-// [POS] Cursor 稳定池三组 `select` 单控制面在位守卫与跨组防撞散开的运行时接线：
-//       1) 启动与成员重载后立即无探测对齐三组选路（清孤儿选路、同步连续在位时长、按需散开碰撞）；
-//       2) 每 60 秒按组独立防重入并行对当前 3 个在位池节点执行 1 次轻量单点探活（失败隔 3 秒补测 1 次，双挂经 `failoverCursorGroup` 切至健康空闲席；稳态 0 次全量 `/proxies` 拉取）；
-//       3) 出现多组共选同一池节点时，仅对拟迁入的健康空闲备选做按需单点实测确认存活后，通过不关连接的 `stable-pool-pin` 平滑散开。
+// [OUTPUT] LOST_PIN_REPROBE_DELAY_MS · PIN_ALIGN_INTERVAL_MS · startCursorStablePoolPin · notifyStablePoolUnfixed · pollStablePoolPinNow
+// [POS] Cursor 稳定池三组 `select` 单控制面在位对齐与跨组防撞散开的运行时接线：
+//       1) 启动、成员重载与每 60 秒本地定时对齐三组选路（清孤儿选路、同步连续在位时长、按需散开碰撞；稳态 0 次在位探活、0 次无真实故障切换或隔离）；
+//       2) 出现多组共选同一池节点时，仅对拟迁入的健康空闲备选做按需单点实测确认存活后，通过不关连接的 `stable-pool-pin` 平滑散开（暗唤醒期跳过按需测活）。
 
 import { appendAppLog } from '../utils/log'
 import { CURSOR_DEDICATED_GROUP_NAMES, type CursorDedicatedGroupName } from './cursorProxyGroup'
@@ -24,14 +23,12 @@ import {
 import { originalNodeNameOf, POOL_HEALTH_CHECK } from './cursorStablePoolCore'
 import { sortPoolMembersByEvidence } from './cursorStablePoolHealthCore'
 import {
-  failoverCursorGroup,
   getCursorActiveSinceMs,
   getCursorEvidenceMap,
   isCursorNodeQuarantined,
   LOST_PIN_REPROBE_DELAY_MS,
   observeCursorActiveNode,
   probePoolNodeOnce,
-  probePoolNodeTwoRounds,
   registerCursorHealthSwitchListener,
   resetCursorHealthTracker
 } from './cursorStablePoolHealthRuntime'
@@ -42,8 +39,8 @@ import { isSystemPowerReady } from './systemPowerGuard'
 
 export { LOST_PIN_REPROBE_DELAY_MS }
 
-/** 慢路径在位探活周期（60 秒）：每分钟仅探当前 3 个在位节点，零内核并发轰炸。 */
-export const ACTIVE_PROBE_INTERVAL_MS = POOL_HEALTH_CHECK.interval * 1000
+/** 定期本地选路对齐周期（60 秒）：仅同步 `select` 快照与按需散开碰撞，严禁无真实业务故障时探活切走在位节点。 */
+export const PIN_ALIGN_INTERVAL_MS = POOL_HEALTH_CHECK.interval * 1000
 
 const displayName = (poolNode: string): string => originalNodeNameOf(poolNode) ?? poolNode
 
@@ -97,15 +94,6 @@ function createGroupPin(group: CursorDedicatedGroupName): StablePoolPin {
       })
       return detail
     },
-    probe: async (poolNode) => {
-      const startGen = resetGenerations.get(group) ?? 0
-      return (
-        (await probePoolNodeTwoRounds(
-          poolNode,
-          () => (resetGenerations.get(group) ?? 0) === startGen
-        )) !== 'failed'
-      )
-    },
     select: async (poolNode) => {
       await mihomoChangeProxy(group, poolNode, { source: 'stable-pool-pin' })
       const current = roundSnapshots.get(group)
@@ -113,7 +101,6 @@ function createGroupPin(group: CursorDedicatedGroupName): StablePoolPin {
         roundSnapshots.set(group, { ...current, fixed: poolNode })
       }
     },
-    failover: (failedNode) => failoverCursorGroup(group, failedNode, { kind: 'confirmed-dead' }),
     pickInitial: (all) => pickHealthyInitialSeat(group, all),
     onActiveNode: (poolNode) => {
       observeCursorActiveNode(group, poolNode)
@@ -154,6 +141,9 @@ async function rebalanceSharedPins(): Promise<void> {
     const liveCandidates = new Set<string>()
 
     // 仅对拟迁入的空闲候选按需单点实测存活，确保 select 模式下零背景探针也能准确散开且不切向死节点
+    if (!isSystemPowerReady()) {
+      return
+    }
     for (;;) {
       const moves = planCursorPoolPinDedup(
         ordered,
@@ -230,17 +220,14 @@ registerCursorHealthSwitchListener((group, toNode) => {
 
 let timer: NodeJS.Timeout | undefined
 
-async function pollGroupOnce(group: CursorDedicatedGroupName, probeActive: boolean): Promise<void> {
-  if (probeActive && !isSystemPowerReady()) {
-    return
-  }
+async function pollGroupOnce(group: CursorDedicatedGroupName): Promise<void> {
   const pin = pins.get(group)
   if (!pin || activeGroupPolls.has(group)) {
     return
   }
   activeGroupPolls.add(group)
   try {
-    await pin.pollOnce({ probeActive })
+    await pin.pollOnce()
   } catch {
     // 偶发控制器读超时只丢弃过时写入，不清零连续存活计时
     pin.reset()
@@ -249,15 +236,12 @@ async function pollGroupOnce(group: CursorDedicatedGroupName, probeActive: boole
   }
 }
 
-async function runPoll(probeActive: boolean): Promise<void> {
-  if (probeActive && !isSystemPowerReady()) {
-    return
-  }
+async function runAlign(): Promise<void> {
   const idleGroups = CURSOR_DEDICATED_GROUP_NAMES.filter((group) => !activeGroupPolls.has(group))
   if (idleGroups.length === 0) {
     return
   }
-  await Promise.all(idleGroups.map((group) => pollGroupOnce(group, probeActive)))
+  await Promise.all(idleGroups.map((group) => pollGroupOnce(group)))
   await rebalanceSharedPins()
 }
 
@@ -275,19 +259,21 @@ export function notifyStablePoolUnfixed(group: string): void {
 
 /** 成员变化重载后立即对齐一次（清孤儿选路、同步连续时长与按需防撞散开），不等待下一个 60 秒探活节拍。永不抛出。 */
 export function pollStablePoolPinNow(): Promise<void> {
-  return runPoll(false)
+  return runAlign()
 }
 
 /**
- * 幂等。启动后立即无探测对齐一次三组状态，随后每 60 秒对当前 3 个在位池节点执行单点双次确认探活。
+ * 幂等。启动后立即对齐一次三组选路状态，随后每 60 秒仅做本地对齐与跨组防撞散开（绝不凭纯探活切走或隔离在位节点）。
  */
 export function startCursorStablePoolPin(): void {
   if (timer) {
     return
   }
-  void runPoll(false)
+  void runAlign()
   timer = setInterval(() => {
-    void runPoll(true)
-  }, ACTIVE_PROBE_INTERVAL_MS)
+    if (isSystemPowerReady()) {
+      void runAlign()
+    }
+  }, PIN_ALIGN_INTERVAL_MS)
   timer.unref()
 }
