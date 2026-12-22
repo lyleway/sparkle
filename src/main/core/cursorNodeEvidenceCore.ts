@@ -1,7 +1,7 @@
 // [INPUT] cursorNodeEvidenceDisconnect (POS: 真实客户端孤立断连的跨节点免责与联合去重纯逻辑) ·
 //         cursorNodeEvidenceEviction (POS: 稳定池强换的佐证分流、后验升格与回滚纯逻辑) ·
 //         cursorNodeEvidenceParse::CursorLogEvent (POS: 节点稳定度台账的日志解析) ·
-//         cursorNodeEvidenceRoute::ATTRIBUTION_WINDOW_MS/CONNECTION_BIRTH_SWITCH_MARGIN_MS/POST_SWITCH_SETTLE_GRACE_MS/isImmediatePreviousRouteLeaf/recordRouteHistoryTransition/resolveClientDisconnectLeaf/updateGroupLastRoute/pruneExpiredRouteGrace/pruneRouteHistory (POS: 分组路由追踪与按建连时刻断连归属纯逻辑) ·
+//         cursorNodeEvidenceRoute::ATTRIBUTION_WINDOW_MS/CONNECTION_BIRTH_SWITCH_MARGIN_MS/POST_SWITCH_SETTLE_GRACE_MS/CoreCoverageSpan/isImmediatePreviousRouteLeaf/isInCoreCoverage/isUncoveredColdDisconnect/mergeCoreCoverageSpans/recordRouteHistoryTransition/resolveClientDisconnectLeaf/updateGroupLastRoute/pruneExpiredRouteGrace/pruneRouteHistory (POS: 分组路由追踪与按建连时刻断连归属纯逻辑) ·
 //         cursorNodeEvidenceSchema (POS: 节点稳定度台账的数据结构与反序列化校验) ·
 //         cursorNodeEvidenceScore::EVICTION_RETENTION_MS/scoreNodeEvidence/isSolidEvidence/isHealthyReplacementEvidence/rankByEvidence/sortByEvidence (POS: 节点稳定度台账的双尺度评分与排序纯逻辑) ·
 //         cursorProxyGroup::CURSOR_DEDICATED_GROUP_NAME/CURSOR_DEDICATED_GROUP_NAMES/isCursorDedicatedGroupName/SINGLE_CURSOR_DEDICATED_GROUP_NAME (POS: Sparkle 分组命名唯一出处) ·
@@ -31,11 +31,15 @@ import {
   ATTRIBUTION_WINDOW_MS,
   CONNECTION_BIRTH_SWITCH_MARGIN_MS,
   isImmediatePreviousRouteLeaf,
+  isInCoreCoverage,
+  isUncoveredColdDisconnect,
+  mergeCoreCoverageSpans,
   pruneExpiredRouteGrace,
   pruneRouteHistory,
   recordRouteHistoryTransition,
   resolveClientDisconnectLeaf,
-  updateGroupLastRoute
+  updateGroupLastRoute,
+  type CoreCoverageSpan
 } from './cursorNodeEvidenceRoute'
 import type { DialBurstState, EvidenceLedger, NodeTally } from './cursorNodeEvidenceSchema'
 import { EVICTION_RETENTION_MS } from './cursorNodeEvidenceScore'
@@ -52,7 +56,8 @@ export {
 } from './cursorNodeEvidenceEviction'
 export {
   CONNECTION_BIRTH_SWITCH_MARGIN_MS,
-  POST_SWITCH_SETTLE_GRACE_MS
+  POST_SWITCH_SETTLE_GRACE_MS,
+  type CoreCoverageSpan
 } from './cursorNodeEvidenceRoute'
 
 export {
@@ -105,22 +110,35 @@ export const DIAL_BURST_CAP_PER_WINDOW = 1
 /** 客户端侧断连（多会话同刻因同一次卡死一起 socket_reset）共用一个 30 秒去重键，一次卡死只记 1 次失败。 */
 const CLIENT_DISCONNECT_KEY = '__cursor_client_disconnect__'
 
-/** 一轮扫描接受的事件时间区间 `(floorMs, ceilingMs]`。 */
+/** 一轮扫描接受的事件时间区间 `(floorMs, ceilingMs]`；冷重建时附带现存 `core-*.log` 连续覆盖区间 `coreCoverageSpans`。 */
 export interface EventWindow {
   readonly floorMs: number
   readonly ceilingMs: number
+  readonly coreCoverageSpans?: readonly CoreCoverageSpan[]
 }
 
 /**
  * 开始一轮扫描时确定接受哪些事件：下沿是此刻的水位线，上沿只比时钟宽一点。
- * 水位线已经超前于时钟时作废，避免错误时钟永久冻结台账。
+ * 水位线已经超前于时钟时作废，避免错误时钟永久冻结台账；仅冷重建（`watermarkMs === 0`）启用 `coreCoverageSpans` 防裁剪断层误归因。
  */
-export function openEventWindow(ledger: EvidenceLedger, nowMs: number): EventWindow {
+export function openEventWindow(
+  ledger: EvidenceLedger,
+  nowMs: number,
+  rawCoreCoverageSpans?: readonly CoreCoverageSpan[]
+): EventWindow {
   const ceilingMs = nowMs + FUTURE_TOLERANCE_MS
   if (ledger.watermarkMs > ceilingMs) {
     ledger.watermarkMs = 0
   }
-  return { floorMs: ledger.watermarkMs, ceilingMs }
+  const merged =
+    ledger.watermarkMs === 0 && rawCoreCoverageSpans && rawCoreCoverageSpans.length > 0
+      ? mergeCoreCoverageSpans(rawCoreCoverageSpans, ceilingMs)
+      : []
+  return {
+    floorMs: ledger.watermarkMs,
+    ceilingMs,
+    ...(merged.length > 0 ? { coreCoverageSpans: merged } : {})
+  }
 }
 
 const dayKey = (atMs: number): string => new Date(atMs).toISOString().slice(0, 10)
@@ -236,6 +254,13 @@ export function recordCursorLogEvent(
     return
   }
 
+  const canSeedRoute = isInCoreCoverage(window.coreCoverageSpans, event.atMs)
+  const recordGroupRoute = (group: string, leaf: string, explicitSwitch = false): void => {
+    if (!canSeedRoute) return
+    updateGroupLastRoute(ledger.lastRoute, group, leaf, event.atMs, explicitSwitch)
+    recordRouteHistoryTransition(ledger.routeHistory, group, leaf, event.atMs)
+  }
+
   if (event.kind === 'pool-pin') {
     const pinGroup = event.group ?? CURSOR_DEDICATED_GROUP_NAME
     const leaf = originalNodeNameOf(event.node) ?? event.node
@@ -248,10 +273,7 @@ export function recordCursorLogEvent(
     ) {
       rollbackPoolEviction(ledger, pinGroup, pending)
       ledger.activePoolPins[pinGroup] = { node: leaf, atMs: pending.previousPinAtMs ?? event.atMs }
-      if (ledger.lastRoute[pinGroup]?.leaf !== leaf) {
-        updateGroupLastRoute(ledger.lastRoute, pinGroup, leaf, event.atMs)
-        recordRouteHistoryTransition(ledger.routeHistory, pinGroup, leaf, event.atMs)
-      }
+      if (ledger.lastRoute[pinGroup]?.leaf !== leaf) recordGroupRoute(pinGroup, leaf)
       delete ledger.pendingConfirmedDeads[pinGroup]
       return
     }
@@ -260,11 +282,9 @@ export function recordCursorLogEvent(
     if (prevPin?.node !== leaf) {
       const explicitSwitch = Boolean(event.switched) || prevPin !== undefined
       ledger.activePoolPins[pinGroup] = { node: leaf, atMs: event.atMs }
-      updateGroupLastRoute(ledger.lastRoute, pinGroup, leaf, event.atMs, explicitSwitch)
-      recordRouteHistoryTransition(ledger.routeHistory, pinGroup, leaf, event.atMs)
+      recordGroupRoute(pinGroup, leaf, explicitSwitch)
     } else if (ledger.lastRoute[pinGroup]?.leaf !== leaf) {
-      updateGroupLastRoute(ledger.lastRoute, pinGroup, leaf, event.atMs, Boolean(event.switched))
-      recordRouteHistoryTransition(ledger.routeHistory, pinGroup, leaf, event.atMs)
+      recordGroupRoute(pinGroup, leaf, Boolean(event.switched))
     }
     return
   }
@@ -294,8 +314,7 @@ export function recordCursorLogEvent(
       })
     }
     if (nextLeaf) {
-      updateGroupLastRoute(ledger.lastRoute, pinGroup, nextLeaf, event.atMs, leaf !== nextLeaf)
-      recordRouteHistoryTransition(ledger.routeHistory, pinGroup, nextLeaf, event.atMs)
+      recordGroupRoute(pinGroup, nextLeaf, leaf !== nextLeaf)
       ledger.activePoolPins[pinGroup] = { node: nextLeaf, atMs: event.atMs }
     } else if (ledger.activePoolPins[pinGroup]?.node === leaf) {
       delete ledger.activePoolPins[pinGroup]
@@ -308,6 +327,9 @@ export function recordCursorLogEvent(
   }
 
   if (event.kind === 'client-disconnect') {
+    if (isUncoveredColdDisconnect(ledger.lastRoute, ledger.routeHistory, event.atMs, event.group, event.bornAtMs, window.coreCoverageSpans)) {
+      return
+    }
     const escalatedNode = tryEscalateDisconnectEviction(
       ledger,
       event.atMs,

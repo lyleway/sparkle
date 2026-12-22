@@ -1701,4 +1701,82 @@ describe('parseEvidenceLedger', () => {
     assert.equal(rb.lastRoute[GROUP]?.leaf, 'KeepNode')
     assert.equal(rb.routeHistory[GROUP]?.at(-1)?.[1], 'KeepNode')
   })
+
+  it('guards cold rebuilds against multi-file head-trimmed core log voids without impacting incremental scans', () => {
+    const ledger = emptyEvidenceLedger()
+    const spanAStart = NOON - 36 * 60 * 60_000
+    const spanAEnd = NOON - 25 * 60 * 60_000
+    const coreStart = NOON - 60 * 60_000
+    // Two disjoint covered spans separated by a 24h head-trim void (plus a 30s normal restart joined into span A).
+    const coldWindow = openEventWindow(ledger, NOON, [
+      [spanAStart, spanAStart + 3 * 60 * 60_000],
+      [spanAStart + 3 * 60 * 60_000 + 30_000, spanAEnd],
+      [coreStart, NOON - 30 * 60_000]
+    ])
+    assert.equal(coldWindow.coreCoverageSpans?.length, 2)
+
+    // Span A route & disconnect (inside covered span A) -> preserved!
+    recordCursorLogEvent(ledger, route(spanAStart + 60_000, '稳定池·🇯🇵 日本 02'), coldWindow)
+    recordCursorLogEvent(
+      ledger,
+      { kind: 'client-disconnect', atMs: spanAStart + 90_000, group: GROUP, bornAtMs: spanAStart + 70_000 },
+      coldWindow
+    )
+
+    // Pre-coverage app pin inside the 24h void keeps activePoolPins for eviction uptime,
+    // but must NOT seed lastRoute/routeHistory or blame 韩国KR-HY2 for uncovered disconnects.
+    recordCursorLogEvent(ledger, pin(coreStart - 18 * 60 * 60_000, '韩国KR-HY2'), coldWindow)
+    assert.equal(ledger.lastRoute[GROUP]?.leaf, '🇯🇵 日本 02')
+    assert.equal(ledger.activePoolPins[GROUP]?.node, '韩国KR-HY2')
+
+    // Disconnect inside the 24h trimmed void -> dropped.
+    recordCursorLogEvent(
+      ledger,
+      {
+        kind: 'client-disconnect',
+        atMs: coreStart - 3 * 60 * 60_000,
+        group: GROUP,
+        bornAtMs: coreStart - 3 * 60 * 60_000 - 300_000
+      },
+      coldWindow
+    )
+    // Post-void disconnect in span B before GROUP has any span-B route -> dropped (never inherits stale span-A route).
+    recordCursorLogEvent(
+      ledger,
+      { kind: 'client-disconnect', atMs: coreStart + 60_000, group: GROUP, bornAtMs: coreStart + 10_000 },
+      coldWindow
+    )
+    // Once core confirms the group's real route in span B at coreStart + 2m:
+    recordCursorLogEvent(ledger, route(coreStart + 120_000, '稳定池·🇯🇵 日本 V1'), coldWindow)
+    // Disconnect born in span B BEFORE the first span-B route (would walk back to span-A node in routeHistory) -> dropped!
+    recordCursorLogEvent(
+      ledger,
+      { kind: 'client-disconnect', atMs: coreStart + 150_000, group: GROUP, bornAtMs: coreStart + 30_000 },
+      coldWindow
+    )
+    // Disconnect born BEFORE coreStart -> dropped (straddles the void).
+    recordCursorLogEvent(
+      ledger,
+      { kind: 'client-disconnect', atMs: coreStart + 180_000, group: GROUP, bornAtMs: coreStart - 30_000 },
+      coldWindow
+    )
+    // Disconnect born AND ended inside span B after group confirmation -> accurately attributed!
+    recordCursorLogEvent(
+      ledger,
+      { kind: 'client-disconnect', atMs: coreStart + 240_000, group: GROUP, bornAtMs: coreStart + 150_000 },
+      coldWindow
+    )
+    // Group-less disconnect >= coreStart past the 5m isolated-disconnect dedupe window is also permitted once covered.
+    recordCursorLogEvent(ledger, route(coreStart + 590_000, '稳定池·🇯🇵 日本 V1'), coldWindow)
+    recordCursorLogEvent(ledger, { kind: 'client-disconnect', atMs: coreStart + 600_000 }, coldWindow)
+
+    const ev = scoreNodeEvidence(ledger, NOON)
+    assert.equal(ev.get('韩国KR-HY2'), undefined)
+    assert.equal(ev.get('🇯🇵 日本 02')?.clientDisconnects72h, 1)
+    assert.equal(ev.get('🇯🇵 日本 V1')?.clientDisconnects24h, 2)
+
+    // Incremental scan (watermarkMs > 0) must NEVER activate coreCoverageSpans, even across long idle sessions.
+    const incrWindow = openEventWindow(ledger, NOON + 12 * 60 * 60_000, [[NOON + 11 * 60 * 60_000, NOON + 12 * 60 * 60_000]])
+    assert.equal(incrWindow.coreCoverageSpans, undefined)
+  })
 })

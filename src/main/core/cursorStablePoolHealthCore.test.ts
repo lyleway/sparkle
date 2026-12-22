@@ -12,6 +12,7 @@ import {
   CURSOR_HEALTH_SETTLE_MS,
   CURSOR_HEALTH_WINDOW_MS,
   formatContinuousDuration,
+  formatCursorUptimeTooltip,
   sortPoolMembersByEvidence
 } from './cursorStablePoolHealthCore'
 
@@ -340,5 +341,67 @@ describe('formatContinuousDuration', () => {
     assert.equal(formatContinuousDuration((3 * 60 + 20) * 60_000), '3h 20m')
     assert.equal(formatContinuousDuration(24 * 60 * 60_000), '1d')
     assert.equal(formatContinuousDuration((2 * 24 + 5) * 60 * 60_000), '2d 5h')
+  })
+})
+
+describe('formatCursorUptimeTooltip', () => {
+  it('renders start clock, stability tier, weighted stats, and 24h real disruptions honestly', () => {
+    const baseMs = new Date(2026, 11, 22, 9, 33, 0).getTime()
+    assert.equal(
+      formatCursorUptimeTooltip({
+        activeNode: '稳定池·🇯🇵 日本 V1',
+        originalName: '🇯🇵 日本 V1',
+        sinceMs: baseMs
+      }),
+      '自 09:33 起连续运行'
+    )
+    assert.equal(
+      formatCursorUptimeTooltip({
+        activeNode: '稳定池·🇯🇵 日本 V1',
+        originalName: '🇯🇵 日本 V1',
+        sinceMs: baseMs,
+        tier: 'proven',
+        attempts: 352,
+        failures: 0,
+        failureRate: 0,
+        evictions24h: 0,
+        clientDisconnects24h: 0
+      }),
+      '自 09:33 起连续运行 · 稳健 · 近期 352 次 / 0 失败 (0.00%) · 24h 零实损'
+    )
+    assert.equal(
+      formatCursorUptimeTooltip({
+        activeNode: '稳定池·🇺🇸 美国 02',
+        originalName: '🇺🇸 美国 02',
+        sinceMs: baseMs,
+        tier: 'bad',
+        attempts: 48,
+        failures: 12,
+        failureRate: 0.25,
+        evictions24h: 1,
+        clientDisconnects24h: 2
+      }),
+      '自 09:33 起连续运行 · 异常 · 近期 48 次 / 12 失败 (25.00%) · 24h 强换 1 / 断连 2'
+    )
+    assert.equal(
+      formatCursorUptimeTooltip({
+        activeNode: '稳定池·日本JP-HY2',
+        originalName: '日本JP-HY2',
+        sinceMs: baseMs,
+        tier: 'unknown',
+        attempts: 20,
+        clientDisconnects24h: 1
+      }),
+      '自 09:33 起连续运行 · 观察中 · 近期 20 次 / 0 失败 (0.00%) · 24h 强换 0 / 断连 1'
+    )
+    assert.equal(
+      formatCursorUptimeTooltip({
+        activeNode: '稳定池·日本JP-HY2',
+        originalName: '日本JP-HY2',
+        sinceMs: baseMs,
+        evictions24h: 2
+      }),
+      '自 09:33 起连续运行 · 24h 强换 2 / 断连 0'
+    )
   })
 })

@@ -811,5 +811,67 @@ describe('cursorNodeEvidenceStore', () => {
       assert.equal(persisted().poolEvictions['日本JP-HY2'], undefined)
       assert.equal(persisted().poolEvictions['韩国 01'], undefined)
     })
+
+    it('drops pre-trim historical disconnects during cold rebuild instead of blaming stale pre-trim app pins', async () => {
+      const coreHeadMs = NOW - 60 * 60_000
+      const stalePinMs = NOW - 24 * 60 * 60_000
+      const preTrimDiscMs = NOW - 4 * 60 * 60_000
+      const postTrimDiscMs = NOW - 10 * 60_000
+      const formatLocalTs = (ms: number): string => {
+        const d = new Date(ms)
+        const pad = (n: number, w = 2): string => String(n).padStart(w, '0')
+        return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}.${pad(d.getMilliseconds(), 3)}`
+      }
+
+      writeLog(
+        'core-2026-12-12.log',
+        [
+          `time="${stamp(NOW - 30 * 60 * 60_000)}" level=info msg="[TCP] 198.18.0.1:44001(Cursor Helper) --> api2.cursor.sh:443 match ProcessPathRegex(^/Applications/Cursor主\\\\.app/) using 🎯 Cursor 主专用[稳定池·🇯🇵 日本 02]"`
+        ],
+        (NOW - 28 * 60 * 60_000) / 1000
+      )
+      writeLog(
+        'app-2026-12-13.log',
+        [
+          `${new Date(stalePinMs).toISOString()} [CursorStablePool]: [🎯 Cursor 主专用] pinned 韩国KR-HY2`
+        ],
+        NOW / 1000
+      )
+      writeLog(
+        'core-2026-12-14.log',
+        [
+          `time="${stamp(coreHeadMs)}" level=info msg="[TCP] 198.18.0.1:45001(Cursor Helper) --> api2.cursor.sh:443 match ProcessPathRegex(^/Applications/Cursor主\\\\.app/) using 🎯 Cursor 主专用[稳定池·🇯🇵 日本 V1]"`
+        ],
+        NOW / 1000
+      )
+      const hostDir = path.join(
+        root,
+        'Cursor-Zhu-data',
+        'logs',
+        '20261214T080000',
+        'window1',
+        'exthost',
+        'anysphere.cursor-agent-host'
+      )
+      mkdirSync(hostDir, { recursive: true })
+      const clientLog = path.join(hostDir, 'Cursor Agent Host.trim.log')
+      writeFileSync(
+        clientLog,
+        [
+          `${formatLocalTs(preTrimDiscMs - 300_000)} [info] Selected Agent Host turn runtime {"generationUUID":"11111111-1111-4111-8111-111111111111"}`,
+          `${formatLocalTs(preTrimDiscMs)} [warning] [AGENT_ERROR_DIAGNOSTICS] requestId=11111111-1111-4111-8111-111111111111 decision=THROW RetriableError {"decision":"THROW RetriableError","transportFailureKind":"socket_reset","stallAborted":false,"abortOrigin":"none","connectCode":"Unavailable"}`,
+          `${formatLocalTs(postTrimDiscMs - 300_000)} [info] Selected Agent Host turn runtime {"generationUUID":"22222222-2222-4222-8222-222222222222"}`,
+          `${formatLocalTs(postTrimDiscMs)} [warning] [AGENT_ERROR_DIAGNOSTICS] requestId=22222222-2222-4222-8222-222222222222 decision=THROW RetriableError {"decision":"THROW RetriableError","transportFailureKind":"socket_reset","stallAborted":false,"abortOrigin":"none","connectCode":"Unavailable"}`
+        ].join('\n') + '\n',
+        'utf8'
+      )
+      utimesSync(clientLog, NOW / 1000, NOW / 1000)
+
+      const evidence = await refresh()
+      // 裁剪盲区内的 12-21 10:26 型历史断连绝不跨日嫁祸 韩国KR-HY2
+      assert.equal(evidence.get('韩国KR-HY2'), undefined)
+      // core 覆盖区间内的真实断连依然精准归属 🇯🇵 日本 V1
+      assert.equal(evidence.get('🇯🇵 日本 V1')?.clientDisconnects24h, 1)
+    })
   })
 })

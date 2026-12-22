@@ -224,7 +224,9 @@ describe('cursorStablePoolHealthRuntime', () => {
       tier: 'proven',
       failureRate: 0.001,
       upperBound: 0.0015,
-      attempts: 1000
+      attempts: 1000,
+      evictions24h: 0,
+      clientDisconnects24h: 1
     })
     const status = runtime.getCursorPoolStatus(now)
     assert.deepEqual(status[CURSOR_DEDICATED_GROUP_NAME], {
@@ -234,7 +236,9 @@ describe('cursorStablePoolHealthRuntime', () => {
       attempts: 1000,
       failures: 1,
       failureRate: 0.001,
-      tier: 'proven'
+      tier: 'proven',
+      evictions24h: 0,
+      clientDisconnects24h: 1
     })
     assert.deepEqual(status[CURSOR_LATEST_DEDICATED_GROUP_NAME], {
       activeNode: KR,

@@ -35,6 +35,7 @@ import {
   pruneEvidenceLedger,
   recordCursorLogEvent,
   scoreNodeEvidence,
+  type CoreCoverageSpan,
   type EvidenceLedger,
   type NodeEvidence,
   type ScanPosition
@@ -193,11 +194,23 @@ export async function readLogFileTailInit(
  * 开头与上次不同、或文件比上次读到的位置还短，说明它被裁剪、截断或同名重建过，旧位置已不可信，只能从头读。
  * 读取结束后复核开头：若中途恰好撞上原地裁剪，不提交撕裂结果，立即按新开头重读一次。
  */
+function extractCoreLineMs(line: string): number | undefined {
+  if (!line.startsWith('time="')) return undefined
+  const end = line.indexOf('"', 6)
+  if (end <= 6) return undefined
+  const atMs = Date.parse(line.slice(6, end))
+  return Number.isFinite(atMs) ? atMs : undefined
+}
+
 export async function scanLogFile(
   source: LogSourceFile,
   known: ScanPosition | undefined,
   onLine?: (line: string) => void
-): Promise<{ position: ScanPosition | undefined; events: CursorLogEvent[] }> {
+): Promise<{
+  position: ScanPosition | undefined
+  events: CursorLogEvent[]
+  lineSpan?: CoreCoverageSpan
+}> {
   let handle: Awaited<ReturnType<typeof open>> | undefined
   try {
     handle = await open(source.filePath, 'r')
@@ -208,8 +221,14 @@ export async function scanLogFile(
         attempt === 0 && known?.head === headBefore && known.offset <= size ? known.offset : 0
       const events: CursorLogEvent[] = []
       const pendingLines: string[] | undefined = onLine ? [] : undefined
+      let firstDatedLine: string | undefined
+      let lastDatedLine: string | undefined
       const consumed = await readLogFileChunkedLines(handle, from, size, (line) => {
         pendingLines?.push(line)
+        if (line.startsWith('time="')) {
+          firstDatedLine ??= line
+          lastDatedLine = line
+        }
         const event = source.parse(line)
         if (event) {
           events.push(event)
@@ -222,7 +241,17 @@ export async function scanLogFile(
             onLine(line)
           }
         }
-        return { position: { offset: consumed, head: headBefore }, events }
+        const firstMs = firstDatedLine ? extractCoreLineMs(firstDatedLine) : undefined
+        const lastMs = lastDatedLine ? extractCoreLineMs(lastDatedLine) : undefined
+        const lineSpan: CoreCoverageSpan | undefined =
+          firstMs !== undefined && lastMs !== undefined && lastMs >= firstMs
+            ? [firstMs, lastMs]
+            : undefined
+        return {
+          position: { offset: consumed, head: headBefore },
+          events,
+          ...(lineSpan ? { lineSpan } : {})
+        }
       }
       // 读取途中发生了原地裁剪：丢弃本轮未提交的事件，用最新文件大小重读一次
       size = (await stat(source.filePath)).size
@@ -247,7 +276,6 @@ async function absorbNewLogLines(
   h2DiagPath?: string
 ): Promise<boolean> {
   const watermarkBefore = ledger.watermarkMs
-  const window = openEventWindow(ledger, nowMs)
   let changed = false
   let h2Diag: CursorH2CloseDiagIndex | undefined
   const [coreFiles, clientFiles, appFiles] = await Promise.all([
@@ -264,17 +292,24 @@ async function absorbNewLogLines(
   }
   const sources = [...coreFiles, ...clientFiles, ...appFiles]
   const batch: CursorLogEvent[] = []
-  for (const source of sources) {
+  const coreSpans: CoreCoverageSpan[] = []
+  for (let i = 0; i < sources.length; i += 1) {
+    const source = sources[i]
+    const isCoreSource = i < coreFiles.length
     const known = ledger.scanned[source.key]
-    const { position, events } = await scanLogFile(source, known)
+    const { position, events, lineSpan } = await scanLogFile(source, known)
     for (const event of events) {
       batch.push(event)
+    }
+    if (isCoreSource && lineSpan) {
+      coreSpans.push(lineSpan)
     }
     if (position && !(known && position.offset === known.offset && position.head === known.head)) {
       ledger.scanned[source.key] = position
       changed = true
     }
   }
+  const window = openEventWindow(ledger, nowMs, coreSpans)
   // 核心日志与 Cursor 客户端日志统一按时间排序喂入，确保 client-disconnect 能精准归属到当时活跃的出口节点
   batch.sort((a, b) => a.atMs - b.atMs || EVENT_KIND_ORDER[a.kind] - EVENT_KIND_ORDER[b.kind])
   for (const event of batch) {

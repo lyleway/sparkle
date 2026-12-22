@@ -1,6 +1,6 @@
 // [INPUT] cursorNodeEvidenceSchema::ActivePoolPin/GroupLastRoute/RouteHistoryEntry (POS: 节点稳定度台账的数据结构与反序列化校验) ·
 //         cursorProxyGroup::CURSOR_DEDICATED_GROUP_NAMES/SINGLE_CURSOR_DEDICATED_GROUP_NAME (POS: Sparkle 分组命名唯一出处)
-// [OUTPUT] ATTRIBUTION_WINDOW_MS · POST_SWITCH_SETTLE_GRACE_MS · CONNECTION_BIRTH_SWITCH_MARGIN_MS · MAX_ROUTE_HISTORY_PER_GROUP · BirthRouteLookup · isWithinAttributionWindow · isInPostSwitchSettleGrace · isInPinSettleGrace · recordRouteHistoryTransition · isImmediatePreviousRouteLeaf · resolveRouteAtBirth · getGroupLastSwitchAtMs · pruneRouteHistory · resolveClientDisconnectLeaf · updateGroupLastRoute · pruneExpiredRouteGrace
+// [OUTPUT] ATTRIBUTION_WINDOW_MS · POST_SWITCH_SETTLE_GRACE_MS · CONNECTION_BIRTH_SWITCH_MARGIN_MS · MAX_ROUTE_HISTORY_PER_GROUP · CORE_COVERAGE_JOIN_GAP_MS · CoreCoverageSpan · BirthRouteLookup · isWithinAttributionWindow · isInPostSwitchSettleGrace · isInPinSettleGrace · mergeCoreCoverageSpans · isInCoreCoverage · isUncoveredColdDisconnect · recordRouteHistoryTransition · isImmediatePreviousRouteLeaf · resolveRouteAtBirth · getGroupLastSwitchAtMs · pruneRouteHistory · resolveClientDisconnectLeaf · updateGroupLastRoute · pruneExpiredRouteGrace
 // [POS] 节点稳定度台账的分组路由追踪与客户端断连归属纯逻辑：维护每组最近路由、60 秒切叶站稳期与按组有界切叶历史（`routeHistory`），
 //       有连接出生时刻（`bornAtMs`）时按建连当时真实节点归因（切换后 5 秒握手重叠区保守丢弃不误伤新节点），杜绝无损切组后滞留老连接嫁祸新接盘节点。
 
@@ -21,6 +21,11 @@ export const POST_SWITCH_SETTLE_GRACE_MS = 60_000
 export const CONNECTION_BIRTH_SWITCH_MARGIN_MS = 5_000
 /** 单分组切叶历史保留条数上限：按切叶去重后单日通常仅数条，64 条足以覆盖数天高频波动且内存有界。 */
 export const MAX_ROUTE_HISTORY_PER_GROUP = 64
+/** 相邻核心日志文件合并为同一连续覆盖区间的最大重启空档（5 分钟，覆盖常规内核重启而非跨小时头部裁剪断层）。 */
+export const CORE_COVERAGE_JOIN_GAP_MS = 5 * 60_000
+
+/** 一段连续的 `core-*.log` 时间覆盖区间 `[fromMs, toMs]`（用于冷重建识别头部裁剪盲区）。 */
+export type CoreCoverageSpan = readonly [fromMs: number, toMs: number]
 
 export type BirthRouteLookup =
   | { readonly status: 'resolved'; readonly leaf: string }
@@ -42,6 +47,80 @@ export function isInPostSwitchSettleGrace(route: GroupLastRoute, atMs: number): 
 
 export function isInPinSettleGrace(pin: ActivePoolPin, atMs: number): boolean {
   return atMs >= pin.atMs && atMs - pin.atMs <= POST_SWITCH_SETTLE_GRACE_MS
+}
+
+/** 合并各 `core-*.log` 的覆盖区间：常规内核重启（≤5 分钟）拼接为连续区间，跨小时头部裁剪断层保持分离；末段延伸至 `ceilingMs` 覆盖实时活跃尾部。 */
+export function mergeCoreCoverageSpans(
+  rawSpans: readonly CoreCoverageSpan[],
+  ceilingMs: number
+): CoreCoverageSpan[] {
+  const valid = rawSpans
+    .filter(([from, to]) => Number.isFinite(from) && Number.isFinite(to) && to >= from)
+    .sort((a, b) => a[0] - b[0] || a[1] - b[1])
+  if (valid.length === 0) {
+    return []
+  }
+  const merged: [number, number][] = [[valid[0][0], valid[0][1]]]
+  for (let i = 1; i < valid.length; i += 1) {
+    const [from, to] = valid[i]
+    const last = merged[merged.length - 1]
+    if (from - last[1] <= CORE_COVERAGE_JOIN_GAP_MS) {
+      last[1] = Math.max(last[1], to)
+    } else {
+      merged.push([from, to])
+    }
+  }
+  const tail = merged[merged.length - 1]
+  tail[1] = Math.max(tail[1], ceilingMs)
+  return merged
+}
+
+/** 判断时间戳是否落在冷重建核心日志覆盖区间内（增量扫描未提供区间时始终返回 true）。 */
+export function isInCoreCoverage(
+  spans: readonly CoreCoverageSpan[] | undefined,
+  atMs: number
+): boolean {
+  if (!spans || spans.length === 0) {
+    return true
+  }
+  return spans.some(([from, to]) => atMs >= from && atMs <= to)
+}
+
+/** 冷重建遇到被头部裁剪的 `core-*.log` 时，落在裁剪盲区、跨断层建连或所在连续区间内尚无本组核心路由确认的历史断连一律保守丢弃。 */
+export function isUncoveredColdDisconnect(
+  lastRoute: Readonly<Record<string, GroupLastRoute>>,
+  routeHistory: Readonly<Record<string, readonly RouteHistoryEntry[]>>,
+  atMs: number,
+  group: string | undefined,
+  bornAtMs: number | undefined,
+  coreCoverageSpans: readonly CoreCoverageSpan[] | undefined
+): boolean {
+  if (!coreCoverageSpans || coreCoverageSpans.length === 0) {
+    return false
+  }
+  const startMs = bornAtMs ?? atMs
+  const span = coreCoverageSpans.find(([from, to]) => startMs >= from && atMs <= to)
+  if (!span) {
+    return true
+  }
+  if (!group) {
+    return false
+  }
+  const groupRoute = lastRoute[group] ?? lastRoute[SINGLE_CURSOR_DEDICATED_GROUP_NAME]
+  if (!groupRoute || groupRoute.atMs < span[0]) {
+    return true
+  }
+  const entries = bornAtMs !== undefined ? routeHistory[group] : undefined
+  if (entries && entries.length >= 2 && bornAtMs !== undefined) {
+    let idx = entries.length - 1
+    while (idx > 0 && entries[idx][0] > bornAtMs) {
+      idx -= 1
+    }
+    if (entries[idx][0] < span[0] && idx < entries.length - 1) {
+      return true
+    }
+  }
+  return false
 }
 
 /** 仅当分组出口节点实际变化时追加切叶历史；保持单调并按上限裁剪。 */

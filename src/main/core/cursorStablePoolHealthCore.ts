@@ -1,6 +1,6 @@
 // [INPUT] cursorNodeEvidenceCore::sortByEvidence/NodeEvidence (POS: 节点稳定度台账证据排序纯逻辑) ·
 //         cursorStablePoolCore::originalNodeNameOf (POS: Cursor 稳定池的纯逻辑)
-// [OUTPUT] CURSOR_HEALTH_SETTLE_MS · CURSOR_HEALTH_WINDOW_MS · CURSOR_HEALTH_DIAL_BURST_WINDOW_MS · CURSOR_HEALTH_DIAL_BURST_THRESHOLD · CURSOR_HEALTH_MIN_DEGRADED_FAILURES · CURSOR_HEALTH_FAST_PROBE_FAILURES · CURSOR_HEALTH_QUARANTINE_MS · CURSOR_HEALTH_JITTER_QUARANTINE_MS · CursorDegradedReason · CursorHealthVerdict · CursorActiveSnapshot · CursorPoolHealthTracker · sortPoolMembersByEvidence · createCursorPoolHealthTracker · formatContinuousDuration
+// [OUTPUT] CURSOR_HEALTH_SETTLE_MS · CURSOR_HEALTH_WINDOW_MS · CURSOR_HEALTH_DIAL_BURST_WINDOW_MS · CURSOR_HEALTH_DIAL_BURST_THRESHOLD · CURSOR_HEALTH_MIN_DEGRADED_FAILURES · CURSOR_HEALTH_FAST_PROBE_FAILURES · CURSOR_HEALTH_QUARANTINE_MS · CURSOR_HEALTH_JITTER_QUARANTINE_MS · CursorDegradedReason · CursorHealthVerdict · CursorActiveSnapshot · CursorPoolHealthTracker · sortPoolMembersByEvidence · createCursorPoolHealthTracker · formatContinuousDuration · formatCursorUptimeTooltip
 // [POS] Cursor 稳定池三组独立实时数据面自愈与连续运行时长纯逻辑（零 IO、零时钟、全内存）：
 //       1) 跟踪各 Cursor 专用组当前激活出口的连续在位起点（换节点或内核重置即归零）；
 //       2) 在站稳期（60s）后对内核拨号失败按 15 秒突发窗去重：单次突发 ≥ 2 条时立刻下发 `probe-now` 触发两轮独立复测（2–3 秒瞬抖零误切，真死秒切），
@@ -368,4 +368,31 @@ export function formatContinuousDuration(elapsedMs: number): string {
   const days = Math.floor(totalHours / 24)
   const hours = totalHours % 24
   return hours > 0 ? `${days}d ${hours}h` : `${days}d`
+}
+
+const TIER_LABELS: Readonly<Record<'proven' | 'unknown' | 'bad', string>> = {
+  proven: '稳健',
+  unknown: '观察中',
+  bad: '异常'
+}
+
+/** 组装 `CursorUptimeBadge` 悬停提示：起算时刻 + 稳定度分档 + 近期路由/失败 + 24h 真实强换/孤立断连实损。 */
+export function formatCursorUptimeTooltip(status: CursorPoolStatus): string {
+  const date = new Date(status.sinceMs)
+  const clock = `${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`
+  const parts: string[] = [`自 ${clock} 起连续运行`]
+  if (status.tier) {
+    parts.push(TIER_LABELS[status.tier])
+  }
+  if (typeof status.attempts === 'number' && status.attempts > 0) {
+    const fails = status.failures ?? 0
+    const pct = ((status.failureRate ?? 0) * 100).toFixed(2)
+    parts.push(`近期 ${status.attempts} 次 / ${fails} 失败 (${pct}%)`)
+  }
+  if (status.evictions24h !== undefined || status.clientDisconnects24h !== undefined) {
+    const ev = status.evictions24h ?? 0
+    const disc = status.clientDisconnects24h ?? 0
+    parts.push(ev === 0 && disc === 0 ? '24h 零实损' : `24h 强换 ${ev} / 断连 ${disc}`)
+  }
+  return parts.join(' · ')
 }

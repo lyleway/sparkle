@@ -112,7 +112,11 @@ export function buildCursorPoolStatus(
             attempts: Math.round(ev.attempts),
             failures: Math.round(ev.attempts * ev.failureRate),
             failureRate: ev.failureRate,
-            tier: ev.tier
+            tier: ev.tier,
+            ...(ev.evictions24h !== undefined ? { evictions24h: ev.evictions24h } : {}),
+            ...(ev.clientDisconnects24h !== undefined
+              ? { clientDisconnects24h: ev.clientDisconnects24h }
+              : {})
           }
         : {})
     }

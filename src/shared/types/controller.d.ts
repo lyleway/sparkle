@@ -296,6 +296,10 @@ interface CursorPoolStatus {
   failureRate?: number
   /** 台账稳定度分档（无记录时省略）。 */
   tier?: 'proven' | 'unknown' | 'bad'
+  /** 滚动 24 小时内经真实业务故障佐证的稳定池强换次数（无记录时省略）。 */
+  evictions24h?: number
+  /** 滚动 24 小时内单节点孤立真实客户端断连次数（无记录时省略）。 */
+  clientDisconnects24h?: number
 }
 
 /** 各 Cursor 专用组名 → 当前激活出口运行状态。 */
