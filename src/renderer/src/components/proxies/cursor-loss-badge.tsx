@@ -18,7 +18,12 @@ const CursorLossBadge: React.FC<Props> = ({ summary }) => {
   const colorClass = isSevere
     ? 'text-danger-600 dark:text-danger-400'
     : 'text-warning-600 dark:text-warning-400'
-  const badgeText = summary.count72h > 0 ? `· 损 ${summary.count72h}` : `· 宕 ${outages72h}`
+  const badgeText =
+    summary.count72h > 0 && outages72h > 0
+      ? `· 损 ${summary.count72h}/宕 ${outages72h}`
+      : summary.count72h > 0
+        ? `· 损 ${summary.count72h}`
+        : `· 宕 ${outages72h}`
 
   return (
     <span

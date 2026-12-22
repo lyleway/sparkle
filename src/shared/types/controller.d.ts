@@ -300,6 +300,8 @@ interface CursorPoolStatus {
   evictions24h?: number
   /** 滚动 24 小时内单节点孤立真实客户端断连次数（无记录时省略）。 */
   clientDisconnects24h?: number
+  /** 滚动 24 小时内全系统代理传输层宕机波段或稳定池 3 轮连死踢出次数（为 0 时省略）。 */
+  outages24h?: number
 }
 
 /** 各 Cursor 专用组名 → 当前激活出口运行状态。 */

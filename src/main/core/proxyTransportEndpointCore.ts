@@ -12,12 +12,12 @@ const IGNORED_GROUPS = new Set(['DIRECT', '🎯 全球直连', '🍎 苹果服�
 
 /** 离线核心日志行前缀时间戳与 payload 拆分。 */
 const CORE_LOG_LINE = /^time="([^"]+)" level=warning msg="(.+)"$/
-/** `[TCP] dial <group> (match <rule>) <src>(<proc>) --> <dstHost>:<dstPort> error: <err>` */
+/** `[TCP] dial <group> (match <rule>) <src>[(<proc>)] --> <dstHost>:<dstPort> error: <err>` */
 const TCP_DIAL_PAYLOAD =
-  /^\[TCP\] dial (.+?) \(match .*?\) (\d{1,3}(?:\.\d{1,3}){3}:\d+)\(.*?\) --> ([^\s:]+):(\d+) error: (.+)$/
-/** 仅匹配明确的代理服务器传输层不可达错误，排除目标站点 403/502 或证书校验错误。 */
+  /^\[TCP\] dial (.+?) \(match .*?\) (\d{1,3}(?:\.\d{1,3}){3}:\d+)(?:\(.*?\))? --> ([^\s:]+):(\d+) error: (.+)$/
+/** 仅匹配明确的代理服务器传输层不可达错误（必含代理层前缀 `failed to create session:` 或 `connect error:`），彻底隔离 `DIRECT` 组目标站超时与目标 HTTP/证书错。 */
 const PROXY_TRANSPORT_ERROR_RE =
-  /(?:failed to create session:|connect error:\s*(?:dial tcp |context deadline exceeded|unexpected EOF|EOF|i\/o timeout|connect:\s*connection refused)|dial tcp [^:]+:\d+:\s*(?:i\/o timeout|connect:\s*connection refused))/i
+  /(?:failed to create session:|connect error:\s*(?:dial tcp |read tcp |context deadline exceeded|unexpected EOF|EOF|i\/o timeout|connect:\s*connection refused))/i
 /** 从 `error:` 子串提取代理服务器端点（兼容 IPv4 / 域名 / `[IPv6]`）。 */
 const ERROR_ENDPOINT_RE =
   /(?:dial tcp |read tcp [^ ]+->|^|\s)(\[[0-9a-fA-F:]+\]|[a-zA-Z0-9.-]+):(\d+)(?:: | connect error:)/
@@ -147,7 +147,11 @@ export function extractProxyDialErrorNode(
   dstPort: number,
   index: ProxyEndpointIndex | undefined
 ): string | undefined {
-  if (!index || (index.exactByEndpoint.size === 0 && index.uniqueDomainPort.size === 0)) {
+  if (
+    !index ||
+    (index.exactByEndpoint.size === 0 && index.uniqueDomainPort.size === 0) ||
+    !PROXY_TRANSPORT_ERROR_RE.test(errText)
+  ) {
     return undefined
   }
   const endpoint = extractProxyDialErrorEndpoint(errText, dstHost, dstPort)

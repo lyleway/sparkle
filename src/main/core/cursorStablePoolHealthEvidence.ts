@@ -130,7 +130,8 @@ export function buildCursorPoolStatus(
             ...(ev.evictions24h !== undefined ? { evictions24h: ev.evictions24h } : {}),
             ...(ev.clientDisconnects24h !== undefined
               ? { clientDisconnects24h: ev.clientDisconnects24h }
-              : {})
+              : {}),
+            ...(ev.outages24h && ev.outages24h > 0 ? { outages24h: ev.outages24h } : {})
           }
         : {})
     }

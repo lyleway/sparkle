@@ -10,7 +10,7 @@
 //         tcpDialFailureCore::LOCAL_NETWORK_GRACE_MS (POS: 本机 IPv4 断网恢复宽限窗唯一出处)
 // [OUTPUT] EvidenceLedger · NodeTally · DialBurstState · GroupLastRoute · RouteHistoryEntry · ActivePoolPin · PendingConfirmedDead · PendingProbeEviction · RecentClientDisconnect · ScanPosition · EventWindow · EvidenceTier · NodeEvidence ·
 //          BAD_RECENT_DAYS · PROVEN_EVICTION_COOLDOWN_DAYS · CORRELATED_DISCONNECT_WINDOW_MS · CONNECTION_BIRTH_SWITCH_MARGIN_MS · DIAL_BURST_CAP_PER_WINDOW · EVICTION_FAILURE_WEIGHT · LOCAL_NETWORK_GRACE_MS · MIN_EVICTION_EVENTS_FOR_BAD · POST_SWITCH_SETTLE_GRACE_MS · EVICTION_CORROBORATION_WINDOW_MS · SAME_NODE_REPIN_FALSE_EVICTION_MS · LOSS_WINDOW_24H_MS · BAD_LOSS_THRESHOLD_24H · BAD_LOSS_THRESHOLD_72H · BAD_OUTAGE_THRESHOLD_24H · BAD_OUTAGE_THRESHOLD_72H · SOLID_MAX_LOSSES_72H · EVICTION_RETENTION_MS · GOOD_MAX_FAILURE_RATE · SINGLE_FAILURE_BUCKET2_MAX_RATE ·
-//          emptyEvidenceLedger · openEventWindow · recordCursorLogEvent · recordOutageEpisode · pruneEvidenceLedger · hasActiveBurstBan · scoreNodeEvidence · isSolidEvidence · isHealthyReplacementEvidence · rankByEvidence · sortByEvidence · parseEvidenceLedger
+//          emptyEvidenceLedger · openEventWindow · recordCursorLogEvent · recordOutageEpisode · pruneEvidenceLedger · hasActiveBurstBan · isOutageDegradedEvidence · scoreNodeEvidence · isSolidEvidence · isHealthyReplacementEvidence · rankByEvidence · sortByEvidence · parseEvidenceLedger
 // [POS] 节点稳定度台账的事件分发与窗口门禁纯逻辑（v19）：把路由（同步维护按组切叶历史 `routeHistory`）、拨号失败（优先端点精确归因消除切后误杀，30 秒单窗限额防并发端口放大，守卫本机断网 30 秒恢复宽限窗）、全系统代理传输层宕机波段与稳定池 3 轮连死踢出（统一幂等写入 `outageEpisodes`）、客户端断连（优先按 `bornAtMs` 回溯真实建连节点、±60 秒跨节点免责与滞留老连接防双记）与稳定池钉住/强换事件写入台账，并统一转出 schema 与 score 入口。
 
 import {
@@ -90,6 +90,7 @@ export {
   GOOD_MAX_FAILURE_RATE,
   hasActiveBurstBan,
   isHealthyReplacementEvidence,
+  isOutageDegradedEvidence,
   isSolidEvidence,
   LOSS_WINDOW_24H_MS,
   MIN_EVICTION_EVENTS_FOR_BAD,

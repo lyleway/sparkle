@@ -26,6 +26,7 @@ import {
   RETIRE_TTL_MS,
   type PoolState
 } from './cursorStablePoolState'
+import { HOST_CIRCUIT_OPEN_MS } from './proxyTransportOutageCore'
 
 describe('maintainCursorStablePool: building the pool', () => {
   it('fills every seat strictly by stability rank and failure-domain diversity without region bias', async () => {
@@ -1623,7 +1624,7 @@ describe('maintainCursorStablePool: real-IP domain deduplication, protocol-agnos
       'must not even probe open-circuit host when healthy candidate exists'
     )
 
-    // 2) 非空池当仅剩熔断主机候选时，绝不硬塞熔断主机入池
+    // 2) 非空池当仅剩熔断主机候选时，绝不硬塞熔断主机入池，且进入 5m 精准冷却（不触发 15s 空转 bootstrap 重试）
     const nonEmptyOnlyCircuit = worldOf({
       catalog: catalogOf(
         entry('TCP-A', 'a.example.com', 'trojan'),
@@ -1634,8 +1635,10 @@ describe('maintainCursorStablePool: real-IP domain deduplication, protocol-agnos
       livenessProbe: livenessOf({ 'TCP-A': true }),
       openCircuitHosts: new Set(['dying.example.com'])
     })
-    await run(nonEmptyOnlyCircuit)
+    const circuitOutcome = await run(nonEmptyOnlyCircuit)
     assert.deepEqual(membersOf(nonEmptyOnlyCircuit), ['TCP-A'])
+    assert.equal(circuitOutcome.memory.fillRetryAtMs, START + HOST_CIRCUIT_OPEN_MS)
+    assert.equal(circuitOutcome.needsBootstrapRetry, false)
 
     // 3) 空池极小单机订阅：全部候选在熔断主机上时软回退兜底，不留 0/6 空池
     const emptyFallback = worldOf({
@@ -1645,5 +1648,16 @@ describe('maintainCursorStablePool: real-IP domain deduplication, protocol-agnos
     })
     await run(emptyFallback)
     assert.deepEqual(membersOf(emptyFallback), ['CIRCUIT-1'])
+
+    // 4) 仅在位老成员位于熔断主机上、已无其它未入池候选时，绝不误判 circuit-blocked
+    const memberOnlyCircuit = worldOf({
+      catalog: catalogOf(entry('CIRCUIT-1', 'dying.example.com', 'trojan')),
+      ranked: ['CIRCUIT-1'],
+      stored: poolOf(['CIRCUIT-1']),
+      livenessProbe: livenessOf({ 'CIRCUIT-1': true }),
+      openCircuitHosts: new Set(['dying.example.com'])
+    })
+    const memberOnlyOutcome = await run(memberOnlyCircuit)
+    assert.equal(memberOnlyOutcome.memory.fillRetryAtMs, 0)
   })
 })

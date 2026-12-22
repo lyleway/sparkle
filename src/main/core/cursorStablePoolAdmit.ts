@@ -1,5 +1,6 @@
 // [INPUT] cursorStablePoolCore::CURSOR_POOL_MAX_ADMISSION_DELAY_MS/CURSOR_POOL_MAX_CANDIDATES/CURSOR_POOL_MAX_NON_UDP_PROBES_PER_SEAT/CURSOR_STABLE_POOL_SIZE/MAX_UDP_POOL_SEATS/countUdpPoolMembers/hasRemainingNonUdpCandidates/planPoolAdmissions/PoolCandidate/PoolWalkOutcome (POS: Cursor 稳定池候选规划与 UDP/TCP 上限不变量) ·
-//         cursorStablePoolState::admitMember/PoolState (POS: 稳定池状态转移)
+//         cursorStablePoolState::admitMember/PoolState (POS: 稳定池状态转移) ·
+//         proxyTransportOutageCore::HOST_CIRCUIT_OPEN_MS (POS: 物理入口短路熔断避让时长)
 // [OUTPUT] AdmitStep · AdmitOptions · AdmissionContext · admitNext · fillSeats
 // [POS] Cursor 稳定池三档渐进准入编排（纯依赖注入、零 IO）：
 //       1) 严守 UDP/QUIC 上限：先按批试不同 IP 域非 UDP，再试同域非 UDP（单席上限 CURSOR_POOL_MAX_NON_UDP_PROBES_PER_SEAT = 16，防前 8 个 TCP 失效就放弃后续 TCP）；
@@ -19,6 +20,7 @@ import {
   type PoolWalkOutcome
 } from './cursorStablePoolCore'
 import { admitMember, type PoolState } from './cursorStablePoolState'
+import { HOST_CIRCUIT_OPEN_MS } from './proxyTransportOutageCore'
 
 const FILL_RETRY_COOLDOWN_MS = 2 * 60 * 60 * 1000
 const FILL_EMPTY_RETRY_COOLDOWN_MS = 10 * 60 * 1000
@@ -27,6 +29,7 @@ export type AdmitStep =
   | { readonly kind: 'admitted'; readonly node: string; readonly detail: string; readonly state: PoolState }
   | { readonly kind: 'exhausted' }
   | { readonly kind: 'empty' }
+  | { readonly kind: 'circuit-blocked' }
   | { readonly kind: 'blocked' }
 
 export interface AdmitOptions {
@@ -344,12 +347,18 @@ export async function admitNext(
   const logAdmission = options.logAdmission ?? true
   const allowUdpFallback = options.allowUdpFallback ?? true
   const members = context.memberCandidates(state)
+  const memberNames = new Set(state.members.map((member) => member.name))
   const baseExcluded = new Set([...Object.keys(state.retiredAtMs), ...extraExcluded])
   const circuitOpenExcluded = new Set(baseExcluded)
   let hasCircuitOpen = false
   if (context.isHostCircuitOpen) {
     for (const candidate of ranked) {
-      if (!baseExcluded.has(candidate.name) && context.isHostCircuitOpen(candidate.name)) {
+      if (
+        !baseExcluded.has(candidate.name) &&
+        !memberNames.has(candidate.name) &&
+        !rejected.has(candidate.name) &&
+        context.isHostCircuitOpen(candidate.name)
+      ) {
         circuitOpenExcluded.add(candidate.name)
         hasCircuitOpen = true
       }
@@ -372,6 +381,9 @@ export async function admitNext(
     !hasCircuitOpen ||
     state.members.length > 0
   ) {
+    if (primary.kind === 'empty' && hasCircuitOpen && state.members.length > 0) {
+      return { kind: 'circuit-blocked' }
+    }
     return primary
   }
   const fallback = await admitNextWithExcluded(
@@ -417,6 +429,12 @@ export async function fillSeats(
         `no candidate qualified, filling paused for ${cooldownMs / 60_000}m (${state.members.length}/${CURSOR_STABLE_POOL_SIZE} seats)`
       )
       return { state, fillRetryAtMs: context.now() + cooldownMs }
+    }
+    if (step.kind === 'circuit-blocked') {
+      await context.log(
+        `remaining candidates on open host circuits, filling paused for ${HOST_CIRCUIT_OPEN_MS / 60_000}m (${state.members.length}/${CURSOR_STABLE_POOL_SIZE} seats)`
+      )
+      return { state, fillRetryAtMs: context.now() + HOST_CIRCUIT_OPEN_MS }
     }
     return { state, fillRetryAtMs: 0 }
   }

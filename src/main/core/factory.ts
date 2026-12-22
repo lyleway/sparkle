@@ -3,6 +3,7 @@
 //         cnDirectBaseline::ensureCnDirectBaseline (POS: 国内直连兜底规则) ·
 //         config::getControledMihomoConfig/getProfileConfig/getProfile/getProfileStr… (POS: 应用 / 内核 / 订阅 / 覆写配置读写) ·
 //         corporateDirectRules::ensureCorporateDirectRules/ensureCorporateDnsPolicy (POS: 公司内网直连规则与 DNS 策略) ·
+//         cursorNodeEvidenceStore::setCursorEvidenceEndpointIndex (POS: 代理端点反查索引即时同步) ·
 //         cursorProxyGroup::CURSOR_DEDICATED_GROUP_NAME (POS: Sparkle 分组名常量与判定谓词) ·
 //         cursorRuleInjection::injectCursorDomainRules (POS: Cursor 路由规则注入) ·
 //         cursorStablePoolCore::injectCursorStablePool/resolveStablePoolMembers (POS: Cursor 稳定池的纯逻辑) ·
@@ -19,6 +20,7 @@
 //         profileGroupNormalize::collectSubscriptionGroupNames/dropUnknownGroupMembers/ensureMatchFallbackRule/removeNonSubscriptionProxyGroups… (POS: 订阅分组归一与规则目标修复) ·
 //         provider::extractProxies/setupProfileProviders/generateBaseConfigWithProvider (POS: 订阅节点 → provider 文件) ·
 //         proxyGroupOrder::orderProxyGroups (POS: 分组展示顺序与档位) ·
+//         proxyTransportEndpointCore::buildProxyEndpointIndex (POS: 订阅代理端点零冲突索引) ·
 //         quicTrafficRuleInjection::injectQuicTrafficRules (POS: QUIC / STUN 阻断规则) ·
 //         regionPriority::resolveEffectiveRegionPriority (POS: 地区优先级与地区匹配) ·
 //         regionalAutoSelectGroupsCore::buildProxyCatalog (POS: 地区 url-test 组构建) ·
@@ -79,6 +81,8 @@ import { resolveEffectiveRegionPriority } from './regionPriority'
 import { injectCursorDomainRules } from './cursorRuleInjection'
 import { injectCursorStablePool, resolveStablePoolMembers } from './cursorStablePoolCore'
 import { loadCursorStablePoolState } from './cursorStablePoolStore'
+import { setCursorEvidenceEndpointIndex } from './cursorNodeEvidenceStore'
+import { buildProxyEndpointIndex } from './proxyTransportEndpointCore'
 import { ensureCorporateDirectRules, ensureCorporateDnsPolicy } from './corporateDirectRules'
 import { ensureDomesticDirectRules } from './domesticDirectRules'
 import { ensureFakeIpRoutingIntegrity } from './fakeIpRoutingIntegrity'
@@ -246,6 +250,9 @@ async function generateProfileImpl(): Promise<void> {
   dedupeProxyGroupProviderUse(profile)
   const subscriptionGroupNames = collectSubscriptionGroupNames(currentProfile)
   const subscriptionNodes = extractProxies(currentProfile)
+  if (subscriptionNodes.length > 0) {
+    setCursorEvidenceEndpointIndex(buildProxyEndpointIndex(subscriptionNodes))
+  }
   const leafProxyNames = (subscriptionNodes as { name?: string }[])
     .map((proxy) => proxy.name)
     .filter((name): name is string => typeof name === 'string' && name.length > 0)

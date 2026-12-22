@@ -166,7 +166,7 @@ describe('extractProxyDialErrorEndpoint & parseProxyTransportDialError', () => {
         '自动选择',
         50003,
         'github.com:443',
-        'dial tcp 45.77.12.34:443: i/o timeout'
+        '45.77.12.34:443 connect error: dial tcp 45.77.12.34:443: i/o timeout'
       ),
       index,
       BASE_MS + 2000
@@ -175,23 +175,58 @@ describe('extractProxyDialErrorEndpoint & parseProxyTransportDialError', () => {
     assert.equal(unmapped?.endpointHost, '45.77.12.34')
     assert.equal(unmapped?.endpointPort, 443)
 
+    // 对称覆盖 Trojan/VLESS/VMess 的 connect error: read tcp ... connection reset by peer 以及无 (ProcessName) 告警
+    const rstWithoutProc = parseProxyTransportDialError(
+      `time="${new Date(BASE_MS + 3000).toISOString()}" level=warning msg="[TCP] dial 🔍 Google (match DomainSuffix/googleapis.com) 198.18.0.1:55468 --> play.googleapis.com:443 error: jp.tls.yytls.top:27004 connect error: read tcp 10.203.80.168:55471->3.112.245.152:27004: read: connection reset by peer"`,
+      index
+    )
+    assert.equal(rstWithoutProc?.node, '🇯🇵 日本 02')
+    assert.equal(rstWithoutProc?.endpointHost, 'jp.tls.yytls.top')
+    assert.equal(rstWithoutProc?.endpointPort, 27004)
+
     for (const ignored of [
-      coreWarningLine(BASE_MS, 'DIRECT', 1, 'a.com:443', 'dial tcp 1.2.3.4:27004: i/o timeout'),
-      coreWarningLine(BASE_MS, '🎯 全球直连', 1, 'a.com:443', 'dial tcp 1.2.3.4:27004: i/o timeout'),
-      coreWarningLine(BASE_MS, '🍎 苹果服务', 1, 'a.com:443', 'dial tcp 1.2.3.4:27004: i/o timeout'),
+      // 直连策略组（如 Ⓜ️ 微软服务 走 DIRECT）解析出目标站 IP 时的裸 dial tcp 必须严格排除，防止污染跨入口联动豁免
+      coreWarningLine(
+        BASE_MS,
+        'Ⓜ️ 微软服务',
+        55140,
+        'www.msedge.net:443',
+        'dial tcp 204.79.197.197:443: i/o timeout'
+      ),
+      coreWarningLine(
+        BASE_MS,
+        'DIRECT',
+        1,
+        'a.com:443',
+        '1.2.3.4:27004 connect error: dial tcp 1.2.3.4:27004: i/o timeout'
+      ),
+      coreWarningLine(
+        BASE_MS,
+        '🎯 全球直连',
+        1,
+        'a.com:443',
+        '1.2.3.4:27004 connect error: dial tcp 1.2.3.4:27004: i/o timeout'
+      ),
+      coreWarningLine(
+        BASE_MS,
+        '🍎 苹果服务',
+        1,
+        'a.com:443',
+        '1.2.3.4:27004 connect error: dial tcp 1.2.3.4:27004: i/o timeout'
+      ),
       coreWarningLine(
         BASE_MS,
         '__sparkle_probe__',
         1,
         'a.com:443',
-        'dial tcp 1.2.3.4:27004: i/o timeout'
+        '1.2.3.4:27004 connect error: dial tcp 1.2.3.4:27004: i/o timeout'
       ),
       coreWarningLine(
         BASE_MS,
         '🔍 Google',
         1,
         'a.com:443',
-        'dial tcp 1.2.3.4:27004: connect: network is unreachable'
+        '1.2.3.4:27004 connect error: dial tcp 1.2.3.4:27004: connect: network is unreachable'
       ),
       coreWarningLine(
         BASE_MS,

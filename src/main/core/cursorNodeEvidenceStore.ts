@@ -9,7 +9,7 @@
 //         cursorNodeEvidenceCore (POS: 节点稳定度台账的纯逻辑) ·
 //         cursorPoolNodeLossCore::buildCursorNodeLossSummaries (POS: 近 72h Cursor 真实损失记录纯汇总) ·
 //         proxyTransportOutageCore::createProxyTransportOutageTracker/ProxyEndpointIndex (POS: 代理端点精确索引与传输层宕机波段追踪器)
-// [OUTPUT] LogSourceFile · listCursorClientLogs · scanLogFile · readLogFileTailInit · setCursorEvidenceEndpointIndex · getCursorEvidenceEndpointIndex · recordLiveProxyOutageEpisode · warmCursorNodeEvidenceCache · refreshCursorNodeEvidence · getCachedCursorNodeEvidence · getCachedCursorNodeLosses · getCachedGroupLastSwitchAtMs
+// [OUTPUT] LogSourceFile · listCursorClientLogs · scanLogFile · readLogFileTailInit · setCursorEvidenceEndpointIndex · getCursorEvidenceEndpointIndex · registerCursorEvidenceEndpointIndexLoader · recordLiveProxyOutageEpisode · warmCursorNodeEvidenceCache · refreshCursorNodeEvidence · getCachedCursorNodeEvidence · getCachedCursorNodeLosses · getCachedGroupLastSwitchAtMs
 // [POS] 节点稳定度台账的 IO：增量读取 mihomo 核心日志、Cursor 客户端 `Cursor Agent Host.*.log`、`molten/logs/molten.log*`、其派生的 `agent-host-daemon/daemon.log` 与 Sparkle `app-*.log` 中的稳定池钉住起算与强制换出记录（在存在未读客户端日志时可选加载 `h2-close-diag.jsonl` 佐证活跃 TCP FIN 强拆），
 // 合并按时间排序后并入台账并落盘，给出每个节点的稳定度证据。
 // 首次运行会回填现存核心日志与近 21 天活跃 Cursor 客户端日志，之后每次只读各文件新增的完整行。
@@ -84,11 +84,15 @@ let cachedLedger: EvidenceLedger | undefined
 /** 写盘串行化：重叠的写入会交错出损坏的 JSON；排队后最后一次快照即最终内容。 */
 let persisting: Promise<void> = Promise.resolve()
 let refreshing: Promise<ReadonlyMap<string, NodeEvidence>> | undefined
-/** 活跃订阅的代理端点精确反查索引（由 `proxyTransportHealthBus` 与稳定池目录加载时注入）。 */
+/** 活跃订阅的代理端点精确反查索引（由 `factory`、`proxyTransportHealthBus` 与稳定池目录加载时注入）。 */
 let activeEndpointIndex: ProxyEndpointIndex | undefined
+/** 可选的按需端点索引加载器：防止冷重建首次扫描 `core-*.log` 时因索引尚未注入而永久丢失历史宕机波段。 */
+let endpointIndexLoader: (() => Promise<ProxyEndpointIndex | undefined>) | undefined
+/** 跨增量刷新保持的离线传输层宕机追踪器（仅冷重建时清空，防止 3 分钟宕机波段跨两次增量扫描被切碎漏抓）。 */
+const offlineOutageTracker = createProxyTransportOutageTracker()
 /** `molten.log*` 增量 `daemon.log` 路径缓存（避免每次枚举重复整读数 MB 文件，同时解除 8MB 上限）。 */
 const moltenDaemonCache = new Map<string, MoltenDaemonCacheEntry>()
-/** 离线台账与热文件枚举共享的冷会话目录缓存（超过 24h 无写入的目录每 30 分钟复查一次，减少 10x-30x 系统调用）。 */
+/** 离线台账与热文件枚举共享的冷会话目录缓存（超过 24h 无写入的历史退出目录每 30 分钟复查一次，最新活跃会话目录永不缓存）。 */
 const coldSessionCache = new Map<string, ColdSessionCacheEntry>()
 /** 离线台账增量扫描的客户端请求启动时刻缓存（`generationUUID -> atMs`，供跨扫描补齐连接出生时刻）。 */
 const clientTurnStarts = new Map<string, number>()
@@ -99,6 +103,12 @@ export function setCursorEvidenceEndpointIndex(index: ProxyEndpointIndex | undef
 
 export function getCursorEvidenceEndpointIndex(): ProxyEndpointIndex | undefined {
   return activeEndpointIndex
+}
+
+export function registerCursorEvidenceEndpointIndexLoader(
+  loader: (() => Promise<ProxyEndpointIndex | undefined>) | undefined
+): void {
+  endpointIndexLoader = loader
 }
 
 const ledgerPath = (): string => path.join(dataDir(), LEDGER_FILENAME)
@@ -305,6 +315,12 @@ async function absorbNewLogLines(
   const watermarkBefore = ledger.watermarkMs
   let changed = false
   let h2Diag: CursorH2CloseDiagIndex | undefined
+  if (!activeEndpointIndex && endpointIndexLoader) {
+    const loaded = await endpointIndexLoader().catch(() => undefined)
+    if (loaded && !activeEndpointIndex) {
+      activeEndpointIndex = loaded
+    }
+  }
   const [coreFiles, clientFiles, appFiles] = await Promise.all([
     listCoreLogs(activeEndpointIndex),
     listCursorClientLogs(nowMs, CLIENT_LOG_MAX_AGE_MS, () => h2Diag),
@@ -337,12 +353,15 @@ async function absorbNewLogLines(
     }
   }
   const window = openEventWindow(ledger, nowMs, coreSpans)
-  const outageTracker = createProxyTransportOutageTracker()
+  if (window.floorMs === 0) {
+    offlineOutageTracker.reset()
+  }
   // 核心日志与 Cursor 客户端日志统一按时间排序喂入，确保 client-disconnect 能精准归属到当时活跃的出口节点
   batch.sort((a, b) => a.atMs - b.atMs || EVENT_KIND_ORDER[a.kind] - EVENT_KIND_ORDER[b.kind])
   for (const event of batch) {
-    recordCursorLogEvent(ledger, event, window, outageTracker)
+    recordCursorLogEvent(ledger, event, window, offlineOutageTracker)
   }
+  offlineOutageTracker.prune(nowMs)
   // 日志被清理后不再保留它的读取位置，台账不会随历史文件无限增长
   const present = new Set(sources.map((source) => source.key))
   for (const name of Object.keys(ledger.scanned)) {
@@ -372,21 +391,32 @@ async function runRefresh(
   return scoreNodeEvidence(ledger, nowMs)
 }
 
-/** 实时传输哨兵捕获到节点宕机波段时立即幂等写入内存台账并异步落盘（60 分钟双向去重，绝不与离线扫描双记）。 */
-export function recordLiveProxyOutageEpisode(node: string, atMs: number): boolean {
+/**
+ * 实时传输哨兵捕获到节点宕机波段时立即幂等写入内存台账并异步落盘（60 分钟双向去重，绝不与离线扫描双记）。
+ * 当内存台账尚未预热时先完成预热再落账并执行 `onRecorded` 回调，确保订阅方永远读取到已更新的评分而非空缓存。
+ */
+export function recordLiveProxyOutageEpisode(
+  node: string,
+  atMs: number,
+  onRecorded?: () => void
+): boolean {
   if (cachedLedger) {
     const added = recordOutageEpisode(cachedLedger, node, atMs)
     if (added) {
       void persist(cachedLedger)
+      onRecorded?.()
     }
     return added
   }
-  void warmCursorNodeEvidenceCache().then(() => {
-    if (cachedLedger && recordOutageEpisode(cachedLedger, node, atMs)) {
-      void persist(cachedLedger)
-    }
-  })
-  return true
+  void warmCursorNodeEvidenceCache()
+    .then(() => {
+      if (cachedLedger && recordOutageEpisode(cachedLedger, node, atMs)) {
+        void persist(cachedLedger)
+        onRecorded?.()
+      }
+    })
+    .catch(() => undefined)
+  return false
 }
 
 /** 仅预热磁盘既有台账 JSON 到内存（零日志扫描、约 1ms，与 `refreshCursorNodeEvidence` 共用同一读盘 Promise 单例），消灭冷启动首轮空台账盲窗。 */

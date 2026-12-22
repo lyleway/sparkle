@@ -1,5 +1,5 @@
 // [INPUT] cursorNodeEvidenceSchema::EvidenceLedger (POS: 节点稳定度台账的数据结构)
-// [OUTPUT] EvidenceTier · NodeEvidence · BAD_RECENT_DAYS · PROVEN_EVICTION_COOLDOWN_DAYS · EVICTION_FAILURE_WEIGHT · MIN_EVICTION_EVENTS_FOR_BAD · LOSS_WINDOW_24H_MS · BAD_LOSS_THRESHOLD_24H · BAD_LOSS_THRESHOLD_72H · BAD_OUTAGE_THRESHOLD_24H · BAD_OUTAGE_THRESHOLD_72H · SOLID_MAX_LOSSES_72H · EVICTION_RETENTION_MS · GOOD_MAX_FAILURE_RATE · SINGLE_FAILURE_BUCKET2_MAX_RATE · hasActiveBurstBan · scoreNodeEvidence · isSolidEvidence · isHealthyReplacementEvidence · rankByEvidence · sortByEvidence
+// [OUTPUT] EvidenceTier · NodeEvidence · BAD_RECENT_DAYS · PROVEN_EVICTION_COOLDOWN_DAYS · EVICTION_FAILURE_WEIGHT · MIN_EVICTION_EVENTS_FOR_BAD · LOSS_WINDOW_24H_MS · BAD_LOSS_THRESHOLD_24H · BAD_LOSS_THRESHOLD_72H · BAD_OUTAGE_THRESHOLD_24H · BAD_OUTAGE_THRESHOLD_72H · SOLID_MAX_LOSSES_72H · EVICTION_RETENTION_MS · GOOD_MAX_FAILURE_RATE · SINGLE_FAILURE_BUCKET2_MAX_RATE · hasActiveBurstBan · isOutageDegradedEvidence · scoreNodeEvidence · isSolidEvidence · isHealthyReplacementEvidence · rankByEvidence · sortByEvidence
 // [POS] 节点稳定度台账的双尺度评分与排序纯逻辑：
 //       1) 长期口碑：把经真实业务故障佐证的强换按等效失败权重并入半衰期 7 天加权 95% Wilson 区间连续排序（有分母、无悬崖、消除暴露偏差，准稳健档附带近 72h 真实损失 ≤ 1 次且零宕机波段）；
 //       2) 统一熔断与足额冷静期：业务实损（真实故障强切 + 孤立真实断连）与全系统代理宕机波段（传输层大面积崩溃 + 稳定池 3 轮探活连死踢出）各自独立判级绝不跨维相加——
@@ -79,6 +79,13 @@ export interface NodeEvidence {
   readonly outages24h?: number
   /** 滚动 72 小时内全系统代理传输层宕机波段或稳定池 3 轮探活死亡踢出次数。 */
   readonly outages72h?: number
+  /** 仅当全系统代理传输层宕机维度本身触发 `bad`（24h 频发冷静期或 72h ≥ 3 次）时置 true，供非 Cursor 分组精准共享绕行，避免与纯 Cursor 长流实损串台。 */
+  readonly outageBad?: boolean
+}
+
+/** 节点是否因全系统代理传输层宕机维度达到 `bad`（独立于 Cursor 业务长流断连）。 */
+export function isOutageDegradedEvidence(ev: NodeEvidence | undefined): boolean {
+  return ev?.outageBad === true
 }
 
 function wilsonInterval(failures: number, attempts: number): [lower: number, upper: number] {
@@ -281,6 +288,7 @@ export function scoreNodeEvidence(
     ) {
       continue
     }
+    const outageBad = outageBurstBanned || outages72h >= BAD_OUTAGE_THRESHOLD_72H
     const failureRate = attempts > 0 ? effectiveBad / attempts : 0
     const [lower, upperBound] = wilsonInterval(effectiveBad, attempts)
     scores.set(node, {
@@ -305,7 +313,8 @@ export function scoreNodeEvidence(
       clientDisconnects24h,
       clientDisconnects72h,
       outages24h,
-      outages72h
+      outages72h,
+      ...(outageBad ? { outageBad: true } : {})
     })
   }
   return scores

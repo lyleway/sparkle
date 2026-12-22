@@ -389,10 +389,17 @@ export function formatCursorUptimeTooltip(status: CursorPoolStatus): string {
     const pct = ((status.failureRate ?? 0) * 100).toFixed(2)
     parts.push(`近期 ${status.attempts} 次 / ${fails} 失败 (${pct}%)`)
   }
-  if (status.evictions24h !== undefined || status.clientDisconnects24h !== undefined) {
+  if (
+    status.evictions24h !== undefined ||
+    status.clientDisconnects24h !== undefined ||
+    (status.outages24h ?? 0) > 0
+  ) {
     const ev = status.evictions24h ?? 0
     const disc = status.clientDisconnects24h ?? 0
-    parts.push(ev === 0 && disc === 0 ? '24h 零实损' : `24h 强换 ${ev} / 断连 ${disc}`)
+    const out = status.outages24h ?? 0
+    const base = ev === 0 && disc === 0 ? (out > 0 ? '' : '24h 零实损') : `24h 强换 ${ev} / 断连 ${disc}`
+    if (base) parts.push(base)
+    if (out > 0) parts.push(`24h 宕机 ${out}`)
   }
   return parts.join(' · ')
 }

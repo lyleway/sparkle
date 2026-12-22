@@ -122,9 +122,9 @@ const STARTUP_LINE =
 /** `[TCP] <源>(<进程>) --> <主机>:<端口> match <规则> using <最外层分组>[<节点>]`，进程名与规则里可以有空格和括号。 */
 const ROUTE_LINE =
   /^time="([^"]+)" level=info msg="\[TCP\] .* --> ([^\s:]+):\d+ match .* using ([^[]+)\[(.+)\]"$/
-/** `[TCP] dial <最外层分组> (match <规则>) <源>(<进程>) --> <主机>:<端口> error: <错误>` */
+/** `[TCP] dial <最外层分组> (match <规则>) <源>[(<进程>)] --> <主机>:<端口> error: <错误>` */
 const FAILURE_LINE =
-  /^time="([^"]+)" level=warning msg="\[TCP\] dial (.+?) \(match .*?\) (\d{1,3}(?:\.\d{1,3}){3}:\d+)\(.*\) --> ([^\s:]+):(\d+) error: (.+)"$/
+  /^time="([^"]+)" level=warning msg="\[TCP\] dial (.+?) \(match .*?\) (\d{1,3}(?:\.\d{1,3}){3}:\d+)(?:\(.*\))? --> ([^\s:]+):(\d+) error: (.+)"$/
 
 export function parseCursorLogLine(
   line: string,

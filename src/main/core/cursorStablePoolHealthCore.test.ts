@@ -398,5 +398,29 @@ describe('formatCursorUptimeTooltip', () => {
       }),
       '自 09:33 起连续运行 · 24h 强换 2 / 断连 0'
     )
+    assert.equal(
+      formatCursorUptimeTooltip({
+        activeNode: '稳定池·🇯🇵 日本 02',
+        originalName: '🇯🇵 日本 02',
+        sinceMs: baseMs,
+        tier: 'bad',
+        evictions24h: 0,
+        clientDisconnects24h: 0,
+        outages24h: 2
+      }),
+      '自 09:33 起连续运行 · 异常 · 24h 宕机 2'
+    )
+    assert.equal(
+      formatCursorUptimeTooltip({
+        activeNode: '稳定池·🇺🇸 美国 02',
+        originalName: '🇺🇸 美国 02',
+        sinceMs: baseMs,
+        tier: 'bad',
+        evictions24h: 1,
+        clientDisconnects24h: 0,
+        outages24h: 1
+      }),
+      '自 09:33 起连续运行 · 异常 · 24h 强换 1 / 断连 0 · 24h 宕机 1'
+    )
   })
 })

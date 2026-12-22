@@ -26,6 +26,7 @@ import {
 } from './cursorProxyGroup'
 
 const MOLTEN_LOG_NAME = /^molten\.log(?:\.\d+)?$/
+const SESSION_TIMESTAMP_DIR = /^\d{8}T\d{6}$/
 const CURSOR_CLIENT_DIR_PREFIX = 'Cursor'
 const CURSOR_AGENT_HOST_LOG_PREFIX = 'Cursor Agent Host.'
 const CURSOR_CLIENT_SCAN_PREFIX = 'cursor-client:'
@@ -281,11 +282,19 @@ export async function discoverCursorClientLogs(
     const parseClient = createCursorClientLineParser(group, getH2Diag, turnStarts)
     const parseMolten = createCursorMoltenLineParser(group, getH2Diag)
     const logsRoot = path.join(appDataRoot, appDir, 'logs')
-    const sessions = await safeReaddir(logsRoot)
+    const sessions = (await safeReaddir(logsRoot)).sort()
+    // 运行中的 Cursor 进程只持续写入最新 1 个会话目录：永不冷缓存该目录，彻底消除长开窗口闲置 >24h 后复聊的 30m 盲窗；
+    // 其余历史已退出目录继续 30m 冷缓存，兼得零盲窗与 ~10x 遍历加速。
+    const latestSession =
+      sessions.filter((name) => SESSION_TIMESTAMP_DIR.test(name)).at(-1) ?? sessions.at(-1)
     for (const session of sessions) {
       const sessionDir = path.join(logsRoot, session)
+      const isLatestSession = session === latestSession
       seenSessions?.add(sessionDir)
-      const cachedCold = coldSessionCache?.get(sessionDir)
+      if (isLatestSession) {
+        coldSessionCache?.delete(sessionDir)
+      }
+      const cachedCold = isLatestSession ? undefined : coldSessionCache?.get(sessionDir)
       if (
         cachedCold &&
         nowMs >= cachedCold.checkedAtMs &&
@@ -332,7 +341,7 @@ export async function discoverCursorClientLogs(
           }
         }
       }
-      if (coldSessionCache) {
+      if (coldSessionCache && !isLatestSession) {
         if (latestMtimeMs < coldCutoffMs) {
           coldSessionCache.set(sessionDir, { checkedAtMs: nowMs, files: sessionFiles })
         } else {

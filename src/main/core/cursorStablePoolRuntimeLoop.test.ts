@@ -153,6 +153,8 @@ describe('cursorStablePoolRuntime maintenance loop', () => {
       exports: {
         refreshCursorNodeEvidence: async () => world.evidence,
         getCachedCursorNodeEvidence: () => world.evidence,
+        getCursorEvidenceEndpointIndex: () => undefined,
+        registerCursorEvidenceEndpointIndexLoader: () => undefined,
         recordLiveProxyOutageEpisode: () => false,
         setCursorEvidenceEndpointIndex: () => undefined
       }

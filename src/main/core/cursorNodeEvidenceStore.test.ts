@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import {
   appendFileSync,
   chmodSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -951,13 +952,98 @@ describe('cursorNodeEvidenceStore', () => {
       assert.equal(firstEv?.tier, 'bad')
 
       // 实时重复写入同一波（+10 分钟内）返回 false，不重复计数
-      assert.equal(store.recordLiveProxyOutageEpisode('🇯🇵 日本 02', wave2Start + 5 * 60_000), false)
+      let dupCallbackCalled = false
+      assert.equal(
+        store.recordLiveProxyOutageEpisode('🇯🇵 日本 02', wave2Start + 5 * 60_000, () => {
+          dupCallbackCalled = true
+        }),
+        false
+      )
+      assert.equal(dupCallbackCalled, false)
       assert.equal(store.getCachedCursorNodeEvidence(NOW).get('🇯🇵 日本 02')?.outages24h, 2)
       store.setCursorEvidenceEndpointIndex(undefined)
     })
 
-    it('caches cold Cursor session directories (>24h old) for 30m while keeping present keys and picking up re-awakened sessions after recheck', async () => {
-      const oldSessionDir = path.join(
+    it('lazy-loads endpoint index before cold rebuild, persists offline outageTracker across incremental scans, and waits for cache warm before firing live callback', async () => {
+      // 1) 未显式注入索引时通过 registerCursorEvidenceEndpointIndexLoader 按需加载，避免冷重建永久漏扫历史宕机
+      const index = buildProxyEndpointIndex([
+        { name: '🇯🇵 日本 02', server: 'jp.tls.yytls.top', port: 27004 }
+      ])
+      let loaderCalls = 0
+      store.registerCursorEvidenceEndpointIndexLoader(async () => {
+        loaderCalls += 1
+        return index
+      })
+      const base = NOW - 10 * 60_000
+      const makeFail = (atMs: number, port: number): string =>
+        `time="${stamp(atMs)}" level=warning msg="[TCP] dial 🔍 Google (match Match) 198.18.0.1:${port}(Chrome) --> www.google.com:443 error: jp.tls.yytls.top:27004 connect error: context deadline exceeded"`
+
+      // 第 1 批写入前 2 分钟（4 条连接，跨 2 分钟 < 3 分钟，尚未触发）
+      const coreFile = writeLog(
+        'core-2026-12-14.log',
+        [
+          makeFail(base, 51001),
+          makeFail(base + 1000, 51002),
+          makeFail(base + 60_000, 51003),
+          makeFail(base + 61_000, 51004)
+        ],
+        NOW / 1000
+      )
+      const first = await refresh()
+      assert.equal(loaderCalls, 1)
+      assert.equal(first.get('🇯🇵 日本 02')?.outages24h ?? 0, 0)
+
+      // 第 2 批增量追加第 3 分钟的 2 条连接 -> 持久化 offlineOutageTracker 跨增量扫描准确合成为 1 波宕机
+      appendFileSync(
+        coreFile,
+        `${makeFail(base + 120_000, 51005)}\n${makeFail(base + 121_000, 51006)}\n`,
+        'utf8'
+      )
+      const second = await refresh()
+      assert.equal(second.get('🇯🇵 日本 02')?.outages24h, 1)
+
+      // 2) 冷态（cachedLedger 未加载）调用 recordLiveProxyOutageEpisode：
+      //    - 同一节点 60m 内跨重启重报被幂等去重，不双记、不误触发 onRecorded；
+      //    - 新节点冷态写入先完成磁盘预热再落账，随后触发 onRecorded 且缓存立即可见 outages24h === 1。
+      const coldStore = freshStore()
+      let dupCallbackFired = false
+      let newCallbackOutages = 0
+      assert.equal(
+        coldStore.recordLiveProxyOutageEpisode('🇯🇵 日本 02', NOW - 1000, () => {
+          dupCallbackFired = true
+        }),
+        false
+      )
+      assert.equal(
+        coldStore.recordLiveProxyOutageEpisode('🇹🇼 台湾 02', NOW - 1000, () => {
+          newCallbackOutages =
+            coldStore.getCachedCursorNodeEvidence(NOW).get('🇹🇼 台湾 02')?.outages24h ?? 0
+        }),
+        false
+      )
+      await coldStore.warmCursorNodeEvidenceCache()
+      // 等待冷态异步落盘（writeFile + rename）完成，既验证持久化又避免下个用例 beforeEach 的 rmSync 撞上在途写盘
+      const ledgerFile = path.join(dataDir, 'cursor-node-evidence.json')
+      let persisted = false
+      for (let attempt = 0; attempt < 50; attempt += 1) {
+        if (existsSync(ledgerFile) && readFileSync(ledgerFile, 'utf8').includes('🇹🇼 台湾 02')) {
+          persisted = true
+          break
+        }
+        await new Promise<void>((resolve) => {
+          setTimeout(resolve, 10)
+        })
+      }
+      assert.equal(persisted, true)
+      assert.equal(dupCallbackFired, false)
+      assert.equal(coldStore.getCachedCursorNodeEvidence(NOW).get('🇯🇵 日本 02')?.outages24h, 1)
+      assert.equal(newCallbackOutages, 1)
+      store.registerCursorEvidenceEndpointIndexLoader(undefined)
+      store.setCursorEvidenceEndpointIndex(undefined)
+    })
+
+    it('caches historical exited Cursor session dirs (>24h old) for 30m while NEVER caching the latest active session dir (zero re-awakening blindness)', async () => {
+      const exitedSessionDir = path.join(
         root,
         'Cursor-Latest-data',
         'logs',
@@ -966,11 +1052,24 @@ describe('cursorNodeEvidenceStore', () => {
         'exthost',
         'anysphere.cursor-agent-host'
       )
-      mkdirSync(oldSessionDir, { recursive: true })
-      const oldLog = path.join(oldSessionDir, 'Cursor Agent Host.workspaceId-cold.log')
-      writeFileSync(oldLog, '2026-12-10 01:00:00.000 [info] cold\n', 'utf8')
+      const latestSessionDir = path.join(
+        root,
+        'Cursor-Latest-data',
+        'logs',
+        '20261212T010000',
+        'window1',
+        'exthost',
+        'anysphere.cursor-agent-host'
+      )
+      mkdirSync(exitedSessionDir, { recursive: true })
+      mkdirSync(latestSessionDir, { recursive: true })
+      const exitedLog = path.join(exitedSessionDir, 'Cursor Agent Host.workspaceId-old.log')
+      const latestLog = path.join(latestSessionDir, 'Cursor Agent Host.workspaceId-live.log')
+      writeFileSync(exitedLog, '2026-12-10 01:00:00.000 [info] exited\n', 'utf8')
+      writeFileSync(latestLog, '2026-12-12 01:00:00.000 [info] idle\n', 'utf8')
       const coldMtimeSec = (NOW - 48 * 60 * 60_000) / 1000
-      utimesSync(oldLog, coldMtimeSec, coldMtimeSec)
+      utimesSync(exitedLog, coldMtimeSec, coldMtimeSec)
+      utimesSync(latestLog, coldMtimeSec, coldMtimeSec)
 
       const cache = new Map<string, ColdSessionCacheEntry>()
       const first = await discoverCursorClientLogs(
@@ -982,14 +1081,30 @@ describe('cursorNodeEvidenceStore', () => {
         undefined,
         cache
       )
-      assert.equal(first.length, 1)
+      assert.equal(first.length, 2)
+      // 仅历史退出目录入冷缓存，最新常驻会话目录即使闲置 48h 也永不入冷缓存
       assert.equal(cache.size, 1)
 
-      // 在 30 分钟冷缓存期内直接命中缓存，即便追加新文件也不重扫目录
-      const extraLog = path.join(oldSessionDir, 'Cursor Agent Host.workspaceId-reawakened.log')
-      writeFileSync(extraLog, '2026-12-14 11:59:00.000 [info] woke\n', 'utf8')
-      utimesSync(extraLog, (NOW + 60_000) / 1000, (NOW + 60_000) / 1000)
-      const cachedHit = await discoverCursorClientLogs(
+      // 闲置 48h 的常驻最新窗口突然恢复聊天（10m 实时热窗查询）-> 0ms 盲窗，立即被发现！
+      appendFileSync(latestLog, '2026-12-14 12:01:00.000 [info] resumed\n', 'utf8')
+      utimesSync(latestLog, (NOW + 60_000) / 1000, (NOW + 60_000) / 1000)
+      const hotDiscovery = await discoverCursorClientLogs(
+        root,
+        NOW + 60_000,
+        10 * 60_000,
+        new Map(),
+        undefined,
+        undefined,
+        cache
+      )
+      assert.equal(hotDiscovery.length, 1)
+      assert.equal(hotDiscovery[0].filePath, latestLog)
+
+      // 历史退出目录在 30 分钟冷缓存期内直接命中缓存；超过 30 分钟复查后自动重扫
+      const extraExited = path.join(exitedSessionDir, 'Cursor Agent Host.workspaceId-extra.log')
+      writeFileSync(extraExited, '2026-12-14 11:59:00.000 [info] extra\n', 'utf8')
+      utimesSync(extraExited, (NOW + 60_000) / 1000, (NOW + 60_000) / 1000)
+      const duringCache = await discoverCursorClientLogs(
         root,
         NOW + 60_000,
         21 * DAY_MS,
@@ -998,9 +1113,8 @@ describe('cursorNodeEvidenceStore', () => {
         undefined,
         cache
       )
-      assert.equal(cachedHit.length, 1)
+      assert.equal(duringCache.length, 2)
 
-      // 超过 30 分钟复查间隔后自动重扫，立刻发现苏醒窗口的新日志文件
       const rechecked = await discoverCursorClientLogs(
         root,
         NOW + COLD_SESSION_RECHECK_INTERVAL_MS + 1000,
@@ -1010,7 +1124,7 @@ describe('cursorNodeEvidenceStore', () => {
         undefined,
         cache
       )
-      assert.equal(rechecked.length, 2)
+      assert.equal(rechecked.length, 3)
     })
   })
 })

@@ -21,6 +21,8 @@ const world = {
   alertHandler: undefined as ((entry: { type: string; payload: string }) => void) | undefined,
   subscribeCalls: 0,
   endpointIndexes: [] as Array<ProxyEndpointIndex | undefined>,
+  activeIndex: undefined as ProxyEndpointIndex | undefined,
+  loaderRegistrations: [] as Array<(() => Promise<ProxyEndpointIndex | undefined>) | undefined>,
   liveOutages: [] as Array<{ node: string; atMs: number }>,
   liveOutageReturns: true,
   evidence: new Map<string, NodeEvidence>(),
@@ -36,6 +38,8 @@ function resetWorld(): void {
   world.profileReadCalls = 0
   world.profileError = undefined
   world.endpointIndexes = []
+  world.activeIndex = undefined
+  world.loaderRegistrations = []
   world.liveOutages = []
   world.liveOutageReturns = true
   world.evidence = new Map()
@@ -94,11 +98,25 @@ describe('proxyTransportHealthBus', () => {
     mock.module('./cursorNodeEvidenceStore', {
       exports: {
         getCachedCursorNodeEvidence: (): ReadonlyMap<string, NodeEvidence> => world.evidence,
-        recordLiveProxyOutageEpisode: (node: string, atMs: number): boolean => {
+        getCursorEvidenceEndpointIndex: (): ProxyEndpointIndex | undefined => world.activeIndex,
+        registerCursorEvidenceEndpointIndexLoader: (
+          loader: (() => Promise<ProxyEndpointIndex | undefined>) | undefined
+        ): void => {
+          world.loaderRegistrations.push(loader)
+        },
+        recordLiveProxyOutageEpisode: (
+          node: string,
+          atMs: number,
+          onRecorded?: () => void
+        ): boolean => {
           world.liveOutages.push({ node, atMs })
+          if (world.liveOutageReturns) {
+            onRecorded?.()
+          }
           return world.liveOutageReturns
         },
         setCursorEvidenceEndpointIndex: (idx: ProxyEndpointIndex | undefined): void => {
+          world.activeIndex = idx
           world.endpointIndexes.push(idx)
         }
       }
@@ -195,14 +213,25 @@ describe('proxyTransportHealthBus', () => {
     assert.equal(bus.isProxyTransportHostCircuitOpen(undefined), false)
     assert.match(world.logs.join('\n'), /\[ProxyTransportHealth\]: host circuit opened for 5m/)
 
-    // 5) 共享退化视图与单节点查询
+    // 5) 共享退化视图严格区分「传输层宕机/5m 物理入口熔断」与「纯 Cursor 长流实损 bad」
     world.evidence.set('🇯🇵 日本 02', {
       tier: 'bad',
       failureRate: 0.001,
       upperBound: 0.002,
       attempts: 2000,
       outages24h: 2,
-      outages72h: 2
+      outages72h: 2,
+      outageBad: true
+    })
+    world.evidence.set('日本JP-HY2', {
+      tier: 'bad',
+      failureRate: 0.002,
+      upperBound: 0.004,
+      attempts: 4000,
+      evictions24h: 2,
+      evictions72h: 2,
+      outages24h: 0,
+      outages72h: 0
     })
     world.evidence.set('🇹🇼 台湾 02', {
       tier: 'unknown',
@@ -211,8 +240,14 @@ describe('proxyTransportHealthBus', () => {
       attempts: 2000
     })
     assert.equal(bus.isProxyTransportNodeDegraded('🇯🇵 日本 02'), true)
+    assert.equal(bus.isProxyTransportNodeDegraded('日本JP-HY2'), true)
     assert.equal(bus.isProxyTransportNodeDegraded('🇹🇼 台湾 02'), false)
+    // 🇹🇼 台湾 02 正处于 5m 物理入口熔断期 -> 进入共享传输退化集；日本JP-HY2 仅 Cursor 长流 bad -> 绝不串台进入非 Cursor 组
+    assert.deepEqual(bus.getDegradedTransportNodeNames(), new Set(['🇯🇵 日本 02', '🇹🇼 台湾 02']))
+    // 5 分钟熔断过期后，🇹🇼 台湾 02 自动恢复移出，仅剩真正传输宕机 bad 的 🇯🇵 日本 02
+    mock.timers.tick(5 * MIN + 1000)
     assert.deepEqual(bus.getDegradedTransportNodeNames(), new Set(['🇯🇵 日本 02']))
+    assert.equal(world.loaderRegistrations.some((fn) => typeof fn === 'function'), true)
 
     unsubThrowing()
     unsubGood()

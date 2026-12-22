@@ -1,6 +1,8 @@
 // [INPUT] config::getProfile/getProfileConfig (POS: 活跃订阅配置读取) ·
-//         cursorNodeEvidenceStore::getCachedCursorNodeEvidence/recordLiveProxyOutageEpisode/setCursorEvidenceEndpointIndex (POS: 节点稳定度台账内存写入与端点索引注入) ·
-//         cursorStablePoolRetireCore::isFrequentDeadEvidence (POS: 确凿劣化统一判定) ·
+//         cursorNodeEvidenceScore::isOutageDegradedEvidence (POS: 传输层宕机独立劣化判定) ·
+//         cursorNodeEvidenceStore::getCachedCursorNodeEvidence/getCursorEvidenceEndpointIndex/recordLiveProxyOutageEpisode/registerCursorEvidenceEndpointIndexLoader/setCursorEvidenceEndpointIndex (POS: 节点稳定度台账内存写入与端点索引单点共享) ·
+//         cursorStablePoolDnsCore::getCachedResolvedServerIps (POS: 缓存公网 IP 只读视图) ·
+//         cursorStablePoolRetireCore::isFrequentDeadEvidence (POS: Cursor 稳定池确凿劣化统一判定) ·
 //         mihomoApi::subscribeMihomoAlerts (POS: 共享的 mihomo warning 级实时告警 WebSocket Hub) ·
 //         overrideProfile::overrideProfile (POS: 订阅覆写层) ·
 //         provider::extractProxies (POS: 代理列表提取) ·
@@ -17,11 +19,15 @@
 
 import { getProfile, getProfileConfig } from '../config'
 import { appendAppLog } from '../utils/log'
+import { isOutageDegradedEvidence } from './cursorNodeEvidenceScore'
 import {
   getCachedCursorNodeEvidence,
+  getCursorEvidenceEndpointIndex,
   recordLiveProxyOutageEpisode,
+  registerCursorEvidenceEndpointIndexLoader,
   setCursorEvidenceEndpointIndex
 } from './cursorNodeEvidenceStore'
+import { getCachedResolvedServerIps } from './cursorStablePoolDnsCore'
 import { isFrequentDeadEvidence } from './cursorStablePoolRetireCore'
 import { subscribeMihomoAlerts } from './mihomoApi'
 import { overrideProfile } from './overrideProfile'
@@ -108,7 +114,11 @@ export function isProxyTransportHostCircuitOpen(
   return tracker.isHostCircuitOpen(server, nowMs, resolvedIps)
 }
 
-/** 查询某订阅节点是否已因传输层宕机或业务实损达到确凿劣化（`bad`），供全系统各分组选路共享绕行。 */
+function currentEndpointIndex(): ProxyEndpointIndex {
+  return getCursorEvidenceEndpointIndex() ?? endpointIndex
+}
+
+/** 查询某订阅节点是否已在台账中达到 Cursor 确凿劣化（`bad`），供实时宕机回调唤醒稳定池疏散。 */
 export function isProxyTransportNodeDegraded(
   node: string,
   nowMs: number = Date.now()
@@ -117,15 +127,40 @@ export function isProxyTransportNodeDegraded(
   return isFrequentDeadEvidence(ev)
 }
 
-/** 返回当前全系统已因传输层宕机或高频业务实损判 `bad` 的节点名集合（供地区组/自动选择质量守卫零探测共享避让）。 */
+/**
+ * 返回当前全系统处于传输层劣化（传输层宕机维度判 `bad` 或所属物理入口正处于 5 分钟双端口熔断期）的节点名集合，
+ * 供非 Cursor 组（地区组 / 专用组质量守卫）零探测精准绕行，绝不把纯 Cursor 长流断连 `bad` 节点串台沉底到非 Cursor 组。
+ */
 export function getDegradedTransportNodeNames(nowMs: number = Date.now()): ReadonlySet<string> {
   const degraded = new Set<string>()
   for (const [name, ev] of getCachedCursorNodeEvidence(nowMs)) {
-    if (isFrequentDeadEvidence(ev)) {
+    if (isOutageDegradedEvidence(ev)) {
+      degraded.add(name)
+    }
+  }
+  const index = currentEndpointIndex()
+  for (const [name, server] of index.serverByNode) {
+    if (
+      !degraded.has(name) &&
+      tracker.isHostCircuitOpen(server, nowMs, getCachedResolvedServerIps(server, nowMs))
+    ) {
       degraded.add(name)
     }
   }
   return degraded
+}
+
+function notifyOutageRecorded(node: string, atMs: number, group: string): void {
+  void appendAppLog(
+    `[ProxyTransportHealth]: recorded transport outage episode for ${node} (group=${group})\n`
+  ).catch(() => undefined)
+  for (const listener of outageListeners) {
+    try {
+      listener(node, atMs)
+    } catch {
+      // 单个监听失败不影响其余监听
+    }
+  }
 }
 
 function handleAlertPayload(payload: string, nowMs: number): void {
@@ -136,7 +171,7 @@ function handleAlertPayload(payload: string, nowMs: number): void {
   if (isInGrace(nowMs)) {
     return
   }
-  const obs = parseProxyTransportDialError(payload, endpointIndex, nowMs)
+  const obs = parseProxyTransportDialError(payload, currentEndpointIndex(), nowMs)
   if (!obs) {
     return
   }
@@ -148,19 +183,7 @@ function handleAlertPayload(payload: string, nowMs: number): void {
   }
   if (result.episodeTriggered) {
     const { node, atMs } = result.episodeTriggered
-    const added = recordLiveProxyOutageEpisode(node, atMs)
-    if (added) {
-      void appendAppLog(
-        `[ProxyTransportHealth]: recorded transport outage episode for ${node} (group=${obs.group})\n`
-      ).catch(() => undefined)
-      for (const listener of outageListeners) {
-        try {
-          listener(node, atMs)
-        } catch {
-          // 单个监听失败不影响其余监听
-        }
-      }
-    }
+    recordLiveProxyOutageEpisode(node, atMs, () => notifyOutageRecorded(node, atMs, obs.group))
   }
 }
 
@@ -171,6 +194,7 @@ export function startProxyTransportHealthBus(): void {
   }
   started = true
   startedAtMs = Date.now()
+  registerCursorEvidenceEndpointIndexLoader(() => refreshProxyTransportEndpointIndexFromProfile())
   void refreshProxyTransportEndpointIndexFromProfile()
   subscribeMihomoAlerts((entry) => {
     if (!isSystemPowerReady()) {
@@ -185,6 +209,7 @@ export function resetProxyTransportHealthBusForTest(): void {
   started = false
   endpointIndex = EMPTY_PROXY_ENDPOINT_INDEX
   setCursorEvidenceEndpointIndex(undefined)
+  registerCursorEvidenceEndpointIndexLoader(undefined)
   lastLocalNetworkDownAtMs = 0
   startedAtMs = 0
   loadingProfileIndex = undefined
