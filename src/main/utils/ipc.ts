@@ -19,7 +19,7 @@
 //         service/manager::serviceStatus/installService/uninstallService/startService… (POS: service 密钥管理与初始化) ·
 //         sparkleAgyProbeSnapshot::getSparkleAgyProbeSnapshot (POS: agy 展示快照) ·
 //         sparkleGrokProbeSnapshot::getSparkleGrokProbeSnapshot (POS: grok 展示快照) ·
-//         cursorStablePoolHealthRuntime::getCursorPoolStatus (POS: Cursor 稳定池连续运行时长与台账内存快照) ·
+//         cursorStablePoolHealthRuntime::getCursorPoolStatus (POS: Cursor 稳定池连续运行时长、台账实绩与近 72h 节点实损内存快照) ·
 //         src/shared/buildStamp::SPARKLE_BUILD_STAMP/SPARKLE_SEMVER (POS: 构建标识) ·
 //         subStoreApi::subStoreCollections/subStoreSubs (POS: Sub-Store 订阅接口) ·
 //         sys/autoRun::checkAutoRun/disableAutoRun/enableAutoRun (POS: 开机自启) ·

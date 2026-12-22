@@ -1,5 +1,5 @@
 // [INPUT] autoSwitchPolicy::resolveGroupRole (POS: Sparkle 各类分组「谁来切节点」的单一策略表) ·
-//         cursorProxyGroup::CURSOR_DEDICATED_GROUP_NAME/CURSOR_DELAY_TEST_URL (POS: Sparkle 分组命名的唯一出处) ·
+//         cursorProxyGroup::CURSOR_DEDICATED_GROUP_NAMES/CURSOR_DELAY_TEST_URL (POS: Sparkle 分组命名的唯一出处) ·
 //         cursorStablePoolDnsCore::normalizeServerHost (POS: 服务器主机名规范化) ·
 //         cursorStablePoolState::PoolState/poolMemberNames (POS: Cursor 稳定池的持久状态与纯转移) ·
 //         cursorStablePoolWalkCore (POS: 稳定池准入遍历纯逻辑) ·
@@ -9,7 +9,7 @@
 //         regionPriority::isBlockedRegionNodeName (POS: 地区优先级与地区匹配)
 // [OUTPUT] CURSOR_STABLE_POOL_SIZE · MAX_UDP_POOL_SEATS · CURSOR_POOL_MAX_CANDIDATES · CURSOR_POOL_MAX_NON_UDP_PROBES_PER_SEAT · CURSOR_POOL_ADMISSION_PROBES · CURSOR_POOL_MAX_ADMISSION_DELAY_MS · CURSOR_POOL_MIN_THROUGHPUT_KBPS · CURSOR_POOL_MAX_UNMEASURED_FAILURES · POOL_HEALTH_CHECK · PoolCandidate · PoolCatalogEntry · PoolLiveness · AdmissionPlanInput · CursorProbeOutcome · CursorThroughputOutcome · DeferredSlowCandidate · PoolWalkOptions · PoolWalkOutcome · failureDomainOf · candidateDomainsOf · applyResolvedDomains · isCursorBlockedNodeName · isDynamicIpNodeName · toPoolCandidate · selectPoolCatalog · countUdpPoolMembers · hasRemainingNonUdpCandidates · planPoolAdmissions · walkCursorPoolCandidates · resolveStablePoolMembers · buildGroupFallbackOrder · injectCursorStablePool · omitStablePoolNodes · poolNodeNameOf · originalNodeNameOf · resolvePoolLiveness
 // [POS] Cursor 稳定池的纯逻辑：候选建模（真实 IP 故障域去重 + 传输协议族 UDP/QUIC 软上限，排除封禁地区与动态 IP 节点，其余凭实战稳定度与延迟公平竞争）、
-//       补位候选规划（6 席 = 3 主用 + 3 专属热备，UDP/QUIC 软上限 1 席保底 ≥ 5 席独立 TCP，防同一家裸 HY2 双双占满 Top 2 主位）、
+//       补位候选规划（6 席 = 3 主用 + 3 专属热备，正交拆开真实 IP 去重 `relaxDomain` 与 UDP/QUIC 上限 `relaxUdp` 两个开关，默认严守 `MAX_UDP_POOL_SEATS` = 1 保底 ≥ 5 席独立 TCP，防同一家裸 HY2 占满主位）、
 //       把成员以内联节点副本原地注入 `🎯 Cursor 主 / Latest / 3 专用` `select` 组（不建第二个池组、不放 DIRECT）、从控制器快照读出成员载入与存活状态。
 //       不碰 IO 与时钟，落盘在 cursorStablePoolStore，探测与编排在 cursorStablePoolMaintainer。
 

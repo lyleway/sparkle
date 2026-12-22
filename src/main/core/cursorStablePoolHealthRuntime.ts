@@ -18,7 +18,7 @@
 //          单 15s 突发窗 ≥ 2 次拨号失败即触发非阻塞两轮独立复测（间隔 3s，瞬抖原地不动、双挂记 `dial-burst switch` 切走）；2 分钟内跨 ≥ 3 个独立突发窗且累计 ≥ 6 次失败即判劣化切换（记 `degraded switch`，抖动期转复测并保留原 `trigger`）；
 //       2) 挂载 `cursorStablePoolHealthDisconnect` 每 10s 轻量尾读近 10 分钟热日志，按 `requestId` 去重、经 15s 跨组防抖拦截共享波动后，对单节点静默黑洞批量断流（`client-disconnects`）跳过 3s 探针复测直入 `failoverCursorGroup`（仍要求替补实测 `alive`，防本机断网误切）并记 `degraded switch`；
 //       3) 对真实拨号失败与真实客户端断流波次提供唯一互斥的 `failoverCursorGroup` 执行器：结合离线台账劣化名单、15 分钟隔离与兄弟组占用挑选健康替补并实测存活后再无重载改选（全池不可达或处于本机断网宽限窗时原地保底不误切、不隔离）；
-//       4) 零磁盘读提供主进程三组独立内存快照 `getCursorPoolStatus` 供代理页展示各组连续运行时长与台账实绩。
+//       4) 零磁盘读提供主进程三组独立内存快照 `getCursorPoolStatus`（`CursorPoolSnapshot`）供代理页展示各组连续运行时长、台账实绩与各节点近 72h 实损摘要。
 
 import { getAppConfig } from '../config'
 import { isServiceConnectionError } from '../service/serviceErrors'
@@ -201,7 +201,7 @@ export function resetCursorHealthTracker(group?: CursorDedicatedGroupName): void
   }
 }
 
-/** 代理页 IPC 零磁盘读入口：直接返回主进程内存中各 Cursor 专用组的连续运行时长与缓存台账实绩。 */
+/** 代理页 IPC 零磁盘读入口：直接返回主进程内存中各 Cursor 专用组的连续运行时长、缓存台账实绩与各节点近 72h 实损摘要。 */
 export function getCursorPoolStatus(nowMs: number = Date.now()): CursorPoolSnapshot {
   return buildCursorPoolStatus(trackers, nowMs)
 }
