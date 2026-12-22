@@ -1,7 +1,7 @@
 // [INPUT] cursorNodeEvidenceSchema::EvidenceLedger/PoolEvictionRecord (POS: 节点稳定度台账的数据结构)
 // [OUTPUT] EvidenceTier · NodeEvidence · BAD_RECENT_DAYS · PROVEN_EVICTION_COOLDOWN_DAYS · EVICTION_FAILURE_WEIGHT · MIN_EVICTION_EVENTS_FOR_BAD · SHORT_LIVED_UPTIME_MS · SHORT_LIVED_EVICTION_WINDOW_MS · SHORT_LIVED_EVICTION_THRESHOLD · DAILY_EVICTION_THRESHOLD · SOLID_MAX_EVICTIONS_72H · ISOLATED_DISCONNECT_RETIRE_THRESHOLD · ISOLATED_DISCONNECT_DEGRADED_THRESHOLD · EVICTION_RETENTION_MS · GOOD_MAX_FAILURE_RATE · SINGLE_FAILURE_BUCKET2_MAX_RATE · scoreNodeEvidence · isSolidEvidence · isHealthyReplacementEvidence · rankByEvidence · sortByEvidence
 // [POS] 节点稳定度台账的双尺度评分与排序纯逻辑：
-//       1) 长期口碑：把强换按等效失败权重并入半衰期 7 天加权 95% Wilson 区间连续排序（有分母、无悬崖、消除暴露偏差，单次故障不硬判 bad、薄样本单次偶发失败不沉底埋没，且准稳健档附带近 72 小时强换 ≤ 3 次与孤立真实断连 < 3 次门槛防频断老节点霸榜或 24h 后回流）；
+//       1) 长期口碑：把强换按等效失败权重并入半衰期 7 天加权 95% Wilson 区间连续排序（有分母、无悬崖、消除暴露偏差，单次故障不硬判 bad、薄样本单次偶发失败不沉底埋没，且准稳健档附带近 24 小时零短命强换、近 72 小时联合事故 ≤ 3 次与孤立真实断连 < 3 次门槛防刚炸流或频断老节点霸榜或 24h 后回流）；
 //       2) 短期漂移：按滚动 24 小时真实在位短命死亡（存活 < 45 分钟即挂）≥ 2 次、任意在位时长累计强换 ≥ 4 次，或经跨节点群体波动免责及与强换 5 分钟联合去重后的单节点孤立真实客户端断连 ≥ 3 次触发短期 bad 熔断，突破大样本老节点惯性与短连接分母稀释盲区。不碰 IO 与时钟。
 
 import type { EvidenceLedger, PoolEvictionRecord } from './cursorNodeEvidenceSchema'
@@ -42,7 +42,7 @@ export const DAILY_EVICTION_THRESHOLD = 4
 /** 准稳健档（Bucket 1）允许的近 72 小时强换上限：超过此数的高流量老节点退出准稳健档，让位给零失败/低强换候选。 */
 export const SOLID_MAX_EVICTIONS_72H = 3
 
-/** 滚动 24 小时单节点孤立真实业务断连达到该次数触发短期 `bad` 熔断；近 72 小时达到该次数退出准稳健档，且上界超 0.5% 时允许在位安全淘汰（防 24h 后无缝回流，同时严保低上界高流量劳模）。 */
+/** 滚动 24 小时单节点孤立真实业务断连达到该次数触发短期 `bad` 熔断；近 72 小时达到该次数退出准稳健档并允许在位安全淘汰（防 24h 后无缝回流与高流量分母稀释）。 */
 export const ISOLATED_DISCONNECT_RETIRE_THRESHOLD = 3
 
 /** 滚动 24 小时单节点孤立真实业务断连达到该次数且 Wilson 上界已超 `GOOD_MAX_FAILURE_RATE`（0.5%）时，允许在位安全淘汰（严保低上界高流量劳模）。 */
@@ -292,14 +292,16 @@ interface RankedEntry {
   readonly upperBound: number
 }
 
-/** 是否属于准稳健档（Bucket 1）：非 `bad`、Wilson 95% 上界 ≤ `GOOD_MAX_FAILURE_RATE`、近 72 小时联合事故（强换 + 孤立断连）≤ `SOLID_MAX_EVICTIONS_72H` 且孤立真实断连 < `ISOLATED_DISCONNECT_RETIRE_THRESHOLD`。 */
+/** 是否属于准稳健档（Bucket 1）：非 `bad`、Wilson 95% 上界 ≤ `GOOD_MAX_FAILURE_RATE`、近 24 小时无短命强换、近 72 小时联合事故（强换 + 孤立断连）≤ `SOLID_MAX_EVICTIONS_72H` 且孤立真实断连 < `ISOLATED_DISCONNECT_RETIRE_THRESHOLD`。 */
 export function isSolidEvidence(ev: NodeEvidence | undefined): boolean {
   const evictions72h = ev?.evictions72h ?? 0
   const disconnects72h = ev?.clientDisconnects72h ?? 0
+  const shortLived24h = ev?.shortLivedEvictions24h ?? 0
   return (
     ev !== undefined &&
     ev.tier !== 'bad' &&
     ev.upperBound <= GOOD_MAX_FAILURE_RATE &&
+    shortLived24h === 0 &&
     evictions72h + disconnects72h <= SOLID_MAX_EVICTIONS_72H &&
     disconnects72h < ISOLATED_DISCONNECT_RETIRE_THRESHOLD
   )

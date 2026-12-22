@@ -6,7 +6,8 @@ import {
   INCUMBENT_DAILY_EVICTION_RETIRE_THRESHOLD,
   INCUMBENT_EMERGENCY_RELOAD_COOLDOWN_MS,
   INCUMBENT_EVICTION_RELOAD_COOLDOWN_MS,
-  INCUMBENT_EVICTION_RETIRE_THRESHOLD
+  INCUMBENT_EVICTION_RETIRE_THRESHOLD,
+  INCUMBENT_SHORT_LIVED_DISRUPTION_RETIRE_THRESHOLD
 } from './cursorStablePoolMaintainer'
 import {
   CATALOG,
@@ -1010,7 +1011,8 @@ describe('maintainCursorStablePool: real-IP domain deduplication, protocol-agnos
     assert.deepEqual(membersOf(world), ['主节点', '替补', '备胎2', '备胎3', '备胎4', '备胎5'])
   })
 
-  it('retires bad, 72h-chronic (>3), and degraded 24h (ev24>=3, short>=1, ub>0.5%) incumbents while sparing low-ub veterans, thin novices, and rejecting Bucket 3 replacements', async () => {
+  it('retires bad, 72h-chronic (>3), and short-lived+2nd-disruption (>=2) incumbents regardless of short-conn upperBound while sparing healthy veterans, thin novices, and rejecting Bucket 3 replacements', async () => {
+    assert.equal(INCUMBENT_SHORT_LIVED_DISRUPTION_RETIRE_THRESHOLD, 2)
     const catalog = catalogOf(
       entry('日本 02', 'jp02.example.com', 'hysteria2'),
       entry('新加坡 I3', 'sgi3.example.com', 'trojan'),
@@ -1028,7 +1030,7 @@ describe('maintainCursorStablePool: real-IP domain deduplication, protocol-agnos
       livenessOf(Object.fromEntries(names.map((name) => [name, true])))
 
     // 1) SG-HY2 (ev24=3, short=1, ub=0.58%) 被淘汰并替换为 Bucket 2 优质候选 日本 I2；
-    //    同为 ev24=3, short=1 但 ub=0.10% 的高流量劳模 日本 02 与仅 1 次强换的薄样本新节点 日本 I1 均不被误淘汰
+    //    无短命且 72h 仅 2 次非短命强换的健康劳模 日本 02（ub=0.10%）与仅 1 次强换的薄样本新节点 日本 I1 均不被误淘汰
     const degradedEv: NodeEvidence = {
       tier: 'unknown',
       failureRate: 0.0034,
@@ -1044,10 +1046,10 @@ describe('maintainCursorStablePool: real-IP domain deduplication, protocol-agnos
       failureRate: 0.0007,
       upperBound: 0.001,
       attempts: 32393,
-      failureEvents: 6,
-      evictions24h: 3,
-      shortLivedEvictions24h: 1,
-      evictions72h: 3
+      failureEvents: 4,
+      evictions24h: 2,
+      shortLivedEvictions24h: 0,
+      evictions72h: 2
     }
     const thinNoviceEv: NodeEvidence = {
       tier: 'unknown',
@@ -1123,7 +1125,7 @@ describe('maintainCursorStablePool: real-IP domain deduplication, protocol-agnos
       '日本 I2'
     ])
 
-    // 2) 高流量劳模 日本 02（ev24=3, short=1, ub=0.10%）与薄样本新节点 日本 I1（ev72=1）绝不被误淘汰
+    // 2) 非短命低事故健康劳模 日本 02（ev24=2, short=0, ub=0.10%）与薄样本新节点 日本 I1（ev72=1）绝不被误淘汰
     const keepHealthy = worldOf({
       catalog,
       ranked: ['日本 I2'],
@@ -1145,9 +1147,9 @@ describe('maintainCursorStablePool: real-IP domain deduplication, protocol-agnos
     assert.equal((await run(keepHealthy)).changed, false)
     assert.deepEqual(keepHealthy.applied, [])
 
-    // 3) 72h 慢性频死且上界已破 0.5% 的节点（ev72=6, ub=0.8%）与跨天统计 bad 节点（台湾 02）均可安全淘汰；
-    //    而上界 ≤ 0.5% 的高流量低失败率劳模（ev72=6, ub=0.17%）即使 72h 强换 > 3 也绝不误淘汰
-    const lowUbVeteran72h = worldOf({
+    // 3) 无论上界是否被万级短连接分母稀释，72h 慢性频死（ev72=6, ub=0.17% 韩国KR-HY2 模型）、
+    //    24h 短命 + 第 2 次实损（short=1, ev24=1, disc24=1, ub=0.40% 日本JP-HY2 模型）以及跨天统计 bad 节点（台湾 02）均可安全淘汰
+    const lowUbChronic72h = worldOf({
       catalog,
       ranked: ['日本 I2'],
       stored: poolOf(['日本 02', '新加坡 I3', '韩国KR-HY2', '台湾 01', '日本 V0', '日本JP-HY2']),
@@ -1176,9 +1178,17 @@ describe('maintainCursorStablePool: real-IP domain deduplication, protocol-agnos
       ]),
       protectedMembers: new Set()
     })
-    assert.equal((await run(lowUbVeteran72h)).changed, false)
+    assert.equal((await run(lowUbChronic72h)).changed, true)
+    assert.deepEqual(membersOf(lowUbChronic72h), [
+      '日本 02',
+      '新加坡 I3',
+      '韩国KR-HY2',
+      '台湾 01',
+      '日本 V0',
+      '日本 I2'
+    ])
 
-    const chronic72h = worldOf({
+    const lowUbShortLivedPlusDisc = worldOf({
       catalog,
       ranked: ['日本 I2'],
       stored: poolOf(['日本 02', '新加坡 I3', '韩国KR-HY2', '台湾 01', '日本 V0', '日本JP-HY2']),
@@ -1195,20 +1205,22 @@ describe('maintainCursorStablePool: real-IP domain deduplication, protocol-agnos
           '日本JP-HY2',
           {
             tier: 'unknown',
-            failureRate: 0.004,
-            upperBound: 0.008,
-            attempts: 2000,
+            failureRate: 0.0027,
+            upperBound: 0.004,
+            attempts: 8446,
             failureEvents: 8,
             evictions24h: 1,
-            shortLivedEvictions24h: 0,
-            evictions72h: 6
+            shortLivedEvictions24h: 1,
+            evictions72h: 1,
+            clientDisconnects24h: 1,
+            clientDisconnects72h: 2
           }
         ]
       ]),
       protectedMembers: new Set()
     })
-    assert.equal((await run(chronic72h)).changed, true)
-    assert.deepEqual(membersOf(chronic72h), [
+    assert.equal((await run(lowUbShortLivedPlusDisc)).changed, true)
+    assert.deepEqual(membersOf(lowUbShortLivedPlusDisc), [
       '日本 02',
       '新加坡 I3',
       '韩国KR-HY2',

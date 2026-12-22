@@ -7,6 +7,7 @@ import {
   DIAL_BURST_CAP_PER_WINDOW,
   emptyEvidenceLedger,
   EVICTION_FAILURE_WEIGHT,
+  isHealthyReplacementEvidence,
   isSolidEvidence,
   LOCAL_NETWORK_GRACE_MS,
   MIN_EVICTION_EVENTS_FOR_BAD,
@@ -689,6 +690,35 @@ describe('scoreNodeEvidence', () => {
     const noviceEv = scoreNodeEvidence(novice, NOON).get('JP-I1')
     assert.equal(noviceEv?.tier, 'unknown')
     assert.equal(noviceEv?.shortLivedEvictions24h, 1)
+
+    // 4a) 高流量低上界老节点 24h 内发生 1 次真实短命强换（日本JP-HY2 模型，ub <= 0.5%）：
+    //     立刻降出准稳健档 Bucket 1（排在零故障未测 Bucket 2 新节点之后，且不得作为在位淘汰替补），24h 后无新短命再恢复准稳健
+    const shortVeteran = withTally(emptyEvidenceLedger(), NOON, 'JP-HY2-SHORT', 10_000, 1)
+    withTally(shortVeteran, NOON, 'US-FRESH', 80, 0)
+    recordCursorLogEvent(shortVeteran, pin(NOON - 30 * 60_000, 'JP-HY2-SHORT'), ANYTIME)
+    recordCursorLogEvent(
+      shortVeteran,
+      { kind: 'pool-eviction', atMs: NOON - 10 * 60_000, node: 'JP-HY2-SHORT', degraded: true },
+      ANYTIME
+    )
+    const shortVetScores = scoreNodeEvidence(shortVeteran, NOON)
+    const shortVetEv = shortVetScores.get('JP-HY2-SHORT')
+    assert.equal(shortVetEv?.tier, 'unknown')
+    assert.equal(shortVetEv?.shortLivedEvictions24h, 1)
+    assert.ok((shortVetEv?.upperBound ?? 1) <= 0.005, `upperBound=${shortVetEv?.upperBound}`)
+    assert.equal(isSolidEvidence(shortVetEv), false)
+    assert.equal(isHealthyReplacementEvidence(shortVetEv), false)
+    assert.deepEqual(rankByEvidence(['JP-HY2-SHORT', 'US-FRESH'], shortVetScores), [
+      'US-FRESH',
+      'JP-HY2-SHORT'
+    ])
+    const shortVetAfter24h = scoreNodeEvidence(
+      shortVeteran,
+      NOON + SHORT_LIVED_EVICTION_WINDOW_MS + 1000
+    ).get('JP-HY2-SHORT')
+    assert.equal(shortVetAfter24h?.shortLivedEvictions24h, 0)
+    assert.equal(isSolidEvidence(shortVetAfter24h), true)
+    assert.equal(isHealthyReplacementEvidence(shortVetAfter24h), true)
 
     // 4b) 稳跑 76 分钟仅偶发 1 次真实非短命强换（JMS s3 模型）：既不判 bad，也不算短命
     const singleLongOutage = withTally(emptyEvidenceLedger(), NOON, 'JMS-s3', 2724, 1)

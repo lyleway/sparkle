@@ -2,7 +2,7 @@
 //         cursorProxyGroup::CURSOR_DEDICATED_GROUP_NAMES (POS: Sparkle Cursor 专用组清单) ·
 //         cursorStablePoolCore::applyResolvedDomains/PoolCandidate/PoolCatalogEntry/PoolLiveness (POS: Cursor 稳定池纯逻辑) ·
 //         cursorStablePoolState::PoolState (POS: Cursor 稳定池状态)
-// [OUTPUT] INCUMBENT_EVICTION_RETIRE_THRESHOLD · INCUMBENT_DAILY_EVICTION_RETIRE_THRESHOLD · INCUMBENT_DEGRADED_DAILY_EVICTION_THRESHOLD · INCUMBENT_ISOLATED_DISCONNECT_RETIRE_THRESHOLD · INCUMBENT_DEGRADED_DISCONNECT_RETIRE_THRESHOLD · INCUMBENT_EVICTION_RELOAD_COOLDOWN_MS · INCUMBENT_EMERGENCY_RELOAD_COOLDOWN_MS · INCUMBENT_HEALTHY_SEAT_FLOOR · DNS_PREFETCH_LIMIT · FrequentDeadTarget · PlannedRetireReplacement · isFrequentDeadEvidence · countHealthyPoolMembers · isEvictionReloadCoolingDown · canAttemptIncumbentRetire · pickFrequentDeadIncumbents · selectRetireTargets · splitConfirmedRetirePlans · applyConfirmedRetires · formatFrequentDeadDetail · filterHealthyReplacementCandidates · collectDnsPrefetchNames · applyResolvedDomainsToMap
+// [OUTPUT] INCUMBENT_EVICTION_RETIRE_THRESHOLD · INCUMBENT_DAILY_EVICTION_RETIRE_THRESHOLD · INCUMBENT_SHORT_LIVED_DISRUPTION_RETIRE_THRESHOLD · INCUMBENT_ISOLATED_DISCONNECT_RETIRE_THRESHOLD · INCUMBENT_DEGRADED_DISCONNECT_RETIRE_THRESHOLD · INCUMBENT_EVICTION_RELOAD_COOLDOWN_MS · INCUMBENT_EMERGENCY_RELOAD_COOLDOWN_MS · INCUMBENT_HEALTHY_SEAT_FLOOR · DNS_PREFETCH_LIMIT · FrequentDeadTarget · PlannedRetireReplacement · isFrequentDeadEvidence · countHealthyPoolMembers · isEvictionReloadCoolingDown · canAttemptIncumbentRetire · pickFrequentDeadIncumbents · selectRetireTargets · splitConfirmedRetirePlans · applyConfirmedRetires · formatFrequentDeadDetail · filterHealthyReplacementCandidates · collectDnsPrefetchNames · applyResolvedDomainsToMap
 // [POS] Cursor 稳定池在位劣化安全淘汰与按需 DNS 预取的纯决策逻辑：常规池内健康席位 ≥ 3 时守住 6 小时重载冷却、单轮最多淘汰 1 席；健康席位 < 3（被迫共用单点风险）时启用 1 小时紧急冷却并允许单次重载批量替换全部空闲 `bad` 席位；
 //       筛选满足确凿劣化条件、未受活跃流保护且移除后仍保留至少 1 个存活成员的在位节点，并过滤仅允许 Bucket 0/1/2 优质或未测候选作为替补防拿烂换烂；同时收集/合并需预解析真实 IP 故障域的少量入围节点。
 
@@ -36,13 +36,13 @@ export const INCUMBENT_EVICTION_RETIRE_THRESHOLD = SHORT_LIVED_EVICTION_THRESHOL
 /** 滚动 24 小时内无论存活时长累计强换达到该次数时，同样允许在安全闸门保护下淘汰该在位成员（堵死慢性频死老节点）。 */
 export const INCUMBENT_DAILY_EVICTION_RETIRE_THRESHOLD = DAILY_EVICTION_THRESHOLD
 
-/** 滚动 24 小时强换达到该次数且含短命死亡、同时 Wilson 上界已突破稳健红线（> 0.5%）时，允许清退占坑热备，不误伤上界 ≤ 0.5% 的高流量劳模。 */
-export const INCUMBENT_DEGRADED_DAILY_EVICTION_THRESHOLD = 3
+/** 滚动 24 小时已出现短命死亡（≥ 1）且联合实损事故（强换 + 孤立断连）达到该次数时，无视短连接分母 `upperBound` 直接允许清退占坑热备，不误杀单次短命偶发波动。 */
+export const INCUMBENT_SHORT_LIVED_DISRUPTION_RETIRE_THRESHOLD = 2
 
-/** 滚动 72 小时单节点孤立真实业务断连达到该次数时，允许在安全闸门保护下清退专杀长连接的节点。 */
+/** 滚动 72 小时单节点孤立真实业务断连达到该次数时，无视短连接分母 `upperBound` 直接允许在安全闸门保护下清退专杀长连接的节点。 */
 export const INCUMBENT_ISOLATED_DISCONNECT_RETIRE_THRESHOLD = ISOLATED_DISCONNECT_RETIRE_THRESHOLD
 
-/** 滚动 24 小时单节点孤立真实业务断连达到该次数且 Wilson 上界突破 0.5% 时，允许在安全闸门保护下提前清退，严保低上界高流量劳模。 */
+/** 滚动 24 小时无短命死亡但存在孤立真实业务断连且联合实损事故达到该次数同时 Wilson 上界突破 0.5% 时，允许在安全闸门保护下提前清退中小样本脆节点，保留低上界高流量劳模的偶发非短命日内波动容忍。 */
 export const INCUMBENT_DEGRADED_DISCONNECT_RETIRE_THRESHOLD = ISOLATED_DISCONNECT_DEGRADED_THRESHOLD
 
 /** 常规频死在位淘汰触发整配置重载的最短间隔（6 小时），避免频繁重载切断 provider 组连接。 */
@@ -68,11 +68,11 @@ export interface FrequentDeadTarget {
 }
 
 /**
- * 节点是否达到在位安全淘汰的确凿劣化门槛（零误杀新节点、纯探针抖动与低上界高流量劳模）：
+ * 节点是否达到在位安全淘汰的确凿劣化门槛（仅认真实业务实损，零误杀纯探针抖动、单次偶发故障与薄样本新节点）：
  * 1. 台账已硬判 `bad`（含 24h 短命 ≥ 2、24h 联合事故 ≥ 4、24h 单节点孤立断连 ≥ 3 或统计学 95% 置信度确认劣于 0.5%）；
- * 2. 滚动 72 小时联合事故（强换 + 孤立断连，5 分钟互斥去重）> `SOLID_MAX_EVICTIONS_72H`（≥ 4 次）且 Wilson 上界已突破 `GOOD_MAX_FAILURE_RATE`（0.5%，清退跨天慢性频死老油条，严保上界 ≤ 0.5% 的高流量劳模）；
- * 3. 滚动 24 小时强换 ≥ 3 次且含短命死亡（≥ 1），同时 Wilson 上界已超 `GOOD_MAX_FAILURE_RATE`（0.5%，严守不误伤高流量劳模）；
- * 4. 滚动 72 小时单节点孤立真实断连 ≥ 3 次且 Wilson 上界已超 `GOOD_MAX_FAILURE_RATE`（0.5%），或 24 小时存在至少 1 次孤立真实断连且联合事故（强换 + 孤立断连）≥ 2 次同时 Wilson 上界已超 0.5%（堵死断连与强换分记两本账的夹缝盲区，同时绝不误杀纯探针抖动与低上界高流量劳模；24 小时内 ≥ 3 次急性长流杀手已由条件 1 `tier === 'bad'` 直接兜底）。
+ * 2. 滚动 72 小时联合实损事故（强换 + 孤立断连，5 分钟互斥去重）> `SOLID_MAX_EVICTIONS_72H`（≥ 4 次）或 72 小时单节点孤立真实断连 ≥ `INCUMBENT_ISOLATED_DISCONNECT_RETIRE_THRESHOLD`（≥ 3 次），无视短连接分母 `upperBound` 豁免，彻底堵死高流量老节点靠万级短连接稀释掩盖跨天频断；
+ * 3. 滚动 24 小时已出现短命死亡（≥ 1）且联合实损事故 ≥ `INCUMBENT_SHORT_LIVED_DISRUPTION_RETIRE_THRESHOLD`（≥ 2 次），无视短连接分母 `upperBound` 豁免（单次短命仅降出准稳健档不误杀，再叠加第 2 次实损即纳入安全淘汰）；
+ * 4. 滚动 24 小时无短命死亡但存在至少 1 次孤立真实断连且联合实损事故 ≥ `INCUMBENT_DEGRADED_DISCONNECT_RETIRE_THRESHOLD`（≥ 2 次）同时 Wilson 上界已超 `GOOD_MAX_FAILURE_RATE`（0.5%，提前清退中小样本脆节点，保留低上界高流量劳模的偶发非短命日内波动容忍）。
  */
 export function isFrequentDeadEvidence(ev: NodeEvidence | undefined): boolean {
   if (!ev) {
@@ -85,20 +85,14 @@ export function isFrequentDeadEvidence(ev: NodeEvidence | undefined): boolean {
   const disconnects72h = ev.clientDisconnects72h ?? 0
   const disruptions24h = evictions24h + disconnects24h
   const disruptions72h = evictions72h + disconnects72h
-  if (
+  return (
     ev.tier === 'bad' ||
     shortLived24h >= INCUMBENT_EVICTION_RETIRE_THRESHOLD ||
     disruptions24h >= INCUMBENT_DAILY_EVICTION_RETIRE_THRESHOLD ||
-    (disruptions72h > SOLID_MAX_EVICTIONS_72H && ev.upperBound > GOOD_MAX_FAILURE_RATE) ||
-    (disconnects72h >= INCUMBENT_ISOLATED_DISCONNECT_RETIRE_THRESHOLD &&
-      ev.upperBound > GOOD_MAX_FAILURE_RATE)
-  ) {
-    return true
-  }
-  return (
-    (evictions24h >= INCUMBENT_DEGRADED_DAILY_EVICTION_THRESHOLD &&
-      shortLived24h >= 1 &&
-      ev.upperBound > GOOD_MAX_FAILURE_RATE) ||
+    disruptions72h > SOLID_MAX_EVICTIONS_72H ||
+    disconnects72h >= INCUMBENT_ISOLATED_DISCONNECT_RETIRE_THRESHOLD ||
+    (shortLived24h >= 1 &&
+      disruptions24h >= INCUMBENT_SHORT_LIVED_DISRUPTION_RETIRE_THRESHOLD) ||
     (disconnects24h >= 1 &&
       disruptions24h >= INCUMBENT_DEGRADED_DISCONNECT_RETIRE_THRESHOLD &&
       ev.upperBound > GOOD_MAX_FAILURE_RATE)
