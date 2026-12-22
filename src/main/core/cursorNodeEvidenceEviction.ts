@@ -1,14 +1,13 @@
 // [INPUT] cursorNodeEvidenceDisconnect::removeNearbyClientDisconnects (POS: 真实客户端孤立断连联合去重) ·
 //         cursorNodeEvidenceRoute::CONNECTION_BIRTH_SWITCH_MARGIN_MS/POST_SWITCH_SETTLE_GRACE_MS (POS: 切叶站稳、握手重叠与佐证窗口常量) ·
-//         cursorNodeEvidenceSchema::EvidenceLedger/NodeTally/PendingConfirmedDead/PoolEvictionRecord (POS: 节点稳定度台账的数据结构) ·
-//         cursorNodeEvidenceScore::SHORT_LIVED_UPTIME_MS (POS: 短命在位时长底线) ·
+//         cursorNodeEvidenceSchema::EvidenceLedger/NodeTally/PendingConfirmedDead (POS: 节点稳定度台账的数据结构) ·
 //         cursorProxyGroup::CURSOR_DEDICATED_GROUP_NAMES/SINGLE_CURSOR_DEDICATED_GROUP_NAME (POS: Cursor 专用组清单)
 // [OUTPUT] EVICTION_DEDUPE_MS · SAME_NODE_REPIN_FALSE_EVICTION_MS · EVICTION_CORROBORATION_WINDOW_MS ·
 //          hasRecentNodeFailure · recordPoolEvictionEvent · escalatePendingProbeEviction ·
 //          tryEscalateDisconnectEviction · rollbackPoolEviction · pruneEvictionState
 // [POS] 节点稳定度台账的稳定池强换状态机纯逻辑：严格以真实业务故障损失为准——
 //       仅经真实故障（degraded switch 或 ±60 秒内真实客户端断连/拨号失败）佐证的强换才落入 `poolEvictions` 并计 10x；
-//       未佐证纯探针强换零预扣分、零短命记账，仅挂 60 秒后验佐证窗（窗内命中真实故障即补升为实损，否则静默过期）；
+//       未佐证纯探针强换零预扣分、零记账，仅挂 60 秒后验佐证窗（窗内命中真实故障即补升为实损，否则静默过期）；
 //       同时负责 5 分钟成对日志去重、30 秒同节点回钉误报回滚及状态窗裁剪。
 
 import { removeNearbyClientDisconnects } from './cursorNodeEvidenceDisconnect'
@@ -16,13 +15,7 @@ import {
   CONNECTION_BIRTH_SWITCH_MARGIN_MS,
   POST_SWITCH_SETTLE_GRACE_MS
 } from './cursorNodeEvidenceRoute'
-import type {
-  EvidenceLedger,
-  NodeTally,
-  PendingConfirmedDead,
-  PoolEvictionRecord
-} from './cursorNodeEvidenceSchema'
-import { SHORT_LIVED_UPTIME_MS } from './cursorNodeEvidenceScore'
+import type { EvidenceLedger, NodeTally, PendingConfirmedDead } from './cursorNodeEvidenceSchema'
 import {
   CURSOR_DEDICATED_GROUP_NAMES,
   SINGLE_CURSOR_DEDICATED_GROUP_NAME
@@ -45,16 +38,15 @@ function tallyOf(ledger: EvidenceLedger, atMs: number, node: string): NodeTally 
 }
 
 function appendCorroboratedEviction(
-  evictions: Record<string, PoolEvictionRecord[]>,
+  evictions: Record<string, number[]>,
   node: string,
-  atMs: number,
-  shortLived: 0 | 1
+  atMs: number
 ): boolean {
   const list = (evictions[node] ??= [])
-  if (list.some(([prevAtMs]) => Math.abs(atMs - prevAtMs) < EVICTION_DEDUPE_MS)) {
+  if (list.some((prevAtMs) => Math.abs(atMs - prevAtMs) < EVICTION_DEDUPE_MS)) {
     return false
   }
-  list.push([atMs, shortLived])
+  list.push(atMs)
   return true
 }
 
@@ -73,7 +65,7 @@ function findRecentPendingProbeGroup(
 
 function isDuplicateEviction(ledger: EvidenceLedger, node: string, atMs: number): boolean {
   const recorded = ledger.poolEvictions[node]
-  return Boolean(recorded?.some(([prevAtMs]) => Math.abs(atMs - prevAtMs) < EVICTION_DEDUPE_MS))
+  return Boolean(recorded?.some((prevAtMs) => Math.abs(atMs - prevAtMs) < EVICTION_DEDUPE_MS))
 }
 
 export function hasRecentNodeFailure(ledger: EvidenceLedger, node: string, atMs: number): boolean {
@@ -126,7 +118,7 @@ export function escalatePendingProbeEviction(
   }
   if (!pending.escalated) {
     tallyOf(ledger, pending.atMs, pending.node)[2] += 1
-    appendCorroboratedEviction(ledger.poolEvictions, pending.node, pending.atMs, pending.shortLived)
+    appendCorroboratedEviction(ledger.poolEvictions, pending.node, pending.atMs)
     removeNearbyClientDisconnects(
       ledger.clientDisconnects,
       pending.node,
@@ -183,10 +175,6 @@ export function recordPoolEvictionEvent(
   options: PoolEvictionBookingOptions
 ): void {
   const pinned = ledger.activePoolPins[pinGroup]
-  const shortLived: 0 | 1 =
-    pinned?.node === leaf && atMs >= pinned.atMs && atMs - pinned.atMs < SHORT_LIVED_UPTIME_MS
-      ? 1
-      : 0
   const corroborated = Boolean(options.degraded) || hasRecentNodeFailure(ledger, leaf, atMs)
 
   const pendingGroup = findRecentPendingProbeGroup(ledger, leaf, atMs)
@@ -201,12 +189,12 @@ export function recordPoolEvictionEvent(
   }
 
   if (corroborated) {
-    appendCorroboratedEviction(ledger.poolEvictions, leaf, atMs, shortLived)
+    appendCorroboratedEviction(ledger.poolEvictions, leaf, atMs)
     removeNearbyClientDisconnects(ledger.clientDisconnects, leaf, atMs, EVICTION_DEDUPE_MS)
     tallyOf(ledger, atMs, leaf)[2] += 1
     delete ledger.pendingProbeEvictions[pinGroup]
   } else {
-    ledger.pendingProbeEvictions[pinGroup] = { node: leaf, atMs, shortLived }
+    ledger.pendingProbeEvictions[pinGroup] = { node: leaf, atMs }
   }
 
   if (options.confirmedDead && !options.hasNextLeaf) {
@@ -228,7 +216,7 @@ export function rollbackPoolEviction(
   const list = ledger.poolEvictions[pending.node]
   if (list) {
     for (let i = list.length - 1; i >= 0; i -= 1) {
-      if (list[i][0] === pending.atMs) {
+      if (list[i] === pending.atMs) {
         list.splice(i, 1)
         removedCorroborated = true
         break
@@ -261,7 +249,7 @@ export function pruneEvictionState(
   const evictionFloor = nowMs - evictionRetentionMs
   const ceiling = nowMs + futureToleranceMs
   for (const [node, records] of Object.entries(ledger.poolEvictions)) {
-    const kept = records.filter(([atMs]) => atMs >= evictionFloor && atMs <= ceiling)
+    const kept = records.filter((atMs) => atMs >= evictionFloor && atMs <= ceiling)
     if (kept.length > 0) {
       ledger.poolEvictions[node] = kept
     } else {

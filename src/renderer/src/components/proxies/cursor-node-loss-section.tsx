@@ -16,7 +16,7 @@ interface Props {
 }
 
 function lossKindColorClass(kind: CursorNodeLossKind): string {
-  return kind === 'short-eviction' ? 'text-danger' : 'text-warning'
+  return kind === 'eviction' ? 'text-danger' : 'text-warning'
 }
 
 const CursorNodeLossSection: React.FC<Props> = ({ summary }) => {

@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { after, before, beforeEach, describe, it, mock } from 'node:test'
 import type { NodeEvidence } from './cursorNodeEvidenceCore'
-import { CURSOR_DEDICATED_GROUP_NAME, CURSOR_DELAY_TEST_URL } from './cursorProxyGroup'
+import { CURSOR_DELAY_TEST_URL } from './cursorProxyGroup'
 import { poolNodeNameOf, selectPoolCatalog } from './cursorStablePoolCore'
 import type { PoolCatalog } from './cursorStablePoolMaintainer'
 import type * as Runtime from './cursorStablePoolRuntime'
@@ -377,16 +377,16 @@ describe('cursorStablePoolRuntime', () => {
       ['node-0']
     )
 
-    // 72h 强换 > SOLID_MAX_EVICTIONS_72H 的慢性频死节点即使 ub ≤ 0.5% 也不再视为 solid：无延迟时不偷渡进候选，日志亦不多报 solid
+    // 72h 实损 > SOLID_MAX_LOSSES_72H (1) 的多损节点即使 ub ≤ 0.5% 也不再视为 solid：无延迟时不偷渡进候选，日志亦不多报 solid
     const mixedLogs: string[] = []
     const mixedEvidence = new Map<string, NodeEvidence>([
       [
         'node-0',
-        { tier: 'unknown', failureRate: 0.0007, upperBound: 0.001, attempts: 30_000, evictions72h: 3 }
+        { tier: 'unknown', failureRate: 0.0007, upperBound: 0.001, attempts: 30_000, evictions72h: 1 }
       ],
       [
         'node-1',
-        { tier: 'unknown', failureRate: 0.0012, upperBound: 0.0017, attempts: 20_000, evictions72h: 6 }
+        { tier: 'unknown', failureRate: 0.0012, upperBound: 0.0017, attempts: 20_000, evictions72h: 2 }
       ]
     ])
     const rankedMixed = await runtime.rankPoolCandidates(
@@ -406,40 +406,31 @@ describe('cursorStablePoolRuntime', () => {
     ])
   })
 
-  it('readProtectedCursorPoolMembers protects nodes carrying active Cursor streams and fails safe on API errors', async () => {
+  it('readProtectedCursorPoolMembers protects active group selections (now/fixed) and fails safe when groups are unreadable', async () => {
     const active = await runtime.readProtectedCursorPoolMembers({
       loadGroup: async () => ({
         now: poolNodeNameOf('台湾 02'),
-        fixed: poolNodeNameOf('台湾 02')
-      }),
-      loadConnections: async () =>
-        ({
-          connections: [
-            { chains: [poolNodeNameOf('日本 HY2'), CURSOR_DEDICATED_GROUP_NAME] },
-            { chains: ['香港 01', '自动选择'] }
-          ]
-        }) as unknown as ControllerConnections
-    })
-    assert.deepEqual(active, new Set(['日本 HY2']))
-
-    // /connections 报错时保守保护 now 与 fixed
-    const fallback = await runtime.readProtectedCursorPoolMembers({
-      loadGroup: async () => ({
-        now: poolNodeNameOf('台湾 02'),
         fixed: poolNodeNameOf('日本 HY2')
-      }),
-      loadConnections: async () => {
-        throw new Error('socket busy')
-      }
+      })
     })
-    assert.deepEqual(fallback, new Set(['台湾 02', '日本 HY2']))
+    assert.deepEqual(active, new Set(['台湾 02', '日本 HY2']))
+
+    // 非池节点忽略，多组汇总所有在位选路
+    const multi = await runtime.readProtectedCursorPoolMembers({
+      loadGroups: async () => [
+        { now: poolNodeNameOf('新加坡 V2') },
+        { now: 'DIRECT' },
+        undefined,
+        { now: poolNodeNameOf('台湾 02') }
+      ]
+    })
+    assert.deepEqual(multi, new Set(['新加坡 V2', '台湾 02']))
 
     // 连分组详情都读不到时返回 undefined，由编排层 fail-safe 跳过淘汰
     const unreachable = await runtime.readProtectedCursorPoolMembers({
       loadGroup: async () => {
         throw new Error('ECONNREFUSED')
-      },
-      loadConnections: async () => ({ connections: [] }) as unknown as ControllerConnections
+      }
     })
     assert.equal(unreachable, undefined)
   })

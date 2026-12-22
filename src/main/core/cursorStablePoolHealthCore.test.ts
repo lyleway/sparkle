@@ -224,7 +224,7 @@ describe('createCursorPoolHealthTracker', () => {
     assert.deepEqual(tracker.pickReplacements(all, A, START + 60_000, siblings), [B, C, D])
   })
 
-  it('orders non-degraded replacements by live evidence (solid/proven before short-lived Bucket 3) while keeping bad last', () => {
+  it('orders non-degraded replacements by live evidence (proven/solid before higher-loss Bucket 3) while keeping bad last', () => {
     const SG = poolNodeNameOf('新加坡SG-HY2')
     const JP_V0 = poolNodeNameOf('🇯🇵 日本 V0 | 移动优化 | 2x')
     const KR_01 = poolNodeNameOf('🇰🇷 韩国 01')
@@ -240,8 +240,7 @@ describe('createCursorPoolHealthTracker', () => {
           upperBound: 0.0051,
           attempts: 4318,
           evictions24h: 1,
-          evictions72h: 1,
-          shortLivedEvictions24h: 1,
+          evictions72h: 2,
           clientDisconnects24h: 0,
           clientDisconnects72h: 0
         }
@@ -254,8 +253,7 @@ describe('createCursorPoolHealthTracker', () => {
           upperBound: 0.00848,
           attempts: 2165.6,
           evictions24h: 1,
-          evictions72h: 1,
-          shortLivedEvictions24h: 1,
+          evictions72h: 2,
           clientDisconnects24h: 0,
           clientDisconnects72h: 0
         }
@@ -267,9 +265,8 @@ describe('createCursorPoolHealthTracker', () => {
           failureRate: 0.0008,
           upperBound: 0.00122,
           attempts: 26508.8,
-          evictions24h: 1,
-          evictions72h: 2,
-          shortLivedEvictions24h: 0,
+          evictions24h: 0,
+          evictions72h: 1,
           clientDisconnects24h: 0,
           clientDisconnects72h: 0
         }
@@ -283,7 +280,6 @@ describe('createCursorPoolHealthTracker', () => {
           attempts: 2997.7,
           evictions24h: 0,
           evictions72h: 0,
-          shortLivedEvictions24h: 0,
           clientDisconnects24h: 0,
           clientDisconnects72h: 0
         }
@@ -297,7 +293,6 @@ describe('createCursorPoolHealthTracker', () => {
           attempts: 5109.2,
           evictions24h: 0,
           evictions72h: 0,
-          shortLivedEvictions24h: 0,
           clientDisconnects24h: 0,
           clientDisconnects72h: 0
         }

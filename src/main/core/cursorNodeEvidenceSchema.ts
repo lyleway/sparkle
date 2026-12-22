@@ -1,12 +1,11 @@
 // [INPUT] 无外部模块依赖（纯数据结构与反序列化校验）
-// [OUTPUT] EVIDENCE_LEDGER_VERSION · NodeTally · DialBurstState · PoolEvictionRecord · RouteHistoryEntry · RecentClientDisconnect · GroupLastRoute · ActivePoolPin · PendingConfirmedDead · PendingProbeEviction · ScanPosition · EvidenceLedger · emptyEvidenceLedger · parseEvidenceLedger
-// [POS] 节点稳定度台账的数据结构、空台账构造与落盘反序列化校验（v17：新增按组有界切叶历史 `routeHistory` 按连接出生时刻归因滞留长连接断流，延续纯探针无真实故障佐证零记账与本机 IPv4 断网 30 秒宽限），供 cursorNodeEvidenceCore、cursorNodeEvidenceEviction、cursorNodeEvidenceDisconnect、cursorNodeEvidenceRoute 与 cursorNodeEvidenceScore 共用。
+// [OUTPUT] EVIDENCE_LEDGER_VERSION · NodeTally · DialBurstState · RouteHistoryEntry · RecentClientDisconnect · GroupLastRoute · ActivePoolPin · PendingConfirmedDead · PendingProbeEviction · ScanPosition · EvidenceLedger · emptyEvidenceLedger · parseEvidenceLedger
+// [POS] 节点稳定度台账的数据结构、空台账构造与落盘反序列化校验（v18：纯时间戳 `poolEvictions` 统一真实断连/故障损失口径、废除短命子标记，叠加滞留老连接 `bornAtMs` 防同事故双记、按组切叶历史 `routeHistory` 与纯探针零记账），供 cursorNodeEvidenceCore、cursorNodeEvidenceEviction、cursorNodeEvidenceDisconnect、cursorNodeEvidenceRoute 与 cursorNodeEvidenceScore 共用。
 
-export const EVIDENCE_LEDGER_VERSION = 17
+export const EVIDENCE_LEDGER_VERSION = 18
 
 export type NodeTally = [routed: number, failed: number, evictions: number]
 export type DialBurstState = [bucket: number, count: number]
-export type PoolEvictionRecord = [atMs: number, shortLived: 0 | 1]
 /** 分组切叶历史单条记录 `[生效时间戳, 订阅原名]`：仅在出口发生变化时追加，用于按连接出生时刻溯源真实建连节点。 */
 export type RouteHistoryEntry = [atMs: number, leaf: string]
 
@@ -36,13 +35,12 @@ export interface PendingConfirmedDead {
 
 /**
  * 未获真实业务故障佐证的纯探针强换：不预扣失败分、不写入 `poolEvictions`，仅挂 60 秒后验佐证窗；
- * 窗口内若本组出现真实客户端断连或该节点拨号失败，立即升格为实损强换（`tally[2] += 1`）并按原 `shortLived` 落入 `poolEvictions`；
+ * 窗口内若本组出现真实客户端断连或该节点拨号失败，立即升格为真实故障强切（`tally[2] += 1`）并落入 `poolEvictions`；
  * 窗口过期仍零真实故障则静默清除，零污蔑。
  */
 export interface PendingProbeEviction {
   readonly node: string
   readonly atMs: number
-  readonly shortLived: 0 | 1
   escalated?: boolean
 }
 
@@ -66,16 +64,16 @@ export interface EvidenceLedger {
   recentFailures: Record<string, number>
   /** 订阅原名 → 当前 30 秒突发窗 `[窗号, 已记账拨号失败数]`，避免并发多端口把单次闪断放大几十倍。 */
   dialBurst: Record<string, DialBurstState>
-  /** 分组名 → 当前已知的稳定池钉住起算节点与时间（重启后清空，缺配对时不误判短命）。 */
+  /** 分组名 → 当前已知的稳定池钉住起算节点与时间（重启后清空）。 */
   activePoolPins: Record<string, ActivePoolPin>
   /** 分组名 → 刚入账的 `confirmed dead` 强换暂存：用于跨增量扫描窗口识别 30 秒内同节点回钉的本机断网误报并回滚。 */
   pendingConfirmedDeads: Record<string, PendingConfirmedDead>
-  /** 分组名 → 未佐证纯探针强换的 60 秒后验佐证窗：跨增量扫描保留，期间若收到真实断连/拨号失败即升格为实损强换（`tally[2] += 1`）并写入 `poolEvictions`。 */
+  /** 分组名 → 未佐证纯探针强换的 60 秒后验佐证窗：跨增量扫描保留，期间若收到真实断连/拨号失败即升格为真实故障强切（`tally[2] += 1`）并写入 `poolEvictions`。 */
   pendingProbeEvictions: Record<string, PendingProbeEviction>
   /** 订阅原名 → 最近一次真实拨号失败或客户端断连时间戳（毫秒），供强换发生时判断前 60 秒内是否已有真实业务故障佐证。 */
   lastNodeFailureAtMs: Record<string, number>
-  /** 订阅原名 → 近 72 小时经真实业务故障佐证的稳定池强换记录 `[毫秒时间戳, 是否短命(0|1)]`（5 分钟去重，供实损评分、72h 稳健档与淘汰判定）。 */
-  poolEvictions: Record<string, PoolEvictionRecord[]>
+  /** 订阅原名 → 近 72 小时经真实业务故障佐证的稳定池强切时间戳列表（5 分钟去重，与孤立断连统一计入真实损失）。 */
+  poolEvictions: Record<string, number[]>
   /** 订阅原名 → 近 72 小时经 ±60 秒跨节点波动免责及与强换 5 分钟联合去重后的单节点孤立真实客户端断连时间戳列表。 */
   clientDisconnects: Record<string, number[]>
   /** 近 2 分钟内的原始客户端断连节点滑动窗，用于跨增量扫描识别 ±60 秒跨节点群体波动并回溯免责。 */
@@ -124,15 +122,6 @@ const isTally = (value: unknown): value is NodeTally =>
 const isPair = (value: unknown): value is DialBurstState =>
   Array.isArray(value) && value.length === 2 && value.every(isCount)
 
-const isEvictionRecord = (value: unknown): value is PoolEvictionRecord =>
-  Array.isArray(value) &&
-  value.length === 2 &&
-  isCount(value[0]) &&
-  (value[1] === 0 || value[1] === 1)
-
-const isEvictionRecordList = (value: unknown): value is PoolEvictionRecord[] =>
-  Array.isArray(value) && value.every(isEvictionRecord)
-
 const isTimestampList = (value: unknown): value is number[] =>
   Array.isArray(value) && value.every(isCount)
 
@@ -152,7 +141,6 @@ const isPendingProbeEviction = (value: unknown): boolean =>
   isRecord(value) &&
   typeof value.node === 'string' &&
   isCount(value.atMs) &&
-  (value.shortLived === 0 || value.shortLived === 1) &&
   (value.escalated === undefined || typeof value.escalated === 'boolean')
 
 const isRoute = (value: unknown): boolean =>
@@ -217,7 +205,7 @@ export function parseEvidenceLedger(value: unknown): EvidenceLedger | undefined 
     isRecord(lastNodeFailureAtMs) &&
     Object.values(lastNodeFailureAtMs).every(isCount) &&
     isRecord(poolEvictions) &&
-    Object.values(poolEvictions).every(isEvictionRecordList) &&
+    Object.values(poolEvictions).every(isTimestampList) &&
     isRecord(clientDisconnects) &&
     Object.values(clientDisconnects).every(isTimestampList) &&
     Array.isArray(recentClientDisconnects) &&

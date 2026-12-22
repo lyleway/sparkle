@@ -1,21 +1,14 @@
-// [INPUT] cursorNodeEvidenceCore::NodeEvidence/SHORT_LIVED_EVICTION_THRESHOLD/DAILY_EVICTION_THRESHOLD/SOLID_MAX_EVICTIONS_72H/ISOLATED_DISCONNECT_RETIRE_THRESHOLD/ISOLATED_DISCONNECT_DEGRADED_THRESHOLD/GOOD_MAX_FAILURE_RATE/isHealthyReplacementEvidence (POS: 节点稳定度台账评分与短期熔断阈值) ·
+// [INPUT] cursorNodeEvidenceCore::NodeEvidence/isHealthyReplacementEvidence (POS: 节点稳定度台账评分与健康替补门槛) ·
 //         cursorProxyGroup::CURSOR_DEDICATED_GROUP_NAMES (POS: Sparkle Cursor 专用组清单) ·
 //         cursorStablePoolCore::MAX_UDP_POOL_SEATS/applyResolvedDomains/countUdpPoolMembers/PoolCandidate/PoolCatalogEntry/PoolLiveness (POS: Cursor 稳定池纯逻辑与 UDP 席位上限) ·
 //         cursorStablePoolState::PoolState (POS: Cursor 稳定池状态)
-// [OUTPUT] INCUMBENT_EVICTION_RETIRE_THRESHOLD · INCUMBENT_DAILY_EVICTION_RETIRE_THRESHOLD · INCUMBENT_SHORT_LIVED_DISRUPTION_RETIRE_THRESHOLD · INCUMBENT_ISOLATED_DISCONNECT_RETIRE_THRESHOLD · INCUMBENT_DEGRADED_DISCONNECT_RETIRE_THRESHOLD · INCUMBENT_EVICTION_RELOAD_COOLDOWN_MS · INCUMBENT_EMERGENCY_RELOAD_COOLDOWN_MS · INCUMBENT_HEALTHY_SEAT_FLOOR · DNS_PREFETCH_LIMIT · IncumbentRetireReason · FrequentDeadTarget · PlannedRetireReplacement · isFrequentDeadEvidence · countHealthyPoolMembers · countExcessUdpMembers · hasEligibleNonUdpReplacement · isEvictionReloadCoolingDown · canAttemptIncumbentRetire · pickFrequentDeadIncumbents · pickExcessUdpIncumbents · selectRetireTargets · splitConfirmedRetirePlans · applyConfirmedRetires · formatFrequentDeadDetail · filterHealthyReplacementCandidates · collectDnsPrefetchNames · applyResolvedDomainsToMap
-// [POS] Cursor 稳定池在位劣化安全淘汰、超标 UDP 受控收敛与按需 DNS 预取的纯决策逻辑：常规池内健康席位 ≥ 3 且未超 UDP 上限时守住 6 小时重载冷却、单轮最多淘汰 1 席；健康席位 < 3 或池内 UDP 席位超 MAX_UDP_POOL_SEATS 时启用 1 小时紧急冷却，单次重载批量清退空闲 bad 与超标 UDP 席位（超标 UDP 仅在订阅存在可用非 UDP 替补时才收敛）；
-//       同时过滤仅允许 Bucket 0/1/2 优质或未测候选作为替补防拿烂换烂，并在 UDP 已满上限时优先预解析排名前列的非 UDP 候选真实 IP 故障域。
+// [OUTPUT] INCUMBENT_EVICTION_RELOAD_COOLDOWN_MS · INCUMBENT_EMERGENCY_RELOAD_COOLDOWN_MS · INCUMBENT_HEALTHY_SEAT_FLOOR · DNS_PREFETCH_LIMIT · IncumbentRetireReason · FrequentDeadTarget · PlannedRetireReplacement · RetireConfirmContext · isFrequentDeadEvidence · countHealthyPoolMembers · countExcessUdpMembers · hasEligibleNonUdpReplacement · isEvictionReloadCoolingDown · canAttemptIncumbentRetire · pickFrequentDeadIncumbents · pickExcessUdpIncumbents · selectRetireTargets · splitConfirmedRetirePlans · applyConfirmedRetires · formatFrequentDeadDetail · filterHealthyReplacementCandidates · collectDnsPrefetchNames · applyResolvedDomainsToMap
+// [POS] Cursor 稳定池在位劣化安全淘汰、超标 UDP 受控收敛与按需 DNS 预取的纯决策逻辑：
+//       1) 淘汰与禁入 100% 合一为单一事实源（`isFrequentDeadEvidence(ev) === (ev?.tier === 'bad')`）；
+//       2) 常规（健康席位 ≥ 4 即保底 3 主 + 1 热备且未超 UDP 上限）守 6h 冷却，健康席位 < 4 或存在超标 UDP（且订阅有可用非 UDP 替补）守 1h 紧急冷却；
+//       3) 冷却一到，单次重载整批清退全部未受在位选路保护的 `bad` 席位与超标 UDP 席位（至少保底 1 个存活成员，提交前二次复核选路与 UDP 上限单调性），仅允许 Bucket 0/1/2 优质或未测候选作为替补防拿烂换烂。
 
-import {
-  DAILY_EVICTION_THRESHOLD,
-  GOOD_MAX_FAILURE_RATE,
-  isHealthyReplacementEvidence,
-  ISOLATED_DISCONNECT_DEGRADED_THRESHOLD,
-  ISOLATED_DISCONNECT_RETIRE_THRESHOLD,
-  SHORT_LIVED_EVICTION_THRESHOLD,
-  SOLID_MAX_EVICTIONS_72H,
-  type NodeEvidence
-} from './cursorNodeEvidenceCore'
+import { isHealthyReplacementEvidence, type NodeEvidence } from './cursorNodeEvidenceCore'
 import { CURSOR_DEDICATED_GROUP_NAMES } from './cursorProxyGroup'
 import {
   applyResolvedDomains,
@@ -32,29 +25,14 @@ import {
   type PoolState
 } from './cursorStablePoolState'
 
-/** 滚动 24 小时内短命死亡（真实在位 < 45 分钟即挂）达到该次数时，允许在安全闸门保护下淘汰该在位成员（与选拔短期 bad 熔断共用同一阈值）。 */
-export const INCUMBENT_EVICTION_RETIRE_THRESHOLD = SHORT_LIVED_EVICTION_THRESHOLD
-
-/** 滚动 24 小时内无论存活时长累计强换达到该次数时，同样允许在安全闸门保护下淘汰该在位成员（堵死慢性频死老节点）。 */
-export const INCUMBENT_DAILY_EVICTION_RETIRE_THRESHOLD = DAILY_EVICTION_THRESHOLD
-
-/** 滚动 24 小时已出现短命死亡（≥ 1）且联合实损事故（强换 + 孤立断连）达到该次数时，无视短连接分母 `upperBound` 直接允许清退占坑热备，不误杀单次短命偶发波动。 */
-export const INCUMBENT_SHORT_LIVED_DISRUPTION_RETIRE_THRESHOLD = 2
-
-/** 滚动 72 小时单节点孤立真实业务断连达到该次数时，无视短连接分母 `upperBound` 直接允许在安全闸门保护下清退专杀长连接的节点。 */
-export const INCUMBENT_ISOLATED_DISCONNECT_RETIRE_THRESHOLD = ISOLATED_DISCONNECT_RETIRE_THRESHOLD
-
-/** 滚动 24 小时无短命死亡但存在孤立真实业务断连且联合实损事故达到该次数同时 Wilson 上界突破 0.5% 时，允许在安全闸门保护下提前清退中小样本脆节点，保留低上界高流量劳模的偶发非短命日内波动容忍。 */
-export const INCUMBENT_DEGRADED_DISCONNECT_RETIRE_THRESHOLD = ISOLATED_DISCONNECT_DEGRADED_THRESHOLD
-
-/** 常规频死在位淘汰触发整配置重载的最短间隔（6 小时），避免频繁重载切断 provider 组连接。 */
+/** 常规在位淘汰触发整配置重载的最短间隔（6 小时），避免频繁重载切断非 Cursor provider 组连接。 */
 export const INCUMBENT_EVICTION_RELOAD_COOLDOWN_MS = 6 * 60 * 60 * 1000
 
-/** 池内健康席位低于 3 席（被迫共用单点风险）时的紧急淘汰重载最短间隔（1 小时），尽快补齐 3 个独立健康席位。 */
+/** 池内健康席位低于 4 席（0 健康热备）或存在超标 UDP 席位时的紧急淘汰重载最短间隔（1 小时）。 */
 export const INCUMBENT_EMERGENCY_RELOAD_COOLDOWN_MS = 60 * 60 * 1000
 
-/** 独立支撑全部 Cursor 专用组所需的最低健康席位数（3 席）；低于此底线即进入紧急清退模式。 */
-export const INCUMBENT_HEALTHY_SEAT_FLOOR = CURSOR_DEDICATED_GROUP_NAMES.length
+/** 6 席稳定池保底健康席位数（3 主用 + 至少 1 席健康热备 = 4）；低于此底线进入 1 小时紧急清退冷却。 */
+export const INCUMBENT_HEALTHY_SEAT_FLOOR = CURSOR_DEDICATED_GROUP_NAMES.length + 1
 
 /** 单轮按需解析真实 IP 故障域时预取的排名前 N 候选上限（控制 DNS 并发规模）。 */
 export const DNS_PREFETCH_LIMIT = 24
@@ -65,43 +43,15 @@ export interface FrequentDeadTarget {
   readonly name: string
   readonly reason: IncumbentRetireReason
   readonly tier: NodeEvidence['tier']
-  readonly shortLivedEvictions24h: number
   readonly evictions24h: number
   readonly evictions72h: number
   readonly clientDisconnects24h: number
   readonly clientDisconnects72h: number
 }
 
-/**
- * 节点是否达到在位安全淘汰的确凿劣化门槛（仅认真实业务实损，零误杀纯探针抖动、单次偶发故障与薄样本新节点）：
- * 1. 台账已硬判 `bad`（含 24h 短命 ≥ 2、24h 联合事故 ≥ 4、24h 单节点孤立断连 ≥ 3 或统计学 95% 置信度确认劣于 0.5%）；
- * 2. 滚动 72 小时联合实损事故（强换 + 孤立断连，5 分钟互斥去重）> `SOLID_MAX_EVICTIONS_72H`（≥ 4 次）或 72 小时单节点孤立真实断连 ≥ `INCUMBENT_ISOLATED_DISCONNECT_RETIRE_THRESHOLD`（≥ 3 次），无视短连接分母 `upperBound` 豁免，彻底堵死高流量老节点靠万级短连接稀释掩盖跨天频断；
- * 3. 滚动 24 小时已出现短命死亡（≥ 1）且联合实损事故 ≥ `INCUMBENT_SHORT_LIVED_DISRUPTION_RETIRE_THRESHOLD`（≥ 2 次），无视短连接分母 `upperBound` 豁免（单次短命仅降出准稳健档不误杀，再叠加第 2 次实损即纳入安全淘汰）；
- * 4. 滚动 24 小时无短命死亡但存在至少 1 次孤立真实断连且联合实损事故 ≥ `INCUMBENT_DEGRADED_DISCONNECT_RETIRE_THRESHOLD`（≥ 2 次）同时 Wilson 上界已超 `GOOD_MAX_FAILURE_RATE`（0.5%，提前清退中小样本脆节点，保留低上界高流量劳模的偶发非短命日内波动容忍）。
- */
+/** 节点是否达到在位安全淘汰与无损疏散的统一劣化门槛（与台账 `bad` 硬禁赛 100% 合一，零回流乒乓）。 */
 export function isFrequentDeadEvidence(ev: NodeEvidence | undefined): boolean {
-  if (!ev) {
-    return false
-  }
-  const shortLived24h = ev.shortLivedEvictions24h ?? 0
-  const evictions24h = ev.evictions24h ?? 0
-  const evictions72h = ev.evictions72h ?? 0
-  const disconnects24h = ev.clientDisconnects24h ?? 0
-  const disconnects72h = ev.clientDisconnects72h ?? 0
-  const disruptions24h = evictions24h + disconnects24h
-  const disruptions72h = evictions72h + disconnects72h
-  return (
-    ev.tier === 'bad' ||
-    shortLived24h >= INCUMBENT_EVICTION_RETIRE_THRESHOLD ||
-    disruptions24h >= INCUMBENT_DAILY_EVICTION_RETIRE_THRESHOLD ||
-    disruptions72h > SOLID_MAX_EVICTIONS_72H ||
-    disconnects72h >= INCUMBENT_ISOLATED_DISCONNECT_RETIRE_THRESHOLD ||
-    (shortLived24h >= 1 &&
-      disruptions24h >= INCUMBENT_SHORT_LIVED_DISRUPTION_RETIRE_THRESHOLD) ||
-    (disconnects24h >= 1 &&
-      disruptions24h >= INCUMBENT_DEGRADED_DISCONNECT_RETIRE_THRESHOLD &&
-      ev.upperBound > GOOD_MAX_FAILURE_RATE)
-  )
+  return ev?.tier === 'bad'
 }
 
 /** 统计当前稳定池中未达到确凿劣化门槛的健康席位数（与实时防撞/自愈复用同一 `isFrequentDeadEvidence` 口径）。 */
@@ -168,7 +118,6 @@ interface RankedRetireRow {
   readonly ev: NodeEvidence | undefined
   readonly isUdp: boolean
   readonly tier: NodeEvidence['tier']
-  readonly shortLivedEvictions24h: number
   readonly evictions24h: number
   readonly evictions72h: number
   readonly clientDisconnects24h: number
@@ -188,7 +137,6 @@ function buildRetireRows(
       ev,
       isUdp: candidateByName?.get(member.name)?.transport === 'udp',
       tier: ev?.tier ?? ('unknown' as const),
-      shortLivedEvictions24h: ev?.shortLivedEvictions24h ?? 0,
       evictions24h: ev?.evictions24h ?? 0,
       evictions72h: ev?.evictions72h ?? 0,
       clientDisconnects24h: ev?.clientDisconnects24h ?? 0,
@@ -218,7 +166,6 @@ function takeTargetsKeepingOneAlive(
       name: item.name,
       reason,
       tier: item.tier,
-      shortLivedEvictions24h: item.shortLivedEvictions24h,
       evictions24h: item.evictions24h,
       evictions72h: item.evictions72h,
       clientDisconnects24h: item.clientDisconnects24h,
@@ -231,7 +178,7 @@ function takeTargetsKeepingOneAlive(
   return selected
 }
 
-/** 按优先级筛出达到确凿劣化门槛、未受活跃流保护、且整批移除后仍至少留 1 个存活成员的在位淘汰目标列表。 */
+/** 按优先级筛出达到确凿劣化门槛、未受在位选路保护、且整批移除后仍至少留 1 个存活成员的在位淘汰目标列表。 */
 export function pickFrequentDeadIncumbents(
   state: PoolState,
   liveness: PoolLiveness,
@@ -239,30 +186,21 @@ export function pickFrequentDeadIncumbents(
   protectedMembers: ReadonlySet<string>,
   options?: {
     readonly maxTargets?: number
-    readonly badOnly?: boolean
     readonly candidateByName?: ReadonlyMap<string, PoolCandidate>
   }
 ): FrequentDeadTarget[] {
-  const maxTargets = options?.maxTargets ?? 1
+  const maxTargets = options?.maxTargets ?? Math.max(0, state.members.length - 1)
   if (state.members.length < 2 || maxTargets <= 0) {
     return []
   }
   const preferUdp = countExcessUdpMembers(state, options?.candidateByName) > 0
   const ranked = buildRetireRows(state, evidence, options?.candidateByName)
-    .filter(
-      (item) =>
-        isFrequentDeadEvidence(item.ev) &&
-        (!options?.badOnly || item.tier === 'bad') &&
-        !protectedMembers.has(item.name)
-    )
+    .filter((item) => isFrequentDeadEvidence(item.ev) && !protectedMembers.has(item.name))
     .sort(
       (a, b) =>
-        Number(b.tier === 'bad') - Number(a.tier === 'bad') ||
-        b.shortLivedEvictions24h - a.shortLivedEvictions24h ||
-        b.clientDisconnects24h - a.clientDisconnects24h ||
         b.evictions24h + b.clientDisconnects24h - (a.evictions24h + a.clientDisconnects24h) ||
-        b.clientDisconnects72h - a.clientDisconnects72h ||
         b.evictions72h + b.clientDisconnects72h - (a.evictions72h + a.clientDisconnects72h) ||
+        b.clientDisconnects72h - a.clientDisconnects72h ||
         (preferUdp ? Number(b.isUdp) - Number(a.isUdp) : 0) ||
         b.index - a.index
     )
@@ -311,21 +249,56 @@ export interface PlannedRetireReplacement {
   readonly detail: string
 }
 
+export interface RetireConfirmContext {
+  readonly state: PoolState
+  readonly candidateByName: ReadonlyMap<string, PoolCandidate>
+}
+
 export function splitConfirmedRetirePlans(
   planned: readonly PlannedRetireReplacement[],
-  recheckedProtected: ReadonlySet<string> | undefined
+  recheckedProtected: ReadonlySet<string> | undefined,
+  context?: RetireConfirmContext
 ): {
   readonly confirmed: readonly PlannedRetireReplacement[]
   readonly deferred: readonly PlannedRetireReplacement[]
 } {
-  const confirmed: PlannedRetireReplacement[] = []
+  const activeSafe: PlannedRetireReplacement[] = []
   const deferred: PlannedRetireReplacement[] = []
   for (const item of planned) {
     if (recheckedProtected && !recheckedProtected.has(item.target.name)) {
-      confirmed.push(item)
+      activeSafe.push(item)
     } else {
       deferred.push(item)
     }
+  }
+  if (!context || activeSafe.length === 0) {
+    return { confirmed: activeSafe, deferred }
+  }
+  const isUdp = (name: string): boolean => context.candidateByName.get(name)?.transport === 'udp'
+  const netUdpDelta = (item: PlannedRetireReplacement): number =>
+    Number(isUdp(item.replacement)) - Number(isUdp(item.target.name))
+  // 先处理净减 UDP 的替换，再处理 UDP 净增替换，确保并发跳过某 UDP 淘汰目标时不会令剩余 UDP 替补突破 MAX_UDP_POOL_SEATS
+  const ordered = [...activeSafe].sort((a, b) => netUdpDelta(a) - netUdpDelta(b))
+  let runningUdp = countUdpPoolMembers(
+    context.state.members.flatMap((member) => {
+      const candidate = context.candidateByName.get(member.name)
+      return candidate ? [candidate] : []
+    })
+  )
+  const confirmed: PlannedRetireReplacement[] = []
+  for (const item of ordered) {
+    const targetUdp = isUdp(item.target.name)
+    const replacementUdp = isUdp(item.replacement)
+    const nextUdp = runningUdp - Number(targetUdp) + Number(replacementUdp)
+    if (
+      (item.target.reason === 'excess-udp' && replacementUdp) ||
+      (replacementUdp && !targetUdp && nextUdp > MAX_UDP_POOL_SEATS)
+    ) {
+      deferred.push(item)
+      continue
+    }
+    runningUdp = nextUdp
+    confirmed.push(item)
   }
   return { confirmed, deferred }
 }
@@ -347,10 +320,10 @@ export function applyConfirmedRetires(
 }
 
 export function formatFrequentDeadDetail(target: FrequentDeadTarget): string {
-  return `tier=${target.tier}, short=${target.shortLivedEvictions24h}, ev24h=${target.evictions24h}, ev72h=${target.evictions72h}, disc24h=${target.clientDisconnects24h}, disc72h=${target.clientDisconnects72h}`
+  return `tier=${target.tier}, ev24h=${target.evictions24h}, ev72h=${target.evictions72h}, disc24h=${target.clientDisconnects24h}, disc72h=${target.clientDisconnects72h}`
 }
 
-/** 本轮是否满足冷却与劣化或超标 UDP 收敛前置条件（避免冷却期或无候选时多余查询控制器连接）。 */
+/** 本轮是否满足冷却与劣化或超标 UDP 收敛前置条件（避免冷却期或无候选时多余查询控制器）。 */
 export function canAttemptIncumbentRetire(
   state: PoolState,
   evidence: ReadonlyMap<string, NodeEvidence>,
@@ -374,8 +347,8 @@ export function canAttemptIncumbentRetire(
 
 /**
  * 决策本轮在位安全淘汰与超标 UDP 收敛目标列表：
- * - 常规（健康席位 ≥ 3 且未超 UDP 上限）：守 6h 冷却、单轮最多淘汰 1 席劣化成员；
- * - 紧急（健康席位 < 3 或 UDP 席位超 MAX_UDP_POOL_SEATS 且存在可用 TCP 替补）：守 1h 冷却，单次重载批量清退空闲 `bad` 席位与冗余超标 UDP 席位。
+ * - 常规（健康席位 ≥ 4 且未超 UDP 上限）守 6h 冷却，紧急（健康席位 < 4 或存在超标 UDP 且有可用 TCP 替补）守 1h 冷却；
+ * - 冷却一到，单次重载整批清退全部未受在位选路保护的 `bad` 席位与冗余超标 UDP 席位（一次重载清净，避免逐个淘汰放大重载次数）。
  */
 export function selectRetireTargets(
   state: PoolState,
@@ -396,20 +369,10 @@ export function selectRetireTargets(
   if (isEvictionReloadCoolingDown(state, nowMs, cooldownMs)) {
     return []
   }
-  let degraded: FrequentDeadTarget[] = []
-  if (healthyShortfall) {
-    degraded = pickFrequentDeadIncumbents(state, liveness, evidence, protectedMembers, {
-      maxTargets: state.members.length - 1,
-      badOnly: true,
-      candidateByName
-    })
-  }
-  if (degraded.length === 0) {
-    degraded = pickFrequentDeadIncumbents(state, liveness, evidence, protectedMembers, {
-      maxTargets: 1,
-      candidateByName
-    })
-  }
+  const degraded = pickFrequentDeadIncumbents(state, liveness, evidence, protectedMembers, {
+    maxTargets: state.members.length - 1,
+    candidateByName
+  })
   if (!needsUdpConvergence || !candidateByName) {
     return degraded
   }

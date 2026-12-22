@@ -6,12 +6,13 @@
 //         cursorProxyGroup::CURSOR_DEDICATED_GROUP_NAMES (POS: Sparkle 分组命名常量) ·
 //         mihomoIsolatedHarness::requireCoreBinary/reserveFreePorts/startMihomo/startSocksNode/closeServer/waitFor/say (POS: 隔离内核端到端夹具)
 // [OUTPUT] pnpm run verify:pool-top4 [内核路径]: 退出码 0 = `select` 单控制面热备池与三组防撞在真实 mihomo 内核上全部成立
-// [POS] 热备稳定池与三组跨组防撞散开对真实 mihomo 内核的 5 场景端到端压测（隔离实例，约 15 秒；零触碰线上进程）：
+// [POS] 热备稳定池与三组跨组防撞散开对真实 mihomo 内核的 6 场景端到端压测（隔离实例，约 15 秒；零触碰线上进程）：
 //       1) 冷启动三组错开落 [A, B, C] 且热备 D 位于三组第二顺位；
 //       2) 单节点 A 死亡 → 主组双次复测直切热备 D，零碰撞且另两组在途 HTTP 长流零断连；
 //       3) 双节点 A+D 死亡迫使主组共享 B → D 恢复后按需探活自动散开回 D，且主组在途 HTTP 长流零断连；
 //       4) 淘汰 A 并就地补位 E（保槽 [E, B, C, D]）的 `PUT /configs?force=true` 热重载期间，三组在途 HTTP 长流全部存活且选路不变；
-//       5) 重载后 B 再挂掉 → 老住户（主=D、Cursor 3=C）纹丝不动，Latest 精准切到空闲 E。
+//       5) 重载后 B 再挂掉 → 老住户（主=D、Cursor 3=C）纹丝不动，Latest 精准切到空闲 E；
+//       6) 劣化席位无损疏散 + 立即整配置移除被疏散的顶层内联副本：旧节点上仍在进行的 HTTP 长流 100% 存活不断连，新选路稳定落在健康席位。
 
 import assert from 'node:assert/strict'
 import { rmSync, writeFileSync } from 'node:fs'
@@ -413,6 +414,54 @@ async function main(): Promise<void> {
       '阶段 5: B 故障后老住户 D/C 纹丝不动，仅 Latest 迁去空闲 E'
     )
     say('PASS 阶段 5: 二次故障后老住户零误迁，Latest 精准落入空闲热备 E')
+
+    // 阶段 6：劣化席位无损疏散 + 立即整配置移除被疏散的顶层内联副本（即便该副本上仍有未结束的旧长流，旧长流也零断连！）
+    const sOnDegradedC = await openSlowStream(mixedPort, 'third.test')
+    const degradedSet = new Set<string>([nC])
+    const evacSnaps = await Promise.all(
+      CURSOR_DEDICATED_GROUP_NAMES.map(async (g) => {
+        const d = await getGroup(g)
+        return { group: g, fixed: d.now, all: d.all }
+      })
+    )
+    const evacMoves = planCursorPoolPinDedup(
+      evacSnaps,
+      (n) => !degradedSet.has(n) && n !== nB,
+      undefined,
+      { isAvoided: (n) => degradedSet.has(n) }
+    )
+    assert.equal(evacMoves.length, 1)
+    assert.equal(evacMoves[0].group, THIRD)
+    assert.equal(evacMoves[0].from, nC)
+    assert.equal(evacMoves[0].reason, 'degraded')
+    const evacTarget = evacMoves[0].to
+    assert.equal(
+      (await core.request('PUT', `/proxies/${encodeURIComponent(THIRD)}`, { name: evacTarget }))
+        .status,
+      204
+    )
+    // 疏散完成后立刻移出顶层内联副本 NodeC（替换为 NodeA），此时 sOnDegradedC 仍在 NodeC 上未结束
+    alive.A = true
+    const finalState = preserveMemberSlots(
+      nextState.members,
+      admitMember(evictMembers(nextState, ['NodeC'], Date.now()), 'NodeA')
+    )
+    writeFileSync(
+      cfgPath,
+      buildConfigYaml(
+        controllerPort,
+        mixedPort,
+        finalState.members.map((m) => ({ name: m.name, port: portByName[m.name] }))
+      ),
+      'utf8'
+    )
+    assert.equal((await core.request('PUT', '/configs?force=true', { path: cfgPath })).status, 204)
+    await sleep(400)
+    releaseStreams.forEach((fn) => fn())
+    releaseStreams = []
+    assert.ok((await sOnDegradedC.finish()).includes('CHUNK2_OK'))
+    assert.equal((await getGroup(THIRD)).now, evacTarget)
+    say('PASS 阶段 6: 劣化席位无损疏散并热重载移除旧副本，旧副本在途长流 100% 存活零断连')
   } finally {
     await core?.stop()
     await closeServer(targetServer)

@@ -132,6 +132,7 @@ describe('cursorStablePoolHealthRuntime', () => {
     })
     mock.module('./cursorNodeEvidenceStore', {
       exports: {
+        warmCursorNodeEvidenceCache: async (): Promise<void> => undefined,
         getCachedCursorNodeEvidence: (): ReadonlyMap<string, NodeEvidence> => world.evidence,
         getCachedCursorNodeLosses: (): Record<string, CursorPoolNodeLossSummary> => world.nodeLosses,
         getCachedGroupLastSwitchAtMs: (group: string, activeOriginalName: string): number =>
@@ -233,12 +234,12 @@ describe('cursorStablePoolHealthRuntime', () => {
     })
     world.nodeLosses = {
       '韩国KR-HY2': {
-        tier: 'unknown',
+        tier: 'bad',
         solid: false,
         degraded: true,
         count24h: 2,
         count72h: 3,
-        recentLosses: [{ atMs: now - 30_000, kind: 'short-eviction' }]
+        recentLosses: [{ atMs: now - 30_000, kind: 'eviction' }]
       }
     }
     const status = runtime.getCursorPoolStatus(now)
@@ -369,7 +370,7 @@ describe('cursorStablePoolHealthRuntime', () => {
     runtime.observeCursorActiveNode(CURSOR_3_DEDICATED_GROUP_NAME, failingSeat, settledAt)
 
     world.evidence.set('新加坡 I3', {
-      tier: 'unknown',
+      tier: 'bad',
       failureRate: 0.004,
       upperBound: 0.012,
       attempts: 1500,
@@ -607,24 +608,26 @@ describe('cursorStablePoolHealthRuntime', () => {
       now: JP,
       all: [JP, SG_BAD, KR, US]
     }
-    // SG_BAD is not degraded yet, only worse evidence (shortLived=1) than solid KR -> failover must pick KR directly.
+    // SG_BAD is not degraded yet, only worse evidence (2 losses in 72h, Bucket 3) than solid KR -> failover must pick KR directly.
     world.evidence.set('新加坡 I3', {
       tier: 'unknown',
       failureRate: 0.00462,
       upperBound: 0.00848,
       attempts: 2165,
       evictions24h: 1,
-      evictions72h: 1,
-      shortLivedEvictions24h: 1
+      evictions72h: 2
     })
     world.evidence.set('韩国KR-HY2', {
       tier: 'unknown',
       failureRate: 0.0008,
       upperBound: 0.00122,
       attempts: 26509,
-      evictions24h: 1,
-      evictions72h: 2,
-      shortLivedEvictions24h: 0
+      evictions24h: 0,
+      evictions72h: 1
+    })
+    let refreshListenerCalls = 0
+    runtime.registerCursorEvidenceRefreshListener(() => {
+      refreshListenerCalls += 1
     })
     runtime.observeCursorActiveNode(CURSOR_DEDICATED_GROUP_NAME, JP, Date.now() - 120_000)
 
@@ -649,10 +652,12 @@ describe('cursorStablePoolHealthRuntime', () => {
     )
     assert.equal(world.refreshCalls, 0)
 
-    // At t=65s: first refresh executes, then schedules one follow-up refresh 65s later.
+    // At t=65s: first refresh executes, invokes registered refresh listener, then schedules one follow-up refresh 65s later.
     mock.timers.tick(runtime.EVICTION_REFRESH_DELAY_MS - 40_000)
     await flushAsync()
     assert.equal(world.refreshCalls, 1)
+    assert.equal(refreshListenerCalls, 1)
+    runtime.registerCursorEvidenceRefreshListener(undefined)
 
     mock.timers.tick(runtime.EVICTION_REFRESH_DELAY_MS - 1_000)
     await flushAsync()

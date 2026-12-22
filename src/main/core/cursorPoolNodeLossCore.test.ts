@@ -23,10 +23,10 @@ describe('cursorPoolNodeLossCore', () => {
       '台湾-优化': [18, 4, 1]
     }
     ledger.poolEvictions['韩国KR-HY2'] = [
-      [NOW - 80 * HOUR, 1], // >72h: excluded
-      [NOW - 65 * HOUR, 0],
-      [NOW - 50 * HOUR, 1],
-      [NOW - 2 * HOUR, 1]
+      NOW - 80 * HOUR, // >72h: excluded
+      NOW - 65 * HOUR,
+      NOW - 50 * HOUR,
+      NOW - 2 * HOUR
     ]
     ledger.clientDisconnects['韩国KR-HY2'] = [
       NOW - 75 * HOUR, // >72h: excluded
@@ -34,7 +34,7 @@ describe('cursorPoolNodeLossCore', () => {
       NOW - 18 * HOUR,
       NOW - 10 * HOUR
     ]
-    ledger.poolEvictions['台湾-优化'] = [[NOW - 3 * HOUR, 1]]
+    ledger.poolEvictions['台湾-优化'] = [NOW - 3 * HOUR]
     // Only expired events and no days entry -> omitted from summaries
     ledger.clientDisconnects['已过期节点'] = [NOW - 90 * HOUR]
     // Unscored node with a recent disconnect -> still surfaced with unknown tier
@@ -53,11 +53,11 @@ describe('cursorPoolNodeLossCore', () => {
     assert.equal(kr.solid, false)
     assert.equal(kr.recentLosses.length, MAX_RECENT_LOSS_EVENTS)
     assert.deepEqual(kr.recentLosses, [
-      { atMs: NOW - 2 * HOUR, kind: 'short-eviction' },
+      { atMs: NOW - 2 * HOUR, kind: 'eviction' },
       { atMs: NOW - 10 * HOUR, kind: 'disconnect' },
       { atMs: NOW - 18 * HOUR, kind: 'disconnect' },
       { atMs: NOW - 30 * HOUR, kind: 'disconnect' },
-      { atMs: NOW - 50 * HOUR, kind: 'short-eviction' }
+      { atMs: NOW - 50 * HOUR, kind: 'eviction' }
     ])
 
     const sg = summaries['🇭🇰 新加坡 V2']
@@ -85,7 +85,7 @@ describe('cursorPoolNodeLossCore', () => {
 
   it('orders same-timestamp eviction before disconnect deterministically and formats status/badge tooltips cleanly', () => {
     const ledger = emptyEvidenceLedger()
-    ledger.poolEvictions['节点A'] = [[NOW - HOUR, 0]]
+    ledger.poolEvictions['节点A'] = [NOW - HOUR]
     ledger.clientDisconnects['节点A'] = [NOW - HOUR]
     const summaries = buildCursorNodeLossSummaries(ledger, new Map(), NOW)
     assert.deepEqual(
@@ -149,24 +149,23 @@ describe('cursorPoolNodeLossCore', () => {
       { label: '观察中', color: 'default' }
     )
 
-    assert.equal(formatCursorLossKindLabel('short-eviction'), '短命强切')
-    assert.equal(formatCursorLossKindLabel('eviction'), '实损强切')
+    assert.equal(formatCursorLossKindLabel('eviction'), '真实故障强切')
     assert.equal(formatCursorLossKindLabel('disconnect'), '真实断流')
     assert.match(formatCursorLossTimestamp(NOW), /^\d{2}-\d{2} \d{2}:\d{2}$/)
 
     const tipWithOverflow = formatCursorLossBadgeTooltip({
-      tier: 'unknown',
+      tier: 'bad',
       solid: false,
       degraded: true,
       count24h: 3,
       count72h: 6,
       recentLosses: [
-        { atMs: NOW - HOUR, kind: 'short-eviction' },
+        { atMs: NOW - HOUR, kind: 'eviction' },
         { atMs: NOW - 2 * HOUR, kind: 'disconnect' }
       ]
     })
-    assert.match(tipWithOverflow, /^近 72h 真实损失 6 次（24h 3 次 · 待淘汰）/)
-    assert.match(tipWithOverflow, /短命强切/)
+    assert.match(tipWithOverflow, /^近 72h 真实损失 6 次（24h 3 次 · 已禁赛）/)
+    assert.match(tipWithOverflow, /真实故障强切/)
     assert.match(tipWithOverflow, /真实断流/)
     assert.match(tipWithOverflow, /…等共 6 次$/)
 

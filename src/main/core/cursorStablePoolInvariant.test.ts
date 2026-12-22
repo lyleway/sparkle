@@ -10,12 +10,19 @@ import { parseCursorAppLogLine } from './cursorNodeEvidenceParse'
 import {
   CURSOR_3_DEDICATED_GROUP_NAME,
   CURSOR_DEDICATED_GROUP_NAME,
+  CURSOR_DEDICATED_GROUP_NAMES,
   CURSOR_LATEST_DEDICATED_GROUP_NAME
 } from './cursorProxyGroup'
+import {
+  hasPotentialUnoccupiedTarget,
+  planCursorPoolPinDedup,
+  type GroupPinSnapshot
+} from './cursorStablePoolCollisionCore'
 import {
   countUdpPoolMembers,
   injectCursorStablePool,
   MAX_UDP_POOL_SEATS,
+  originalNodeNameOf,
   poolNodeNameOf
 } from './cursorStablePoolCore'
 import {
@@ -25,6 +32,7 @@ import {
   membersOf,
   poolOf,
   run,
+  START,
   worldOf
 } from './cursorStablePoolMaintainerRig'
 import {
@@ -33,7 +41,12 @@ import {
   CURSOR_HEALTH_SETTLE_MS
 } from './cursorStablePoolHealthCore'
 import { createStablePoolPin } from './cursorStablePoolPin'
-import { isFrequentDeadEvidence } from './cursorStablePoolRetireCore'
+import {
+  INCUMBENT_EMERGENCY_RELOAD_COOLDOWN_MS,
+  isFrequentDeadEvidence,
+  splitConfirmedRetirePlans
+} from './cursorStablePoolRetireCore'
+import { markEvictionReload } from './cursorStablePoolState'
 
 const DAY = 24 * 60 * 60_000
 const NOW = Date.parse('2026-12-18T08:00:00.000Z')
@@ -276,7 +289,8 @@ describe('Cursor stable pool cross-module golden invariants', () => {
 
     const ev = scoreNodeEvidence(ledger, NOW).get(SG_BAD)
     assert.ok(ev)
-    assert.equal(ev.shortLivedEvictions24h, 2)
+    assert.equal(ev.evictions24h, 2)
+    assert.equal(ev.tier, 'bad')
     assert.equal(isFrequentDeadEvidence(ev), true)
 
     // 无真实断连/拨号故障佐证的纯探针/未佐证 dial-burst 切换绝不污蔑或淘汰健康节点
@@ -305,8 +319,8 @@ describe('Cursor stable pool cross-module golden invariants', () => {
     )
   })
 
-  it('Invariant 5: real long-stream losses cannot hide behind short-connection upperBound denominator without falsely retiring single-incident veterans', () => {
-    // 1) 30k 路由低上界老节点 72h 内 3 次孤立真实断连（ub ≈ 0.03% <= 0.5%）→ 不受短连接分母豁免，纳入安全淘汰
+  it('Invariant 5: real long-stream losses unify at 24h>=2 or 72h>=3 regardless of short-connection upperBound, while sparing single incidents, 60h-spaced veterans, and lingering pre-eviction sockets', () => {
+    // 1) 30k 路由低上界老节点 72h 内 3 次孤立真实断连（ub ≈ 0.03% <= 0.5%）→ 无视短连接分母，直接 bad 淘汰并禁入 72h
     const veteranThreeDisc = emptyEvidenceLedger()
     veteranThreeDisc.days['2026-12-17'] = { [KRHY]: [30_000, 3, 0] }
     veteranThreeDisc.clientDisconnects[KRHY] = [
@@ -318,9 +332,10 @@ describe('Cursor stable pool cross-module golden invariants', () => {
     assert.ok(vetThreeEv)
     assert.equal(vetThreeEv.clientDisconnects72h, 3)
     assert.ok(vetThreeEv.upperBound <= 0.005)
+    assert.equal(vetThreeEv.tier, 'bad')
     assert.equal(isFrequentDeadEvidence(vetThreeEv), true)
 
-    // 2) 30k 路由低上界老节点 72h 内仅 2 次分散孤立断连且无短命强换 → 仍受保护不误淘汰
+    // 2) 30k 路由低上界老节点 72h 内仅 2 次且间隔 >24h（长跑劳模）→ 不误杀为 bad
     const veteranTwoDisc = emptyEvidenceLedger()
     veteranTwoDisc.days['2026-12-17'] = { [KRHY]: [30_000, 2, 0] }
     veteranTwoDisc.clientDisconnects[KRHY] = [NOW - 50 * 3600_000, NOW - 2 * 3600_000]
@@ -328,43 +343,48 @@ describe('Cursor stable pool cross-module golden invariants', () => {
     assert.ok(vetTwoEv)
     assert.equal(vetTwoEv.clientDisconnects72h, 2)
     assert.ok(vetTwoEv.upperBound <= 0.005)
+    assert.equal(vetTwoEv.tier, 'unknown')
     assert.equal(isFrequentDeadEvidence(vetTwoEv), false)
 
-    // 3) 高流量低上界节点 24h 内 1 次真实短命强换 + 1 次孤立断连（日本JP-HY2 模型，ub <= 0.5%）→ 立即退出准稳健并纳入安全淘汰
-    const shortPlusDisc = emptyEvidenceLedger()
-    shortPlusDisc.days['2026-12-18'] = { [JP02]: [10_000, 2, 1] }
-    shortPlusDisc.poolEvictions[JP02] = [[NOW - 2 * 3600_000, 1]]
-    shortPlusDisc.clientDisconnects[JP02] = [NOW - 18 * 3600_000]
-    const shortPlusDiscEv = scoreNodeEvidence(shortPlusDisc, NOW).get(JP02)
-    assert.ok(shortPlusDiscEv)
-    assert.ok(shortPlusDiscEv.upperBound <= 0.005)
-    assert.equal(shortPlusDiscEv.shortLivedEvictions24h, 1)
-    assert.equal(isFrequentDeadEvidence(shortPlusDiscEv), true)
+    // 3) 24h 内 1 次真实故障强切 + 1 次孤立断连（ub <= 0.5%，无视在位时长）→ 直接判 bad 淘汰并禁入
+    const twoIn24h = emptyEvidenceLedger()
+    twoIn24h.days['2026-12-18'] = { [JP02]: [10_000, 2, 1] }
+    twoIn24h.poolEvictions[JP02] = [NOW - 2 * 3600_000]
+    twoIn24h.clientDisconnects[JP02] = [NOW - 18 * 3600_000]
+    const twoIn24hEv = scoreNodeEvidence(twoIn24h, NOW).get(JP02)
+    assert.ok(twoIn24hEv)
+    assert.ok(twoIn24hEv.upperBound <= 0.005)
+    assert.equal(twoIn24hEv.tier, 'bad')
+    assert.equal(isFrequentDeadEvidence(twoIn24hEv), true)
 
-    // 4) 高流量低上界节点 24h 仅单次短命强换且无其它事故（disruptions24h = 1）→ 暂不淘汰，避免单次偶发一击清退
-    const singleShort = emptyEvidenceLedger()
-    singleShort.days['2026-12-18'] = { [JP02]: [10_000, 1, 1] }
-    singleShort.poolEvictions[JP02] = [[NOW - 2 * 3600_000, 1]]
-    const singleShortEv = scoreNodeEvidence(singleShort, NOW).get(JP02)
-    assert.ok(singleShortEv)
-    assert.equal(singleShortEv.shortLivedEvictions24h, 1)
-    assert.equal(isFrequentDeadEvidence(singleShortEv), false)
-
-    // 5) 小样本/高上界脆节点 72h 内 3 次孤立断连（ub > 0.5%）与 24h 3 次孤立断连（急性长流杀手）→ 均精准淘汰
-    const flaky = emptyEvidenceLedger()
-    flaky.days['2026-12-17'] = { [SG_BAD]: [1_000, 3, 0] }
-    flaky.clientDisconnects[SG_BAD] = [NOW - 50 * 3600_000, NOW - 26 * 3600_000, NOW - 2 * 3600_000]
-    const flakyEv = scoreNodeEvidence(flaky, NOW).get(SG_BAD)
-    assert.ok(flakyEv)
-    assert.ok(flakyEv.upperBound > 0.005)
-    assert.equal(isFrequentDeadEvidence(flakyEv), true)
-
-    const acute = emptyEvidenceLedger()
-    acute.days['2026-12-18'] = { [JP02]: [30_000, 3, 0] }
-    acute.clientDisconnects[JP02] = [NOW - 6 * 3600_000, NOW - 3 * 3600_000, NOW - 1 * 3600_000]
-    const acuteEv = scoreNodeEvidence(acute, NOW).get(JP02)
-    assert.equal(acuteEv?.tier, 'bad')
-    assert.equal(isFrequentDeadEvidence(acuteEv), true)
+    // 4) 72h 仅 1 次真实强切（含 10 分钟后同事故强切前老连接断流）→ 归并成 1 次，不双记、不误杀
+    const singlePlusLingering = emptyEvidenceLedger()
+    const win = openEventWindow(singlePlusLingering, NOW)
+    const evAt = NOW - 2 * 3600_000
+    recordCursorLogEvent(
+      singlePlusLingering,
+      { kind: 'route', atMs: evAt - 18 * 60_000, group: CURSOR_DEDICATED_GROUP_NAME, leaf: poolNodeNameOf(JP02) },
+      win
+    )
+    recordCursorLogEvent(
+      singlePlusLingering,
+      { kind: 'pool-eviction', atMs: evAt, group: CURSOR_DEDICATED_GROUP_NAME, node: JP02, nextNode: KRHY, degraded: true },
+      win
+    )
+    recordCursorLogEvent(
+      singlePlusLingering,
+      {
+        kind: 'client-disconnect',
+        atMs: evAt + 10 * 60_000 + 13_000,
+        group: CURSOR_DEDICATED_GROUP_NAME,
+        bornAtMs: evAt - 17 * 60_000
+      },
+      win
+    )
+    const singleEv = scoreNodeEvidence(singlePlusLingering, NOW).get(JP02)
+    assert.equal(singleEv?.evictions24h, 1)
+    assert.equal(singleEv?.clientDisconnects24h, 0)
+    assert.equal(isFrequentDeadEvidence(singleEv), false)
   })
 
   it('Invariant 6: UDP seats never exceed MAX_UDP_POOL_SEATS when healthy TCP candidates exist, and drifted 3-UDP pools auto-converge to <=1 UDP', async () => {
@@ -427,5 +447,183 @@ describe('Cursor stable pool cross-module golden invariants', () => {
       true,
       'active protected UDP stays intact'
     )
+  })
+
+  it('Invariant 7: end-to-end closed-loop convergence breaks Pin<->Retire deadlock to 0 bad seats, <=1 UDP, 6 full seats, and 0 oscillation', async () => {
+    // 复现 2026-12-22 真实盘面：3 UDP + 3 TCP，主组钉在 bad 日本JP-HY2、Cursor 3 钉在 bad 韩国KR-HY2、Latest 钉在 proven 新加坡 V2
+    const ledger = emptyEvidenceLedger()
+    const win = openEventWindow(ledger, NOW)
+    ledger.days['2026-12-18'] = {
+      '日本JP-HY2': [4000, 2, 1],
+      '韩国KR-HY2': [12_000, 3, 1],
+      '新加坡 V2': [6000, 0, 0],
+      '日本 V1': [3500, 1, 1]
+    }
+    ledger.poolEvictions['日本JP-HY2'] = [NOW - 5 * 3600_000]
+    ledger.clientDisconnects['日本JP-HY2'] = [NOW - 18 * 3600_000]
+    ledger.poolEvictions['韩国KR-HY2'] = [NOW - 5 * 3600_000]
+    ledger.clientDisconnects['韩国KR-HY2'] = [NOW - 18 * 3600_000, NOW - 17 * 3600_000]
+    // 日本 V1 只有 1 次强切 + 10 分钟后滞留老连接断流（不得双记成 bad）
+    const v1EvAt = NOW - 3 * 3600_000
+    recordCursorLogEvent(
+      ledger,
+      { kind: 'route', atMs: v1EvAt - 18 * 60_000, group: CURSOR_DEDICATED_GROUP_NAME, leaf: poolNodeNameOf('日本 V1') },
+      win
+    )
+    recordCursorLogEvent(
+      ledger,
+      { kind: 'pool-eviction', atMs: v1EvAt, group: CURSOR_DEDICATED_GROUP_NAME, node: '日本 V1', nextNode: '日本JP-HY2', degraded: true },
+      win
+    )
+    recordCursorLogEvent(
+      ledger,
+      { kind: 'client-disconnect', atMs: v1EvAt + 10 * 60_000, group: CURSOR_DEDICATED_GROUP_NAME, bornAtMs: v1EvAt - 17 * 60_000 },
+      win
+    )
+
+    const evidence = scoreNodeEvidence(ledger, NOW)
+    assert.equal(evidence.get('日本JP-HY2')?.tier, 'bad')
+    assert.equal(evidence.get('韩国KR-HY2')?.tier, 'bad')
+    assert.equal(evidence.get('日本 V1')?.tier, 'unknown', 'single outage + lingering socket must not misban 日本 V1')
+
+    const catalog = catalogOf(
+      entry('日本JP-HY2', 'u1.example.com', 'hysteria2'),
+      entry('韩国KR-HY2', 'u2.example.com', 'hysteria2'),
+      entry('台湾 02', 'tw02.example.com', 'anytls'),
+      entry('新加坡 V2', 'sgv2.example.com', 'trojan'),
+      entry('日本 01', 'u3.example.com', 'hysteria2'),
+      entry('日本 V1', 'jpv1.example.com', 'trojan'),
+      entry('韩国 02', 'kr02.example.com', 'anytls'),
+      entry('新加坡 02', 'sg02.example.com', 'anytls'),
+      entry('德国 01', 'de01.example.com', 'trojan')
+    )
+    const byName = new Map(catalog.entries.map((item) => [item.candidate.name, item.candidate]))
+    const udpCountOf = (names: readonly string[]): number =>
+      countUdpPoolMembers(names.flatMap((n) => (byName.has(n) ? [byName.get(n)!] : [])))
+
+    // 模拟 3 组真实选路状态 + 耦合的 Pin 疏散 + Maintainer 淘汰闭环
+    const groupPins: Record<string, string> = {
+      [CURSOR_DEDICATED_GROUP_NAME]: poolNodeNameOf('日本JP-HY2'),
+      [CURSOR_LATEST_DEDICATED_GROUP_NAME]: poolNodeNameOf('新加坡 V2'),
+      [CURSOR_3_DEDICATED_GROUP_NAME]: poolNodeNameOf('韩国KR-HY2')
+    }
+    const world = worldOf({
+      catalog,
+      ranked: ['韩国 02', '新加坡 02', '德国 01'],
+      stored: markEvictionReload(
+        poolOf(['日本JP-HY2', '韩国KR-HY2', '台湾 02', '新加坡 V2', '日本 01', '日本 V1']),
+        START
+      ),
+      nowMs: START + INCUMBENT_EMERGENCY_RELOAD_COOLDOWN_MS,
+      livenessProbe: livenessOf({
+        '日本JP-HY2': true,
+        '韩国KR-HY2': true,
+        '台湾 02': true,
+        '新加坡 V2': true,
+        '日本 01': true,
+        '日本 V1': true
+      }),
+      evidence,
+      protectedMembers: () => {
+        const set = new Set<string>()
+        for (const pin of Object.values(groupPins)) {
+          const orig = originalNodeNameOf(pin)
+          if (orig) set.add(orig)
+        }
+        return set
+      }
+    })
+
+    const alignPins = (): number => {
+      const all = membersOf(world).map(poolNodeNameOf)
+      const isAvoided = (node: string): boolean => {
+        const orig = originalNodeNameOf(node)
+        return orig !== undefined && isFrequentDeadEvidence(evidence.get(orig))
+      }
+      const snaps: GroupPinSnapshot[] = CURSOR_DEDICATED_GROUP_NAMES.map((group) => ({
+        group,
+        fixed: groupPins[group],
+        all
+      }))
+      if (!hasPotentialUnoccupiedTarget(snaps, isAvoided)) {
+        return 0
+      }
+      const moves = planCursorPoolPinDedup(snaps, (n) => !isAvoided(n), evidence, { isAvoided })
+      for (const m of moves) {
+        groupPins[m.group] = m.to
+      }
+      return moves.length
+    }
+
+    // Tick 1：证据刷新后立刻无损疏散 → 随后同轮维护一次重载清退全部 bad（日本JP-HY2 + 韩国KR-HY2）
+    const evacuated = alignPins()
+    assert.equal(evacuated, 2, 'both groups on bad seats evacuate immediately')
+    for (const pin of Object.values(groupPins)) {
+      assert.equal(isFrequentDeadEvidence(evidence.get(originalNodeNameOf(pin) ?? '')), false)
+    }
+    const tick1 = await run(world)
+    assert.equal(tick1.changed, true)
+    assert.equal(world.applied.length, 1, 'all bad and excess UDP seats converge in 1 reload')
+    assert.equal(membersOf(world).length, 6)
+    assert.equal(
+      membersOf(world).filter((n) => isFrequentDeadEvidence(evidence.get(n))).length,
+      0,
+      '0 bad seats remain after single reload'
+    )
+    assert.ok(udpCountOf(membersOf(world)) <= MAX_UDP_POOL_SEATS, 'UDP seats converge to <= 1')
+    assert.equal(membersOf(world).includes('日本 V1'), true, 'spares single-incident 日本 V1')
+
+    // Tick 2..11：后续 10 轮稳态 0 迁徙、0 重载、0 震荡
+    world.livenessProbe = livenessOf(Object.fromEntries(membersOf(world).map((n) => [n, true])))
+    for (let i = 0; i < 10; i += 1) {
+      world.nowMs += 30 * 60_000
+      assert.equal(alignPins(), 0, `tick ${i + 2}: 0 pin moves in steady state`)
+      const steady = await run(world)
+      assert.equal(steady.changed, false, `tick ${i + 2}: 0 pool reloads in steady state`)
+    }
+    assert.equal(world.applied.length, 1)
+  })
+
+  it('Invariant 8: concurrent active-protection recheck never lets retirement increase UDP seats past MAX_UDP_POOL_SEATS', () => {
+    const catalog = catalogOf(
+      entry('U1', 'u1.example.com', 'hysteria2'),
+      entry('T1', 't1.example.com', 'trojan'),
+      entry('T2', 't2.example.com', 'trojan'),
+      entry('T3', 't3.example.com', 'trojan'),
+      entry('T4', 't4.example.com', 'trojan'),
+      entry('T5', 't5.example.com', 'trojan'),
+      entry('T6', 't6.example.com', 'trojan'),
+      entry('U2', 'u2.example.com', 'hysteria2')
+    )
+    const byName = new Map(catalog.entries.map((item) => [item.candidate.name, item.candidate]))
+    const state = poolOf(['U1', 'T1', 'T2', 'T3', 'T4', 'T5'])
+    const planned = [
+      {
+        target: { name: 'T1', reason: 'degraded' as const, tier: 'bad' as const, evictions24h: 2, evictions72h: 2, clientDisconnects24h: 0, clientDisconnects72h: 0 },
+        replacement: 'U2',
+        detail: 'udp-fallback'
+      },
+      {
+        target: { name: 'U1', reason: 'degraded' as const, tier: 'bad' as const, evictions24h: 2, evictions72h: 2, clientDisconnects24h: 0, clientDisconnects72h: 0 },
+        replacement: 'T6',
+        detail: 'tcp'
+      }
+    ]
+    for (const protectedSubset of [[], ['U1'], ['T1'], ['U1', 'T1']]) {
+      const { confirmed } = splitConfirmedRetirePlans(planned, new Set(protectedSubset), {
+        state,
+        candidateByName: byName
+      })
+      const removed = new Set(confirmed.map((c) => c.target.name))
+      const finalNames = [
+        ...state.members.map((m) => m.name).filter((n) => !removed.has(n)),
+        ...confirmed.map((c) => c.replacement)
+      ]
+      const finalUdp = countUdpPoolMembers(finalNames.map((n) => byName.get(n)!))
+      assert.ok(
+        finalUdp <= MAX_UDP_POOL_SEATS,
+        `protected=${JSON.stringify(protectedSubset)} produced ${finalUdp} UDP seats`
+      )
+    }
   })
 })

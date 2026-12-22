@@ -1,22 +1,24 @@
 // [INPUT] cursorNodeEvidenceCore::EVICTION_CORROBORATION_WINDOW_MS/NodeEvidence (POS: 后验佐证窗口常量与证据类型) ·
-//         cursorNodeEvidenceStore::getCachedCursorNodeEvidence/getCachedCursorNodeLosses/getCachedGroupLastSwitchAtMs/refreshCursorNodeEvidence (POS: 节点稳定度台账内存只读缓存与增量刷新) ·
+//         cursorNodeEvidenceStore::getCachedCursorNodeEvidence/getCachedCursorNodeLosses/getCachedGroupLastSwitchAtMs/refreshCursorNodeEvidence/warmCursorNodeEvidenceCache (POS: 节点稳定度台账内存只读缓存、预热与增量刷新) ·
 //         cursorProxyGroup::CursorDedicatedGroupName (POS: Sparkle 分组命名类型) ·
 //         cursorStablePoolCore::originalNodeNameOf (POS: Cursor 稳定池原名剥离) ·
 //         cursorStablePoolHealthCore::CursorPoolHealthTracker (POS: Cursor 稳定池单组状态追踪器) ·
 //         cursorStablePoolRetireCore::isFrequentDeadEvidence (POS: 节点稳定度确凿劣化判定单一事实源)
-// [OUTPUT] EVICTION_REFRESH_DELAY_MS · getCursorEvidenceMap · getCachedGroupLastSwitchAtMs · isCursorNodeEvidenceDegraded · collectDegradedOriginalNames · cancelPostFailoverEvidenceRefresh · schedulePostFailoverEvidenceRefresh · buildCursorPoolStatus
-// [POS] Cursor 稳定池运行时的离线台账只读视图与切换后去抖补刷辅助（稳态零写盘零定时器）：
-//       与 `cursorStablePoolHealthRuntime` 协作，把切换后 65 秒证据补刷与代理页零磁盘读快照从主切换执行器中解耦。
+// [OUTPUT] EVICTION_REFRESH_DELAY_MS · warmCursorEvidenceCache · getCursorEvidenceMap · getCachedGroupLastSwitchAtMs · isCursorNodeEvidenceDegraded · collectDegradedOriginalNames · registerCursorEvidenceRefreshListener · cancelPostFailoverEvidenceRefresh · schedulePostFailoverEvidenceRefresh · buildCursorPoolStatus
+// [POS] Cursor 稳定池运行时的离线台账只读视图、启动缓存预热与切换后去抖补刷辅助（稳态零写盘零定时器）：
+//       与 `cursorStablePoolHealthRuntime` 协作，把启动 JSON 预热、切换后 65 秒证据补刷唤醒疏散与代理页零磁盘读快照从主切换执行器中解耦。
 
 import { EVICTION_CORROBORATION_WINDOW_MS, type NodeEvidence } from './cursorNodeEvidenceCore'
 import {
   getCachedCursorNodeEvidence,
   getCachedCursorNodeLosses,
   getCachedGroupLastSwitchAtMs,
-  refreshCursorNodeEvidence
+  refreshCursorNodeEvidence,
+  warmCursorNodeEvidenceCache
 } from './cursorNodeEvidenceStore'
 
 export { getCachedGroupLastSwitchAtMs }
+export const warmCursorEvidenceCache = warmCursorNodeEvidenceCache
 import type { CursorDedicatedGroupName } from './cursorProxyGroup'
 import { originalNodeNameOf } from './cursorStablePoolCore'
 import type { CursorPoolHealthTracker } from './cursorStablePoolHealthCore'
@@ -27,6 +29,14 @@ export const EVICTION_REFRESH_DELAY_MS = EVICTION_CORROBORATION_WINDOW_MS + 5_00
 
 let postFailoverRefreshTimer: NodeJS.Timeout | undefined
 let postFailoverRefreshDirty = false
+let evidenceRefreshListener: (() => void) | undefined
+
+/** 注册台账补刷完成监听，供 Pin 运行时在切后 65s 补刷落盘后立即无损疏散新晋劣化席位。 */
+export function registerCursorEvidenceRefreshListener(
+  listener: (() => void) | undefined
+): void {
+  evidenceRefreshListener = listener
+}
 
 /** 读取主进程内存中已缓存的节点稳定度证据（零磁盘 IO），供同轮防撞与选路复用同一快照。 */
 export function getCursorEvidenceMap(
@@ -79,6 +89,9 @@ export function schedulePostFailoverEvidenceRefresh(): void {
     const needsFollowUp = postFailoverRefreshDirty
     postFailoverRefreshDirty = false
     void refreshCursorNodeEvidence(Date.now())
+      .then(() => {
+        evidenceRefreshListener?.()
+      })
       .catch(() => undefined)
       .finally(() => {
         if (needsFollowUp || postFailoverRefreshDirty) {

@@ -2,11 +2,11 @@
 //         cursorProxyGroup::CursorDedicatedGroupName (POS: Sparkle 分组命名常量) ·
 //         cursorStablePoolCore::originalNodeNameOf (POS: Cursor 稳定池纯逻辑) ·
 //         cursorStablePoolHealthCore::sortPoolMembersByEvidence (POS: 池成员按稳定度证据重排纯逻辑)
-// [OUTPUT] GroupPinSnapshot · PinRebalanceMove · hasPotentialUnoccupiedTarget · planCursorPoolPinDedup
-// [POS] Cursor 稳定池三组跨组防撞与碰撞自动散开的纯决策逻辑（零 IO、零时钟）：
-//       发现两个 Cursor 专用组钉在同一个物理节点时，按「先来后到」优先保留连续在位起点（sinceMs）更早的老住户
-//       （未知或相同时回退首选首位 all[0] 与组序靠前），为其余冲突组按其自身优先级挑选未被任何组占用且存活、未隔离的空闲池席位；
-//       并在拉取全量 `/proxies` 之前提供零 I/O 快筛 `hasPotentialUnoccupiedTarget`，稳态零开销。
+// [OUTPUT] GroupPinSnapshot · PinRebalanceReason · PinRebalanceMove · PinDedupOptions · hasPotentialUnoccupiedTarget · planCursorPoolPinDedup
+// [POS] Cursor 稳定池三组劣化席位无损疏散与跨组防撞散开的纯决策逻辑（零 IO、零时钟）：
+//       1) 凡当前组停留在已禁赛/隔离的劣化席位（`isAvoided`）时，优先迁向未被占用的健康席位，全占时兜底迁向负载最轻的健康存活席位，严格单调零震荡；
+//       2) 多个健康组钉在同一物理节点时，按「先来后到」优先保留连续在位起点（sinceMs）更早的老住户（未知或相同时回退首选首位 all[0] 与组序靠前），为冲突组按稳定度证据挑选健康空闲席位；
+//       3) 在发起单点探测前提供零 I/O 快筛 `hasPotentialUnoccupiedTarget`，稳态零开销。
 
 import type { NodeEvidence } from './cursorNodeEvidenceCore'
 import type { CursorDedicatedGroupName } from './cursorProxyGroup'
@@ -21,15 +21,24 @@ export interface GroupPinSnapshot {
   readonly sinceMs?: number
 }
 
+export type PinRebalanceReason = 'collision' | 'degraded'
+
 export interface PinRebalanceMove {
   readonly group: CursorDedicatedGroupName
   readonly from: string
   readonly to: string
+  readonly reason: PinRebalanceReason
+}
+
+export interface PinDedupOptions {
+  /** 判断在位节点本身是否已劣化/隔离需要无损疏散；缺省时仅处理碰撞，避免把临时探测失败的候选误当作劣化在位。 */
+  readonly isAvoided?: (poolNode: string) => boolean
 }
 
 interface CollisionPlan {
   readonly displaced: readonly GroupPinSnapshot[]
   readonly claimed: Set<string>
+  readonly holderCount: Map<string, number>
 }
 
 function pickCollisionKeeper(holders: readonly GroupPinSnapshot[], node: string): GroupPinSnapshot {
@@ -58,11 +67,13 @@ function pickCollisionKeeper(holders: readonly GroupPinSnapshot[], node: string)
 function collectCollisions(snapshots: readonly GroupPinSnapshot[]): CollisionPlan {
   const byNode = new Map<string, GroupPinSnapshot[]>()
   const claimed = new Set<string>()
+  const holderCount = new Map<string, number>()
   for (const snap of snapshots) {
     if (!snap.fixed || !snap.all.includes(snap.fixed)) {
       continue
     }
     claimed.add(snap.fixed)
+    holderCount.set(snap.fixed, (holderCount.get(snap.fixed) ?? 0) + 1)
     const list = byNode.get(snap.fixed)
     if (list) {
       list.push(snap)
@@ -82,18 +93,35 @@ function collectCollisions(snapshots: readonly GroupPinSnapshot[]): CollisionPla
       }
     }
   }
-  return { displaced, claimed }
+  return { displaced, claimed, holderCount }
 }
 
 /**
- * 零 I/O 快筛：仅当存在重复钉住且至少存在一个未占用、未隔离的候选池席位时才返回 true，
- * 避免稳态或降级满占期间多余拉取 `/proxies`。
+ * 零 I/O 快筛：仅当存在待无损疏散的劣化/隔离在位组（且池内有至少 1 个健康席位），
+ * 或存在健康组重复钉住且至少有 1 个健康空闲席位时返回 true，稳态零探测开销。
  */
 export function hasPotentialUnoccupiedTarget(
   snapshots: readonly GroupPinSnapshot[],
   isExcluded: (poolNode: string) => boolean
 ): boolean {
-  const { displaced, claimed } = collectCollisions(snapshots)
+  const healthySnaps: GroupPinSnapshot[] = []
+  for (const snap of snapshots) {
+    if (!snap.fixed || !snap.all.includes(snap.fixed)) {
+      continue
+    }
+    if (isExcluded(snap.fixed)) {
+      const hasHealthyTarget = snap.all.some(
+        (node) =>
+          originalNodeNameOf(node) !== undefined && node !== snap.fixed && !isExcluded(node)
+      )
+      if (hasHealthyTarget) {
+        return true
+      }
+      continue
+    }
+    healthySnaps.push(snap)
+  }
+  const { displaced, claimed } = collectCollisions(healthySnaps)
   if (displaced.length === 0) {
     return false
   }
@@ -105,19 +133,53 @@ export function hasPotentialUnoccupiedTarget(
 }
 
 /**
- * 为所有重复钉住的冲突组规划无碰撞改钉目标：按稳定度证据优先（同档保持每组自身 `all` 错峰序）挑选
- * 属于池副本、未被其它组占用且通过 `isEligibleTarget`（存活且未隔离）的节点，并即时占位防二次撞车。
+ * 为劣化/隔离在位组与重复钉住冲突组规划无损改钉目标：
+ * 1) 优先把落在 `isAvoided` 劣化/隔离席位的组迁往空闲健康席位；
+ * 2) 再把健康席位上的碰撞冲突组散开到剩余空闲健康席位；
+ * 3) 若空闲健康席位耗尽但仍有组留在劣化/隔离席位，兜底迁向当前负载最轻且证据最优的健康存活席位，严格单调、零震荡。
  */
 export function planCursorPoolPinDedup(
   snapshots: readonly GroupPinSnapshot[],
   isEligibleTarget: (poolNode: string) => boolean,
-  evidence?: ReadonlyMap<string, NodeEvidence>
+  evidence?: ReadonlyMap<string, NodeEvidence>,
+  options?: PinDedupOptions
 ): PinRebalanceMove[] {
-  const { displaced, claimed } = collectCollisions(snapshots)
-  if (displaced.length === 0) {
-    return []
+  const isAvoided = options?.isAvoided
+  const degradedSnaps: GroupPinSnapshot[] = []
+  const healthySnaps: GroupPinSnapshot[] = []
+  for (const snap of snapshots) {
+    if (!snap.fixed || !snap.all.includes(snap.fixed)) {
+      continue
+    }
+    if (isAvoided?.(snap.fixed)) {
+      degradedSnaps.push(snap)
+    } else {
+      healthySnaps.push(snap)
+    }
   }
+  const { displaced, claimed, holderCount } = collectCollisions(healthySnaps)
   const moves: PinRebalanceMove[] = []
+  const unplacedDegraded: GroupPinSnapshot[] = []
+
+  const claimTarget = (target: string): void => {
+    claimed.add(target)
+    holderCount.set(target, (holderCount.get(target) ?? 0) + 1)
+  }
+
+  for (const snap of degradedSnaps) {
+    const candidates = snap.all.filter(
+      (node) =>
+        originalNodeNameOf(node) !== undefined && !claimed.has(node) && isEligibleTarget(node)
+    )
+    const target = sortPoolMembersByEvidence(candidates, evidence)[0]
+    if (!target) {
+      unplacedDegraded.push(snap)
+      continue
+    }
+    claimTarget(target)
+    moves.push({ group: snap.group, from: snap.fixed, to: target, reason: 'degraded' })
+  }
+
   for (const snap of displaced) {
     const candidates = snap.all.filter(
       (node) =>
@@ -127,8 +189,29 @@ export function planCursorPoolPinDedup(
     if (!target) {
       continue
     }
-    claimed.add(target)
-    moves.push({ group: snap.group, from: snap.fixed, to: target })
+    claimTarget(target)
+    moves.push({ group: snap.group, from: snap.fixed, to: target, reason: 'collision' })
   }
+
+  for (const snap of unplacedDegraded) {
+    const candidates = snap.all.filter(
+      (node) =>
+        originalNodeNameOf(node) !== undefined && node !== snap.fixed && isEligibleTarget(node)
+    )
+    const byEvidence = sortPoolMembersByEvidence(candidates, evidence)
+    const evidenceRank = new Map(byEvidence.map((node, idx) => [node, idx]))
+    byEvidence.sort(
+      (a, b) =>
+        (holderCount.get(a) ?? 0) - (holderCount.get(b) ?? 0) ||
+        (evidenceRank.get(a) ?? 0) - (evidenceRank.get(b) ?? 0)
+    )
+    const target = byEvidence[0]
+    if (!target) {
+      continue
+    }
+    claimTarget(target)
+    moves.push({ group: snap.group, from: snap.fixed, to: target, reason: 'degraded' })
+  }
+
   return moves
 }

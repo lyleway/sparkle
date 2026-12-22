@@ -8,7 +8,7 @@
 //         cursorNodeEvidenceRoute::getGroupLastSwitchAtMs (POS: 分组最近切叶时间只读查询) ·
 //         cursorNodeEvidenceCore (POS: 节点稳定度台账的纯逻辑) ·
 //         cursorPoolNodeLossCore::buildCursorNodeLossSummaries (POS: 近 72h Cursor 真实损失记录纯汇总)
-// [OUTPUT] LogSourceFile · listCursorClientLogs · scanLogFile · readLogFileTailInit · refreshCursorNodeEvidence · getCachedCursorNodeEvidence · getCachedCursorNodeLosses · getCachedGroupLastSwitchAtMs
+// [OUTPUT] LogSourceFile · listCursorClientLogs · scanLogFile · readLogFileTailInit · warmCursorNodeEvidenceCache · refreshCursorNodeEvidence · getCachedCursorNodeEvidence · getCachedCursorNodeLosses · getCachedGroupLastSwitchAtMs
 // [POS] 节点稳定度台账的 IO：增量读取 mihomo 核心日志、Cursor 客户端 `Cursor Agent Host.*.log`、`molten/logs/molten.log*`、其派生的 `agent-host-daemon/daemon.log` 与 Sparkle `app-*.log` 中的稳定池钉住起算与强制换出记录（在存在未读客户端日志时可选加载 `h2-close-diag.jsonl` 佐证活跃 TCP FIN 强拆），
 // 合并按时间排序后并入台账并落盘，给出每个节点的稳定度证据。
 // 首次运行会回填现存核心日志与近 21 天活跃 Cursor 客户端日志，之后每次只读各文件新增的完整行。
@@ -55,7 +55,7 @@ const LEDGER_FILENAME = 'cursor-node-evidence.json'
 const CORE_LOG_NAME = /^core-.*\.log$/
 const APP_LOG_NAME = /^app-.*\.log$/
 const CLIENT_LOG_MAX_AGE_MS = 21 * 24 * 60 * 60_000
-/** 稳定池强换事件同时计入 21 天长期 Wilson 台账与 72 小时短命熔断，扫描近 21 天内更新过的 app-*.log 即可完整覆盖。 */
+/** 稳定池强换事件同时计入 21 天长期 Wilson 台账与 72 小时真实损失熔断，扫描近 21 天内更新过的 app-*.log 即可完整覆盖。 */
 const APP_LOG_MAX_AGE_MS = CLIENT_LOG_MAX_AGE_MS
 
 const EVENT_KIND_ORDER: Readonly<Record<CursorLogEvent['kind'], number>> = {
@@ -344,6 +344,18 @@ async function runRefresh(
     // 日志目录读不到：沿用已有台账
   }
   return scoreNodeEvidence(ledger, nowMs)
+}
+
+/** 仅预热磁盘既有台账 JSON 到内存（零日志扫描、约 1ms，与 `refreshCursorNodeEvidence` 共用同一读盘 Promise 单例），消灭冷启动首轮空台账盲窗。 */
+export async function warmCursorNodeEvidenceCache(): Promise<void> {
+  if (cachedLedger) {
+    return
+  }
+  try {
+    cachedLedger = await (current ??= readLedger())
+  } catch {
+    // 读盘失败保持空缓存，等待后续增量刷新补齐
+  }
 }
 
 /** 纯内存读取已载入的稳定度评分（0 磁盘 I/O，未载入时返回空 Map）。 */

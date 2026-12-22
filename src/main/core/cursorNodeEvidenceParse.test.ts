@@ -422,6 +422,18 @@ describe('parseCursorAppLogLine', () => {
     )
     assert.deepEqual(
       parseCursorAppLogLine(
+        `${ts} [CursorStablePool]: [🎯 Cursor 主专用] rebalanced 日本JP-HY2 -> 台湾 02 (evacuate degraded node)`
+      ),
+      {
+        kind: 'pool-pin',
+        atMs,
+        group: '🎯 Cursor 主专用',
+        node: '台湾 02',
+        switched: true
+      }
+    )
+    assert.deepEqual(
+      parseCursorAppLogLine(
         `${ts} [CursorStablePool]: [🎯 Cursor 主专用] dial-burst switch 🇯🇵 日本 02 -> 韩国KR-HY2 (dial-burst, count=2)`
       ),
       {

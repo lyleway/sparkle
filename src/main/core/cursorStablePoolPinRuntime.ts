@@ -1,7 +1,7 @@
 // [INPUT] cursorStablePoolPin::createStablePoolPin (POS: Cursor 稳定池 `select` 单控制面在位守卫控制器) ·
-//         cursorStablePoolCollisionCore::hasPotentialUnoccupiedTarget/planCursorPoolPinDedup/GroupPinSnapshot (POS: 三组跨组防撞与碰撞自动散开纯逻辑) ·
+//         cursorStablePoolCollisionCore::hasPotentialUnoccupiedTarget/planCursorPoolPinDedup/GroupPinSnapshot (POS: 三组劣化席位无损疏散与跨组防撞散开纯逻辑) ·
 //         cursorStablePoolCore::POOL_HEALTH_CHECK/originalNodeNameOf (POS: Cursor 稳定池的纯逻辑) ·
-//         cursorStablePoolHealthRuntime::LOST_PIN_REPROBE_DELAY_MS/observeCursorActiveNode/getCursorActiveSinceMs/isCursorNodeQuarantined/getCursorEvidenceMap/registerCursorHealthSwitchListener/resetCursorHealthTracker/probePoolNodeOnce (POS: Cursor 稳定池连续时长追踪与候选按需测活) ·
+//         cursorStablePoolHealthRuntime::LOST_PIN_REPROBE_DELAY_MS/observeCursorActiveNode/getCursorActiveSinceMs/isCursorNodeQuarantined/getCursorEvidenceMap/warmCursorEvidenceCache/registerCursorHealthSwitchListener/registerCursorEvidenceRefreshListener/resetCursorHealthTracker/probePoolNodeOnce (POS: Cursor 稳定池连续时长追踪、台账预热与候选按需测活) ·
 //         cursorStablePoolHealthCore::sortPoolMembersByEvidence (POS: 池成员按稳定度证据重排纯逻辑) ·
 //         cursorStablePoolRetireCore::isFrequentDeadEvidence (POS: 确凿劣化判定单一事实源) ·
 //         cursorProxyGroup::CURSOR_DEDICATED_GROUP_NAMES (POS: Sparkle 分组命名的唯一出处) ·
@@ -9,9 +9,9 @@
 //         systemPowerGuard::isSystemPowerReady (POS: 全局电源与网络就绪守卫) ·
 //         utils/log::appendAppLog (POS: 应用日志)
 // [OUTPUT] LOST_PIN_REPROBE_DELAY_MS · PIN_ALIGN_INTERVAL_MS · startCursorStablePoolPin · notifyStablePoolUnfixed · pollStablePoolPinNow
-// [POS] Cursor 稳定池三组 `select` 单控制面在位对齐与跨组防撞散开的运行时接线：
-//       1) 启动、成员重载与每 60 秒本地定时对齐三组选路（清孤儿选路、同步连续在位时长、按需散开碰撞；稳态 0 次在位探活、0 次无真实故障切换或隔离）；
-//       2) 出现多组共选同一池节点时，仅对拟迁入的健康空闲备选做按需单点实测确认存活后，通过不关连接的 `stable-pool-pin` 平滑散开（暗唤醒期跳过按需测活）。
+// [POS] Cursor 稳定池三组 `select` 单控制面在位对齐、劣化席位无损疏散与跨组防撞散开的运行时接线：
+//       1) 启动先预热既有台账 JSON（消灭冷启动空台账盲窗），随后每 60 秒及成员重载/台账补刷后本地对齐三组选路（清孤儿选路、同步连续时长、无损疏散劣化/隔离席位与按需散开碰撞；稳态 0 次探活）；
+//       2) 仅对拟迁入的健康候选做按需单点实测确认存活后，通过不关连接的 `stable-pool-pin` 平滑改钉（暗唤醒期跳过按需测活），破除劣化节点因心跳被保护无法退池的死锁。
 
 import { appendAppLog } from '../utils/log'
 import { CURSOR_DEDICATED_GROUP_NAMES, type CursorDedicatedGroupName } from './cursorProxyGroup'
@@ -29,8 +29,10 @@ import {
   LOST_PIN_REPROBE_DELAY_MS,
   observeCursorActiveNode,
   probePoolNodeOnce,
+  registerCursorEvidenceRefreshListener,
   registerCursorHealthSwitchListener,
-  resetCursorHealthTracker
+  resetCursorHealthTracker,
+  warmCursorEvidenceCache
 } from './cursorStablePoolHealthRuntime'
 import { createStablePoolPin, type StablePoolPin } from './cursorStablePoolPin'
 import { isFrequentDeadEvidence } from './cursorStablePoolRetireCore'
@@ -131,7 +133,7 @@ async function rebalanceSharedPins(): Promise<void> {
         (originalName !== undefined && isFrequentDeadEvidence(evidence.get(originalName)))
       )
     }
-    if (ordered.length < 2 || !hasPotentialUnoccupiedTarget(ordered, isAvoided)) {
+    if (ordered.length === 0 || !hasPotentialUnoccupiedTarget(ordered, isAvoided)) {
       return
     }
     const snapshotGens = new Map(
@@ -140,7 +142,7 @@ async function rebalanceSharedPins(): Promise<void> {
     const deadCandidates = new Set<string>()
     const liveCandidates = new Set<string>()
 
-    // 仅对拟迁入的空闲候选按需单点实测存活，确保 select 模式下零背景探针也能准确散开且不切向死节点
+    // 仅对拟迁入的健康候选按需单点实测存活，确保 select 模式下零背景探针也能准确疏散劣化席位与散开碰撞
     if (!isSystemPowerReady()) {
       return
     }
@@ -148,7 +150,8 @@ async function rebalanceSharedPins(): Promise<void> {
       const moves = planCursorPoolPinDedup(
         ordered,
         (node) => !isAvoided(node) && !deadCandidates.has(node),
-        evidence
+        evidence,
+        { isAvoided }
       )
       if (moves.length === 0) {
         return
@@ -192,8 +195,10 @@ async function rebalanceSharedPins(): Promise<void> {
             roundSnapshots.set(move.group, { ...current, fixed: move.to })
           }
           observeCursorActiveNode(move.group, move.to, Date.now())
+          const reasonText =
+            move.reason === 'degraded' ? 'evacuate degraded node' : 'avoid shared node'
           await appendAppLog(
-            `[CursorStablePool]: [${move.group}] rebalanced ${displayName(move.from)} -> ${displayName(move.to)} (avoid shared node)\n`
+            `[CursorStablePool]: [${move.group}] rebalanced ${displayName(move.from)} -> ${displayName(move.to)} (${reasonText})\n`
           )
         } catch {
           // 控制器短暂失败时保留原状态，下轮继续协调
@@ -215,6 +220,12 @@ registerCursorHealthSwitchListener((group, toNode) => {
   const current = roundSnapshots.get(group)
   if (current) {
     roundSnapshots.set(group, { ...current, fixed: toNode })
+  }
+})
+
+registerCursorEvidenceRefreshListener?.(() => {
+  if (isSystemPowerReady()) {
+    void runAlign()
   }
 })
 
@@ -269,7 +280,8 @@ export function startCursorStablePoolPin(): void {
   if (timer) {
     return
   }
-  void runAlign()
+  const warm = warmCursorEvidenceCache ? warmCursorEvidenceCache().catch(() => undefined) : Promise.resolve()
+  void warm.then(() => runAlign())
   timer = setInterval(() => {
     if (isSystemPowerReady()) {
       void runAlign()

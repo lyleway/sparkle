@@ -49,7 +49,7 @@ describe('cursorStablePoolCollisionCore', () => {
     )
     assert.deepEqual(
       planCursorPoolPinDedup(snapshots, (node) => node !== A),
-      [{ group: CURSOR_DEDICATED_GROUP_NAME, from: B, to: D }]
+      [{ group: CURSOR_DEDICATED_GROUP_NAME, from: B, to: D, reason: 'collision' }]
     )
   })
 
@@ -62,7 +62,7 @@ describe('cursorStablePoolCollisionCore', () => {
 
     assert.deepEqual(
       planCursorPoolPinDedup(snapshots, () => true),
-      [{ group: CURSOR_LATEST_DEDICATED_GROUP_NAME, from: D, to: B }]
+      [{ group: CURSOR_LATEST_DEDICATED_GROUP_NAME, from: D, to: B, reason: 'collision' }]
     )
   })
 
@@ -76,8 +76,8 @@ describe('cursorStablePoolCollisionCore', () => {
     assert.deepEqual(
       planCursorPoolPinDedup(snapshots, () => true),
       [
-        { group: CURSOR_LATEST_DEDICATED_GROUP_NAME, from: A, to: B },
-        { group: CURSOR_3_DEDICATED_GROUP_NAME, from: A, to: C }
+        { group: CURSOR_LATEST_DEDICATED_GROUP_NAME, from: A, to: B, reason: 'collision' },
+        { group: CURSOR_3_DEDICATED_GROUP_NAME, from: A, to: C, reason: 'collision' }
       ]
     )
   })
@@ -92,7 +92,7 @@ describe('cursorStablePoolCollisionCore', () => {
 
     assert.deepEqual(
       planCursorPoolPinDedup(snapshots, () => true),
-      [{ group: CURSOR_LATEST_DEDICATED_GROUP_NAME, from: C, to: A }]
+      [{ group: CURSOR_LATEST_DEDICATED_GROUP_NAME, from: C, to: A, reason: 'collision' }]
     )
   })
 
@@ -150,8 +150,7 @@ describe('cursorStablePoolCollisionCore', () => {
           upperBound: 0.00848,
           attempts: 2165.6,
           evictions24h: 1,
-          evictions72h: 1,
-          shortLivedEvictions24h: 1
+          evictions72h: 2
         }
       ],
       [
@@ -161,9 +160,8 @@ describe('cursorStablePoolCollisionCore', () => {
           failureRate: 0.0008,
           upperBound: 0.00122,
           attempts: 26508.8,
-          evictions24h: 1,
-          evictions72h: 2,
-          shortLivedEvictions24h: 0
+          evictions24h: 0,
+          evictions72h: 1
         }
       ]
     ])
@@ -171,11 +169,87 @@ describe('cursorStablePoolCollisionCore', () => {
     // Without evidence, static all order picks 🇰🇷 韩国 01; with evidence, picks solid 韩国KR-HY2.
     assert.deepEqual(
       planCursorPoolPinDedup(snapshots, (node) => node !== A),
-      [{ group: CURSOR_DEDICATED_GROUP_NAME, from: JP_V0, to: KR_01 }]
+      [{ group: CURSOR_DEDICATED_GROUP_NAME, from: JP_V0, to: KR_01, reason: 'collision' }]
     )
     assert.deepEqual(
       planCursorPoolPinDedup(snapshots, (node) => node !== A, evidence),
-      [{ group: CURSOR_DEDICATED_GROUP_NAME, from: JP_V0, to: KR_HY2 }]
+      [{ group: CURSOR_DEDICATED_GROUP_NAME, from: JP_V0, to: KR_HY2, reason: 'collision' }]
+    )
+  })
+
+  it('losslessly evacuates solo and multi groups off degraded seats onto free healthy seats or least-crowded healthy fallback without oscillation', () => {
+    const E = poolNodeNameOf('台湾 02')
+    const F = poolNodeNameOf('新加坡 V2')
+    const isAvoided = (node: string): boolean => node === B || node === C
+
+    // 1) 单组（ordered.length === 1）停在劣化席位 B 上 → 立刻规划疏散到健康席位
+    const solo: GroupPinSnapshot[] = [
+      { group: CURSOR_DEDICATED_GROUP_NAME, fixed: B, all: [B, E, C, F] }
+    ]
+    assert.equal(hasPotentialUnoccupiedTarget(solo, isAvoided), true)
+    assert.deepEqual(
+      planCursorPoolPinDedup(solo, (n) => !isAvoided(n), undefined, { isAvoided }),
+      [{ group: CURSOR_DEDICATED_GROUP_NAME, from: B, to: E, reason: 'degraded' }]
+    )
+
+    // 2) 实盘复现：主组在 bad B、Cursor 3 在 bad C、Latest 在健康 F → 主与 Cursor 3 各自疏散到不同健康空闲席位，且次轮零震荡
+    const liveScene: GroupPinSnapshot[] = [
+      { group: CURSOR_DEDICATED_GROUP_NAME, fixed: B, all: [B, C, E, F, A, D] },
+      { group: CURSOR_LATEST_DEDICATED_GROUP_NAME, fixed: F, all: [F, E, A, D, B, C] },
+      { group: CURSOR_3_DEDICATED_GROUP_NAME, fixed: C, all: [C, E, A, D, B, F] }
+    ]
+    assert.equal(hasPotentialUnoccupiedTarget(liveScene, isAvoided), true)
+    const moves = planCursorPoolPinDedup(liveScene, (n) => !isAvoided(n), undefined, { isAvoided })
+    assert.deepEqual(moves, [
+      { group: CURSOR_DEDICATED_GROUP_NAME, from: B, to: E, reason: 'degraded' },
+      { group: CURSOR_3_DEDICATED_GROUP_NAME, from: C, to: A, reason: 'degraded' }
+    ])
+    const afterEvac: GroupPinSnapshot[] = [
+      { ...liveScene[0], fixed: E },
+      liveScene[1],
+      { ...liveScene[2], fixed: A }
+    ]
+    assert.equal(hasPotentialUnoccupiedTarget(afterEvac, isAvoided), false)
+    assert.deepEqual(
+      planCursorPoolPinDedup(afterEvac, (n) => !isAvoided(n), undefined, { isAvoided }),
+      []
+    )
+
+    // 3) 仅剩 2 个健康席位（E/F 已被占用）且第 3 组在 bad C：兜底疏散到负载最轻的健康席位，次轮无空闲健康席位故零震荡
+    const allBadExceptEF = (node: string): boolean => node !== E && node !== F
+    const crowded: GroupPinSnapshot[] = [
+      { group: CURSOR_DEDICATED_GROUP_NAME, fixed: E, all: [E, F, B, C] },
+      { group: CURSOR_LATEST_DEDICATED_GROUP_NAME, fixed: F, all: [F, E, B, C] },
+      { group: CURSOR_3_DEDICATED_GROUP_NAME, fixed: C, all: [C, B, E, F] }
+    ]
+    assert.equal(hasPotentialUnoccupiedTarget(crowded, allBadExceptEF), true)
+    const crowdedMoves = planCursorPoolPinDedup(crowded, (n) => !allBadExceptEF(n), undefined, {
+      isAvoided: allBadExceptEF
+    })
+    assert.deepEqual(crowdedMoves, [
+      { group: CURSOR_3_DEDICATED_GROUP_NAME, from: C, to: E, reason: 'degraded' }
+    ])
+    const afterCrowded: GroupPinSnapshot[] = [
+      crowded[0],
+      crowded[1],
+      { ...crowded[2], fixed: E }
+    ]
+    assert.equal(hasPotentialUnoccupiedTarget(afterCrowded, allBadExceptEF), false)
+    assert.deepEqual(
+      planCursorPoolPinDedup(afterCrowded, (n) => !allBadExceptEF(n), undefined, {
+        isAvoided: allBadExceptEF
+      }),
+      []
+    )
+
+    // 4) 全池皆劣化：原地不动零折腾
+    assert.equal(
+      hasPotentialUnoccupiedTarget(crowded, () => true),
+      false
+    )
+    assert.deepEqual(
+      planCursorPoolPinDedup(crowded, () => false, undefined, { isAvoided: () => true }),
+      []
     )
   })
 })

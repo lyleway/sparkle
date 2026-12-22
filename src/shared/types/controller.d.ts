@@ -305,8 +305,8 @@ interface CursorPoolStatus {
 /** 各 Cursor 专用组名 → 当前激活出口运行状态。 */
 type CursorPoolStatusMap = Record<string, CursorPoolStatus>
 
-/** Cursor 节点单次真实业务损失类型：短命强切（<45m）、实损强切、单节点孤立真实断流。 */
-type CursorNodeLossKind = 'short-eviction' | 'eviction' | 'disconnect'
+/** Cursor 节点单次真实业务损失类型：真实故障强切、单节点孤立真实断流。 */
+type CursorNodeLossKind = 'eviction' | 'disconnect'
 
 interface CursorNodeLossEvent {
   /** 真实损失发生时刻（毫秒时间戳）。 */

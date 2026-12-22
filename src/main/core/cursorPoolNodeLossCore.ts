@@ -1,16 +1,16 @@
 // [INPUT] cursorNodeEvidenceSchema::EvidenceLedger (POS: 稳定度台账纯数据结构) ·
-//         cursorNodeEvidenceScore::EVICTION_RETENTION_MS/SHORT_LIVED_EVICTION_WINDOW_MS/isSolidEvidence/NodeEvidence (POS: 72h/24h 窗口常量与准稳健判定) ·
+//         cursorNodeEvidenceScore::EVICTION_RETENTION_MS/LOSS_WINDOW_24H_MS/isSolidEvidence/NodeEvidence (POS: 72h/24h 窗口常量与准稳健判定) ·
 //         cursorStablePoolRetireCore::isFrequentDeadEvidence (POS: 在位安全淘汰确凿劣化判定单一事实源)
 // [OUTPUT] MAX_RECENT_LOSS_EVENTS · CursorNodeLossStatusColor · CursorNodeLossStatusBadge · buildCursorNodeLossSummaries · resolveCursorNodeLossStatus · formatCursorLossKindLabel · formatCursorLossTimestamp · formatCursorLossBadgeTooltip
 // [POS] 代理页 Cursor 专用组节点「近 72h 真实损失记录」的纯汇总与格式化逻辑（零 IO、零时钟，主进程与渲染进程共用）：
-//       从内存台账合并近 72h 的实损强换（区分 <45m 短命强切与普通实损强切）与单节点孤立真实断连，按时间倒序保留最近 5 条，
+//       从内存台账合并近 72h 的真实故障强切与单节点孤立真实断连，按时间倒序保留最近 5 条，
 //       并复用 isSolidEvidence / isFrequentDeadEvidence 单一事实源输出卡片徽标与悬停时间线文案。
 
 import type { EvidenceLedger } from './cursorNodeEvidenceSchema'
 import {
   EVICTION_RETENTION_MS,
   isSolidEvidence,
-  SHORT_LIVED_EVICTION_WINDOW_MS,
+  LOSS_WINDOW_24H_MS,
   type NodeEvidence
 } from './cursorNodeEvidenceScore'
 import { isFrequentDeadEvidence } from './cursorStablePoolRetireCore'
@@ -28,15 +28,13 @@ export interface CursorNodeLossStatusBadge {
 }
 
 const LOSS_KIND_LABELS: Record<CursorNodeLossKind, string> = {
-  'short-eviction': '短命强切',
-  eviction: '实损强切',
+  eviction: '真实故障强切',
   disconnect: '真实断流'
 }
 
 const LOSS_KIND_SORT_ORDER: Record<CursorNodeLossKind, number> = {
-  'short-eviction': 0,
-  eviction: 1,
-  disconnect: 2
+  eviction: 0,
+  disconnect: 1
 }
 
 function isWithinWindow(atMs: number, nowMs: number, windowMs: number): boolean {
@@ -50,9 +48,9 @@ function collectNodeLossEvents(
   nowMs: number
 ): CursorNodeLossEvent[] {
   const events: CursorNodeLossEvent[] = []
-  for (const [atMs, shortLived] of ledger.poolEvictions[node] ?? []) {
+  for (const atMs of ledger.poolEvictions[node] ?? []) {
     if (isWithinWindow(atMs, nowMs, EVICTION_RETENTION_MS)) {
-      events.push({ atMs, kind: shortLived === 1 ? 'short-eviction' : 'eviction' })
+      events.push({ atMs, kind: 'eviction' })
     }
   }
   for (const atMs of ledger.clientDisconnects[node] ?? []) {
@@ -85,7 +83,7 @@ export function buildCursorNodeLossSummaries(
       continue
     }
     const count24h = events.filter((event) =>
-      isWithinWindow(event.atMs, nowMs, SHORT_LIVED_EVICTION_WINDOW_MS)
+      isWithinWindow(event.atMs, nowMs, LOSS_WINDOW_24H_MS)
     ).length
     result[name] = {
       tier: ev?.tier ?? 'unknown',

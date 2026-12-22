@@ -32,7 +32,9 @@ const world = {
   quarantined: new Set<string>(),
   degraded: new Set<string>(),
   evidence: new Map<string, NodeEvidence>(),
+  warmCalls: 0,
   healthSwitchListener: undefined as ((group: string, toNode: string) => void) | undefined,
+  evidenceRefreshListener: undefined as (() => void) | undefined,
   activeSince: new Map<string, { node: string; sinceMs: number }>(),
   changeResult: true,
   changeError: undefined as Error | undefined,
@@ -55,6 +57,7 @@ function resetWorld(): void {
   world.quarantined = new Set()
   world.degraded = new Set()
   world.evidence = new Map()
+  world.warmCalls = 0
   world.activeSince = new Map()
   world.detailError = undefined
   world.changeResult = true
@@ -93,10 +96,16 @@ function installMocks(): void {
         }
         return merged
       },
+      warmCursorEvidenceCache: async (): Promise<void> => {
+        world.warmCalls += 1
+      },
       registerCursorHealthSwitchListener: (
         listener: ((group: string, toNode: string) => void) | undefined
       ): void => {
         world.healthSwitchListener = listener
+      },
+      registerCursorEvidenceRefreshListener: (listener: (() => void) | undefined): void => {
+        world.evidenceRefreshListener = listener
       },
       resetCursorHealthTracker: (group?: string): void => {
         if (group) world.activeSince.delete(group)
@@ -297,24 +306,22 @@ describe('cursorStablePoolPinRuntime (select single-arbitrator)', () => {
     world.groups[CURSOR_3_DEDICATED_GROUP_NAME].now = B
     world.activeSince.set(CURSOR_DEDICATED_GROUP_NAME, { node: A, sinceMs: 5_000 })
     world.activeSince.set(CURSOR_LATEST_DEDICATED_GROUP_NAME, { node: A, sinceMs: 1_000 })
-    // C sits ahead of D in all, but C had a short-lived eviction whereas D is solid.
+    // C sits ahead of D in all, but C had 2 losses in 72h (Bucket 3) whereas D is solid (Bucket 1).
     world.evidence.set(originalNodeNameOf(C) ?? C, {
       tier: 'unknown',
       failureRate: 0.00462,
       upperBound: 0.00848,
       attempts: 2165,
       evictions24h: 1,
-      evictions72h: 1,
-      shortLivedEvictions24h: 1
+      evictions72h: 2
     })
     world.evidence.set(originalNodeNameOf(D) ?? D, {
       tier: 'unknown',
       failureRate: 0.0008,
       upperBound: 0.00122,
       attempts: 26509,
-      evictions24h: 1,
-      evictions72h: 2,
-      shortLivedEvictions24h: 0
+      evictions24h: 0,
+      evictions72h: 1
     })
 
     await runtime.pollStablePoolPinNow()
@@ -323,6 +330,26 @@ describe('cursorStablePoolPinRuntime (select single-arbitrator)', () => {
     assert.equal(world.groups[CURSOR_DEDICATED_GROUP_NAME].now, D)
     assert.ok(!world.calls.includes(`probeOnce:${C}`))
     assert.ok(world.calls.includes(`probeOnce:${D}`))
+  })
+
+  it('losslessly evacuates groups off degraded seats on align and evidence refresh, warming cache on startup', async () => {
+    world.groups[CURSOR_DEDICATED_GROUP_NAME].now = A
+    world.groups[CURSOR_LATEST_DEDICATED_GROUP_NAME].now = B
+    world.groups[CURSOR_3_DEDICATED_GROUP_NAME].now = C
+    world.degraded.add(A)
+
+    await runtime.pollStablePoolPinNow()
+    assert.equal(world.groups[CURSOR_DEDICATED_GROUP_NAME].now, D)
+    assert.equal(world.groups[CURSOR_LATEST_DEDICATED_GROUP_NAME].now, B)
+    assert.equal(world.groups[CURSOR_3_DEDICATED_GROUP_NAME].now, C)
+    assert.match(world.logs.join('\n'), /rebalanced 日本 02 -> 新加坡 02 \(evacuate degraded node\)/)
+
+    // 切后 65s 证据补刷回调唤醒：C 新晋劣化且无空闲健康席位时，兜底疏散到健康存活席位
+    world.degraded.add(C)
+    world.evidenceRefreshListener?.()
+    await flush()
+    assert.notEqual(world.groups[CURSOR_3_DEDICATED_GROUP_NAME].now, C)
+    assert.ok([B, D].includes(world.groups[CURSOR_3_DEDICATED_GROUP_NAME].now))
   })
 
   it('covers initial-seat fallbacks, rebalance write failure, health switch listener, and start idempotency', async () => {

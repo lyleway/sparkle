@@ -7,12 +7,13 @@
 //         cursorProxyGroup::CURSOR_DEDICATED_GROUP_NAME/CURSOR_DEDICATED_GROUP_NAMES/isCursorDedicatedGroupName/SINGLE_CURSOR_DEDICATED_GROUP_NAME (POS: Sparkle 分组命名唯一出处) ·
 //         cursorStablePoolCore::originalNodeNameOf (POS: Cursor 稳定池的纯逻辑) ·
 //         tcpDialFailureCore::LOCAL_NETWORK_GRACE_MS (POS: 本机 IPv4 断网恢复宽限窗唯一出处)
-// [OUTPUT] EvidenceLedger · NodeTally · DialBurstState · GroupLastRoute · RouteHistoryEntry · ActivePoolPin · PendingConfirmedDead · PendingProbeEviction · PoolEvictionRecord · RecentClientDisconnect · ScanPosition · EventWindow · EvidenceTier · NodeEvidence ·
-//          BAD_RECENT_DAYS · PROVEN_EVICTION_COOLDOWN_DAYS · CORRELATED_DISCONNECT_WINDOW_MS · CONNECTION_BIRTH_SWITCH_MARGIN_MS · DIAL_BURST_CAP_PER_WINDOW · EVICTION_FAILURE_WEIGHT · LOCAL_NETWORK_GRACE_MS · MIN_EVICTION_EVENTS_FOR_BAD · POST_SWITCH_SETTLE_GRACE_MS · EVICTION_CORROBORATION_WINDOW_MS · SAME_NODE_REPIN_FALSE_EVICTION_MS · SHORT_LIVED_UPTIME_MS · SHORT_LIVED_EVICTION_WINDOW_MS · SHORT_LIVED_EVICTION_THRESHOLD · DAILY_EVICTION_THRESHOLD · SOLID_MAX_EVICTIONS_72H · ISOLATED_DISCONNECT_RETIRE_THRESHOLD · ISOLATED_DISCONNECT_DEGRADED_THRESHOLD · GOOD_MAX_FAILURE_RATE · SINGLE_FAILURE_BUCKET2_MAX_RATE ·
+// [OUTPUT] EvidenceLedger · NodeTally · DialBurstState · GroupLastRoute · RouteHistoryEntry · ActivePoolPin · PendingConfirmedDead · PendingProbeEviction · RecentClientDisconnect · ScanPosition · EventWindow · EvidenceTier · NodeEvidence ·
+//          BAD_RECENT_DAYS · PROVEN_EVICTION_COOLDOWN_DAYS · CORRELATED_DISCONNECT_WINDOW_MS · CONNECTION_BIRTH_SWITCH_MARGIN_MS · DIAL_BURST_CAP_PER_WINDOW · EVICTION_FAILURE_WEIGHT · LOCAL_NETWORK_GRACE_MS · MIN_EVICTION_EVENTS_FOR_BAD · POST_SWITCH_SETTLE_GRACE_MS · EVICTION_CORROBORATION_WINDOW_MS · SAME_NODE_REPIN_FALSE_EVICTION_MS · LOSS_WINDOW_24H_MS · BAD_LOSS_THRESHOLD_24H · BAD_LOSS_THRESHOLD_72H · SOLID_MAX_LOSSES_72H · EVICTION_RETENTION_MS · GOOD_MAX_FAILURE_RATE · SINGLE_FAILURE_BUCKET2_MAX_RATE ·
 //          emptyEvidenceLedger · openEventWindow · recordCursorLogEvent · pruneEvidenceLedger · scoreNodeEvidence · isSolidEvidence · isHealthyReplacementEvidence · rankByEvidence · sortByEvidence · parseEvidenceLedger
-// [POS] 节点稳定度台账的事件分发与窗口门禁纯逻辑（v17）：把路由（同步维护按组切叶历史 `routeHistory`）、拨号失败（30 秒单窗限额防并发端口放大误杀，并守卫本机 IPv4 断网后 30 秒恢复宽限窗）、客户端断连（委托 cursorNodeEvidenceRoute 优先按连接出生时刻 `bornAtMs` 回溯真实建连节点，无出生时刻时守卫 60 秒切叶站稳期，委托 cursorNodeEvidenceDisconnect 记录 ±60 秒跨节点群体波动免责且与强换 5 分钟联合去重的单节点孤立真实业务断连）与稳定池钉住/强换事件（委托 cursorNodeEvidenceEviction 严格按真实故障佐证记账、未佐证纯探针零记账）写入按日/滚动窗台账，并统一转出 schema 与 score 入口。
+// [POS] 节点稳定度台账的事件分发与窗口门禁纯逻辑（v18）：把路由（同步维护按组切叶历史 `routeHistory`）、拨号失败（30 秒单窗限额防并发端口放大误杀，并守卫本机 IPv4 断网后 30 秒恢复宽限窗）、客户端断连（委托 cursorNodeEvidenceRoute 优先按连接出生时刻 `bornAtMs` 回溯真实建连节点，无出生时刻时守卫 60 秒切叶站稳期，委托 cursorNodeEvidenceDisconnect 执行 ±60 秒跨节点群体波动免责、与强换 5 分钟去重及强切前滞留老连接 `bornAtMs` 防同事故双记）与稳定池钉住/强换事件（委托 cursorNodeEvidenceEviction 严格按真实故障佐证记账、未佐证纯探针零记账）写入按日/滚动窗台账，并统一转出 schema 与 score 入口。
 
 import {
+  isPreEvictionLingeringDisconnect,
   noteCorrelatedClientDisconnect,
   pruneClientDisconnects,
   recordIsolatedClientDisconnect
@@ -70,31 +71,28 @@ export {
   type NodeTally,
   type PendingConfirmedDead,
   type PendingProbeEviction,
-  type PoolEvictionRecord,
   type RecentClientDisconnect,
   type RouteHistoryEntry,
   type ScanPosition
 } from './cursorNodeEvidenceSchema'
 
 export {
+  BAD_LOSS_THRESHOLD_24H,
+  BAD_LOSS_THRESHOLD_72H,
   BAD_RECENT_DAYS,
-  DAILY_EVICTION_THRESHOLD,
   EVICTION_FAILURE_WEIGHT,
+  EVICTION_RETENTION_MS,
   GOOD_MAX_FAILURE_RATE,
   isHealthyReplacementEvidence,
-  ISOLATED_DISCONNECT_DEGRADED_THRESHOLD,
-  ISOLATED_DISCONNECT_RETIRE_THRESHOLD,
   isSolidEvidence,
+  LOSS_WINDOW_24H_MS,
   MIN_EVICTION_EVENTS_FOR_BAD,
   PROVEN_EVICTION_COOLDOWN_DAYS,
   rankByEvidence,
   scoreNodeEvidence,
-  sortByEvidence,
-  SHORT_LIVED_EVICTION_THRESHOLD,
-  SHORT_LIVED_EVICTION_WINDOW_MS,
-  SHORT_LIVED_UPTIME_MS,
   SINGLE_FAILURE_BUCKET2_MAX_RATE,
-  SOLID_MAX_EVICTIONS_72H,
+  SOLID_MAX_LOSSES_72H,
+  sortByEvidence,
   type EvidenceTier,
   type NodeEvidence
 } from './cursorNodeEvidenceScore'
@@ -355,9 +353,13 @@ export function recordCursorLogEvent(
           ? `${CLIENT_DISCONNECT_KEY}:${event.group}`
           : CLIENT_DISCONNECT_KEY
     if (leaf && rememberConnectionFailure(ledger.recentFailures, dedupeKey, event.atMs)) {
+      if (isPreEvictionLingeringDisconnect(ledger.poolEvictions[leaf], event.atMs, event.bornAtMs)) {
+        noteCorrelatedClientDisconnect(ledger, leaf, event.atMs)
+        return
+      }
       tallyOf(ledger, event.atMs, leaf)[1] += 1
       ledger.lastNodeFailureAtMs[leaf] = event.atMs
-      recordIsolatedClientDisconnect(ledger, leaf, event.atMs)
+      recordIsolatedClientDisconnect(ledger, leaf, event.atMs, event.bornAtMs)
     }
     return
   }

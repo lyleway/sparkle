@@ -798,15 +798,15 @@ describe('cursorNodeEvidenceStore', () => {
 
       const evidence = await refresh()
       assert.equal(evidence.get('美国 02')?.tier, 'bad')
-      assert.equal(evidence.get('美国 02')?.shortLivedEvictions24h, 2)
+      assert.equal(evidence.get('美国 02')?.evictions24h, 2)
       assert.equal(persisted().poolEvictions['美国 02']?.length, 2)
-      // 无真实故障佐证的长寿/短命纯探针强换与断网宽限期内事件均零污蔑
+      // 无真实故障佐证的纯探针强换与断网宽限期内事件均零污蔑
       assert.equal(evidence.get('日本JP-HY2')?.tier, 'proven')
-      assert.equal(evidence.get('日本JP-HY2')?.shortLivedEvictions24h, 0)
+      assert.equal(evidence.get('日本JP-HY2')?.evictions24h, 0)
       assert.equal(evidence.get('日本JP-HY2')?.evictions72h, 0)
       assert.equal(evidence.get('日本JP-HY2')?.failureRate, 0)
       assert.equal(evidence.get('韩国 01')?.tier, 'proven')
-      assert.equal(evidence.get('韩国 01')?.shortLivedEvictions24h, 0)
+      assert.equal(evidence.get('韩国 01')?.evictions24h, 0)
       assert.equal(evidence.get('韩国 01')?.failureRate, 0)
       assert.equal(persisted().poolEvictions['日本JP-HY2'], undefined)
       assert.equal(persisted().poolEvictions['韩国 01'], undefined)
@@ -909,9 +909,11 @@ describe('cursorNodeEvidenceStore', () => {
       assert.deepEqual(fromDefault['稳健节点']?.recentLosses, [])
       assert.equal(fromDefault['短命节点']?.count24h, 1)
       assert.equal(fromDefault['短命节点']?.count72h, 1)
-      assert.deepEqual(fromDefault['短命节点']?.recentLosses, [
-        { atMs: evMs, kind: 'short-eviction' }
-      ])
+      assert.deepEqual(fromDefault['短命节点']?.recentLosses, [{ atMs: evMs, kind: 'eviction' }])
+
+      // warmCursorNodeEvidenceCache 预热磁盘既有台账 JSON（零日志扫描），幂等不抛错
+      await store.warmCursorNodeEvidenceCache()
+      assert.equal(store.getCachedCursorNodeEvidence(NOW).get('稳健节点')?.tier, 'proven')
     })
   })
 })

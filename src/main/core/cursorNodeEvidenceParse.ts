@@ -158,7 +158,7 @@ const CONFIRMED_DEAD_EVICTION = /^pin lost on (.+?), confirmed dead;(?: switched
 const COOLDOWN_LEFT_EVICTION = /^pinned (.+?) \(left (.+)\)$/
 const DIAL_BURST_SWITCH_EVICTION = /^dial-burst switch (.+?) -> (.+) \(dial-burst, count=\d+\)$/
 const DEGRADED_SWITCH_EVICTION = /^degraded switch (.+?) -> (.+) \([^()]+, count=\d+\)$/
-const REBALANCED_PIN = /^rebalanced (.+?) -> (.+) \(avoid shared node\)$/
+const REBALANCED_PIN = /^rebalanced (.+?) -> (.+) \((?:avoid shared node|evacuate degraded node)\)$/
 const PLAIN_PIN = /^pinned (.+)$/
 
 /** 解析 Sparkle `app-*.log` 中的稳定池钉住起算与强制换出事件（兼容单组旧行与 `[<group>]` 多组行），纯只读重放不额外写盘。 */
