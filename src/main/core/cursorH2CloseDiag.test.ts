@@ -10,6 +10,7 @@ import {
   H2_DIAG_AFTER_MS,
   H2_DIAG_BEFORE_MS,
   H2_DIAG_FAR_MS,
+  H2_DIAG_GOAWAY_CLOSE_MAX_MS,
   H2_DIAG_MAX_AGE_MS,
   H2_DIAG_MAX_READ_BYTES,
   H2_DIAG_TIGHT_MS,
@@ -43,6 +44,7 @@ describe('cursorH2CloseDiag', () => {
     assert.equal(H2_DIAG_TIGHT_MS, 150)
     assert.equal(H2_DIAG_FAR_MS, 500)
     assert.equal(H2_DIAG_MAX_AGE_MS, 7 * 24 * 60 * 60_000)
+    assert.equal(H2_DIAG_GOAWAY_CLOSE_MAX_MS, 5_000)
     assert.equal(groupFromCursorH2Home('.cursor-zhu', 'alice'), CURSOR_DEDICATED_GROUP_NAME)
     assert.equal(
       groupFromCursorH2Home('.cursor-latest', 'alice'),
@@ -57,8 +59,9 @@ describe('cursorH2CloseDiag', () => {
 
   it('distinguishes real abrupt TCP FIN (17:33:59) from server GOAWAY drain (16:24:47) and DarkWake unanswered closes', () => {
     const text = jsonl([
-      // 16:24:47 服务端 GOAWAY 正常排水：必须返回 false
+      // 16:24:47 服务端 GOAWAY 正常排水（提前 10m 软预告 + 关流前 30ms 终结 GOAWAY）：必须返回 false
       { ts: T0 - 600_000, pid: 1001, home: '.cursor-latest', event: 'goaway', goaway: { code: 0 } },
+      { ts: T0 - 500_030, pid: 1001, home: '.cursor-latest', event: 'goaway', goaway: { code: 0 } },
       {
         ts: T0 - 500_000,
         pid: 1001,
@@ -75,10 +78,65 @@ describe('cursorH2CloseDiag', () => {
         sawGoaway: true,
         socketEnd: true
       },
-      // 仅 session_close(sawGoaway=true, socketEnd=true) 无前导 socket_end：同样阻断
+      // 仅 session_close(sawGoaway=true, socketEnd=true) 无前导 goaway（如 2 MiB 截断边界）：保守阻断
       {
         ts: T0 - 400_000,
         pid: 1002,
+        home: '.cursor-latest',
+        event: 'session_close',
+        sawGoaway: true,
+        socketEnd: true
+      },
+      // 17:48:15 实证场景：早期软 GOAWAY 6 分钟后无终结 GOAWAY 即被代理节点中途强断（sawGoaway=true + 伴随 session_close）：必须识别为 abrupt_fin 且还原 bornAtMs
+      { ts: T0 - 300_000 - 360_000, pid: 41639, home: '.cursor-latest', event: 'goaway', goaway: { code: 0 } },
+      {
+        ts: T0 - 300_000,
+        pid: 41639,
+        home: '.cursor-latest',
+        event: 'socket_end',
+        openStreams: 2,
+        sawGoaway: true,
+        ageMs: 5_064_000
+      },
+      {
+        ts: T0 - 299_998,
+        pid: 41639,
+        home: '.cursor-latest',
+        event: 'stream_rst',
+        rstCode: 8,
+        gotResponse: true
+      },
+      {
+        ts: T0 - 299_998,
+        pid: 41639,
+        home: '.cursor-latest',
+        event: 'session_close',
+        sawGoaway: true,
+        socketEnd: true,
+        ageMs: 5_064_002
+      },
+      // 早期软 GOAWAY 中途强断但无服务端响应（DarkWake gotResponse=false）：仍须过滤返回 false
+      { ts: T0 - 200_000 - 120_000, pid: 41640, home: '.cursor-latest', event: 'goaway', goaway: { code: 0 } },
+      {
+        ts: T0 - 200_000,
+        pid: 41640,
+        home: '.cursor-latest',
+        event: 'socket_end',
+        openStreams: 1,
+        sawGoaway: true,
+        ageMs: 300_000
+      },
+      {
+        ts: T0 - 199_999,
+        pid: 41640,
+        home: '.cursor-latest',
+        event: 'stream_rst',
+        rstCode: 8,
+        gotResponse: false
+      },
+      {
+        ts: T0 - 199_999,
+        pid: 41640,
         home: '.cursor-latest',
         event: 'session_close',
         sawGoaway: true,
@@ -176,6 +234,15 @@ describe('cursorH2CloseDiag', () => {
     const index = parseCursorH2CloseDiag(text)
     assert.equal(index.isAbruptFinAt(CURSOR_LATEST_DEDICATED_GROUP_NAME, T0 - 499_990), false)
     assert.equal(index.isAbruptFinAt(CURSOR_LATEST_DEDICATED_GROUP_NAME, T0 - 399_990), false)
+    // 早期软 GOAWAY 后 6 分钟无终结帧中途强断：识别为 abrupt_fin 并保留 bornAtMs；无响应 DarkWake 仍过滤
+    assert.deepEqual(index.matchAbruptFinAt(CURSOR_LATEST_DEDICATED_GROUP_NAME, T0 - 299_990), {
+      bornAtMs: T0 - 300_000 - 5_064_000
+    })
+    assert.equal(
+      index.findConnectionBornAt(CURSOR_LATEST_DEDICATED_GROUP_NAME, T0 - 299_990),
+      T0 - 300_000 - 5_064_000
+    )
+    assert.equal(index.isAbruptFinAt(CURSOR_LATEST_DEDICATED_GROUP_NAME, T0 - 199_990), false)
     assert.equal(index.isAbruptFinAt(CURSOR_LATEST_DEDICATED_GROUP_NAME, T0 + 10), true)
     assert.equal(index.isAbruptFinAt(CURSOR_DEDICATED_GROUP_NAME, T0 + 10), false)
     assert.equal(index.isAbruptFinAt(CURSOR_3_DEDICATED_GROUP_NAME, T0 + 60_010), false)

@@ -1,7 +1,7 @@
 // [INPUT] cursorProxyGroup::CURSOR_DEDICATED_GROUP_NAME/CURSOR_LATEST_DEDICATED_GROUP_NAME/CURSOR_3_DEDICATED_GROUP_NAME/CursorDedicatedGroupName (POS: Sparkle 分组命名唯一出处)
-// [OUTPUT] H2_DIAG_BEFORE_MS · H2_DIAG_AFTER_MS · H2_DIAG_TIGHT_MS · H2_DIAG_FAR_MS · H2_DIAG_MAX_AGE_MS · CursorH2CloseDiagEvent · CursorH2AbruptFinMatch · CursorH2CloseDiagIndex · groupFromCursorH2Home · parseCursorH2CloseDiag
+// [OUTPUT] H2_DIAG_BEFORE_MS · H2_DIAG_AFTER_MS · H2_DIAG_TIGHT_MS · H2_DIAG_FAR_MS · H2_DIAG_MAX_AGE_MS · H2_DIAG_GOAWAY_CLOSE_MAX_MS · CursorH2CloseDiagEvent · CursorH2AbruptFinMatch · CursorH2CloseDiagIndex · groupFromCursorH2Home · parseCursorH2CloseDiag
 // [POS] HTTP/2 关流诊断（P14 `h2-close-diag.jsonl`）纯解析与查询核心（零 IO、零时钟）：
-//       区分服务端 `GOAWAY` 正常排水与代理节点未发 `GOAWAY` 直接 TCP FIN 强拆（过滤无响应 DarkWake 后台断开），
+//       区分服务端 `GOAWAY` 正常排水（关流前 `≤ 5s` 收到终结 `goaway` 帧）与代理节点直接 TCP FIN 强拆（含早期软 `GOAWAY` 后未收到终结 `GOAWAY` 即被中途强断，并过滤无响应 DarkWake 后台断开），
 //       并同步提取 `socket_end` / `session_error` / 非 `goaway` `session_close` 的连接出生时刻 `bornAtMs = ts - ageMs`。
 
 import {
@@ -21,6 +21,8 @@ export const H2_DIAG_TIGHT_MS = 150
 export const H2_DIAG_FAR_MS = 500
 /** 连接存活时长合法上限（7 天）：过滤损坏或异常时钟导致的极端 `ageMs`。 */
 export const H2_DIAG_MAX_AGE_MS = 7 * 24 * 60 * 60_000
+/** 服务端正常 `GOAWAY` 排水时终结 `goaway` 帧与 `socket_end` 的最大间隔（5 秒；实测正常排水 ≤ 1s，提前中途强断 ≥ 74s）。 */
+export const H2_DIAG_GOAWAY_CLOSE_MAX_MS = 5_000
 
 const PAIR_COMPANION_MS = 50
 
@@ -204,18 +206,67 @@ function annotateRstResponses(
   }
 }
 
-function coalesceRecentGoaway(
+interface GoawayRecord {
+  readonly ts: number
+  readonly group: CursorDedicatedGroupName
+  readonly pid?: number
+}
+
+interface DeferredGoawayCloseRecord {
+  readonly ts: number
+  readonly group: CursorDedicatedGroupName
+  readonly pid?: number
+  readonly bornAtMs?: number
+}
+
+function findLatestGoawayBefore(
+  goawayRecords: readonly GoawayRecord[],
+  group: CursorDedicatedGroupName,
+  pid: number | undefined,
+  ts: number
+): number | undefined {
+  const limit = ts + PAIR_COMPANION_MS
+  let low = 0
+  let high = goawayRecords.length
+  while (low < high) {
+    const mid = (low + high) >>> 1
+    if (goawayRecords[mid].ts <= limit) {
+      low = mid + 1
+    } else {
+      high = mid
+    }
+  }
+  for (let i = low - 1; i >= 0; i -= 1) {
+    const rec = goawayRecords[i]
+    if (rec.group === group && sameProcess(rec.pid, pid)) {
+      return rec.ts
+    }
+  }
+  return undefined
+}
+
+function isStaleSoftGoaway(
+  goawayRecords: readonly GoawayRecord[],
+  group: CursorDedicatedGroupName,
+  pid: number | undefined,
+  ts: number
+): boolean {
+  const latestGoawayTs = findLatestGoawayBefore(goawayRecords, group, pid, ts)
+  // 若缓冲区内从未见过该进程的前导 goaway（例如 2 MiB 尾读截断边界），保守按正常 goaway 处理以防误报；
+  // 仅当明确见到更早的软 goaway 且临近关闭前 5 秒内未收到终结 goaway 帧，才判定为排水途中被代理节点强断。
+  return latestGoawayTs !== undefined && ts - latestGoawayTs > H2_DIAG_GOAWAY_CLOSE_MAX_MS
+}
+
+function hasRecentGoawayEvent(
   events: readonly CursorH2CloseDiagEvent[],
   group: CursorDedicatedGroupName,
   ts: number,
   pid: number | undefined
 ): boolean {
-  for (let i = events.length - 1; i >= 0; i -= 1) {
-    const prev = events[i]
-    if (ts - prev.ts > PAIR_COMPANION_MS) {
-      return false
-    }
-    if (prev.kind === 'goaway' && prev.group === group && sameProcess(prev.pid, pid) && ts >= prev.ts) {
+  const lo = ts - PAIR_COMPANION_MS
+  for (let i = lowerBoundTs(events, lo); i < events.length && events[i].ts <= ts; i += 1) {
+    const ev = events[i]
+    if (ev.kind === 'goaway' && ev.group === group && sameProcess(ev.pid, pid)) {
       return true
     }
   }
@@ -230,6 +281,9 @@ export function parseCursorH2CloseDiag(
   const events: CursorH2CloseDiagEvent[] = []
   const ageEvents: ConnectionAgeRecord[] = []
   const rstRecords: { ts: number; group: CursorDedicatedGroupName; pid?: number; gotResponse: boolean }[] = []
+  const goawayRecords: GoawayRecord[] = []
+  const sawGoawaySocketEnds: DeferredGoawayCloseRecord[] = []
+  const sawGoawaySessionCloses: DeferredGoawayCloseRecord[] = []
 
   for (const line of text.split('\n')) {
     const raw = parseRawLine(line)
@@ -244,11 +298,13 @@ export function parseCursorH2CloseDiag(
     const pidField = raw.pid !== undefined ? { pid: raw.pid } : {}
     const bornField = bornAtMs !== undefined ? { bornAtMs } : {}
 
-    if (raw.event === 'stream_rst' && raw.gotResponse !== undefined) {
+    if (raw.event === 'goaway') {
+      goawayRecords.push({ ts: raw.ts, group, ...pidField })
+    } else if (raw.event === 'stream_rst' && raw.gotResponse !== undefined) {
       rstRecords.push({ ts: raw.ts, group, ...pidField, gotResponse: raw.gotResponse })
     } else if (raw.event === 'socket_end' && (raw.openStreams ?? 0) >= 1) {
       if (raw.sawGoaway === true) {
-        events.push({ ts: raw.ts, group, kind: 'goaway', ...pidField, ...bornField })
+        sawGoawaySocketEnds.push({ ts: raw.ts, group, ...pidField, ...bornField })
       } else if (raw.sawGoaway === false) {
         events.push({ ts: raw.ts, group, kind: 'abrupt_fin', ...pidField, ...bornField })
         if (bornAtMs !== undefined) {
@@ -259,16 +315,53 @@ export function parseCursorH2CloseDiag(
       ageEvents.push({ ts: raw.ts, group, bornAtMs, ...pidField })
     } else if (raw.event === 'session_close') {
       if (raw.sawGoaway === true && raw.socketEnd === true) {
-        if (!coalesceRecentGoaway(events, group, raw.ts, raw.pid)) {
-          events.push({ ts: raw.ts, group, kind: 'goaway', ...pidField, ...bornField })
-        }
+        sawGoawaySessionCloses.push({ ts: raw.ts, group, ...pidField, ...bornField })
       } else if (raw.sawGoaway === false && bornAtMs !== undefined) {
         ageEvents.push({ ts: raw.ts, group, bornAtMs, ...pidField })
       }
     }
   }
 
+  goawayRecords.sort((a, b) => a.ts - b.ts)
+  for (const rec of sawGoawaySocketEnds) {
+    const pidField = rec.pid !== undefined ? { pid: rec.pid } : {}
+    const bornField = rec.bornAtMs !== undefined ? { bornAtMs: rec.bornAtMs } : {}
+    if (isStaleSoftGoaway(goawayRecords, rec.group, rec.pid, rec.ts)) {
+      events.push({ ts: rec.ts, group: rec.group, kind: 'abrupt_fin', ...pidField, ...bornField })
+      if (rec.bornAtMs !== undefined) {
+        ageEvents.push({ ts: rec.ts, group: rec.group, bornAtMs: rec.bornAtMs, ...pidField })
+      }
+    } else {
+      events.push({ ts: rec.ts, group: rec.group, kind: 'goaway', ...pidField, ...bornField })
+    }
+  }
+
   events.sort((a, b) => a.ts - b.ts)
+  sawGoawaySessionCloses.sort((a, b) => a.ts - b.ts)
+  const addedSessionGoaways: CursorH2CloseDiagEvent[] = []
+  for (const rec of sawGoawaySessionCloses) {
+    if (isStaleSoftGoaway(goawayRecords, rec.group, rec.pid, rec.ts)) {
+      continue
+    }
+    if (
+      !hasRecentGoawayEvent(events, rec.group, rec.ts, rec.pid) &&
+      !hasRecentGoawayEvent(addedSessionGoaways, rec.group, rec.ts, rec.pid)
+    ) {
+      const pidField = rec.pid !== undefined ? { pid: rec.pid } : {}
+      const bornField = rec.bornAtMs !== undefined ? { bornAtMs: rec.bornAtMs } : {}
+      addedSessionGoaways.push({
+        ts: rec.ts,
+        group: rec.group,
+        kind: 'goaway',
+        ...pidField,
+        ...bornField
+      })
+    }
+  }
+  if (addedSessionGoaways.length > 0) {
+    events.push(...addedSessionGoaways)
+    events.sort((a, b) => a.ts - b.ts)
+  }
   ageEvents.sort((a, b) => a.ts - b.ts)
   rstRecords.sort((a, b) => a.ts - b.ts)
   annotateRstResponses(

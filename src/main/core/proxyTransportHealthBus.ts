@@ -6,6 +6,7 @@
 //         mihomoApi::subscribeMihomoAlerts (POS: 共享的 mihomo warning 级实时告警 WebSocket Hub) ·
 //         overrideProfile::overrideProfile (POS: 订阅覆写层) ·
 //         provider::extractProxies (POS: 代理列表提取) ·
+//         proxyTransportHealthView::registerDegradedTransportNodeNamesReader (POS: 全系统传输劣化节点零依赖只读视图桥接) ·
 //         proxyTransportOutageCore::buildProxyEndpointIndex/createProxyTransportOutageTracker/EMPTY_PROXY_ENDPOINT_INDEX/parseProxyTransportDialError/ProxyEndpointIndex (POS: 端点精准反查、宕机波段聚类与物理入口双端口熔断纯逻辑) ·
 //         systemPowerGuard::isSystemPowerReady (POS: 全局电源与网络就绪守卫) ·
 //         tcpDialFailureCore::isLocalIpv4NetworkDown/LOCAL_NETWORK_GRACE_MS (POS: 本机 IPv4 断网恢复宽限窗) ·
@@ -32,6 +33,7 @@ import { isFrequentDeadEvidence } from './cursorStablePoolRetireCore'
 import { subscribeMihomoAlerts } from './mihomoApi'
 import { overrideProfile } from './overrideProfile'
 import { extractProxies } from './provider'
+import { registerDegradedTransportNodeNamesReader } from './proxyTransportHealthView'
 import {
   buildProxyEndpointIndex,
   createProxyTransportOutageTracker,
@@ -194,6 +196,7 @@ export function startProxyTransportHealthBus(): void {
   }
   started = true
   startedAtMs = Date.now()
+  registerDegradedTransportNodeNamesReader(getDegradedTransportNodeNames)
   registerCursorEvidenceEndpointIndexLoader(() => refreshProxyTransportEndpointIndexFromProfile())
   void refreshProxyTransportEndpointIndexFromProfile()
   subscribeMihomoAlerts((entry) => {
@@ -210,6 +213,7 @@ export function resetProxyTransportHealthBusForTest(): void {
   endpointIndex = EMPTY_PROXY_ENDPOINT_INDEX
   setCursorEvidenceEndpointIndex(undefined)
   registerCursorEvidenceEndpointIndexLoader(undefined)
+  registerDegradedTransportNodeNamesReader(undefined)
   lastLocalNetworkDownAtMs = 0
   startedAtMs = 0
   loadingProfileIndex = undefined

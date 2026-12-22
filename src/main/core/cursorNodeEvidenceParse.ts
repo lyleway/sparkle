@@ -214,6 +214,7 @@ const COOLDOWN_LEFT_EVICTION = /^pinned (.+?) \(left (.+)\)$/
 const DIAL_BURST_SWITCH_EVICTION = /^dial-burst switch (.+?) -> (.+) \(dial-burst, count=\d+\)$/
 const DEGRADED_SWITCH_EVICTION = /^degraded switch (.+?) -> (.+) \([^()]+, count=\d+\)$/
 const REBALANCED_PIN = /^rebalanced (.+?) -> (.+) \((?:avoid shared node|evacuate degraded node)\)$/
+const JITTER_SWITCH_PIN = /^switched (.+?) -> (.+) \(cross-group jitter; short quarantine\)$/
 const DEAD_STRIKE_EVICTION = /^evicted (.+) \(judged dead for \d+ consecutive rounds\)$/
 const PLAIN_PIN = /^pinned (.+)$/
 
@@ -291,7 +292,7 @@ export function parseCursorAppLogLine(
         }
       : undefined
   }
-  const rebalanced = REBALANCED_PIN.exec(body)
+  const rebalanced = REBALANCED_PIN.exec(body) ?? JITTER_SWITCH_PIN.exec(body)
   if (rebalanced) {
     const fromNode = rebalanced[1]?.trim()
     const toNode = rebalanced[2]?.trim()

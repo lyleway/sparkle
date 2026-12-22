@@ -44,6 +44,8 @@ export interface LivenessCandidateInput {
   attempted: ReadonlyMap<string, number>
   /** 不当候选的节点：正在被怀疑的出口与被隔离的节点。 */
   excluded: (name: string) => boolean
+  /** 全系统传输层劣化节点（宕机 `outageBad` 或 5 分钟物理入口熔断）：整体降级到健康候选之后，仅全员不可达或小池兜底时回退。 */
+  transportDegraded?: ReadonlySet<string>
   nowMs: number
 }
 
@@ -58,7 +60,17 @@ export interface LivenessCandidate {
  * 被放行过的排在没被放行过的前面（见文件头），各自再按地区优先级排，刚试过的排各自的后面。
  */
 export function pickLivenessCandidates(input: LivenessCandidateInput): LivenessCandidate[] {
-  const { proxies, regionPriority, cache, rejections, proofs, attempted, excluded, nowMs } = input
+  const {
+    proxies,
+    regionPriority,
+    cache,
+    rejections,
+    proofs,
+    attempted,
+    excluded,
+    transportDegraded,
+    nowMs
+  } = input
   const { clean } = partitionByReputation(
     collectEligibleAgyProxies(proxies),
     cache,
@@ -66,6 +78,8 @@ export function pickLivenessCandidates(input: LivenessCandidateInput): LivenessC
     nowMs
   )
   const candidates = clean.filter((proxy) => !excluded(agyProxyName(proxy)))
+  const isDegraded = (proxy: AgyProxyRecord): boolean =>
+    transportDegraded !== undefined && transportDegraded.has(agyProxyName(proxy))
   const isProven = (proxy: AgyProxyRecord): boolean =>
     agyProvenAt(proxy, cache, proofs, nowMs) !== undefined
   const inPriorityOrder = (
@@ -83,10 +97,18 @@ export function pickLivenessCandidates(input: LivenessCandidateInput): LivenessC
       proofs
     ).map((proxy) => ({ name: agyProxyName(proxy), proven }))
 
+  const healthy = candidates.filter((proxy) => !isDegraded(proxy))
+  const degraded = candidates.filter(isDegraded)
+
   return [
-    ...inPriorityOrder(candidates.filter(isProven), true),
+    ...inPriorityOrder(healthy.filter(isProven), true),
     ...inPriorityOrder(
-      candidates.filter((proxy) => !isProven(proxy)),
+      healthy.filter((proxy) => !isProven(proxy)),
+      false
+    ),
+    ...inPriorityOrder(degraded.filter(isProven), true),
+    ...inPriorityOrder(
+      degraded.filter((proxy) => !isProven(proxy)),
       false
     )
   ].slice(0, AGY_LIVENESS_CANDIDATE_LIMIT)

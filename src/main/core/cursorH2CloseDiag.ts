@@ -1,6 +1,6 @@
-// [INPUT] cursorH2CloseDiagCore::H2_DIAG_BEFORE_MS/H2_DIAG_AFTER_MS/H2_DIAG_TIGHT_MS/H2_DIAG_FAR_MS/H2_DIAG_MAX_AGE_MS/CursorH2CloseDiagEvent/CursorH2AbruptFinMatch/CursorH2CloseDiagIndex/groupFromCursorH2Home/parseCursorH2CloseDiag (POS: HTTP/2 关流诊断纯解析与查询核心) ·
+// [INPUT] cursorH2CloseDiagCore::H2_DIAG_BEFORE_MS/H2_DIAG_AFTER_MS/H2_DIAG_TIGHT_MS/H2_DIAG_FAR_MS/H2_DIAG_MAX_AGE_MS/H2_DIAG_GOAWAY_CLOSE_MAX_MS/CursorH2CloseDiagEvent/CursorH2AbruptFinMatch/CursorH2CloseDiagIndex/groupFromCursorH2Home/parseCursorH2CloseDiag (POS: HTTP/2 关流诊断纯解析与查询核心) ·
 //         cursorProxyGroup::CursorDedicatedGroupName (POS: Sparkle 分组命名类型)
-// [OUTPUT] H2_DIAG_BEFORE_MS · H2_DIAG_AFTER_MS · H2_DIAG_TIGHT_MS · H2_DIAG_FAR_MS · H2_DIAG_MAX_AGE_MS · H2_DIAG_MAX_READ_BYTES · CursorH2CloseDiagEvent · CursorH2AbruptFinMatch · CursorH2CloseDiagIndex · defaultCursorH2CloseDiagPath · clearCursorH2CloseDiagCache · groupFromCursorH2Home · parseCursorH2CloseDiag · readCursorH2CloseDiag
+// [OUTPUT] H2_DIAG_BEFORE_MS · H2_DIAG_AFTER_MS · H2_DIAG_TIGHT_MS · H2_DIAG_FAR_MS · H2_DIAG_MAX_AGE_MS · H2_DIAG_GOAWAY_CLOSE_MAX_MS · H2_DIAG_MAX_READ_BYTES · CursorH2CloseDiagEvent · CursorH2AbruptFinMatch · CursorH2CloseDiagIndex · defaultCursorH2CloseDiagPath · clearCursorH2CloseDiagCache · groupFromCursorH2Home · parseCursorH2CloseDiag · readCursorH2CloseDiag
 // [POS] 可选只读 HTTP/2 关流诊断（P14 `h2-close-diag.jsonl`）IO 与缓存层（零写盘、零 Electron 依赖）：
 //       有界尾读最多 2 MiB 并按 `(filePath, mtimeMs, size)` 缓存 `<realHome>/.cursor-dashboard-watch/h2-close-diag.jsonl`（或 `CURSOR_H2_DIAG_LOG`），
 //       委托 `cursorH2CloseDiagCore` 解析强拆佐证与连接出生时刻；文件缺失/为空/损坏时静默返回 `undefined`，永不抛错。
@@ -14,6 +14,7 @@ import {
   H2_DIAG_AFTER_MS,
   H2_DIAG_BEFORE_MS,
   H2_DIAG_FAR_MS,
+  H2_DIAG_GOAWAY_CLOSE_MAX_MS,
   H2_DIAG_MAX_AGE_MS,
   H2_DIAG_TIGHT_MS,
   parseCursorH2CloseDiag as parseCursorH2CloseDiagPure,
@@ -27,6 +28,7 @@ export {
   H2_DIAG_AFTER_MS,
   H2_DIAG_BEFORE_MS,
   H2_DIAG_FAR_MS,
+  H2_DIAG_GOAWAY_CLOSE_MAX_MS,
   H2_DIAG_MAX_AGE_MS,
   H2_DIAG_TIGHT_MS,
   type CursorH2AbruptFinMatch,

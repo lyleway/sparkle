@@ -2,6 +2,7 @@
 //         sparkleNodeQualityCore (POS: 节点质量闸门纯决策层) ·
 //         sparkleThroughputProbe::measureNodeThroughput/GOOGLE_TARGET/CONTROL_TARGET (POS: 单节点下载吞吐实测) ·
 //         sparkleNodeQualityCache::loadSunkNodeNames/markNodesSunk (POS: 沉底节点持久化) ·
+//         proxyTransportHealthView::getDegradedTransportNodeNamesSnapshot (POS: 全系统传输层宕机与物理入口熔断只读视图) ·
 //         sparkleGeminiProbe::verifyNodeGeminiRegion/rebuildAndReloadSparkleFastProvider (POS: Gemini 地区校验与 provider 重建) ·
 //         sparkleFastLatencyOrderCore::collectNodeDelays (POS: 探测历史折算) ·
 //         mihomoApi::mihomoChangeProxy/mihomoCloseConnections/mihomoGroupDetail/mihomoProxyProviders (POS: mihomo 控制器访问层) ·
@@ -31,6 +32,7 @@ import {
 import { collectNodeDelays } from './sparkleFastLatencyOrderCore'
 import { FAST_NODE_PROVIDER_ID } from './sparkleFastProviderCore'
 import { forgetHealthyThroughputNode, rememberHealthyThroughputNode } from './nodeThroughputMemory'
+import { getDegradedTransportNodeNamesSnapshot } from './proxyTransportHealthView'
 import { rebuildAndReloadSparkleFastProvider, verifyNodeGeminiRegion } from './sparkleGeminiProbe'
 import { loadSunkNodeNames, markNodesSunk } from './sparkleNodeQualityCache'
 import {
@@ -80,7 +82,11 @@ const errorMessage = (error: unknown): string =>
 /** 过期只在读取时判断：表以节点名为键，条目只随准入过的不同节点增长，重置时整体清空，无需另行清理。 */
 function isAdmittedRecently(node: string): boolean {
   const admittedAt = admittedAtMs.get(node)
-  return admittedAt !== undefined && Date.now() - admittedAt < ADMISSION_MEMORY_MS
+  return (
+    admittedAt !== undefined &&
+    Date.now() - admittedAt < ADMISSION_MEMORY_MS &&
+    !getDegradedTransportNodeNamesSnapshot().has(node)
+  )
 }
 
 function createWalkContext(startGeneration: number): WalkContext {
@@ -101,8 +107,13 @@ async function loadWalkInputs(): Promise<{
   alive: ReadonlySet<string>
   sunk: ReadonlySet<string>
 }> {
-  const [providers, sunk] = await Promise.all([mihomoProxyProviders(), loadSunkNodeNames()])
+  const [providers, qualitySunk] = await Promise.all([mihomoProxyProviders(), loadSunkNodeNames()])
   const leaves = providers.providers[FAST_NODE_PROVIDER_ID]?.proxies ?? []
+  const transportDegraded = getDegradedTransportNodeNamesSnapshot()
+  const sunk =
+    transportDegraded.size === 0
+      ? qualitySunk
+      : new Set<string>([...qualitySunk, ...transportDegraded])
   return { alive: new Set(collectNodeDelays(leaves, AUTO_SELECT_DELAY_PROBE_URL).keys()), sunk }
 }
 

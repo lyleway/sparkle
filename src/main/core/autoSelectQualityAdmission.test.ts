@@ -23,6 +23,7 @@ import {
 } from './sparkleNodeQualityCore'
 import type { PinAdmission } from './autoSelectQualityGuard'
 import { AUTO_SELECT_GROUP_NAME } from './cursorProxyGroup'
+import { registerDegradedTransportNodeNamesReader } from './proxyTransportHealthView'
 
 const QUALITY = '[AutoSelectQuality]: '
 const groupOf = (all: string[]) => ({ type: 'Fallback', now: all[0], all })
@@ -232,6 +233,28 @@ describe('quality admission', () => {
       const admission = await rig.guard.admitPinCandidate('A', groupOf(['A', 'B']))
 
       assert.equal(admission.node, 'B')
+    })
+
+    it('skips transport-degraded candidates even within admission memory and falls back cleanly when all are degraded', async () => {
+      try {
+        world.leaves = [aliveLeaf('A'), aliveLeaf('B')]
+        await rig.guard.admitPinCandidate('A', groupOf(['A', 'B']))
+        world.calls = []
+
+        // A 随后在全系统传输健康总线被判 outageBad/熔断 -> 立即穿透近期准入记忆，绕行至健康 B 并关闭 A 旧连接
+        registerDegradedTransportNodeNamesReader(() => new Set(['A']))
+        const rerouted = await rig.guard.admitPinCandidate('A', groupOf(['A', 'B']))
+        assert.deepEqual(rerouted, { node: 'B', verified: true, sunk: [], abandoned: 'A' })
+        assert.ok(!measures().some((call) => call.endsWith(':A')))
+
+        // 全部候选均传输劣化时优雅保底放行原候选，绝不死锁
+        registerDegradedTransportNodeNamesReader(() => new Set(['A', 'B']))
+        const fallback = await rig.guard.admitPinCandidate('A', groupOf(['A', 'B']))
+        assert.equal(fallback.node, 'A')
+        assert.equal(fallback.verified, false)
+      } finally {
+        registerDegradedTransportNodeNamesReader(undefined)
+      }
     })
 
     it('abandons a walk that a release invalidated, without sinking anything', async () => {

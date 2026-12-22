@@ -461,6 +461,18 @@ describe('parseCursorAppLogLine', () => {
     )
     assert.deepEqual(
       parseCursorAppLogLine(
+        `${ts} [CursorStablePool]: [🎯 Cursor 3 专用] switched 越南VN-A -> 🇭🇰 日本 M2 | 深港隧道、Netflix(JP)、AI | 3x (cross-group jitter; short quarantine)`
+      ),
+      {
+        kind: 'pool-pin',
+        atMs,
+        group: '🎯 Cursor 3 专用',
+        node: '🇭🇰 日本 M2 | 深港隧道、Netflix(JP)、AI | 3x',
+        switched: true
+      }
+    )
+    assert.deepEqual(
+      parseCursorAppLogLine(
         `${ts} [CursorStablePool]: [🎯 Cursor 主专用] dial-burst switch 🇯🇵 日本 02 -> 韩国KR-HY2 (dial-burst, count=2)`
       ),
       {

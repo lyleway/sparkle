@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { afterEach, before, beforeEach, describe, it, mock } from 'node:test'
 import type { NodeEvidence } from './cursorNodeEvidenceCore'
 import type * as BusModule from './proxyTransportHealthBus'
+import { getDegradedTransportNodeNamesSnapshot } from './proxyTransportHealthView'
 import type { ProxyEndpointIndex } from './proxyTransportOutageCore'
 import { resetSystemPowerGuardForTests, setSystemPowerGuardForTests } from './systemPowerGuard'
 import { createSystemPowerGuard } from './systemPowerGuardCore'
@@ -244,10 +245,15 @@ describe('proxyTransportHealthBus', () => {
     assert.equal(bus.isProxyTransportNodeDegraded('🇹🇼 台湾 02'), false)
     // 🇹🇼 台湾 02 正处于 5m 物理入口熔断期 -> 进入共享传输退化集；日本JP-HY2 仅 Cursor 长流 bad -> 绝不串台进入非 Cursor 组
     assert.deepEqual(bus.getDegradedTransportNodeNames(), new Set(['🇯🇵 日本 02', '🇹🇼 台湾 02']))
+    assert.deepEqual(getDegradedTransportNodeNamesSnapshot(), new Set(['🇯🇵 日本 02', '🇹🇼 台湾 02']))
     // 5 分钟熔断过期后，🇹🇼 台湾 02 自动恢复移出，仅剩真正传输宕机 bad 的 🇯🇵 日本 02
     mock.timers.tick(5 * MIN + 1000)
     assert.deepEqual(bus.getDegradedTransportNodeNames(), new Set(['🇯🇵 日本 02']))
+    assert.deepEqual(getDegradedTransportNodeNamesSnapshot(), new Set(['🇯🇵 日本 02']))
     assert.equal(world.loaderRegistrations.some((fn) => typeof fn === 'function'), true)
+
+    bus.resetProxyTransportHealthBusForTest()
+    assert.deepEqual(getDegradedTransportNodeNamesSnapshot(), new Set())
 
     unsubThrowing()
     unsubGood()

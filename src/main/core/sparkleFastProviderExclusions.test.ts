@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
-import { after, before, describe, it, mock } from 'node:test'
+import { after, afterEach, before, describe, it, mock } from 'node:test'
+import { registerDegradedTransportNodeNamesReader } from './proxyTransportHealthView'
 import type { loadFastProviderExclusions } from './sparkleFastProviderExclusions'
 
 describe('loadFastProviderExclusions', () => {
@@ -25,6 +26,10 @@ describe('loadFastProviderExclusions', () => {
     load = (await import('./sparkleFastProviderExclusions')).loadFastProviderExclusions
   })
 
+  afterEach(() => {
+    registerDegradedTransportNodeNamesReader(undefined)
+  })
+
   after(() => {
     mock.restoreAll()
   })
@@ -33,6 +38,17 @@ describe('loadFastProviderExclusions', () => {
     const exclusions = await load([{ name: '台湾-1' }])
 
     assert.deepEqual(exclusions, { blockedNodeNames: blocked, sunkNodeNames: sunk })
+  })
+
+  it('merges transport-degraded outage/circuit nodes into sunkNodeNames without dropping fallback', async () => {
+    registerDegradedTransportNodeNamesReader(() => new Set(['🇯🇵 日本 02']))
+
+    const exclusions = await load([{ name: '台湾-1' }, { name: '🇯🇵 日本 02' }])
+
+    assert.deepEqual(exclusions, {
+      blockedNodeNames: blocked,
+      sunkNodeNames: new Set(['台湾-1', '🇯🇵 日本 02'])
+    })
   })
 
   it('judges the region verdicts against the subscription it was given', async () => {

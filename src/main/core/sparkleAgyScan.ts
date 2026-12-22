@@ -3,20 +3,22 @@
 //         sparkleAgyProbeCache::saveSparkleAgyProbeCache (POS: agy 探测缓存读写) ·
 //         sparkleAgyProbeCore::resolveProbeTimeoutMs/runAgyAudit/AgyAuditResult (POS: agy 巡检状态机) ·
 //         sparkleAgyProbeSnapshot::syncAgyProbeSnapshot (POS: agy 展示快照) ·
+//         proxyTransportHealthView::getDegradedTransportNodeNamesSnapshot (POS: 全系统传输层宕机与物理入口熔断只读视图) ·
 //         sparkleAgyOrderCore::orderAgyRepairProxies (POS: agy 节点的成员与顺序规则) ·
-//         sparkleAgyProviderCore::AgyProxyRecord (POS: agy provider 与分组配置) ·
+//         sparkleAgyProviderCore::agyProxyName/AgyProxyRecord (POS: agy provider 与分组配置) ·
 //         sparkleAgyReputation::partitionByReputation (POS: agy 节点声誉) ·
 //         sparkleAgyRound::AgyRound/roundRejections (POS: agy 一轮巡检上下文)
 // [OUTPUT] pickScanCandidates · hasTimeToScan · scanCandidates
 // [POS] 候选节点扫描的共用原语：修复扫描（pin 不可用）与首选地区升级扫描（pin 健康）都按它挑候选、逐个实测。
 // 探测走隐藏通道，线上出口全程不变；扫描之后是否切换、怎么记账由各自的调用方决定。
 
+import { getDegradedTransportNodeNamesSnapshot } from './proxyTransportHealthView'
 import { probeSingleNode } from './sparkleAgyGroupControl'
 import { saveSparkleAgyProbeCache } from './sparkleAgyProbeCache'
 import { resolveProbeTimeoutMs, runAgyAudit, type AgyAuditResult } from './sparkleAgyProbeCore'
 import { syncAgyProbeSnapshot } from './sparkleAgyProbeSnapshot'
 import { orderAgyRepairProxies } from './sparkleAgyOrderCore'
-import type { AgyProxyRecord } from './sparkleAgyProviderCore'
+import { agyProxyName, type AgyProxyRecord } from './sparkleAgyProviderCore'
 import { partitionByReputation } from './sparkleAgyReputation'
 import { roundRejections, type AgyRound } from './sparkleAgyRound'
 
@@ -39,16 +41,46 @@ export function pickScanCandidates(
 ): AgyProxyRecord[] {
   const { regionPriority, cache, state } = round
   const rejections = roundRejections(round)
-  return orderAgyRepairProxies(
-    strict ? partitionByReputation(pool, cache, rejections, nowMs).clean : pool,
-    regionPriority,
-    cache,
-    MAX_PROBES_PER_SCAN,
-    nowMs,
-    state.attempts,
-    rejections,
-    state.proofs
-  )
+  const base = strict ? partitionByReputation(pool, cache, rejections, nowMs).clean : pool
+  const transportDegraded = getDegradedTransportNodeNamesSnapshot(nowMs)
+  if (transportDegraded.size === 0) {
+    return orderAgyRepairProxies(
+      base,
+      regionPriority,
+      cache,
+      MAX_PROBES_PER_SCAN,
+      nowMs,
+      state.attempts,
+      rejections,
+      state.proofs
+    )
+  }
+  const healthy = base.filter((proxy) => !transportDegraded.has(agyProxyName(proxy)))
+  const degraded = strict
+    ? []
+    : base.filter((proxy) => transportDegraded.has(agyProxyName(proxy)))
+  return [
+    ...orderAgyRepairProxies(
+      healthy,
+      regionPriority,
+      cache,
+      MAX_PROBES_PER_SCAN,
+      nowMs,
+      state.attempts,
+      rejections,
+      state.proofs
+    ),
+    ...orderAgyRepairProxies(
+      degraded,
+      regionPriority,
+      cache,
+      MAX_PROBES_PER_SCAN,
+      nowMs,
+      state.attempts,
+      rejections,
+      state.proofs
+    )
+  ].slice(0, MAX_PROBES_PER_SCAN)
 }
 
 /** 离截止时间太近、发不出一次有意义的探测时返回 false。 */

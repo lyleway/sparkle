@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { describe, it, mock } from 'node:test'
+import { registerDegradedTransportNodeNamesReader } from './proxyTransportHealthView'
 import {
   AGY_GROUP,
   HANG,
@@ -58,6 +59,20 @@ describe('sparkleAgyProbe repair: choosing a replacement', () => {
     assert.equal(world.selection, '台湾-AnyTLS')
     assert.deepEqual(readProviderMembers(), ['台湾-AnyTLS'])
     assertLog('probed=2 usable=1 pool=1')
+  })
+
+  it('demotes transport-degraded candidates behind healthy ones during repair while preserving last-resort fallback', async () => {
+    try {
+      outcomesByNode({ '台湾-1': LOCATION })
+      registerDegradedTransportNodeNamesReader(() => new Set(['台湾-2']))
+
+      await runBootstrap(agy())
+
+      assert.deepEqual(world.probedVia, ['台湾-1', '台湾-1', '台湾-AnyTLS'])
+      assert.equal(world.selection, '台湾-AnyTLS')
+    } finally {
+      registerDegradedTransportNodeNamesReader(undefined)
+    }
   })
 
   it('follows the region order configured in the app', async () => {
