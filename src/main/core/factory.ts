@@ -12,6 +12,7 @@
 //         dedicatedTrafficRuleInjection::injectDedicatedTrafficRules/injectRegionTrafficRules (POS: 香港 / grok / Gemini / 地区组专用流量前置规则) ·
 //         defaultAutoSwitchProxy::ensureSelectGroupsDefaultToAutoSwitch (POS: 自动选择与地区组默认配置) ·
 //         dnsFallbackIntegrity::ensureBrowserDohBypassGuardRules/ensureDnsFallbackIntegrity/ensureTunStrictRoute (POS: DNS 引导、国内/海外正交隔离与浏览器 DoH 旁路防护) ·
+//         dnsRoutingInvariants::ensureRuntimeDnsRoutingInvariants (POS: 运行时 DNS/内网路由不变量守卫) ·
 //         fakeIpRoutingIntegrity::ensureFakeIpRoutingIntegrity (POS: fake-ip 路由一致性) ·
 //         mailTrafficRuleInjection::injectMailTrafficRules (POS: 海外邮件客户端前置规则) ·
 //         overrideProfile::overrideProfile (POS: 覆写层) ·
@@ -30,7 +31,7 @@
 //         utils/yaml::parseYaml/stringifyYaml (POS: YAML 解析与序列化) ·
 //         vlessVisionMuxGuardCore::applyVlessVisionMuxGuard/summarizeVlessVisionMuxGuard (POS: VLESS Vision 与 mux 互斥防护)
 // [OUTPUT] generateProfile: 生成 work/config.yaml · loadRuntimeConfigFromDisk · hydrateRuntimeConfigFromDiskIfEmpty · getRuntimeConfig(Str) · getRawProfileStr · getCurrentProfileStr · getOverrideProfileStr
-// [POS] runtime 配置生成流水线的编排与落盘：覆写 → 节点 provider 与基础配置 → Vision 防护 → Sparkle 分组与专用流量规则 → 规则目标修复 → 自动选路组 → Cursor 稳定池 → 分组排序与成员清理 → provider 文件 → Cursor / 公司直连规则、DNS 与 fake-ip 完整性 → agy 与地区组流量规则 → 国内直连基线 → 兜底 `MATCH` → QUIC 阻断 → 序列化写盘；每一步职责在各自模块；四个可开关专用组的开关在一次生成开头只读一次，基础配置、分组注入与 provider 文件写入共用这一份，避免出现悬空引用。
+// [POS] runtime 配置生成流水线的编排与落盘：覆写 → 节点 provider 与基础配置 → Vision 防护 → Sparkle 分组与专用流量规则 → 规则目标修复 → 自动选路组 → Cursor 稳定池 → 分组排序与成员清理 → provider 文件 → Cursor / 公司直连规则、DNS 与 fake-ip 完整性 → agy 与地区组流量规则 → 国内直连基线 → 兜底 `MATCH` → QUIC 阻断 → DNS/内网路由不变量守卫 → 序列化写盘；每一步职责在各自模块；四个可开关专用组的开关在一次生成开头只读一次，基础配置、分组注入与 provider 文件写入共用这一份，避免出现悬空引用。
 
 import {
   getControledMihomoConfig,
@@ -87,6 +88,7 @@ import {
   ensureTunStrictRoute
 } from './dnsFallbackIntegrity'
 import { applyVlessVisionMuxGuard, summarizeVlessVisionMuxGuard } from './vlessVisionMuxGuardCore'
+import { ensureRuntimeDnsRoutingInvariants } from './dnsRoutingInvariants'
 import { showNotification } from '../utils/notification'
 import { CURSOR_DEDICATED_GROUP_NAME } from './cursorProxyGroup'
 import { appendAppLog } from '../utils/log'
@@ -334,6 +336,17 @@ async function generateProfileImpl(): Promise<void> {
   await logGenerateProfileStep('match_fallback', stepStartedAtMs)
   ensureBrowserDohBypassGuardRules(profile)
   injectQuicTrafficRules(profile)
+  const routingInvariantReport = ensureRuntimeDnsRoutingInvariants(profile)
+  if (routingInvariantReport.repaired.length > 0) {
+    await appendAppLog(
+      `[Factory]: routing invariants repaired: ${routingInvariantReport.repaired.join(', ')}\n`
+    )
+  }
+  if (routingInvariantReport.violations.length > 0) {
+    await appendAppLog(
+      `[Factory]: routing invariants violated: ${routingInvariantReport.violations.join(', ')}\n`
+    )
+  }
   await logGenerateProfileStep('quic_traffic_rules', stepStartedAtMs)
 
   runtimeConfig = profile

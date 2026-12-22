@@ -22,6 +22,7 @@ describe('dnsFallbackIntegrity', () => {
       'https://doh.pub/dns-query'
     ])
     assert.deepEqual(profile.dns?.['direct-nameserver'], ['tls://223.5.5.5', 'tls://1.12.12.12'])
+    assert.equal(profile.dns?.['direct-nameserver-follow-policy'], true)
     assert.deepEqual(profile.dns?.fallback, [
       'tls://1.1.1.1',
       'https://1.1.1.1/dns-query',
@@ -34,6 +35,24 @@ describe('dnsFallbackIntegrity', () => {
     assert.equal(filter.geoip, false)
     assert.ok((filter.domain as string[] | undefined)?.includes('+.google.com'))
     assert.ok(!(filter.domain as string[] | undefined)?.includes('+.chatgpt.com'))
+  })
+
+  it('forces direct-nameserver-follow-policy even when the profile disables it', () => {
+    const profile = {
+      dns: {
+        enable: true,
+        'direct-nameserver': ['tls://223.5.5.5'],
+        'direct-nameserver-follow-policy': false,
+        'nameserver-policy': { '+.koolearn.com': ['10.200.150.212'] }
+      }
+    } as unknown as MihomoConfig
+
+    ensureDnsFallbackIntegrity(profile)
+
+    assert.equal(profile.dns?.['direct-nameserver-follow-policy'], true)
+    assert.deepEqual(profile.dns?.['nameserver-policy'], {
+      '+.koolearn.com': ['10.200.150.212']
+    })
   })
 
   it('preserves overseas subscription fallback, strips domestic entries from fallback, and merges filter domains', () => {
@@ -70,6 +89,7 @@ describe('dnsFallbackIntegrity', () => {
     ensureDnsFallbackIntegrity(profile)
     assert.equal(profile.dns?.fallback, undefined)
     assert.equal(profile.dns?.['direct-nameserver'], undefined)
+    assert.equal(profile.dns?.['direct-nameserver-follow-policy'], undefined)
   })
 
   it('strips overseas public DNS from default/primary/direct nameservers and fills domestic bootstrap', () => {
@@ -96,12 +116,20 @@ describe('dnsFallbackIntegrity', () => {
     const profile = {
       dns: {
         enable: true,
-        nameserver: ['tls://1.1.1.1', 'tls://223.5.5.5', '8.8.8.8', 'https://dns.alidns.com/dns-query'],
+        nameserver: [
+          'tls://1.1.1.1',
+          'tls://223.5.5.5',
+          '8.8.8.8',
+          'https://dns.alidns.com/dns-query'
+        ],
         fallback: ['tls://223.5.5.5', 'https://doh.pub/dns-query']
       }
     } as unknown as MihomoConfig
     ensureDnsFallbackIntegrity(profile)
-    assert.deepEqual(profile.dns?.nameserver, ['tls://223.5.5.5', 'https://dns.alidns.com/dns-query'])
+    assert.deepEqual(profile.dns?.nameserver, [
+      'tls://223.5.5.5',
+      'https://dns.alidns.com/dns-query'
+    ])
     assert.deepEqual(profile.dns?.fallback, [
       'tls://1.1.1.1',
       'https://1.1.1.1/dns-query',

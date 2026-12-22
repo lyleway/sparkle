@@ -187,6 +187,7 @@ describe('factory: runtime config pipeline', () => {
       assert.ok(!(dns.fallback as string[]).some((entry) => entry.includes('223.5.5.5')))
       assert.ok(!(dns.nameserver as string[]).some((entry) => entry.includes('1.1.1.1')))
       assert.deepEqual(dns['direct-nameserver'], ['tls://223.5.5.5', 'tls://1.12.12.12'])
+      assert.equal(dns['direct-nameserver-follow-policy'], true)
       assert.deepEqual(rules.slice(0, 4), [
         'AND,((DST-PORT,443),(NETWORK,UDP)),REJECT',
         'DOMAIN-SUFFIX,stun.cloudflare.com,REJECT',
