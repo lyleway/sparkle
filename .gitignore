@@ -13,3 +13,5 @@ out
 .tmp-asar-live/
 temp-docs/
 dist.zip
+*_BUGFIX_LOG.md
+BUGFIX_LOG.md
