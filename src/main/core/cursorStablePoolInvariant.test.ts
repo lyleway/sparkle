@@ -12,7 +12,21 @@ import {
   CURSOR_DEDICATED_GROUP_NAME,
   CURSOR_LATEST_DEDICATED_GROUP_NAME
 } from './cursorProxyGroup'
-import { injectCursorStablePool, poolNodeNameOf } from './cursorStablePoolCore'
+import {
+  countUdpPoolMembers,
+  injectCursorStablePool,
+  MAX_UDP_POOL_SEATS,
+  poolNodeNameOf
+} from './cursorStablePoolCore'
+import {
+  catalogOf,
+  entry,
+  livenessOf,
+  membersOf,
+  poolOf,
+  run,
+  worldOf
+} from './cursorStablePoolMaintainerRig'
 import {
   createCursorPoolHealthTracker,
   CURSOR_HEALTH_DIAL_BURST_WINDOW_MS,
@@ -351,5 +365,67 @@ describe('Cursor stable pool cross-module golden invariants', () => {
     const acuteEv = scoreNodeEvidence(acute, NOW).get(JP02)
     assert.equal(acuteEv?.tier, 'bad')
     assert.equal(isFrequentDeadEvidence(acuteEv), true)
+  })
+
+  it('Invariant 6: UDP seats never exceed MAX_UDP_POOL_SEATS when healthy TCP candidates exist, and drifted 3-UDP pools auto-converge to <=1 UDP', async () => {
+    const failingTcp = Array.from({ length: 10 }, (_, i) => `坏TCP-${i + 1}`)
+    const catalog = catalogOf(
+      entry('日本JP-HY2', 'jp.mjhy2.com', 'hysteria2'),
+      entry('韩国KR-HY2', 'kr.mjhy2.com', 'hysteria2'),
+      entry('日本 01', 'jp.yydzx.xyz', 'hysteria2'),
+      entry('新加坡 V2', '123.117.152.203', 'trojan'),
+      entry('日本 V1', '56.155.4.204', 'trojan'),
+      ...failingTcp.map((name, i) => entry(name, `bad-tcp-${i + 1}.example.com`, 'trojan')),
+      entry('台湾 02', 'tw.tls.yytls.top', 'anytls'),
+      entry('韩国 02', 'kr.tls.yytls.top', 'anytls'),
+      entry('新加坡 02', 'sg.tls.yytls.top', 'anytls')
+    )
+    const byName = new Map(catalog.entries.map((item) => [item.candidate.name, item.candidate]))
+    const udpCountOf = (names: readonly string[]): number =>
+      countUdpPoolMembers(names.flatMap((n) => (byName.has(n) ? [byName.get(n)!] : [])))
+
+    // Part A: 补位面对 >8 个失效 TCP，仍跳过排第 1 的 UDP，取第 11 个健康 TCP，UDP 席位恒 ≤ MAX_UDP_POOL_SEATS
+    const refillWorld = worldOf({
+      catalog,
+      ranked: ['日本 01', '韩国KR-HY2', ...failingTcp, '台湾 02', '韩国 02', '新加坡 02'],
+      failing: new Set(failingTcp),
+      stored: poolOf(['日本JP-HY2', '新加坡 V2', '日本 V1', '韩国 02', '新加坡 02']),
+      livenessProbe: livenessOf({
+        '日本JP-HY2': true,
+        '新加坡 V2': true,
+        '日本 V1': true,
+        '韩国 02': true,
+        '新加坡 02': true
+      })
+    })
+    await run(refillWorld)
+    assert.equal(udpCountOf(membersOf(refillWorld)), MAX_UDP_POOL_SEATS)
+    assert.equal(membersOf(refillWorld).includes('台湾 02'), true)
+
+    // Part B: 线上漂移成 3 UDP + 3 TCP 的存量池自动收敛至 <=1 UDP + >=5 TCP（不触碰活跃受保护节点）
+    const driftedWorld = worldOf({
+      catalog,
+      ranked: ['韩国 02', '新加坡 02'],
+      stored: poolOf(['日本JP-HY2', '韩国KR-HY2', '台湾 02', '新加坡 V2', '日本 01', '日本 V1']),
+      livenessProbe: livenessOf({
+        '日本JP-HY2': true,
+        '韩国KR-HY2': true,
+        '台湾 02': true,
+        '新加坡 V2': true,
+        '日本 01': true,
+        '日本 V1': true
+      }),
+      evidence: new Map([
+        ['新加坡 V2', { tier: 'proven', failureRate: 0, upperBound: 0.001, attempts: 5000 }]
+      ]),
+      protectedMembers: new Set(['日本JP-HY2'])
+    })
+    await run(driftedWorld)
+    assert.equal(udpCountOf(membersOf(driftedWorld)), MAX_UDP_POOL_SEATS)
+    assert.equal(
+      membersOf(driftedWorld).includes('日本JP-HY2'),
+      true,
+      'active protected UDP stays intact'
+    )
   })
 })

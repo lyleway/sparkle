@@ -570,9 +570,9 @@ describe('maintainCursorStablePool: real-IP domain deduplication, protocol-agnos
 
   it('retires an idle standby incumbent with >=3 24h evictions, replaces it atomically, and enforces 6h reload cooldown when >=3 healthy seats remain', async () => {
     const catalog = catalogOf(
-      entry('台湾 02', 'tw02.example.com', 'hysteria2'),
+      entry('台湾 02', 'tw02.example.com', 'anytls'),
       entry('日本 HY2', 'jp-hy2.example.com', 'hysteria2'),
-      entry('美国 01', 'us01.example.com', 'hysteria2'),
+      entry('美国 01', 'us01.example.com', 'anytls'),
       entry('欧洲备', 'eu-ok.example.com', 'trojan'),
       entry('澳洲备', 'au-ok.example.com', 'trojan'),
       entry('加拿大备', 'ca-ok.example.com', 'trojan'),
@@ -1014,16 +1014,16 @@ describe('maintainCursorStablePool: real-IP domain deduplication, protocol-agnos
   it('retires bad, 72h-chronic (>3), and short-lived+2nd-disruption (>=2) incumbents regardless of short-conn upperBound while sparing healthy veterans, thin novices, and rejecting Bucket 3 replacements', async () => {
     assert.equal(INCUMBENT_SHORT_LIVED_DISRUPTION_RETIRE_THRESHOLD, 2)
     const catalog = catalogOf(
-      entry('日本 02', 'jp02.example.com', 'hysteria2'),
+      entry('日本 02', 'jp02.example.com', 'anytls'),
       entry('新加坡 I3', 'sgi3.example.com', 'trojan'),
       entry('韩国KR-HY2', 'krhy2.example.com', 'hysteria2'),
-      entry('新加坡SG-HY2', 'sghy2.example.com', 'hysteria2'),
+      entry('新加坡SG-HY2', 'sghy2.example.com', 'trojan'),
       entry('台湾 01', 'tw01.example.com', 'trojan'),
       entry('日本 V0', 'jpv0.example.com', 'trojan'),
       entry('日本 I1', 'jpi1.example.com', 'trojan'),
-      entry('日本JP-HY2', 'jphy2.example.com', 'hysteria2'),
-      entry('台湾 02', 'tw02.example.com', 'hysteria2'),
-      entry('美国 02', 'us02.example.com', 'hysteria2'),
+      entry('日本JP-HY2', 'jphy2.example.com', 'trojan'),
+      entry('台湾 02', 'tw02.example.com', 'anytls'),
+      entry('美国 02', 'us02.example.com', 'anytls'),
       entry('日本 I2', 'jpi2.example.com', 'trojan')
     )
     const aliveAll = (names: readonly string[]) =>
@@ -1414,6 +1414,343 @@ describe('maintainCursorStablePool: real-IP domain deduplication, protocol-agnos
       '台湾 01',
       '日本 V0',
       '日本 I2'
+    ])
+  })
+
+  it('never leaks extra UDP when >8 TCP candidates fail, when same-domain or slow TCP exists, or when probe budget exhausts with untested TCP remaining', async () => {
+    // 1) 复现 2026-12-22 14:14 线上缺陷：池内已有 1 席 UDP，前 10 个 TCP 失败/低速（> 8），第 11 个 TCP 健康，排第 1 位的快速 UDP 绝不得偷渡入池
+    const failingTcpNames = Array.from({ length: 10 }, (_, i) => `坏TCP-${i + 1}`)
+    const refillEntries = [
+      entry('日本JP-HY2', 'u1.example.com', 'hysteria2'),
+      entry('新加坡 V2', 't0a.example.com', 'trojan'),
+      entry('日本 V1', 't0b.example.com', 'trojan'),
+      entry('台湾 01', 't0c.example.com', 'trojan'),
+      entry('美国 01', 't0d.example.com', 'anytls'),
+      entry('日本 01', 'u2.example.com', 'hysteria2'),
+      ...failingTcpNames.map((name, i) => entry(name, `ft${i + 1}.example.com`, 'trojan')),
+      entry('台湾 02', 'tw02.example.com', 'anytls')
+    ]
+    const beyondEightWorld = worldOf({
+      catalog: catalogOf(...refillEntries),
+      ranked: ['日本 01', ...failingTcpNames, '台湾 02'],
+      failing: new Set(failingTcpNames),
+      stored: poolOf(['日本JP-HY2', '新加坡 V2', '日本 V1', '台湾 01', '美国 01']),
+      livenessProbe: livenessOf({
+        '日本JP-HY2': true,
+        '新加坡 V2': true,
+        '日本 V1': true,
+        '台湾 01': true,
+        '美国 01': true
+      })
+    })
+    await run(beyondEightWorld)
+    assert.deepEqual(membersOf(beyondEightWorld), [
+      '日本JP-HY2',
+      '新加坡 V2',
+      '日本 V1',
+      '台湾 01',
+      '美国 01',
+      '台湾 02'
+    ])
+
+    // 2) 异域 TCP 耗尽但存在同域 TCP：放宽同域仍严守 UDP 上限，选同域 TCP 而非第 2 席 UDP
+    const sameDomainWorld = worldOf({
+      catalog: catalogOf(
+        entry('HY2-1', 'u1.example.com', 'hysteria2'),
+        entry('HY2-2', 'u2.example.com', 'hysteria2'),
+        entry('TCP-1', '203.0.113.1', 'trojan'),
+        entry('TCP-同域', '203.0.113.2', 'trojan'),
+        entry('TCP-3', '198.51.100.1', 'trojan'),
+        entry('TCP-4', '192.0.2.1', 'trojan'),
+        entry('TCP-5', '198.19.1.1', 'trojan')
+      ),
+      ranked: ['HY2-2', 'TCP-同域'],
+      stored: poolOf(['HY2-1', 'TCP-1', 'TCP-3', 'TCP-4', 'TCP-5']),
+      livenessProbe: livenessOf({
+        'HY2-1': true,
+        'TCP-1': true,
+        'TCP-3': true,
+        'TCP-4': true,
+        'TCP-5': true
+      })
+    })
+    await run(sameDomainWorld)
+    assert.deepEqual(membersOf(sameDomainWorld), ['HY2-1', 'TCP-1', 'TCP-3', 'TCP-4', 'TCP-5', 'TCP-同域'])
+
+    // 3) 慢速 TCP（950ms）必须优先于第 2 席快速 UDP（200ms）
+    const slowTcpWorld = worldOf({
+      catalog: catalogOf(
+        entry('HY2-1', 'u1.example.com', 'hysteria2'),
+        entry('HY2-2', 'u2.example.com', 'hysteria2'),
+        entry('TCP-慢', 'slow.example.com', 'trojan'),
+        entry('TCP-2', 't2.example.com', 'trojan'),
+        entry('TCP-3', 't3.example.com', 'trojan'),
+        entry('TCP-4', 't4.example.com', 'trojan'),
+        entry('TCP-5', 't5.example.com', 'trojan')
+      ),
+      ranked: ['HY2-2', 'TCP-慢'],
+      slowDelays: new Map([['TCP-慢', 950]]),
+      stored: poolOf(['HY2-1', 'TCP-2', 'TCP-3', 'TCP-4', 'TCP-5']),
+      livenessProbe: livenessOf({
+        'HY2-1': true,
+        'TCP-2': true,
+        'TCP-3': true,
+        'TCP-4': true,
+        'TCP-5': true
+      })
+    })
+    await run(slowTcpWorld)
+    assert.deepEqual(membersOf(slowTcpWorld), ['HY2-1', 'TCP-2', 'TCP-3', 'TCP-4', 'TCP-5', 'TCP-慢'])
+
+    // 4) 断网/预算耗尽保护：目录里有 20 个 TCP，前 16 个耗尽预算且仍有 4 个未测 TCP 时，宁可暂停补位也绝不偷渡第 2 席 UDP
+    const twentyTcp = Array.from({ length: 20 }, (_, i) => `TCP-${i + 1}`)
+    const budgetCapWorld = worldOf({
+      catalog: catalogOf(
+        entry('HY2-1', 'u1.example.com', 'hysteria2'),
+        entry('HY2-2', 'u2.example.com', 'hysteria2'),
+        entry('TCP-A', 'ta.example.com', 'trojan'),
+        entry('TCP-B', 'tb.example.com', 'trojan'),
+        entry('TCP-C', 'tc.example.com', 'trojan'),
+        entry('TCP-D', 'td.example.com', 'trojan'),
+        ...twentyTcp.map((name, i) => entry(name, `cap${i + 1}.example.com`, 'trojan'))
+      ),
+      ranked: ['HY2-2', ...twentyTcp],
+      failing: new Set(twentyTcp),
+      stored: poolOf(['HY2-1', 'TCP-A', 'TCP-B', 'TCP-C', 'TCP-D']),
+      livenessProbe: livenessOf({
+        'HY2-1': true,
+        'TCP-A': true,
+        'TCP-B': true,
+        'TCP-C': true,
+        'TCP-D': true
+      })
+    })
+    const budgetOutcome = await run(budgetCapWorld)
+    assert.equal(membersOf(budgetCapWorld).includes('HY2-2'), false, 'must never admit extra UDP while untested TCP remain')
+    assert.equal(membersOf(budgetCapWorld).length, 5)
+    assert.ok(budgetOutcome.memory.fillRetryAtMs > START)
+
+    // 5) 少 TCP 订阅真耗尽回退：全目录仅 2 个 TCP 且均已入池，剩余纯 UDP 时正常软回退凑满 6 席（含慢速 UDP 兜底）
+    const scarceTcpWorld = worldOf({
+      catalog: catalogOf(
+        entry('HY2-1', 'u1.example.com', 'hysteria2'),
+        entry('HY2-2', 'u2.example.com', 'hysteria2'),
+        entry('HY2-3', 'u3.example.com', 'hysteria2'),
+        entry('HY2-慢', 'u4.example.com', 'hysteria2'),
+        entry('TCP-1', 't1.example.com', 'trojan'),
+        entry('TCP-2', 't2.example.com', 'trojan')
+      ),
+      ranked: ['HY2-1', 'HY2-2', 'HY2-3', 'HY2-慢', 'TCP-1', 'TCP-2'],
+      slowDelays: new Map([['HY2-慢', 950]])
+    })
+    await run(scarceTcpWorld)
+    assert.deepEqual(membersOf(scarceTcpWorld), ['HY2-1', 'TCP-1', 'TCP-2', 'HY2-2', 'HY2-3', 'HY2-慢'])
+  })
+
+  it('converges legacy excess UDP seats (>1) back to <=1 UDP via verified healthy TCP replacements with 1h cooldown, active protection, and zero churn on UDP-only subscriptions', async () => {
+    const aliveAll = (names: readonly string[]) =>
+      livenessOf(Object.fromEntries(names.map((name) => [name, true])))
+
+    // 1) 复现 2026-12-22 线上 3 UDP + 3 TCP 池：日本JP-HY2（活跃保护）、韩国KR-HY2（空闲劣化）、日本 01（空闲超标 UDP）
+    //    在 1h 紧急冷却到期后，单次重载同步替换 韩国KR-HY2（degraded）+ 日本 01（excess-udp）为健康 TCP，一步收敛至 1 UDP + 5 TCP
+    const live3UdpCatalog = catalogOf(
+      entry('日本JP-HY2', 'u1.example.com', 'hysteria2'),
+      entry('韩国KR-HY2', 'u2.example.com', 'hysteria2'),
+      entry('台湾 02', 'tw02.example.com', 'anytls'),
+      entry('新加坡 V2', 'sgv2.example.com', 'trojan'),
+      entry('日本 01', 'u3.example.com', 'hysteria2'),
+      entry('日本 V1', 'jpv1.example.com', 'trojan'),
+      entry('新加坡SG-HY2', 'u4.example.com', 'hysteria2'),
+      entry('韩国 02', 'kr02.example.com', 'anytls'),
+      entry('新加坡 02', 'sg02.example.com', 'anytls')
+    )
+    const convergeWorld = worldOf({
+      catalog: live3UdpCatalog,
+      ranked: ['新加坡SG-HY2', '韩国 02', '新加坡 02'],
+      stored: markEvictionReload(
+        poolOf(['日本JP-HY2', '韩国KR-HY2', '台湾 02', '新加坡 V2', '日本 01', '日本 V1']),
+        START
+      ),
+      nowMs: START + INCUMBENT_EMERGENCY_RELOAD_COOLDOWN_MS,
+      livenessProbe: aliveAll(['日本JP-HY2', '韩国KR-HY2', '台湾 02', '新加坡 V2', '日本 01', '日本 V1']),
+      evidence: new Map([
+        ['新加坡 V2', { tier: 'proven', failureRate: 0, upperBound: 0.001, attempts: 5000 }],
+        [
+          '日本JP-HY2',
+          {
+            tier: 'unknown',
+            failureRate: 0.002,
+            upperBound: 0.004,
+            attempts: 4000,
+            shortLivedEvictions24h: 1,
+            evictions24h: 1,
+            evictions72h: 1,
+            clientDisconnects24h: 1,
+            clientDisconnects72h: 2
+          }
+        ],
+        [
+          '韩国KR-HY2',
+          {
+            tier: 'unknown',
+            failureRate: 0.002,
+            upperBound: 0.004,
+            attempts: 4000,
+            shortLivedEvictions24h: 1,
+            evictions24h: 1,
+            evictions72h: 2,
+            clientDisconnects24h: 2,
+            clientDisconnects72h: 3
+          }
+        ]
+      ]),
+      protectedMembers: new Set(['日本JP-HY2'])
+    })
+
+    const convergeOutcome = await run(convergeWorld)
+    assert.equal(convergeOutcome.changed, true)
+    assert.equal(convergeWorld.applied.length, 1, 'converges both excess UDP seats in a single reload')
+    assert.deepEqual(membersOf(convergeWorld), [
+      '日本JP-HY2',
+      '韩国 02',
+      '台湾 02',
+      '新加坡 V2',
+      '新加坡 02',
+      '日本 V1'
+    ])
+    assert.equal(
+      convergeWorld.logs.some((line) => line.includes('retired excess UDP member 日本 01')),
+      true
+    )
+
+    // 2) 无台账证据（冷启动空 evidence）且所有超标 UDP 均健康时，优先保留金牌/靠前席位并替换靠后空闲超标 UDP
+    const coldConvergeWorld = worldOf({
+      catalog: catalogOf(
+        entry('HY2-1', 'u1.example.com', 'hysteria2'),
+        entry('HY2-2', 'u2.example.com', 'hysteria2'),
+        entry('TCP-1', 't1.example.com', 'trojan'),
+        entry('TCP-2', 't2.example.com', 'trojan'),
+        entry('TCP-3', 't3.example.com', 'trojan'),
+        entry('TCP-4', 't4.example.com', 'trojan'),
+        entry('TCP-5', 't5.example.com', 'anytls')
+      ),
+      ranked: ['TCP-5'],
+      stored: poolOf(['HY2-1', 'HY2-2', 'TCP-1', 'TCP-2', 'TCP-3', 'TCP-4']),
+      livenessProbe: aliveAll(['HY2-1', 'HY2-2', 'TCP-1', 'TCP-2', 'TCP-3', 'TCP-4']),
+      evidence: new Map(),
+      protectedMembers: new Set()
+    })
+    assert.equal((await run(coldConvergeWorld)).changed, true)
+    assert.deepEqual(membersOf(coldConvergeWorld), ['HY2-1', 'TCP-5', 'TCP-1', 'TCP-2', 'TCP-3', 'TCP-4'])
+
+    // 3) 池外唯一 TCP 候选探测失败时，严禁拿另一个 UDP 顶替超标 UDP（0 换装、0 重载）
+    const noTcpReplacementWorld = worldOf({
+      catalog: catalogOf(
+        entry('HY2-1', 'u1.example.com', 'hysteria2'),
+        entry('HY2-2', 'u2.example.com', 'hysteria2'),
+        entry('HY2-3', 'u3.example.com', 'hysteria2'),
+        entry('TCP-1', 't1.example.com', 'trojan'),
+        entry('TCP-2', 't2.example.com', 'trojan'),
+        entry('TCP-3', 't3.example.com', 'trojan'),
+        entry('TCP-4', 't4.example.com', 'trojan'),
+        entry('TCP-坏', 'tb.example.com', 'trojan')
+      ),
+      ranked: ['HY2-3', 'TCP-坏'],
+      failing: new Set(['TCP-坏']),
+      stored: poolOf(['HY2-1', 'HY2-2', 'TCP-1', 'TCP-2', 'TCP-3', 'TCP-4']),
+      livenessProbe: aliveAll(['HY2-1', 'HY2-2', 'TCP-1', 'TCP-2', 'TCP-3', 'TCP-4']),
+      evidence: new Map(),
+      protectedMembers: new Set()
+    })
+    assert.equal((await run(noTcpReplacementWorld)).changed, false)
+    assert.deepEqual(noTcpReplacementWorld.applied, [])
+    assert.equal(
+      noTcpReplacementWorld.logs.some((line) => line.includes('deferred retiring excess UDP member HY2-2')),
+      true
+    )
+
+    // 4) 纯 UDP 订阅（无任何非 UDP 候选）：超标 UDP 收敛零探测、零重载、零日志噪音
+    const udpOnlyStable = worldOf({
+      catalog: catalogOf(
+        entry('HY2-1', 'u1.example.com', 'hysteria2'),
+        entry('HY2-2', 'u2.example.com', 'hysteria2'),
+        entry('HY2-3', 'u3.example.com', 'hysteria2'),
+        entry('HY2-4', 'u4.example.com', 'hysteria2'),
+        entry('HY2-5', 'u5.example.com', 'hysteria2'),
+        entry('HY2-6', 'u6.example.com', 'hysteria2'),
+        entry('HY2-7', 'u7.example.com', 'hysteria2')
+      ),
+      ranked: ['HY2-7'],
+      stored: poolOf(['HY2-1', 'HY2-2', 'HY2-3', 'HY2-4', 'HY2-5', 'HY2-6']),
+      livenessProbe: aliveAll(['HY2-1', 'HY2-2', 'HY2-3', 'HY2-4', 'HY2-5', 'HY2-6']),
+      evidence: new Map(),
+      protectedMembers: new Set()
+    })
+    assert.equal((await run(udpOnlyStable)).changed, false)
+    assert.deepEqual(udpOnlyStable.walkCalls, [])
+    assert.deepEqual(udpOnlyStable.applied, [])
+    assert.deepEqual(udpOnlyStable.logs, [])
+
+    // 5) TOCTOU 复核：探测替补期间超标 UDP 席位变为活跃 → 放弃收敛、零重载
+    let checks = 0
+    const toctouExcess = worldOf({
+      catalog: catalogOf(
+        entry('HY2-1', 'u1.example.com', 'hysteria2'),
+        entry('HY2-2', 'u2.example.com', 'hysteria2'),
+        entry('TCP-1', 't1.example.com', 'trojan'),
+        entry('TCP-2', 't2.example.com', 'trojan'),
+        entry('TCP-3', 't3.example.com', 'trojan'),
+        entry('TCP-4', 't4.example.com', 'trojan'),
+        entry('TCP-5', 't5.example.com', 'anytls')
+      ),
+      ranked: ['TCP-5'],
+      stored: poolOf(['HY2-1', 'HY2-2', 'TCP-1', 'TCP-2', 'TCP-3', 'TCP-4']),
+      livenessProbe: aliveAll(['HY2-1', 'HY2-2', 'TCP-1', 'TCP-2', 'TCP-3', 'TCP-4']),
+      evidence: new Map(),
+      protectedMembers: () => {
+        checks += 1
+        return checks === 1 ? new Set() : new Set(['HY2-2'])
+      }
+    })
+    assert.equal((await run(toctouExcess)).changed, false)
+    assert.equal(checks, 2)
+    assert.equal(
+      toctouExcess.logs.some((line) => line.includes('deferred retiring excess UDP member HY2-2: became active')),
+      true
+    )
+
+    // 6) DNS 预解析在 UDP 触顶时优先分配名额给前 24 名非 UDP 候选，避免排在前面的大量 UDP 挤占 TCP 真实 IP 解析额度
+    const manyUdp = Array.from({ length: 24 }, (_, i) =>
+      entry(`UDP-TOP-${i + 1}`, `ut${i + 1}.example.com`, 'hysteria2')
+    )
+    const dnsPriorityWorld = worldOf({
+      catalog: catalogOf(
+        entry('HY2-IN', 'uin.example.com', 'hysteria2'),
+        entry('TCP-IN1', 't1.example.com', 'trojan'),
+        entry('TCP-IN2', 't2.example.com', 'trojan'),
+        entry('TCP-IN3', 't3.example.com', 'trojan'),
+        entry('TCP-IN4', 't4.example.com', 'trojan'),
+        ...manyUdp,
+        entry('TCP-DUP', 'tdup.example.com', 'trojan'),
+        entry('TCP-UNIQ', 'tuniq.example.com', 'trojan')
+      ),
+      ranked: [...manyUdp.map((e) => e.candidate.name), 'TCP-DUP', 'TCP-UNIQ'],
+      stored: poolOf(['HY2-IN', 'TCP-IN1', 'TCP-IN2', 'TCP-IN3', 'TCP-IN4']),
+      livenessProbe: aliveAll(['HY2-IN', 'TCP-IN1', 'TCP-IN2', 'TCP-IN3', 'TCP-IN4']),
+      resolvedDomains: new Map([
+        ['t1.example.com', ['203.0.113.0/24']],
+        ['tdup.example.com', ['203.0.113.0/24']],
+        ['tuniq.example.com', ['198.51.100.0/24']]
+      ])
+    })
+    await run(dnsPriorityWorld)
+    assert.deepEqual(membersOf(dnsPriorityWorld), [
+      'HY2-IN',
+      'TCP-IN1',
+      'TCP-IN2',
+      'TCP-IN3',
+      'TCP-IN4',
+      'TCP-UNIQ'
     ])
   })
 })

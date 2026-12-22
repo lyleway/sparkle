@@ -7,7 +7,7 @@
 //         proxyProbeHistoryCore::resolveProbeRecord/ProbeSource (POS: 节点探测样本唯一取数口径) ·
 //         proxyTransportCore::ProxyTransport/resolveProxyTransport (POS: 节点底层传输协议 TCP/UDP 单一真源判定) ·
 //         regionPriority::isBlockedRegionNodeName (POS: 地区优先级与地区匹配)
-// [OUTPUT] CURSOR_STABLE_POOL_SIZE · MAX_UDP_POOL_SEATS · CURSOR_POOL_MAX_CANDIDATES · CURSOR_POOL_ADMISSION_PROBES · CURSOR_POOL_MAX_ADMISSION_DELAY_MS · CURSOR_POOL_MIN_THROUGHPUT_KBPS · CURSOR_POOL_MAX_UNMEASURED_FAILURES · POOL_HEALTH_CHECK · PoolCandidate · PoolCatalogEntry · PoolLiveness · AdmissionPlanInput · CursorProbeOutcome · CursorThroughputOutcome · DeferredSlowCandidate · PoolWalkOptions · PoolWalkOutcome · failureDomainOf · candidateDomainsOf · applyResolvedDomains · isCursorBlockedNodeName · isDynamicIpNodeName · toPoolCandidate · selectPoolCatalog · planPoolAdmissions · walkCursorPoolCandidates · resolveStablePoolMembers · buildGroupFallbackOrder · injectCursorStablePool · omitStablePoolNodes · poolNodeNameOf · originalNodeNameOf · resolvePoolLiveness
+// [OUTPUT] CURSOR_STABLE_POOL_SIZE · MAX_UDP_POOL_SEATS · CURSOR_POOL_MAX_CANDIDATES · CURSOR_POOL_MAX_NON_UDP_PROBES_PER_SEAT · CURSOR_POOL_ADMISSION_PROBES · CURSOR_POOL_MAX_ADMISSION_DELAY_MS · CURSOR_POOL_MIN_THROUGHPUT_KBPS · CURSOR_POOL_MAX_UNMEASURED_FAILURES · POOL_HEALTH_CHECK · PoolCandidate · PoolCatalogEntry · PoolLiveness · AdmissionPlanInput · CursorProbeOutcome · CursorThroughputOutcome · DeferredSlowCandidate · PoolWalkOptions · PoolWalkOutcome · failureDomainOf · candidateDomainsOf · applyResolvedDomains · isCursorBlockedNodeName · isDynamicIpNodeName · toPoolCandidate · selectPoolCatalog · countUdpPoolMembers · hasRemainingNonUdpCandidates · planPoolAdmissions · walkCursorPoolCandidates · resolveStablePoolMembers · buildGroupFallbackOrder · injectCursorStablePool · omitStablePoolNodes · poolNodeNameOf · originalNodeNameOf · resolvePoolLiveness
 // [POS] Cursor 稳定池的纯逻辑：候选建模（真实 IP 故障域去重 + 传输协议族 UDP/QUIC 软上限，排除封禁地区与动态 IP 节点，其余凭实战稳定度与延迟公平竞争）、
 //       补位候选规划（6 席 = 3 主用 + 3 专属热备，UDP/QUIC 软上限 1 席保底 ≥ 5 席独立 TCP，防同一家裸 HY2 双双占满 Top 2 主位）、
 //       把成员以内联节点副本原地注入 `🎯 Cursor 主 / Latest / 3 专用` `select` 组（不建第二个池组、不放 DIRECT）、从控制器快照读出成员载入与存活状态。
@@ -47,8 +47,11 @@ export const CURSOR_STABLE_POOL_SIZE = 6
  */
 export const MAX_UDP_POOL_SEATS = 1
 
-/** 单次补位最多顺次验证的候选数：足够覆盖优先档位，又避免坏网时漫无止境地扫描全量订阅。 */
+/** 单次 walk 最多顺次验证的候选数：足够覆盖优先档位，又避免坏网时漫无止境地扫描全量订阅。 */
 export const CURSOR_POOL_MAX_CANDIDATES = 8
+
+/** 单席补位阶段非 UDP 候选的总探测预算（最多两批共 16 个）：防前 8 个 TCP 失效/低速就提前放弃后续健康 TCP，同时在断网时封顶探测耗时。 */
+export const CURSOR_POOL_MAX_NON_UDP_PROBES_PER_SEAT = CURSOR_POOL_MAX_CANDIDATES * 2
 
 /** 内联副本的名字前缀：与 provider 节点、分组都不会重名，也让池节点在代理页一眼可辨。 */
 const POOL_NODE_PREFIX = '稳定池·'
@@ -197,28 +200,64 @@ export interface AdmissionPlanInput {
   readonly members: readonly PoolCandidate[]
   /** 冷却中或本轮已被否决的节点名。 */
   readonly excluded: ReadonlySet<string>
-  /** 默认按真实 IP 故障域去重并守 UDP/QUIC 软上限；放宽后同域与额外 UDP 也可入选，宁可凑满也不留空位。 */
+  /** 是否放宽真实 IP 故障域去重（不影响 UDP/QUIC 席位上限）。 */
   readonly relaxDomain: boolean
+  /** 是否放宽 UDP/QUIC 席位软上限 {@link MAX_UDP_POOL_SEATS}（默认 false，仅在全订阅无可用非 UDP 候选时放宽）。 */
+  readonly relaxUdp?: boolean
+  /** 本批次最大候选数（默认 {@link CURSOR_POOL_MAX_CANDIDATES}）。 */
+  readonly limit?: number
+}
+
+/** 统计池成员中底层传输为 UDP/QUIC 的席位数（单一真源）。 */
+export function countUdpPoolMembers(members: readonly PoolCandidate[]): number {
+  let count = 0
+  for (const member of members) {
+    if (member.transport === 'udp') {
+      count += 1
+    }
+  }
+  return count
+}
+
+/** 判断候选目录中是否仍有未入池、未排除的非 UDP 节点（用于严控 UDP 软回退，严禁在仍有未测 TCP 时突破上限）。 */
+export function hasRemainingNonUdpCandidates(
+  ranked: readonly PoolCandidate[],
+  members: readonly PoolCandidate[],
+  excluded: ReadonlySet<string>
+): boolean {
+  const memberNames = new Set(members.map((member) => member.name))
+  return ranked.some(
+    (candidate) =>
+      candidate.transport !== 'udp' &&
+      !memberNames.has(candidate.name) &&
+      !excluded.has(candidate.name)
+  )
 }
 
 /**
- * 本轮补位要依次验证的候选（至多 {@link CURSOR_POOL_MAX_CANDIDATES} 个）。
- * 严格保持传入的稳定度→延迟顺序，未放宽时同时执行真实 IP 故障域去重与 UDP/QUIC 席位软上限（{@link MAX_UDP_POOL_SEATS}）。
+ * 本轮补位要依次验证的候选（至多 `limit` 个，默认 {@link CURSOR_POOL_MAX_CANDIDATES}）。
+ * 严格保持传入的稳定度→延迟顺序；`relaxDomain` 与 `relaxUdp` 正交独立，默认同时执行真实 IP 故障域去重与 UDP/QUIC 上限（{@link MAX_UDP_POOL_SEATS}）。
  */
 export function planPoolAdmissions(input: AdmissionPlanInput): string[] {
-  const { ranked, members, excluded, relaxDomain } = input
+  const {
+    ranked,
+    members,
+    excluded,
+    relaxDomain,
+    relaxUdp = false,
+    limit = CURSOR_POOL_MAX_CANDIDATES
+  } = input
+  if (limit <= 0) {
+    return []
+  }
   const memberNames = new Set(members.map((member) => member.name))
   const usedDomains = new Set<string>()
-  let udpMemberCount = 0
   for (const member of members) {
-    if (member.transport === 'udp') {
-      udpMemberCount += 1
-    }
     for (const domain of candidateDomainsOf(member)) {
       usedDomains.add(domain)
     }
   }
-  const udpCapped = !relaxDomain && udpMemberCount >= MAX_UDP_POOL_SEATS
+  const udpCapped = !relaxUdp && countUdpPoolMembers(members) >= MAX_UDP_POOL_SEATS
   return ranked
     .filter(
       (candidate) =>
@@ -227,7 +266,7 @@ export function planPoolAdmissions(input: AdmissionPlanInput): string[] {
         !(udpCapped && candidate.transport === 'udp') &&
         (relaxDomain || !candidateDomainsOf(candidate).some((domain) => usedDomains.has(domain)))
     )
-    .slice(0, CURSOR_POOL_MAX_CANDIDATES)
+    .slice(0, limit)
     .map((candidate) => candidate.name)
 }
 

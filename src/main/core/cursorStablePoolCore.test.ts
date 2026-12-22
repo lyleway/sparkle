@@ -8,11 +8,14 @@ import {
 import {
   applyResolvedDomains,
   buildGroupFallbackOrder,
+  countUdpPoolMembers,
   CURSOR_POOL_MAX_CANDIDATES,
+  CURSOR_POOL_MAX_NON_UDP_PROBES_PER_SEAT,
   CURSOR_POOL_MAX_UNMEASURED_FAILURES,
   CURSOR_POOL_MIN_THROUGHPUT_KBPS,
   CURSOR_STABLE_POOL_SIZE,
   failureDomainOf,
+  hasRemainingNonUdpCandidates,
   injectCursorStablePool,
   isCursorBlockedNodeName,
   isDynamicIpNodeName,
@@ -227,13 +230,28 @@ describe('planPoolAdmissions', () => {
     )
   })
 
-  it('caps UDP/QUIC admissions at MAX_UDP_POOL_SEATS when strict, and relaxes as soft fallback', () => {
+  it('caps UDP/QUIC admissions orthogonally from relaxDomain and only unlocks UDP when relaxUdp is explicitly enabled', () => {
     assert.equal(MAX_UDP_POOL_SEATS, 1)
+    assert.equal(CURSOR_POOL_MAX_NON_UDP_PROBES_PER_SEAT, CURSOR_POOL_MAX_CANDIDATES * 2)
     const udp1: PoolCandidate = { name: 'hy2-1', domain: 'u1.com', transport: 'udp' }
     const udp2: PoolCandidate = { name: 'hy2-2', domain: 'u2.com', transport: 'udp' }
     const udp3: PoolCandidate = { name: 'hy2-3', domain: 'u3.com', transport: 'udp' }
     const tcp1: PoolCandidate = { name: 'tcp-1', domain: 't1.com', transport: 'tcp' }
-    const tcp2: PoolCandidate = { name: 'tcp-2', domain: 't2.com', transport: 'tcp' }
+    const tcp2: PoolCandidate = { name: 'tcp-2', domain: 't1.com', transport: 'tcp' }
+
+    assert.equal(countUdpPoolMembers([udp1, tcp1, udp2]), 2)
+    assert.equal(hasRemainingNonUdpCandidates([udp2, tcp1], [udp1], new Set()), true)
+    assert.equal(hasRemainingNonUdpCandidates([udp2, tcp1], [udp1], new Set(['tcp-1'])), false)
+    assert.equal(
+      planPoolAdmissions({
+        ranked: [tcp1],
+        members: [],
+        excluded: new Set(),
+        relaxDomain: false,
+        limit: 0
+      }).length,
+      0
+    )
 
     assert.deepEqual(
       planPoolAdmissions({
@@ -259,13 +277,37 @@ describe('planPoolAdmissions', () => {
 
     assert.deepEqual(
       planPoolAdmissions({
-        ranked: [udp1, udp2, udp3],
-        members: [udp1],
+        ranked: [udp2, udp3, tcp2],
+        members: [udp1, tcp1],
         excluded: new Set(),
         relaxDomain: true
       }),
+      ['tcp-2'],
+      'relaxDomain alone unlocks same-domain TCP without bypassing MAX_UDP_POOL_SEATS'
+    )
+
+    assert.deepEqual(
+      planPoolAdmissions({
+        ranked: [udp1, udp2, udp3],
+        members: [udp1],
+        excluded: new Set(),
+        relaxDomain: true,
+        relaxUdp: false
+      }),
+      [],
+      'relaxDomain without relaxUdp must never admit extra UDP nodes'
+    )
+
+    assert.deepEqual(
+      planPoolAdmissions({
+        ranked: [udp1, udp2, udp3],
+        members: [udp1],
+        excluded: new Set(),
+        relaxDomain: true,
+        relaxUdp: true
+      }),
       ['hy2-2', 'hy2-3'],
-      'relaxed pass falls back to UDP so UDP-only subscriptions never leave empty seats'
+      'explicit relaxUdp pass falls back to UDP so UDP-only subscriptions never leave empty seats'
     )
   })
 })

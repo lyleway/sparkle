@@ -1,10 +1,10 @@
 // [INPUT] cursorNodeEvidenceCore::NodeEvidence/SHORT_LIVED_EVICTION_THRESHOLD/DAILY_EVICTION_THRESHOLD/SOLID_MAX_EVICTIONS_72H/ISOLATED_DISCONNECT_RETIRE_THRESHOLD/ISOLATED_DISCONNECT_DEGRADED_THRESHOLD/GOOD_MAX_FAILURE_RATE/isHealthyReplacementEvidence (POS: 节点稳定度台账评分与短期熔断阈值) ·
 //         cursorProxyGroup::CURSOR_DEDICATED_GROUP_NAMES (POS: Sparkle Cursor 专用组清单) ·
-//         cursorStablePoolCore::applyResolvedDomains/PoolCandidate/PoolCatalogEntry/PoolLiveness (POS: Cursor 稳定池纯逻辑) ·
+//         cursorStablePoolCore::MAX_UDP_POOL_SEATS/applyResolvedDomains/countUdpPoolMembers/PoolCandidate/PoolCatalogEntry/PoolLiveness (POS: Cursor 稳定池纯逻辑与 UDP 席位上限) ·
 //         cursorStablePoolState::PoolState (POS: Cursor 稳定池状态)
-// [OUTPUT] INCUMBENT_EVICTION_RETIRE_THRESHOLD · INCUMBENT_DAILY_EVICTION_RETIRE_THRESHOLD · INCUMBENT_SHORT_LIVED_DISRUPTION_RETIRE_THRESHOLD · INCUMBENT_ISOLATED_DISCONNECT_RETIRE_THRESHOLD · INCUMBENT_DEGRADED_DISCONNECT_RETIRE_THRESHOLD · INCUMBENT_EVICTION_RELOAD_COOLDOWN_MS · INCUMBENT_EMERGENCY_RELOAD_COOLDOWN_MS · INCUMBENT_HEALTHY_SEAT_FLOOR · DNS_PREFETCH_LIMIT · FrequentDeadTarget · PlannedRetireReplacement · isFrequentDeadEvidence · countHealthyPoolMembers · isEvictionReloadCoolingDown · canAttemptIncumbentRetire · pickFrequentDeadIncumbents · selectRetireTargets · splitConfirmedRetirePlans · applyConfirmedRetires · formatFrequentDeadDetail · filterHealthyReplacementCandidates · collectDnsPrefetchNames · applyResolvedDomainsToMap
-// [POS] Cursor 稳定池在位劣化安全淘汰与按需 DNS 预取的纯决策逻辑：常规池内健康席位 ≥ 3 时守住 6 小时重载冷却、单轮最多淘汰 1 席；健康席位 < 3（被迫共用单点风险）时启用 1 小时紧急冷却并允许单次重载批量替换全部空闲 `bad` 席位；
-//       筛选满足确凿劣化条件、未受活跃流保护且移除后仍保留至少 1 个存活成员的在位节点，并过滤仅允许 Bucket 0/1/2 优质或未测候选作为替补防拿烂换烂；同时收集/合并需预解析真实 IP 故障域的少量入围节点。
+// [OUTPUT] INCUMBENT_EVICTION_RETIRE_THRESHOLD · INCUMBENT_DAILY_EVICTION_RETIRE_THRESHOLD · INCUMBENT_SHORT_LIVED_DISRUPTION_RETIRE_THRESHOLD · INCUMBENT_ISOLATED_DISCONNECT_RETIRE_THRESHOLD · INCUMBENT_DEGRADED_DISCONNECT_RETIRE_THRESHOLD · INCUMBENT_EVICTION_RELOAD_COOLDOWN_MS · INCUMBENT_EMERGENCY_RELOAD_COOLDOWN_MS · INCUMBENT_HEALTHY_SEAT_FLOOR · DNS_PREFETCH_LIMIT · IncumbentRetireReason · FrequentDeadTarget · PlannedRetireReplacement · isFrequentDeadEvidence · countHealthyPoolMembers · countExcessUdpMembers · hasEligibleNonUdpReplacement · isEvictionReloadCoolingDown · canAttemptIncumbentRetire · pickFrequentDeadIncumbents · pickExcessUdpIncumbents · selectRetireTargets · splitConfirmedRetirePlans · applyConfirmedRetires · formatFrequentDeadDetail · filterHealthyReplacementCandidates · collectDnsPrefetchNames · applyResolvedDomainsToMap
+// [POS] Cursor 稳定池在位劣化安全淘汰、超标 UDP 受控收敛与按需 DNS 预取的纯决策逻辑：常规池内健康席位 ≥ 3 且未超 UDP 上限时守住 6 小时重载冷却、单轮最多淘汰 1 席；健康席位 < 3 或池内 UDP 席位超 MAX_UDP_POOL_SEATS 时启用 1 小时紧急冷却，单次重载批量清退空闲 bad 与超标 UDP 席位（超标 UDP 仅在订阅存在可用非 UDP 替补时才收敛）；
+//       同时过滤仅允许 Bucket 0/1/2 优质或未测候选作为替补防拿烂换烂，并在 UDP 已满上限时优先预解析排名前列的非 UDP 候选真实 IP 故障域。
 
 import {
   DAILY_EVICTION_THRESHOLD,
@@ -19,6 +19,8 @@ import {
 import { CURSOR_DEDICATED_GROUP_NAMES } from './cursorProxyGroup'
 import {
   applyResolvedDomains,
+  countUdpPoolMembers,
+  MAX_UDP_POOL_SEATS,
   type PoolCandidate,
   type PoolCatalogEntry,
   type PoolLiveness
@@ -57,8 +59,11 @@ export const INCUMBENT_HEALTHY_SEAT_FLOOR = CURSOR_DEDICATED_GROUP_NAMES.length
 /** 单轮按需解析真实 IP 故障域时预取的排名前 N 候选上限（控制 DNS 并发规模）。 */
 export const DNS_PREFETCH_LIMIT = 24
 
+export type IncumbentRetireReason = 'degraded' | 'excess-udp'
+
 export interface FrequentDeadTarget {
   readonly name: string
+  readonly reason: IncumbentRetireReason
   readonly tier: NodeEvidence['tier']
   readonly shortLivedEvictions24h: number
   readonly evictions24h: number
@@ -107,6 +112,44 @@ export function countHealthyPoolMembers(
   return state.members.filter((member) => !isFrequentDeadEvidence(evidence.get(member.name))).length
 }
 
+/** 统计当前稳定池中超出 {@link MAX_UDP_POOL_SEATS} 上限的冗余 UDP/QUIC 席位数。 */
+export function countExcessUdpMembers(
+  state: PoolState,
+  candidateByName?: ReadonlyMap<string, PoolCandidate>
+): number {
+  if (!candidateByName) {
+    return 0
+  }
+  const members = state.members.flatMap((member) => {
+    const candidate = candidateByName.get(member.name)
+    return candidate ? [candidate] : []
+  })
+  return Math.max(0, countUdpPoolMembers(members) - MAX_UDP_POOL_SEATS)
+}
+
+/** 判断订阅池外是否存在未在冷却中且属于 Bucket 0/1/2 的非 UDP 替补候选（纯 UDP 订阅直接跳过超标 UDP 收敛，零探测零噪音）。 */
+export function hasEligibleNonUdpReplacement(
+  state: PoolState,
+  evidence: ReadonlyMap<string, NodeEvidence>,
+  candidateByName?: ReadonlyMap<string, PoolCandidate>
+): boolean {
+  if (!candidateByName) {
+    return false
+  }
+  const memberNames = new Set(state.members.map((member) => member.name))
+  for (const candidate of candidateByName.values()) {
+    if (
+      candidate.transport !== 'udp' &&
+      !memberNames.has(candidate.name) &&
+      !(candidate.name in state.retiredAtMs) &&
+      isHealthyReplacementEvidence(evidence.get(candidate.name))
+    ) {
+      return true
+    }
+  }
+  return false
+}
+
 /** 是否仍在频死重载冷却期内（支持常规 6 小时与健康席位不足时的 1 小时紧急冷却，绝对差值防御时钟倒拨）。 */
 export function isEvictionReloadCoolingDown(
   state: PoolState,
@@ -119,60 +162,51 @@ export function isEvictionReloadCoolingDown(
   )
 }
 
-/** 按优先级筛出达到确凿劣化门槛、未受活跃流保护、且整批移除后仍至少留 1 个存活成员的在位淘汰目标列表。 */
-export function pickFrequentDeadIncumbents(
+interface RankedRetireRow {
+  readonly name: string
+  readonly index: number
+  readonly ev: NodeEvidence | undefined
+  readonly isUdp: boolean
+  readonly tier: NodeEvidence['tier']
+  readonly shortLivedEvictions24h: number
+  readonly evictions24h: number
+  readonly evictions72h: number
+  readonly clientDisconnects24h: number
+  readonly clientDisconnects72h: number
+}
+
+function buildRetireRows(
   state: PoolState,
-  liveness: PoolLiveness,
   evidence: ReadonlyMap<string, NodeEvidence>,
-  protectedMembers: ReadonlySet<string>,
-  options?: { readonly maxTargets?: number; readonly badOnly?: boolean }
+  candidateByName?: ReadonlyMap<string, PoolCandidate>
+): RankedRetireRow[] {
+  return state.members.map((member, index) => {
+    const ev = evidence.get(member.name)
+    return {
+      name: member.name,
+      index,
+      ev,
+      isUdp: candidateByName?.get(member.name)?.transport === 'udp',
+      tier: ev?.tier ?? ('unknown' as const),
+      shortLivedEvictions24h: ev?.shortLivedEvictions24h ?? 0,
+      evictions24h: ev?.evictions24h ?? 0,
+      evictions72h: ev?.evictions72h ?? 0,
+      clientDisconnects24h: ev?.clientDisconnects24h ?? 0,
+      clientDisconnects72h: ev?.clientDisconnects72h ?? 0
+    }
+  })
+}
+
+function takeTargetsKeepingOneAlive(
+  rows: readonly RankedRetireRow[],
+  liveness: PoolLiveness,
+  initialRemainingAlive: number,
+  maxTargets: number,
+  reason: IncumbentRetireReason
 ): FrequentDeadTarget[] {
-  if (state.members.length < 2) {
-    return []
-  }
-  const maxTargets = options?.maxTargets ?? 1
-  if (maxTargets <= 0) {
-    return []
-  }
-  const ranked = state.members
-    .map((member, index) => {
-      const ev = evidence.get(member.name)
-      return {
-        name: member.name,
-        index,
-        ev,
-        tier: ev?.tier ?? ('unknown' as const),
-        shortLivedEvictions24h: ev?.shortLivedEvictions24h ?? 0,
-        evictions24h: ev?.evictions24h ?? 0,
-        evictions72h: ev?.evictions72h ?? 0,
-        clientDisconnects24h: ev?.clientDisconnects24h ?? 0,
-        clientDisconnects72h: ev?.clientDisconnects72h ?? 0
-      }
-    })
-    .filter((item) => {
-      if (!isFrequentDeadEvidence(item.ev)) {
-        return false
-      }
-      if (options?.badOnly && item.tier !== 'bad') {
-        return false
-      }
-      return !protectedMembers.has(item.name)
-    })
-    .sort(
-      (a, b) =>
-        Number(b.tier === 'bad') - Number(a.tier === 'bad') ||
-        b.shortLivedEvictions24h - a.shortLivedEvictions24h ||
-        b.clientDisconnects24h - a.clientDisconnects24h ||
-        b.evictions24h + b.clientDisconnects24h - (a.evictions24h + a.clientDisconnects24h) ||
-        b.clientDisconnects72h - a.clientDisconnects72h ||
-        b.evictions72h + b.clientDisconnects72h - (a.evictions72h + a.clientDisconnects72h) ||
-        b.index - a.index
-    )
-  let remainingAlive = state.members.filter(
-    (member) => liveness.observed.get(member.name) === true
-  ).length
+  let remainingAlive = initialRemainingAlive
   const selected: FrequentDeadTarget[] = []
-  for (const item of ranked) {
+  for (const item of rows) {
     const isAlive = liveness.observed.get(item.name) === true
     if (remainingAlive === 0 || (isAlive && remainingAlive <= 1)) {
       continue
@@ -182,6 +216,7 @@ export function pickFrequentDeadIncumbents(
     }
     selected.push({
       name: item.name,
+      reason,
       tier: item.tier,
       shortLivedEvictions24h: item.shortLivedEvictions24h,
       evictions24h: item.evictions24h,
@@ -194,6 +229,80 @@ export function pickFrequentDeadIncumbents(
     }
   }
   return selected
+}
+
+/** 按优先级筛出达到确凿劣化门槛、未受活跃流保护、且整批移除后仍至少留 1 个存活成员的在位淘汰目标列表。 */
+export function pickFrequentDeadIncumbents(
+  state: PoolState,
+  liveness: PoolLiveness,
+  evidence: ReadonlyMap<string, NodeEvidence>,
+  protectedMembers: ReadonlySet<string>,
+  options?: {
+    readonly maxTargets?: number
+    readonly badOnly?: boolean
+    readonly candidateByName?: ReadonlyMap<string, PoolCandidate>
+  }
+): FrequentDeadTarget[] {
+  const maxTargets = options?.maxTargets ?? 1
+  if (state.members.length < 2 || maxTargets <= 0) {
+    return []
+  }
+  const preferUdp = countExcessUdpMembers(state, options?.candidateByName) > 0
+  const ranked = buildRetireRows(state, evidence, options?.candidateByName)
+    .filter(
+      (item) =>
+        isFrequentDeadEvidence(item.ev) &&
+        (!options?.badOnly || item.tier === 'bad') &&
+        !protectedMembers.has(item.name)
+    )
+    .sort(
+      (a, b) =>
+        Number(b.tier === 'bad') - Number(a.tier === 'bad') ||
+        b.shortLivedEvictions24h - a.shortLivedEvictions24h ||
+        b.clientDisconnects24h - a.clientDisconnects24h ||
+        b.evictions24h + b.clientDisconnects24h - (a.evictions24h + a.clientDisconnects24h) ||
+        b.clientDisconnects72h - a.clientDisconnects72h ||
+        b.evictions72h + b.clientDisconnects72h - (a.evictions72h + a.clientDisconnects72h) ||
+        (preferUdp ? Number(b.isUdp) - Number(a.isUdp) : 0) ||
+        b.index - a.index
+    )
+  const remainingAlive = state.members.filter(
+    (member) => liveness.observed.get(member.name) === true
+  ).length
+  return takeTargetsKeepingOneAlive(ranked, liveness, remainingAlive, maxTargets, 'degraded')
+}
+
+/** 筛出超出 {@link MAX_UDP_POOL_SEATS} 上限的空闲冗余 UDP 席位（优先清退劣化/非金牌/高实损/靠后席位，保留最优 1 席 UDP 且至少保底 1 个存活成员）。 */
+export function pickExcessUdpIncumbents(
+  state: PoolState,
+  liveness: PoolLiveness,
+  evidence: ReadonlyMap<string, NodeEvidence>,
+  candidateByName: ReadonlyMap<string, PoolCandidate>,
+  protectedMembers: ReadonlySet<string>,
+  options?: { readonly excludeNames?: ReadonlySet<string>; readonly maxTargets?: number }
+): FrequentDeadTarget[] {
+  const excess = countExcessUdpMembers(state, candidateByName)
+  const excluded = options?.excludeNames ?? new Set<string>()
+  const limit = Math.min(excess, options?.maxTargets ?? excess)
+  if (state.members.length < 2 || limit <= 0) {
+    return []
+  }
+  const remainingAlive = state.members.filter(
+    (member) => !excluded.has(member.name) && liveness.observed.get(member.name) === true
+  ).length
+  const ranked = buildRetireRows(state, evidence, candidateByName)
+    .filter(
+      (item) => item.isUdp && !excluded.has(item.name) && !protectedMembers.has(item.name)
+    )
+    .sort(
+      (a, b) =>
+        Number(isFrequentDeadEvidence(b.ev)) - Number(isFrequentDeadEvidence(a.ev)) ||
+        Number(a.tier === 'proven') - Number(b.tier === 'proven') ||
+        b.evictions72h + b.clientDisconnects72h - (a.evictions72h + a.clientDisconnects72h) ||
+        (b.ev?.upperBound ?? 1) - (a.ev?.upperBound ?? 1) ||
+        b.index - a.index
+    )
+  return takeTargetsKeepingOneAlive(ranked, liveness, remainingAlive, limit, 'excess-udp')
 }
 
 export interface PlannedRetireReplacement {
@@ -241,47 +350,86 @@ export function formatFrequentDeadDetail(target: FrequentDeadTarget): string {
   return `tier=${target.tier}, short=${target.shortLivedEvictions24h}, ev24h=${target.evictions24h}, ev72h=${target.evictions72h}, disc24h=${target.clientDisconnects24h}, disc72h=${target.clientDisconnects72h}`
 }
 
-/** 本轮是否满足冷却与劣化候选前置条件（避免冷却期或无劣化成员时多余查询控制器连接）。 */
+/** 本轮是否满足冷却与劣化或超标 UDP 收敛前置条件（避免冷却期或无候选时多余查询控制器连接）。 */
 export function canAttemptIncumbentRetire(
   state: PoolState,
   evidence: ReadonlyMap<string, NodeEvidence>,
-  nowMs: number
+  nowMs: number,
+  candidateByName?: ReadonlyMap<string, PoolCandidate>
 ): boolean {
-  const cooldownMs =
-    countHealthyPoolMembers(state, evidence) < INCUMBENT_HEALTHY_SEAT_FLOOR
-      ? INCUMBENT_EMERGENCY_RELOAD_COOLDOWN_MS
-      : INCUMBENT_EVICTION_RELOAD_COOLDOWN_MS
+  const needsUdpConvergence =
+    countExcessUdpMembers(state, candidateByName) > 0 &&
+    hasEligibleNonUdpReplacement(state, evidence, candidateByName)
+  const emergency =
+    countHealthyPoolMembers(state, evidence) < INCUMBENT_HEALTHY_SEAT_FLOOR || needsUdpConvergence
+  const cooldownMs = emergency
+    ? INCUMBENT_EMERGENCY_RELOAD_COOLDOWN_MS
+    : INCUMBENT_EVICTION_RELOAD_COOLDOWN_MS
   return (
     !isEvictionReloadCoolingDown(state, nowMs, cooldownMs) &&
-    state.members.some((member) => isFrequentDeadEvidence(evidence.get(member.name)))
+    (needsUdpConvergence ||
+      state.members.some((member) => isFrequentDeadEvidence(evidence.get(member.name))))
   )
 }
 
-/** 根据当前池健康席位是否跌破 3 席底线决定本轮淘汰冷却与目标列表：常规 6h 单席，紧急 1h 批量清退全部空闲 `bad` 席位。 */
+/**
+ * 决策本轮在位安全淘汰与超标 UDP 收敛目标列表：
+ * - 常规（健康席位 ≥ 3 且未超 UDP 上限）：守 6h 冷却、单轮最多淘汰 1 席劣化成员；
+ * - 紧急（健康席位 < 3 或 UDP 席位超 MAX_UDP_POOL_SEATS 且存在可用 TCP 替补）：守 1h 冷却，单次重载批量清退空闲 `bad` 席位与冗余超标 UDP 席位。
+ */
 export function selectRetireTargets(
   state: PoolState,
   liveness: PoolLiveness,
   evidence: ReadonlyMap<string, NodeEvidence>,
   protectedMembers: ReadonlySet<string>,
-  nowMs: number
+  nowMs: number,
+  candidateByName?: ReadonlyMap<string, PoolCandidate>
 ): FrequentDeadTarget[] {
-  const emergency = countHealthyPoolMembers(state, evidence) < INCUMBENT_HEALTHY_SEAT_FLOOR
-  const cooldownMs = emergency
-    ? INCUMBENT_EMERGENCY_RELOAD_COOLDOWN_MS
-    : INCUMBENT_EVICTION_RELOAD_COOLDOWN_MS
+  const excessUdp = countExcessUdpMembers(state, candidateByName)
+  const needsUdpConvergence =
+    excessUdp > 0 && hasEligibleNonUdpReplacement(state, evidence, candidateByName)
+  const healthyShortfall = countHealthyPoolMembers(state, evidence) < INCUMBENT_HEALTHY_SEAT_FLOOR
+  const cooldownMs =
+    healthyShortfall || needsUdpConvergence
+      ? INCUMBENT_EMERGENCY_RELOAD_COOLDOWN_MS
+      : INCUMBENT_EVICTION_RELOAD_COOLDOWN_MS
   if (isEvictionReloadCoolingDown(state, nowMs, cooldownMs)) {
     return []
   }
-  if (emergency) {
-    const badBatch = pickFrequentDeadIncumbents(state, liveness, evidence, protectedMembers, {
+  let degraded: FrequentDeadTarget[] = []
+  if (healthyShortfall) {
+    degraded = pickFrequentDeadIncumbents(state, liveness, evidence, protectedMembers, {
       maxTargets: state.members.length - 1,
-      badOnly: true
+      badOnly: true,
+      candidateByName
     })
-    if (badBatch.length > 0) {
-      return badBatch
-    }
   }
-  return pickFrequentDeadIncumbents(state, liveness, evidence, protectedMembers, { maxTargets: 1 })
+  if (degraded.length === 0) {
+    degraded = pickFrequentDeadIncumbents(state, liveness, evidence, protectedMembers, {
+      maxTargets: 1,
+      candidateByName
+    })
+  }
+  if (!needsUdpConvergence || !candidateByName) {
+    return degraded
+  }
+  const degradedUdpCount = degraded.filter(
+    (target) => candidateByName.get(target.name)?.transport === 'udp'
+  ).length
+  const remainingExcess = excessUdp - degradedUdpCount
+  if (remainingExcess <= 0) {
+    return degraded
+  }
+  const excludeNames = new Set(degraded.map((target) => target.name))
+  const excessTargets = pickExcessUdpIncumbents(
+    state,
+    liveness,
+    evidence,
+    candidateByName,
+    protectedMembers,
+    { excludeNames, maxTargets: remainingExcess }
+  )
+  return [...degraded, ...excessTargets]
 }
 
 /** 在位安全淘汰仅允许换入 Bucket 0/1/2 的优质或未测候选，杜绝拿另一个 Bucket 3 劣化节点顶替。 */
@@ -292,13 +440,22 @@ export function filterHealthyReplacementCandidates(
   return ranked.filter((candidate) => isHealthyReplacementEvidence(evidence.get(candidate.name)))
 }
 
-/** 收集本轮需要解析真实公网 IP 的节点名（当前池成员 + 排名前 N 候选）。 */
+/** 收集本轮需要解析真实公网 IP 的节点名（当前池成员 + 排名前 N 候选；UDP 已达上限时优先预解析非 UDP 候选避免配额被 UDP 占满）。 */
 export function collectDnsPrefetchNames(
   state: PoolState,
-  ranked: readonly PoolCandidate[]
+  ranked: readonly PoolCandidate[],
+  memberCandidates?: readonly PoolCandidate[]
 ): Set<string> {
   const targetNames = new Set<string>(state.members.map((member) => member.name))
-  for (const candidate of ranked.slice(0, DNS_PREFETCH_LIMIT)) {
+  const udpCapped =
+    memberCandidates !== undefined && countUdpPoolMembers(memberCandidates) >= MAX_UDP_POOL_SEATS
+  const ordered = udpCapped
+    ? [
+        ...ranked.filter((candidate) => candidate.transport !== 'udp'),
+        ...ranked.filter((candidate) => candidate.transport === 'udp')
+      ]
+    : ranked
+  for (const candidate of ordered.slice(0, DNS_PREFETCH_LIMIT)) {
     targetNames.add(candidate.name)
   }
   return targetNames
