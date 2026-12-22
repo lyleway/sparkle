@@ -1,5 +1,5 @@
 #!/usr/bin/env tsx
-// [INPUT] mihomoIsolatedHarness::closeServer/proxiedGet/requireCoreBinary/reserveFreePorts/startHttpTarget/startMihomo (POS: 隔离内核端到端夹具)
+// [INPUT] mihomoIsolatedHarness::closeServer/proxiedGet/requireCoreBinary/reserveFreePorts/say/startHttpTarget/startMihomo (POS: 隔离 mihomo 端到端校验的公共夹具)
 // [OUTPUT] pnpm run verify:dns-follow-policy [内核路径]: 退出码 0 = 内核识别并按语义执行 direct-nameserver-follow-policy
 // [POS] DIRECT 出站 DNS 策略跟随（公司内网域名走 nameserver-policy）对真实 mihomo 内核的契约门禁：`-t` 校验该键按 bool 解析，并用本地 DNS 桩 + 本地 HTTP 目标做端到端 A/B（开启命中 nameserver-policy、关闭只查 direct-nameserver 失败）；不依赖外网，升级或切换内核（含 alpha）后必跑。
 

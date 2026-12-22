@@ -1,3 +1,7 @@
+// [INPUT] 无本地依赖
+// [OUTPUT] CORPORATE_STATIC_NAMESERVERS · parseDefaultInterface · buildCorporateNameservers: 公司办公 DNS 解析器清单与默认网卡解析
+// [POS] 公司 DNS 解析器的纯逻辑：默认物理网卡的 `dhcp://<iface>` 加办公室静态解析器，并解析 `route -n get default` 的默认网卡名。
+
 /**
  * Office resolvers used alongside `dhcp://`. mihomo races every upstream and a failed
  * `dhcp://` (interface without IPv4) is an error, not an answer, so these take over

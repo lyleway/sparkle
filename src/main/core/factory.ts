@@ -12,7 +12,7 @@
 //         dedicatedTrafficRuleInjection::injectDedicatedTrafficRules/injectRegionTrafficRules (POS: 香港 / grok / Gemini / 地区组专用流量前置规则) ·
 //         defaultAutoSwitchProxy::ensureSelectGroupsDefaultToAutoSwitch (POS: 自动选择与地区组默认配置) ·
 //         dnsFallbackIntegrity::ensureBrowserDohBypassGuardRules/ensureDnsFallbackIntegrity/ensureTunStrictRoute (POS: DNS 引导、国内/海外正交隔离与浏览器 DoH 旁路防护) ·
-//         dnsRoutingInvariants::ensureRuntimeDnsRoutingInvariants (POS: 运行时 DNS/内网路由不变量守卫) ·
+//         dnsRoutingInvariants::ensureRuntimeDnsRoutingInvariants (POS: 运行时路由不变量守卫) ·
 //         fakeIpRoutingIntegrity::ensureFakeIpRoutingIntegrity (POS: fake-ip 路由一致性) ·
 //         mailTrafficRuleInjection::injectMailTrafficRules (POS: 海外邮件客户端前置规则) ·
 //         overrideProfile::overrideProfile (POS: 覆写层) ·

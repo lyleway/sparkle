@@ -1,7 +1,7 @@
-// [INPUT] corporateDirectRules::CORPORATE_DIRECT_RULES/CORPORATE_NAMESERVER_SUFFIXES/ensureCorporateDirectRules (POS: 公司内网直连规则与 DNS 策略) ·
-//         corporateDnsCore::buildCorporateNameservers (POS: 公司 DNS 解析器纯逻辑)
+// [INPUT] corporateDirectRules::CORPORATE_DIRECT_RULES/CORPORATE_NAMESERVER_SUFFIXES/ensureCorporateDirectRules (POS: 公司内网域名的直连规则与 DNS 策略) ·
+//         corporateDnsCore::buildCorporateNameservers (POS: 公司 DNS 解析器的纯逻辑)
 // [OUTPUT] ensureRuntimeDnsRoutingInvariants: 流水线落盘前的 DNS/内网路由不变量守卫与自愈
-// [POS] 运行时路由不变量守卫：配置生成流水线最后一道防线。DNS 开启时强制 DIRECT 出站遵循 nameserver-policy，并确保公司内网直连规则与办公 DNS 策略都还在；任何后续步骤破坏这些不变量都会被立即修复并交给工厂记录，避免内网域名再次解析失败。
+// [POS] 运行时路由不变量守卫。配置生成流水线最后一道防线：DNS 开启时强制 DIRECT 出站遵循 nameserver-policy，并确保公司内网直连规则与办公 DNS 策略都还在；任何后续步骤破坏这些不变量都会被立即修复并交给工厂记录，避免内网域名再次解析失败。
 
 import { buildCorporateNameservers } from './corporateDnsCore'
 import {

@@ -1,6 +1,6 @@
 // [INPUT] 无本地依赖
 // [OUTPUT] BROWSER_DOH_BYPASS_GUARD_RULES · ensureBrowserDohBypassGuardRules · ensureDnsBootstrapResilience · ensureDnsFallbackIntegrity · ensureTunStrictRoute
-// [POS] DNS 完整性与国内/海外解析器正交隔离：主解析与直连解析仅用国内 DNS 并清洗海外公共 DNS 防止国内 CDN 漂移，抗污染 fallback 仅用海外加密 DNS，前置拦截浏览器自动 DoH 旁路端点，TUN 开启时强制 strict-route。
+// [POS] DNS 完整性与国内/海外解析器正交隔离：主解析与直连解析仅用国内 DNS 并清洗海外公共 DNS 防止国内 CDN 漂移；DNS 开启时强制 `direct-nameserver-follow-policy: true` 使 DIRECT 出站遵循 `nameserver-policy`（公司内网域名走内网 DNS）；抗污染 fallback 仅用海外加密 DNS，前置拦截浏览器自动 DoH 旁路端点，TUN 开启时强制 strict-route。
 
 const OVERSEAS_FALLBACK = [
   'tls://1.1.1.1',
