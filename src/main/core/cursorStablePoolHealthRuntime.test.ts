@@ -37,6 +37,7 @@ interface GroupDetail {
 const world = {
   cursorBidiOptimize: true,
   evidence: new Map<string, NodeEvidence>(),
+  nodeLosses: {} as Record<string, CursorPoolNodeLossSummary>,
   cachedLastSwitchAtMs: new Map<string, number>(),
   refreshCalls: 0,
   groups: {} as Record<string, GroupDetail>,
@@ -58,6 +59,7 @@ const world = {
 function resetWorld(): void {
   world.cursorBidiOptimize = true
   world.evidence = new Map()
+  world.nodeLosses = {}
   world.cachedLastSwitchAtMs = new Map()
   world.refreshCalls = 0
   world.groups = {
@@ -131,6 +133,7 @@ describe('cursorStablePoolHealthRuntime', () => {
     mock.module('./cursorNodeEvidenceStore', {
       exports: {
         getCachedCursorNodeEvidence: (): ReadonlyMap<string, NodeEvidence> => world.evidence,
+        getCachedCursorNodeLosses: (): Record<string, CursorPoolNodeLossSummary> => world.nodeLosses,
         getCachedGroupLastSwitchAtMs: (group: string, activeOriginalName: string): number =>
           world.cachedLastSwitchAtMs.get(`${group}::${activeOriginalName}`) ?? 0,
         refreshCursorNodeEvidence: async (): Promise<ReadonlyMap<string, NodeEvidence>> => {
@@ -228,8 +231,18 @@ describe('cursorStablePoolHealthRuntime', () => {
       evictions24h: 0,
       clientDisconnects24h: 1
     })
+    world.nodeLosses = {
+      '韩国KR-HY2': {
+        tier: 'unknown',
+        solid: false,
+        degraded: true,
+        count24h: 2,
+        count72h: 3,
+        recentLosses: [{ atMs: now - 30_000, kind: 'short-eviction' }]
+      }
+    }
     const status = runtime.getCursorPoolStatus(now)
-    assert.deepEqual(status[CURSOR_DEDICATED_GROUP_NAME], {
+    assert.deepEqual(status.groups[CURSOR_DEDICATED_GROUP_NAME], {
       activeNode: JP,
       originalName: '日本 02',
       sinceMs: now - 120_000,
@@ -240,16 +253,17 @@ describe('cursorStablePoolHealthRuntime', () => {
       evictions24h: 0,
       clientDisconnects24h: 1
     })
-    assert.deepEqual(status[CURSOR_LATEST_DEDICATED_GROUP_NAME], {
+    assert.deepEqual(status.groups[CURSOR_LATEST_DEDICATED_GROUP_NAME], {
       activeNode: KR,
       originalName: '韩国KR-HY2',
       sinceMs: now - 60_000
     })
-    assert.deepEqual(status[CURSOR_3_DEDICATED_GROUP_NAME], {
+    assert.deepEqual(status.groups[CURSOR_3_DEDICATED_GROUP_NAME], {
       activeNode: '',
       originalName: '',
       sinceMs: 0
     })
+    assert.deepEqual(status.nodes, world.nodeLosses)
 
     runtime.resetCursorHealthTracker(CURSOR_LATEST_DEDICATED_GROUP_NAME)
     assert.equal(runtime.getCursorActiveSinceMs(CURSOR_LATEST_DEDICATED_GROUP_NAME, KR), 0)

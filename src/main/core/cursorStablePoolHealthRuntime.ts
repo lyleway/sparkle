@@ -202,7 +202,7 @@ export function resetCursorHealthTracker(group?: CursorDedicatedGroupName): void
 }
 
 /** 代理页 IPC 零磁盘读入口：直接返回主进程内存中各 Cursor 专用组的连续运行时长与缓存台账实绩。 */
-export function getCursorPoolStatus(nowMs: number = Date.now()): CursorPoolStatusMap {
+export function getCursorPoolStatus(nowMs: number = Date.now()): CursorPoolSnapshot {
   return buildCursorPoolStatus(trackers, nowMs)
 }
 

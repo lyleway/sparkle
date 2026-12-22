@@ -1,8 +1,8 @@
 // [INPUT] @renderer/utils/proxy-delay-sample-age（POS: 延迟样本年龄/提示文案） · @renderer/hooks/use-sample-age-now（POS: 全局单例样本年龄时钟） ·
 //         @sparkle-core/proxyDelayVerdictCore（POS: 延迟判定） · @sparkle-core/proxyTransportCore（POS: 节点底层传输协议 TCP/UDP 判定） ·
-//         ./agy-delay-control（POS: agy 真实延迟 Chip） · ./grok-delay-control（POS: grok 真实请求 Chip） · ./cursor-uptime-badge（POS: Cursor 专用组激活节点连续运行时长徽章）
-// [OUTPUT] ProxyItem: 节点卡片（选择、手动测速、固定、TCP/UDP 底层传输标识、详情弹窗、Cursor 连续运行时长、agy/grok 实测 Chip）
-// [POS] 代理页节点卡片：普通组走 mihomo 延迟样本并按协议底层传输层展示 TCP/UDP 标识（双行与单行布局均展示，区分于 UDP 转发开关）；三组 Cursor 专用组激活节点附带连续运行时长徽章；`🎯 agy 专用` / `grok 专用` 走主进程真实请求快照，且不渲染 mihomo 详情弹窗。
+//         ./agy-delay-control（POS: agy 真实延迟 Chip） · ./grok-delay-control（POS: grok 真实请求 Chip） · ./cursor-uptime-badge（POS: Cursor 专用组激活节点连续运行时长徽章） · ./cursor-loss-badge（POS: Cursor 专用组节点近 72h 实损行内徽标）
+// [OUTPUT] ProxyItem: 节点卡片（选择、手动测速、固定、TCP/UDP 底层传输标识、详情弹窗、Cursor 连续运行时长与近 72h 实损徽标、agy/grok 实测 Chip）
+// [POS] 代理页节点卡片：普通组走 mihomo 延迟样本并按协议底层传输层展示 TCP/UDP 标识（双行与单行布局均展示，区分于 UDP 转发开关）；三组 Cursor 专用组激活节点附带连续运行时长徽章，全部 Cursor 池节点附带近 72h 实损徽标与详情时间线；`🎯 agy 专用` / `grok 专用` 走主进程真实请求快照，且不渲染 mihomo 详情弹窗。
 import { Button, Card, CardBody, Tooltip } from '@heroui/react'
 import { notify } from '@renderer/utils/notification'
 import { formatUnknownErrorForUi } from '@renderer/utils/format-unknown-error'
@@ -19,6 +19,7 @@ import { effectiveProxyDelay, judgeProxyForUrl } from '@sparkle-core/proxyDelayV
 import { resolveProxyTransport, type ProxyTransport } from '@sparkle-core/proxyTransportCore'
 import { mihomoUnfixedProxy } from '@renderer/utils/ipc'
 import AgyDelayControl from './agy-delay-control'
+import CursorLossBadge from './cursor-loss-badge'
 import CursorUptimeBadge from './cursor-uptime-badge'
 import GrokDelayControl from './grok-delay-control'
 import ProxyDetailTooltip from './proxy-detail-tooltip'
@@ -41,6 +42,8 @@ interface Props {
   grokProbe?: GrokProbeSample | null
   /** `🎯 Cursor 专用` 当前激活出口的连续运行时长与缓存台账实绩。 */
   cursorStatus?: CursorPoolStatus
+  /** Cursor 专用组叶节点近 72h 实损摘要：undefined = 非 Cursor 组；null = Cursor 组暂无台账记录。 */
+  cursorNodeLoss?: CursorPoolNodeLossSummary | null
 }
 
 const isGroup = (
@@ -172,7 +175,8 @@ const ProxyItem: React.FC<Props> = (props) => {
     onProxyDelay,
     agyProbe,
     grokProbe,
-    cursorStatus
+    cursorStatus,
+    cursorNodeLoss
   } = props
   const shouldShowGroupSelectedProxy =
     showGroupSelectedProxy && isGroup(proxy) && Boolean(proxy.now)
@@ -349,6 +353,7 @@ const ProxyItem: React.FC<Props> = (props) => {
                     {transport && !shouldShowGroupSelectedProxy && (
                       <ProxyTransportBadge transport={transport} />
                     )}
+                    {cursorNodeLoss && <CursorLossBadge summary={cursorNodeLoss} />}
                     {cursorStatus && <CursorUptimeBadge status={cursorStatus} />}
                     {shouldShowGroupSelectedProxy && (
                       <>
@@ -401,6 +406,7 @@ const ProxyItem: React.FC<Props> = (props) => {
                       {transport && !shouldShowGroupSelectedProxy && (
                         <ProxyTransportBadge transport={transport} />
                       )}
+                      {cursorNodeLoss && <CursorLossBadge summary={cursorNodeLoss} />}
                       {cursorStatus && <CursorUptimeBadge status={cursorStatus} />}
                       {shouldShowGroupSelectedProxy && (
                         <div className="inline ml-2 text-foreground-500 flag-emoji">
@@ -458,6 +464,7 @@ const ProxyItem: React.FC<Props> = (props) => {
           probeUrl={probeUrl}
           anchorEl={showTooltip ? wrapperRef.current : null}
           visible={showTooltip}
+          cursorNodeLoss={cursorNodeLoss}
         />
       )}
     </div>

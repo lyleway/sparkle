@@ -1,5 +1,5 @@
 // [INPUT] cursorNodeEvidenceCore::EVICTION_CORROBORATION_WINDOW_MS/NodeEvidence (POS: 后验佐证窗口常量与证据类型) ·
-//         cursorNodeEvidenceStore::getCachedCursorNodeEvidence/getCachedGroupLastSwitchAtMs/refreshCursorNodeEvidence (POS: 节点稳定度台账内存只读缓存与增量刷新) ·
+//         cursorNodeEvidenceStore::getCachedCursorNodeEvidence/getCachedCursorNodeLosses/getCachedGroupLastSwitchAtMs/refreshCursorNodeEvidence (POS: 节点稳定度台账内存只读缓存与增量刷新) ·
 //         cursorProxyGroup::CursorDedicatedGroupName (POS: Sparkle 分组命名类型) ·
 //         cursorStablePoolCore::originalNodeNameOf (POS: Cursor 稳定池原名剥离) ·
 //         cursorStablePoolHealthCore::CursorPoolHealthTracker (POS: Cursor 稳定池单组状态追踪器) ·
@@ -11,6 +11,7 @@
 import { EVICTION_CORROBORATION_WINDOW_MS, type NodeEvidence } from './cursorNodeEvidenceCore'
 import {
   getCachedCursorNodeEvidence,
+  getCachedCursorNodeLosses,
   getCachedGroupLastSwitchAtMs,
   refreshCursorNodeEvidence
 } from './cursorNodeEvidenceStore'
@@ -89,21 +90,21 @@ export function schedulePostFailoverEvidenceRefresh(): void {
   postFailoverRefreshTimer.unref()
 }
 
-/** 代理页 IPC 零磁盘读快照组装：直接读取主进程内存中各 Cursor 专用组的连续运行时长与缓存台账实绩。 */
+/** 代理页 IPC 零磁盘读快照组装：直接读取主进程内存中各 Cursor 专用组的连续运行时长、缓存台账实绩与各节点近 72h 真实损失记录。 */
 export function buildCursorPoolStatus(
   trackers: ReadonlyMap<CursorDedicatedGroupName, CursorPoolHealthTracker>,
   nowMs: number = Date.now()
-): CursorPoolStatusMap {
+): CursorPoolSnapshot {
   const evidenceMap = getCachedCursorNodeEvidence(nowMs)
-  const result: CursorPoolStatusMap = {}
+  const groups: CursorPoolStatusMap = {}
   for (const [group, tracker] of trackers) {
     const snap = tracker.snapshot()
     if (!snap.activeNode || snap.sinceMs <= 0) {
-      result[group] = { activeNode: '', originalName: '', sinceMs: 0 }
+      groups[group] = { activeNode: '', originalName: '', sinceMs: 0 }
       continue
     }
     const ev = evidenceMap.get(snap.originalName)
-    result[group] = {
+    groups[group] = {
       activeNode: snap.activeNode,
       originalName: snap.originalName,
       sinceMs: snap.sinceMs,
@@ -121,5 +122,5 @@ export function buildCursorPoolStatus(
         : {})
     }
   }
-  return result
+  return { groups, nodes: getCachedCursorNodeLosses(nowMs, evidenceMap) }
 }

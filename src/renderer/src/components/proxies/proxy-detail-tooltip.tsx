@@ -11,6 +11,7 @@ import { resolveProbeRecord } from '@sparkle-core/proxyProbeHistoryCore'
 import { resolveProxyTransport } from '@sparkle-core/proxyTransportCore'
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
+import CursorNodeLossSection from './cursor-node-loss-section'
 
 interface Props {
   proxy: ControllerProxiesDetail | ControllerGroupDetail
@@ -18,6 +19,8 @@ interface Props {
   probeUrl: string
   anchorEl: HTMLElement | null
   visible: boolean
+  /** Cursor 专用组叶节点专属：undefined = 非 Cursor 组；null = Cursor 组但暂无台账记录。 */
+  cursorNodeLoss?: CursorPoolNodeLossSummary | null
 }
 
 const TOOLTIP_WIDTH = 264
@@ -67,7 +70,13 @@ function getDelaySvgColor(delay: number): string {
   return 'var(--color-warning)'
 }
 
-const ProxyDetailTooltip: React.FC<Props> = ({ proxy, probeUrl, anchorEl, visible }) => {
+const ProxyDetailTooltip: React.FC<Props> = ({
+  proxy,
+  probeUrl,
+  anchorEl,
+  visible,
+  cursorNodeLoss
+}) => {
   const [pos, setPos] = useState<{ top: number; left: number; side: 'left' | 'right' } | null>(null)
   const [finalTop, setFinalTop] = useState<number | null>(null)
   const panelRef = useRef<HTMLDivElement>(null)
@@ -92,7 +101,7 @@ const ProxyDetailTooltip: React.FC<Props> = ({ proxy, probeUrl, anchorEl, visibl
     const h = panelRef.current.offsetHeight
     const clamped = Math.min(pos.top, vh - h - 8)
     setFinalTop(Math.max(8, clamped))
-  }, [pos, anchorEl])
+  }, [pos, anchorEl, cursorNodeLoss])
 
   if (!visible || !pos || !anchorEl) return null
 
@@ -398,6 +407,9 @@ const ProxyDetailTooltip: React.FC<Props> = ({ proxy, probeUrl, anchorEl, visibl
             <span className="text-[10px] text-muted/50">暂无记录</span>
           )}
         </div>
+        {!isGroup && cursorNodeLoss !== undefined && (
+          <CursorNodeLossSection summary={cursorNodeLoss} />
+        )}
       </Surface>
     </div>,
     document.body

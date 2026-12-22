@@ -6,8 +6,9 @@
 //         cursorH2CloseDiag::readCursorH2CloseDiag/CursorH2CloseDiagIndex (POS: 可选 HTTP/2 关流诊断协议层佐证) ·
 //         cursorNodeEvidenceParse::parseCursorLogLine/parseCursorAppLogLine/CursorLogEvent (POS: 节点稳定度台账的日志解析) ·
 //         cursorNodeEvidenceRoute::getGroupLastSwitchAtMs (POS: 分组最近切叶时间只读查询) ·
-//         cursorNodeEvidenceCore (POS: 节点稳定度台账的纯逻辑)
-// [OUTPUT] LogSourceFile · listCursorClientLogs · scanLogFile · readLogFileTailInit · refreshCursorNodeEvidence · getCachedCursorNodeEvidence · getCachedGroupLastSwitchAtMs
+//         cursorNodeEvidenceCore (POS: 节点稳定度台账的纯逻辑) ·
+//         cursorPoolNodeLossCore::buildCursorNodeLossSummaries (POS: 近 72h Cursor 真实损失记录纯汇总)
+// [OUTPUT] LogSourceFile · listCursorClientLogs · scanLogFile · readLogFileTailInit · refreshCursorNodeEvidence · getCachedCursorNodeEvidence · getCachedCursorNodeLosses · getCachedGroupLastSwitchAtMs
 // [POS] 节点稳定度台账的 IO：增量读取 mihomo 核心日志、Cursor 客户端 `Cursor Agent Host.*.log`、`molten/logs/molten.log*`、其派生的 `agent-host-daemon/daemon.log` 与 Sparkle `app-*.log` 中的稳定池钉住起算与强制换出记录（在存在未读客户端日志时可选加载 `h2-close-diag.jsonl` 佐证活跃 TCP FIN 强拆），
 // 合并按时间排序后并入台账并落盘，给出每个节点的稳定度证据。
 // 首次运行会回填现存核心日志与近 21 天活跃 Cursor 客户端日志，之后每次只读各文件新增的完整行。
@@ -46,6 +47,7 @@ import {
   type CursorLogEvent
 } from './cursorNodeEvidenceParse'
 import { getGroupLastSwitchAtMs } from './cursorNodeEvidenceRoute'
+import { buildCursorNodeLossSummaries } from './cursorPoolNodeLossCore'
 
 export type { LogSourceFile }
 
@@ -349,6 +351,18 @@ export function getCachedCursorNodeEvidence(
   nowMs: number = Date.now()
 ): ReadonlyMap<string, NodeEvidence> {
   return cachedLedger ? scoreNodeEvidence(cachedLedger, nowMs) : new Map()
+}
+
+/** 纯内存读取按订阅原名索引的近 72h Cursor 真实损失摘要（0 磁盘 I/O，未载入时返回空对象）。 */
+export function getCachedCursorNodeLosses(
+  nowMs: number = Date.now(),
+  evidenceMap?: ReadonlyMap<string, NodeEvidence>
+): Record<string, CursorPoolNodeLossSummary> {
+  if (!cachedLedger) {
+    return {}
+  }
+  const evidence = evidenceMap ?? scoreNodeEvidence(cachedLedger, nowMs)
+  return buildCursorNodeLossSummaries(cachedLedger, evidence, nowMs)
 }
 
 /** 纯内存读取某分组最近一次切入当前在位节点的时刻（0 磁盘 I/O，未载入或无前任切叶时返回 0），供实时断流守卫跨重启识别滞留老连接。 */

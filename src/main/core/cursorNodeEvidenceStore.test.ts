@@ -873,5 +873,45 @@ describe('cursorNodeEvidenceStore', () => {
       // core 覆盖区间内的真实断连依然精准归属 🇯🇵 日本 V1
       assert.equal(evidence.get('🇯🇵 日本 V1')?.clientDisconnects24h, 1)
     })
+
+    it('exposes cached 72h real-loss summaries from memory without disk IO', async () => {
+      // 未载入台账前纯内存读取恒返回空对象
+      assert.deepEqual(store.getCachedCursorNodeLosses(NOW), {})
+
+      const evMs = NOW - 30 * 60_000
+      const pinMs = NOW - 50 * 60_000
+      const formatCoreTs = (ms: number): string => new Date(ms).toISOString()
+      writeLog(
+        'core-2026-12-14.log',
+        [
+          ...traffic('稳健节点', NOW - 3_000_000, 3000, 0).lines,
+          `time="${formatCoreTs(evMs - 10_000)}" level=info msg="[TCP] 198.18.0.1:46001(Cursor) --> api2.cursor.sh:443 match ProcessPathRegex(/Applications/Cursor主\\\\.app/) using 🎯 Cursor 主专用[稳定池·短命节点]"`,
+          `time="${formatCoreTs(evMs - 5_000)}" level=warning msg="[TCP] dial 🎯 Cursor 主专用 (match ProcessPathRegex) 198.18.0.1:46002(Cursor) --> api2.cursor.sh:443 error: dial tcp: connection reset by peer"`
+        ],
+        NOW / 1000
+      )
+      writeLog(
+        'app-2026-12-14.log',
+        [
+          `${new Date(pinMs).toISOString()} [CursorStablePool]: [🎯 Cursor 主专用] pinned 短命节点`,
+          `${new Date(evMs).toISOString()} [CursorStablePool]: [🎯 Cursor 主专用] pin lost on 短命节点, confirmed dead; switched to 稳健节点`
+        ],
+        NOW / 1000
+      )
+
+      const evidence = await refresh()
+      const fromDefault = store.getCachedCursorNodeLosses(NOW)
+      const fromExplicit = store.getCachedCursorNodeLosses(NOW, evidence)
+
+      assert.deepEqual(fromDefault, fromExplicit)
+      assert.equal(fromDefault['稳健节点']?.tier, 'proven')
+      assert.equal(fromDefault['稳健节点']?.count72h, 0)
+      assert.deepEqual(fromDefault['稳健节点']?.recentLosses, [])
+      assert.equal(fromDefault['短命节点']?.count24h, 1)
+      assert.equal(fromDefault['短命节点']?.count72h, 1)
+      assert.deepEqual(fromDefault['短命节点']?.recentLosses, [
+        { atMs: evMs, kind: 'short-eviction' }
+      ])
+    })
   })
 })
