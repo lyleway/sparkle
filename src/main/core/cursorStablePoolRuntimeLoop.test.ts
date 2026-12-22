@@ -151,7 +151,10 @@ describe('cursorStablePoolRuntime maintenance loop', () => {
     })
     mock.module('./cursorNodeEvidenceStore', {
       exports: {
-        refreshCursorNodeEvidence: async () => world.evidence
+        refreshCursorNodeEvidence: async () => world.evidence,
+        getCachedCursorNodeEvidence: () => world.evidence,
+        recordLiveProxyOutageEpisode: () => false,
+        setCursorEvidenceEndpointIndex: () => undefined
       }
     })
     mock.module('./cursorStablePoolDns', {
@@ -226,7 +229,8 @@ describe('cursorStablePoolRuntime maintenance loop', () => {
             throw val
           }
           return { delay: val ?? 0 }
-        }
+        },
+        subscribeMihomoAlerts: () => undefined
       }
     })
 

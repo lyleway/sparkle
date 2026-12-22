@@ -1,8 +1,9 @@
 // [INPUT] cursorClientLogParse::ClientDisconnectEvent/ClientTurnStartEvent/ClientLogParseOptions/MoltenLogParseOptions/parseCursorClientTurnStartLine/parseCursorClientLogLine/extractMoltenDaemonLogPaths/parseCursorMoltenLogLine (POS: Cursor 客户端与 Molten 日志纯解析子模块) ·
 //         cursorRuleInjection::isCursorTrafficHost (POS: Cursor 域名判定唯一出处) ·
+//         proxyTransportOutageCore::extractProxyDialErrorNode/parseProxyTransportDialError/ProxyEndpointIndex/ProxyTransportDialObservation (POS: 全系统代理端点精准归因与传输层建连失败解析) ·
 //         tcpDialFailureCore::isLocalNetworkFailure/isLocalIpv4NetworkDown (POS: 本机断网与 IPv4 断网判定唯一出处)
-// [OUTPUT] RouteEvent · FailureEvent · StartupEvent · LocalNetworkDownEvent · ClientDisconnectEvent · ClientTurnStartEvent · ClientLogParseOptions · MoltenLogParseOptions · PoolPinEvent · PoolEvictionEvent · CursorLogEvent · parseCursorLogLine · parseCursorClientTurnStartLine · parseCursorClientLogLine · parseCursorMoltenLogLine · extractMoltenDaemonLogPaths · parseCursorAppLogLine
-// [POS] 节点稳定度台账的日志解析入口：解析 mihomo 核心日志（路由/拨号失败/本机 IPv4 断网/内核启动）与 Sparkle `app-*.log` 稳定池钉住/强换记录，
+// [OUTPUT] RouteEvent · FailureEvent · TransportDialFailureEvent · StartupEvent · LocalNetworkDownEvent · ClientDisconnectEvent · ClientTurnStartEvent · ClientLogParseOptions · MoltenLogParseOptions · PoolPinEvent · PoolEvictionEvent · PoolDeadEvictionEvent · CursorLogEvent · parseCursorLogLine · parseCursorClientTurnStartLine · parseCursorClientLogLine · parseCursorMoltenLogLine · extractMoltenDaemonLogPaths · parseCursorAppLogLine
+// [POS] 节点稳定度台账的日志解析入口：解析 mihomo 核心日志（Cursor 路由/端点优先归因的拨号失败/全系统代理传输层失败/本机 IPv4 断网/内核启动）与 Sparkle `app-*.log` 稳定池钉住/强换/3 轮探活死亡踢出记录，
 //       并统一转出 `cursorClientLogParse` 的 Cursor 客户端与 Molten 引擎断连/起始时刻解析函数。纯函数，不碰 IO。
 
 import {
@@ -16,6 +17,13 @@ import {
   type MoltenLogParseOptions
 } from './cursorClientLogParse'
 import { isCursorTrafficHost } from './cursorRuleInjection'
+import {
+  EMPTY_PROXY_ENDPOINT_INDEX,
+  extractProxyDialErrorNode,
+  parseProxyTransportDialError,
+  type ProxyEndpointIndex,
+  type ProxyTransportDialObservation
+} from './proxyTransportOutageCore'
 import { isLocalIpv4NetworkDown, isLocalNetworkFailure } from './tcpDialFailureCore'
 
 export {
@@ -42,6 +50,17 @@ export interface FailureEvent {
   readonly group: string
   /** 同一条连接的多次拨号重试会连续打出多行；以「来源地址 > 目标」去重后才是失败的连接数。 */
   readonly connection: string
+  /** 从 `error:` 代理端点精确反查到的订阅原名（命中时优先于 `lastRoute[group]`，避免切节点后 1 秒滞后超时误挂新节点）。 */
+  readonly exactNode?: string
+  /** 若该条失败同时属于明确的代理传输层建连不可达，附带解析后的观测供宕机波段追踪器复用。 */
+  readonly transportObservation?: ProxyTransportDialObservation
+}
+
+/** 非 Cursor 分组的代理传输层建连不可达告警（不计入 Cursor 拨号分母，仅用于全系统节点宕机波段聚类）。 */
+export interface TransportDialFailureEvent {
+  readonly kind: 'transport-dial-failure'
+  readonly atMs: number
+  readonly observation: ProxyTransportDialObservation
 }
 
 export interface StartupEvent {
@@ -78,14 +97,23 @@ export interface PoolEvictionEvent {
   readonly degraded?: boolean
 }
 
+/** 稳定池连续多轮探活确认死亡被踢出池（跨 ≥ 10 分钟彻底失联且池内有活节点）：直接记入 `outageEpisodes`。 */
+export interface PoolDeadEvictionEvent {
+  readonly kind: 'pool-dead-eviction'
+  readonly atMs: number
+  readonly nodes: readonly string[]
+}
+
 export type CursorLogEvent =
   | RouteEvent
   | FailureEvent
+  | TransportDialFailureEvent
   | StartupEvent
   | LocalNetworkDownEvent
   | ClientDisconnectEvent
   | PoolPinEvent
   | PoolEvictionEvent
+  | PoolDeadEvictionEvent
 
 const LOG_TIME_PREFIX = /^time="([^"]+)" /
 /** 内核启动 / 配置初始加载标记：启动后 60 秒宽限窗内的拨号失败属于重启或装包冲击，不记到节点头上。 */
@@ -94,11 +122,14 @@ const STARTUP_LINE =
 /** `[TCP] <源>(<进程>) --> <主机>:<端口> match <规则> using <最外层分组>[<节点>]`，进程名与规则里可以有空格和括号。 */
 const ROUTE_LINE =
   /^time="([^"]+)" level=info msg="\[TCP\] .* --> ([^\s:]+):\d+ match .* using ([^[]+)\[(.+)\]"$/
-/** `[TCP] dial <最外层分组> (match <规则>) <源>(<进程>) --> <主机>:<端口> error: …` */
+/** `[TCP] dial <最外层分组> (match <规则>) <源>(<进程>) --> <主机>:<端口> error: <错误>` */
 const FAILURE_LINE =
-  /^time="([^"]+)" level=warning msg="\[TCP\] dial (.+?) \(match .*?\) (\d{1,3}(?:\.\d{1,3}){3}:\d+)\(.*\) --> ([^\s:]+):\d+ error: /
+  /^time="([^"]+)" level=warning msg="\[TCP\] dial (.+?) \(match .*?\) (\d{1,3}(?:\.\d{1,3}){3}:\d+)\(.*\) --> ([^\s:]+):(\d+) error: (.+)"$/
 
-export function parseCursorLogLine(line: string): CursorLogEvent | undefined {
+export function parseCursorLogLine(
+  line: string,
+  endpointIndex?: ProxyEndpointIndex
+): CursorLogEvent | undefined {
   if (
     line.includes('Start initial compatible provider ') ||
     line.includes('RESTful API listening at:')
@@ -120,12 +151,15 @@ export function parseCursorLogLine(line: string): CursorLogEvent | undefined {
     return Number.isNaN(atMs) ? undefined : { kind: 'local-network-down', atMs }
   }
 
-  // 绝大多数行与 Cursor 的 TCP 连接无关，先用廉价子串判断挡掉
-  if (!line.includes('cursor') || !line.includes('[TCP]')) {
+  if (!line.includes('[TCP]')) {
     return undefined
   }
 
   if (line.includes('level=info')) {
+    // 96%+ 的普通非 Cursor 路由行在一次 O(1) 子串检查即挡掉，零正则开销且绝不污染 Cursor 成功样本分母
+    if (!line.includes('cursor')) {
+      return undefined
+    }
     const route = ROUTE_LINE.exec(line)
     if (!route) {
       return undefined
@@ -140,16 +174,37 @@ export function parseCursorLogLine(line: string): CursorLogEvent | undefined {
   if (!line.includes('level=warning') || !line.includes('[TCP] dial ')) {
     return undefined
   }
+  const index = endpointIndex ?? EMPTY_PROXY_ENDPOINT_INDEX
   const failure = FAILURE_LINE.exec(line)
-  if (!failure) {
+  if (failure) {
+    const [, time, group, source, host, dstPortStr, errText] = failure
+    const atMs = Date.parse(time)
+    if (Number.isNaN(atMs) || isLocalNetworkFailure(line)) {
+      return undefined
+    }
+    if (isCursorTrafficHost(host)) {
+      const exactNode = extractProxyDialErrorNode(errText, host, Number(dstPortStr), endpointIndex)
+      const transportObservation = endpointIndex
+        ? parseProxyTransportDialError(line, index)
+        : undefined
+      return {
+        kind: 'failure',
+        atMs,
+        group,
+        connection: `${source}>${host}`,
+        ...(exactNode ? { exactNode } : {}),
+        ...(transportObservation ? { transportObservation } : {})
+      }
+    }
+  }
+
+  if (!endpointIndex) {
     return undefined
   }
-  const [, time, group, source, host] = failure
-  const atMs = Date.parse(time)
-  if (!isCursorTrafficHost(host) || Number.isNaN(atMs) || isLocalNetworkFailure(line)) {
-    return undefined
-  }
-  return { kind: 'failure', atMs, group, connection: `${source}>${host}` }
+  const observation = parseProxyTransportDialError(line, index)
+  return observation
+    ? { kind: 'transport-dial-failure', atMs: observation.atMs, observation }
+    : undefined
 }
 
 const APP_POOL_LINE =
@@ -159,10 +214,13 @@ const COOLDOWN_LEFT_EVICTION = /^pinned (.+?) \(left (.+)\)$/
 const DIAL_BURST_SWITCH_EVICTION = /^dial-burst switch (.+?) -> (.+) \(dial-burst, count=\d+\)$/
 const DEGRADED_SWITCH_EVICTION = /^degraded switch (.+?) -> (.+) \([^()]+, count=\d+\)$/
 const REBALANCED_PIN = /^rebalanced (.+?) -> (.+) \((?:avoid shared node|evacuate degraded node)\)$/
+const DEAD_STRIKE_EVICTION = /^evicted (.+) \(judged dead for \d+ consecutive rounds\)$/
 const PLAIN_PIN = /^pinned (.+)$/
 
-/** 解析 Sparkle `app-*.log` 中的稳定池钉住起算与强制换出事件（兼容单组旧行与 `[<group>]` 多组行），纯只读重放不额外写盘。 */
-export function parseCursorAppLogLine(line: string): PoolPinEvent | PoolEvictionEvent | undefined {
+/** 解析 Sparkle `app-*.log` 中的稳定池钉住起算、强制换出与 3 轮连死踢出事件（兼容单组旧行与 `[<group>]` 多组行），纯只读重放不额外写盘。 */
+export function parseCursorAppLogLine(
+  line: string
+): PoolPinEvent | PoolEvictionEvent | PoolDeadEvictionEvent | undefined {
   if (!line.includes('[CursorStablePool]: ')) {
     return undefined
   }
@@ -246,6 +304,14 @@ export function parseCursorAppLogLine(line: string): PoolPinEvent | PoolEviction
           ...groupField
         }
       : undefined
+  }
+  const deadEvict = DEAD_STRIKE_EVICTION.exec(body)
+  if (deadEvict) {
+    const nodes = deadEvict[1]
+      .split(', ')
+      .map((item) => item.trim())
+      .filter((item) => item.length > 0)
+    return nodes.length > 0 ? { kind: 'pool-dead-eviction', atMs, nodes } : undefined
   }
   const plainPin = PLAIN_PIN.exec(body)?.[1]?.trim()
   return plainPin ? { kind: 'pool-pin', atMs, node: plainPin, ...groupField } : undefined

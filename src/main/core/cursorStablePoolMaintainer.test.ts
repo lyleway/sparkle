@@ -1541,4 +1541,109 @@ describe('maintainCursorStablePool: real-IP domain deduplication, protocol-agnos
       'TCP-UNIQ'
     ])
   })
+
+  it('purifies retiredAtMs cooldown so healthy excess-udp retirement is never penalized while degraded retirement keeps 2h anti-flap cooldown', async () => {
+    const aliveAll = (names: readonly string[]) =>
+      livenessOf(Object.fromEntries(names.map((name) => [name, true])))
+    const catalog = catalogOf(
+      entry('HY2-1', 'u1.example.com', 'hysteria2'),
+      entry('HY2-EXCESS', 'u2.example.com', 'hysteria2'),
+      entry('TCP-BAD', 'tbad.example.com', 'trojan'),
+      entry('TCP-2', 't2.example.com', 'trojan'),
+      entry('TCP-3', 't3.example.com', 'trojan'),
+      entry('TCP-4', 't4.example.com', 'trojan'),
+      entry('TCP-5', 't5.example.com', 'anytls'),
+      entry('TCP-6', 't6.example.com', 'anytls')
+    )
+    const world = worldOf({
+      catalog,
+      ranked: ['TCP-5', 'TCP-6'],
+      stored: poolOf(['HY2-1', 'HY2-EXCESS', 'TCP-BAD', 'TCP-2', 'TCP-3', 'TCP-4']),
+      livenessProbe: aliveAll(['HY2-1', 'HY2-EXCESS', 'TCP-BAD', 'TCP-2', 'TCP-3', 'TCP-4']),
+      evidence: new Map([
+        [
+          'TCP-BAD',
+          {
+            tier: 'bad',
+            failureRate: 0.02,
+            upperBound: 0.03,
+            attempts: 500,
+            evictions24h: 2,
+            evictions72h: 2
+          }
+        ]
+      ]),
+      protectedMembers: new Set()
+    })
+    assert.equal((await run(world)).changed, true)
+    assert.ok('TCP-BAD' in (world.stored?.retiredAtMs ?? {}), 'degraded target enters 2h cooldown')
+    assert.equal(
+      'HY2-EXCESS' in (world.stored?.retiredAtMs ?? {}),
+      false,
+      'healthy excess-udp convergence must NOT be penalized in retiredAtMs'
+    )
+  })
+
+  it('skips open-circuit hosts during non-empty admission/replacement while allowing soft fallback only on an empty pool', async () => {
+    const catalog = catalogOf(
+      entry('TCP-A', 'a.example.com', 'trojan'),
+      entry('TCP-B', 'b.example.com', 'trojan'),
+      entry('TCP-C', 'c.example.com', 'trojan'),
+      entry('TCP-D', 'd.example.com', 'trojan'),
+      entry('TCP-E', 'e.example.com', 'trojan'),
+      entry('CIRCUIT-1', 'dying.example.com', 'trojan'),
+      entry('HEALTHY-F', 'f.example.com', 'trojan')
+    )
+    // 1) 非空池补位跳过物理入口熔断的 CIRCUIT-1，直接选中 HEALTHY-F
+    const nonEmpty = worldOf({
+      catalog,
+      ranked: ['CIRCUIT-1', 'HEALTHY-F'],
+      stored: poolOf(['TCP-A', 'TCP-B', 'TCP-C', 'TCP-D', 'TCP-E']),
+      livenessProbe: livenessOf({
+        'TCP-A': true,
+        'TCP-B': true,
+        'TCP-C': true,
+        'TCP-D': true,
+        'TCP-E': true
+      }),
+      openCircuitHosts: new Set(['dying.example.com'])
+    })
+    await run(nonEmpty)
+    assert.deepEqual(membersOf(nonEmpty), [
+      'TCP-A',
+      'TCP-B',
+      'TCP-C',
+      'TCP-D',
+      'TCP-E',
+      'HEALTHY-F'
+    ])
+    assert.equal(
+      nonEmpty.walkCalls.flat().includes('CIRCUIT-1'),
+      false,
+      'must not even probe open-circuit host when healthy candidate exists'
+    )
+
+    // 2) 非空池当仅剩熔断主机候选时，绝不硬塞熔断主机入池
+    const nonEmptyOnlyCircuit = worldOf({
+      catalog: catalogOf(
+        entry('TCP-A', 'a.example.com', 'trojan'),
+        entry('CIRCUIT-1', 'dying.example.com', 'trojan')
+      ),
+      ranked: ['CIRCUIT-1'],
+      stored: poolOf(['TCP-A']),
+      livenessProbe: livenessOf({ 'TCP-A': true }),
+      openCircuitHosts: new Set(['dying.example.com'])
+    })
+    await run(nonEmptyOnlyCircuit)
+    assert.deepEqual(membersOf(nonEmptyOnlyCircuit), ['TCP-A'])
+
+    // 3) 空池极小单机订阅：全部候选在熔断主机上时软回退兜底，不留 0/6 空池
+    const emptyFallback = worldOf({
+      catalog: catalogOf(entry('CIRCUIT-1', 'dying.example.com', 'trojan')),
+      ranked: ['CIRCUIT-1'],
+      openCircuitHosts: new Set(['dying.example.com'])
+    })
+    await run(emptyFallback)
+    assert.deepEqual(membersOf(emptyFallback), ['CIRCUIT-1'])
+  })
 })

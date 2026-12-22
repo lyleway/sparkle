@@ -179,4 +179,45 @@ describe('cursorPoolNodeLossCore', () => {
     })
     assert.doesNotMatch(tipExact, /…等共/)
   })
+
+  it('tracks outage episodes separately from business losses, formats outage labels/tooltips, and orders eviction -> disconnect -> outage deterministically', () => {
+    const ledger = emptyEvidenceLedger()
+    ledger.outageEpisodes['🇯🇵 日本 02'] = [NOW - 80 * HOUR, NOW - 10 * HOUR, NOW - 2 * HOUR]
+    ledger.poolEvictions['混合节点'] = [NOW - HOUR]
+    ledger.clientDisconnects['混合节点'] = [NOW - HOUR]
+    ledger.outageEpisodes['混合节点'] = [NOW - HOUR]
+
+    const evidence = scoreNodeEvidence(ledger, NOW)
+    const summaries = buildCursorNodeLossSummaries(ledger, evidence, NOW)
+
+    const jp02 = summaries['🇯🇵 日本 02']
+    assert.ok(jp02)
+    assert.equal(jp02.tier, 'bad')
+    assert.equal(jp02.degraded, true)
+    assert.equal(jp02.count24h, 0)
+    assert.equal(jp02.count72h, 0)
+    assert.equal(jp02.outageCount24h, 2)
+    assert.equal(jp02.outageCount72h, 2)
+    assert.deepEqual(jp02.recentLosses, [
+      { atMs: NOW - 2 * HOUR, kind: 'outage' },
+      { atMs: NOW - 10 * HOUR, kind: 'outage' }
+    ])
+
+    const mixed = summaries['混合节点']
+    assert.ok(mixed)
+    assert.equal(mixed.count72h, 2)
+    assert.equal(mixed.outageCount72h, 1)
+    assert.deepEqual(
+      mixed.recentLosses.map((e) => e.kind),
+      ['eviction', 'disconnect', 'outage']
+    )
+
+    assert.equal(formatCursorLossKindLabel('outage'), '节点宕机')
+    const outageOnlyTip = formatCursorLossBadgeTooltip(jp02)
+    assert.match(outageOnlyTip, /^近 72h 节点宕机 2 次（24h 2 次 · 已禁赛）/)
+    assert.match(outageOnlyTip, /节点宕机/)
+
+    const mixedTip = formatCursorLossBadgeTooltip(mixed)
+    assert.match(mixedTip, /^近 72h 真实损失 2 次（24h 2 次 · 节点宕机 1 次 · /)
+  })
 })

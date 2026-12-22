@@ -22,6 +22,7 @@ import {
   admitMember,
   evictMembers,
   markEvictionReload,
+  removeMembers,
   type PoolState
 } from './cursorStablePoolState'
 
@@ -308,11 +309,15 @@ export function applyConfirmedRetires(
   confirmed: readonly PlannedRetireReplacement[],
   nowMs: number
 ): PoolState {
-  let nextState = evictMembers(
-    state,
-    confirmed.map((item) => item.target.name),
-    nowMs
-  )
+  // 仅真正劣化的淘汰目标写入 2h 防抖冷却 `retiredAtMs`；健康的超标 UDP 收敛直接移除，不误扣失败冷却。
+  const degradedNames = confirmed
+    .filter((item) => item.target.reason === 'degraded')
+    .map((item) => item.target.name)
+  const nonDegradedNames = confirmed
+    .filter((item) => item.target.reason !== 'degraded')
+    .map((item) => item.target.name)
+  let nextState = evictMembers(state, degradedNames, nowMs)
+  nextState = removeMembers(nextState, nonDegradedNames)
   for (const item of confirmed) {
     nextState = admitMember(nextState, item.replacement)
   }

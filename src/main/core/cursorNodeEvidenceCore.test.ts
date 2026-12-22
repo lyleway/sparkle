@@ -3,12 +3,15 @@ import { describe, it } from 'node:test'
 import {
   BAD_LOSS_THRESHOLD_24H,
   BAD_LOSS_THRESHOLD_72H,
+  BAD_OUTAGE_THRESHOLD_24H,
+  BAD_OUTAGE_THRESHOLD_72H,
   BAD_RECENT_DAYS,
   CONNECTION_BIRTH_SWITCH_MARGIN_MS,
   CORRELATED_DISCONNECT_WINDOW_MS,
   DIAL_BURST_CAP_PER_WINDOW,
   emptyEvidenceLedger,
   EVICTION_FAILURE_WEIGHT,
+  hasActiveBurstBan,
   isHealthyReplacementEvidence,
   isSolidEvidence,
   LOCAL_NETWORK_GRACE_MS,
@@ -21,6 +24,7 @@ import {
   pruneEvidenceLedger,
   rankByEvidence,
   recordCursorLogEvent,
+  recordOutageEpisode,
   SAME_NODE_REPIN_FALSE_EVICTION_MS,
   scoreNodeEvidence,
   SINGLE_FAILURE_BUCKET2_MAX_RATE,
@@ -912,7 +916,11 @@ describe('parseEvidenceLedger', () => {
       { ...valid, version: 14 },
       { ...valid, version: 15 },
       { ...valid, version: 17 },
-      { ...valid, version: 19 },
+      { ...valid, version: 18 },
+      { ...valid, version: 20 },
+      { ...valid, outageEpisodes: 'bad' },
+      { ...valid, outageEpisodes: { A: 'bad' } },
+      { ...valid, outageEpisodes: { A: [-1] } },
       { ...valid, routeHistory: 'bad' },
       { ...valid, routeHistory: { g: 'bad' } },
       { ...valid, routeHistory: { g: [[-1, 'A']] } },
@@ -1764,5 +1772,101 @@ describe('parseEvidenceLedger', () => {
     // Incremental scan (watermarkMs > 0) must NEVER activate coreCoverageSpans, even across long idle sessions.
     const incrWindow = openEventWindow(ledger, NOON + 12 * 60 * 60_000, [[NOON + 11 * 60 * 60_000, NOON + 12 * 60 * 60_000]])
     assert.equal(incrWindow.coreCoverageSpans, undefined)
+  })
+})
+
+describe('v19 outage episodes, 24h minimum burst-ban hold, and endpoint-first attribution', () => {
+  const HOUR = 60 * 60_000
+
+  it('holds bad verdict for a full 24h after the latest burst event via hasActiveBurstBan (fixes 6.6h early parole)', () => {
+    const t1 = NOON - 25 * HOUR
+    const t2 = NOON - 6.6 * HOUR
+    assert.equal(hasActiveBurstBan([t1, t2], NOON), true)
+    // After 24h past t2 -> hold expires cleanly
+    assert.equal(hasActiveBurstBan([t1, t2], t2 + LOSS_WINDOW_24H_MS + 1000), false)
+    // Events spaced >24h apart never trigger burst ban hold
+    assert.equal(hasActiveBurstBan([NOON - 40 * HOUR, NOON - 10 * HOUR], NOON), false)
+
+    // Real-world replay: 🇺🇸 美国 02 lost at T-25h and T-6.6h -> still bad at T (NO early parole), released 24h after t2
+    const ledger = withTally(emptyEvidenceLedger(), NOON, '🇺🇸 美国 02', 5000, 2, 2)
+    ledger.poolEvictions['🇺🇸 美国 02'] = [t1, t2]
+    assert.equal(scoreNodeEvidence(ledger, NOON).get('🇺🇸 美国 02')?.tier, 'bad')
+    assert.equal(
+      scoreNodeEvidence(ledger, t2 + LOSS_WINDOW_24H_MS + 1000).get('🇺🇸 美国 02')?.tier,
+      'unknown'
+    )
+  })
+
+  it('grades business losses and outage episodes independently (never summing across dimensions) while demoting single outage to Bucket 3', () => {
+    assert.equal(BAD_OUTAGE_THRESHOLD_24H, 2)
+    assert.equal(BAD_OUTAGE_THRESHOLD_72H, 3)
+
+    // 1) 1 business loss + 1 outage episode in 24h -> NEVER summed to bad, demoted to Bucket 3
+    const mixed = withTally(emptyEvidenceLedger(), NOON, '🇯🇵 日本 V1', 10_000, 1, 1)
+    mixed.poolEvictions['🇯🇵 日本 V1'] = [NOON - 3 * HOUR]
+    recordOutageEpisode(mixed, '🇯🇵 日本 V1', NOON - 2 * HOUR)
+    const mixedEv = scoreNodeEvidence(mixed, NOON).get('🇯🇵 日本 V1')
+    assert.equal(mixedEv?.tier, 'unknown')
+    assert.equal(mixedEv?.outages24h, 1)
+    assert.equal(mixedEv?.outages72h, 1)
+    assert.equal(isSolidEvidence(mixedEv), false)
+    assert.equal(isHealthyReplacementEvidence(mixedEv), false)
+
+    // 2) Single outage demotes even a 30k-route clean veteran out of proven/solid into Bucket 3 (behind clean Bucket 0/1/2)
+    const singleOutage = withTally(emptyEvidenceLedger(), NOON, '🇯🇵 日本 02', 30_000, 0)
+    withTally(singleOutage, NOON, '🇹🇼 台湾 02', 3000, 0)
+    recordOutageEpisode(singleOutage, '🇯🇵 日本 02', NOON - 2 * HOUR)
+    const scoredSingle = scoreNodeEvidence(singleOutage, NOON)
+    assert.equal(scoredSingle.get('🇯🇵 日本 02')?.tier, 'unknown')
+    assert.equal(isSolidEvidence(scoredSingle.get('🇯🇵 日本 02')), false)
+    assert.deepEqual(rankByEvidence(['🇯🇵 日本 02', 'Untested', '🇹🇼 台湾 02'], scoredSingle), [
+      '🇹🇼 台湾 02',
+      'Untested',
+      '🇯🇵 日本 02'
+    ])
+
+    // 3) 2 outage episodes in 24h (or 3 in 72h) -> bad even with 30,000 clean routes
+    const twoOutages = withTally(emptyEvidenceLedger(), NOON, '🇯🇵 日本 02', 30_000, 0)
+    recordOutageEpisode(twoOutages, '🇯🇵 日本 02', NOON - 10 * HOUR)
+    recordOutageEpisode(twoOutages, '🇯🇵 日本 02', NOON - 2 * HOUR)
+    const twoEv = scoreNodeEvidence(twoOutages, NOON).get('🇯🇵 日本 02')
+    assert.equal(twoEv?.tier, 'bad')
+    assert.equal(twoEv?.outages24h, 2)
+    assert.equal(twoEv?.outages72h, 2)
+
+    // 4) Idempotent 60m bidirectional merge prevents double-counting live vs offline replay
+    const addedDupBefore = recordOutageEpisode(twoOutages, '🇯🇵 日本 02', NOON - 2 * HOUR - 20 * 60_000)
+    const addedDupAfter = recordOutageEpisode(twoOutages, '🇯🇵 日本 02', NOON - 2 * HOUR + 20 * 60_000)
+    assert.equal(addedDupBefore, false)
+    assert.equal(addedDupAfter, false)
+    assert.equal(twoOutages.outageEpisodes['🇯🇵 日本 02'].length, 2)
+  })
+
+  it('prefers exactNode endpoint attribution over post-switch lastRoute and records pool-dead-eviction as outage episodes', () => {
+    const ledger = ledgerOf(
+      route(NOON, '🇺🇸 美国 02'),
+      route(NOON + 1000, '🇯🇵 日本 V1'),
+      // 1 秒后到达的迟到拨号失败明确指向 美国 02 端点 → 归因给 美国 02，绝不误伤已切入的 日本 V1
+      {
+        kind: 'failure',
+        atMs: NOON + 2000,
+        group: GROUP,
+        connection: '198.18.0.1:61001>api2.cursor.sh',
+        exactNode: '🇺🇸 美国 02'
+      },
+      // 稳定池三轮判死踢出 → 直接写入 outageEpisodes
+      {
+        kind: 'pool-dead-eviction',
+        atMs: NOON + 10_000,
+        nodes: ['🇯🇵 日本 02', '🇺🇸 美国 02']
+      }
+    )
+
+    assert.deepEqual(ledger.days['2026-12-14'], {
+      '🇺🇸 美国 02': [1, 1, 0],
+      '🇯🇵 日本 V1': [1, 0, 0]
+    })
+    assert.deepEqual(ledger.outageEpisodes['🇯🇵 日本 02'], [NOON + 10_000])
+    assert.deepEqual(ledger.outageEpisodes['🇺🇸 美国 02'], [NOON + 10_000])
   })
 })

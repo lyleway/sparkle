@@ -182,7 +182,17 @@ export function usePostCoreBootstrapRig(): () => typeof PostCoreBootstrap {
       exports: { startCursorStablePoolLoop: syncStep('stable-pool') }
     })
     mock.module('./cursorStablePoolPinRuntime', {
-      exports: { startCursorStablePoolPin: syncStep('stable-pool-pin') }
+      exports: {
+        startCursorStablePoolPin: syncStep('stable-pool-pin'),
+        pollStablePoolPinNow: step('stable-pool-pin:poll')
+      }
+    })
+    mock.module('./proxyTransportHealthBus', {
+      exports: {
+        startProxyTransportHealthBus: syncStep('transport-health-bus'),
+        registerProxyTransportOutageListener: () => () => undefined,
+        isProxyTransportNodeDegraded: () => false
+      }
     })
     mock.module('./tunRouteGuard', {
       exports: { startTunRouteGuard: syncStep('tun-route-guard') }

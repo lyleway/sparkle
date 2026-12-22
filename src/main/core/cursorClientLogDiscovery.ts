@@ -1,11 +1,11 @@
 // [INPUT] cursorH2CloseDiag::CursorH2CloseDiagIndex (POS: 可选 HTTP/2 关流诊断协议层佐证索引) ·
 //         cursorNodeEvidenceParse::extractMoltenDaemonLogPaths/parseCursorClientTurnStartLine/parseCursorClientLogLine/parseCursorMoltenLogLine/ClientDisconnectEvent/CursorLogEvent (POS: 节点稳定度台账的日志解析) ·
 //         cursorProxyGroup::CursorDedicatedGroupName/resolveCursorDedicatedGroupForDataDir (POS: Cursor 客户端目录到专用组的映射)
-// [OUTPUT] LogSourceFile · MoltenDaemonCacheEntry · readLogFileHead · readLogFileChunkedLines · createCursorClientLineParser · createCursorMoltenLineParser · discoverCursorClientLogs
+// [OUTPUT] COLD_SESSION_MAX_AGE_MS · COLD_SESSION_RECHECK_INTERVAL_MS · ColdSessionFileMeta · ColdSessionCacheEntry · LogSourceFile · MoltenDaemonCacheEntry · readLogFileHead · readLogFileChunkedLines · createCursorClientLineParser · createCursorMoltenLineParser · discoverCursorClientLogs
 // [POS] Cursor 客户端日志枚举与安全分块读取工具（无全局状态、零 Electron 依赖）：
 //       提供 64B 文件头指纹读取、防多字节字符撕裂的按行分块读取、`molten.log*` 增量 `daemon.log` 路径提取、
 //       共享按组客户端/Molten 断连解析器装配（合并 `h2-close-diag` 协议层连接出生时刻与 `Selected Agent Host turn runtime` 起始时刻），
-//       以及 `Cursor*/logs/.../Cursor Agent Host.*.log`、`molten/logs/molten.log*` 和其派生 `daemon.log` 的统一枚举。
+//       以及带冷会话 30 分钟低频复查缓存的 `Cursor*/logs/.../Cursor Agent Host.*.log`、`molten/logs/molten.log*` 和其派生 `daemon.log` 统一枚举（高频轮询跳过 >24h 无写入的历史目录，老窗口复活自动唤醒）。
 
 import type { Stats } from 'fs'
 import { open, readdir, stat } from 'fs/promises'
@@ -36,6 +36,23 @@ const HEAD_FINGERPRINT_BYTES = 64
 const NEWLINE = 0x0a
 const MAX_TURN_START_ENTRIES = 2048
 const TURN_START_RETENTION_MS = 6 * 60 * 60_000
+
+/** 超过该时长未写入的 Cursor 会话目录视作冷会话，进入低频复查缓存以消除每 10 秒递归扫描上百个历史文件。 */
+export const COLD_SESSION_MAX_AGE_MS = 24 * 60 * 60_000
+/** 冷会话目录复查节流间隔（30 分钟）：确保休眠超过 24 小时的老窗口重新聊天时仍能自动升回热集，零漏报。 */
+export const COLD_SESSION_RECHECK_INTERVAL_MS = 30 * 60_000
+
+export interface ColdSessionFileMeta {
+  readonly key: string
+  readonly filePath: string
+  readonly size: number
+  readonly mtimeMs: number
+}
+
+export interface ColdSessionCacheEntry {
+  readonly checkedAtMs: number
+  readonly files: readonly ColdSessionFileMeta[]
+}
 
 export interface LogSourceFile {
   readonly key: string
@@ -248,10 +265,13 @@ export async function discoverCursorClientLogs(
   maxAgeMs: number,
   moltenDaemonCache: Map<string, MoltenDaemonCacheEntry>,
   getH2Diag?: () => CursorH2CloseDiagIndex | undefined,
-  turnStarts?: Map<string, number>
+  turnStarts?: Map<string, number>,
+  coldSessionCache?: Map<string, ColdSessionCacheEntry>
 ): Promise<LogSourceFile[]> {
   const cutoffMs = nowMs - maxAgeMs
+  const coldCutoffMs = nowMs - COLD_SESSION_MAX_AGE_MS
   const found: LogSourceFile[] = []
+  const seenSessions = coldSessionCache ? new Set<string>() : undefined
   const topEntries = await safeReaddir(appDataRoot)
   for (const appDir of topEntries) {
     if (!appDir.startsWith(CURSOR_CLIENT_DIR_PREFIX)) {
@@ -264,7 +284,23 @@ export async function discoverCursorClientLogs(
     const sessions = await safeReaddir(logsRoot)
     for (const session of sessions) {
       const sessionDir = path.join(logsRoot, session)
+      seenSessions?.add(sessionDir)
+      const cachedCold = coldSessionCache?.get(sessionDir)
+      if (
+        cachedCold &&
+        nowMs >= cachedCold.checkedAtMs &&
+        nowMs - cachedCold.checkedAtMs < COLD_SESSION_RECHECK_INTERVAL_MS
+      ) {
+        for (const meta of cachedCold.files) {
+          if (meta.mtimeMs >= cutoffMs) {
+            found.push({ ...meta, parse: parseClient })
+          }
+        }
+        continue
+      }
       const windows = await safeReaddir(sessionDir)
+      const sessionFiles: ColdSessionFileMeta[] = []
+      let latestMtimeMs = 0
       for (const win of windows) {
         if (!win.startsWith('window')) {
           continue
@@ -277,17 +313,30 @@ export async function discoverCursorClientLogs(
           }
           const filePath = path.join(hostDir, name)
           const info = await safeStat(filePath)
-          if (!info || info.mtimeMs < cutoffMs) {
+          if (!info) {
             continue
           }
+          if (info.mtimeMs > latestMtimeMs) {
+            latestMtimeMs = info.mtimeMs
+          }
           const rel = path.relative(appDataRoot, filePath)
-          found.push({
+          const meta: ColdSessionFileMeta = {
             key: `${CURSOR_CLIENT_SCAN_PREFIX}${rel}`,
             filePath,
             size: info.size,
-            mtimeMs: info.mtimeMs,
-            parse: parseClient
-          })
+            mtimeMs: info.mtimeMs
+          }
+          sessionFiles.push(meta)
+          if (info.mtimeMs >= cutoffMs) {
+            found.push({ ...meta, parse: parseClient })
+          }
+        }
+      }
+      if (coldSessionCache) {
+        if (latestMtimeMs < coldCutoffMs) {
+          coldSessionCache.set(sessionDir, { checkedAtMs: nowMs, files: sessionFiles })
+        } else {
+          coldSessionCache.delete(sessionDir)
         }
       }
     }
@@ -327,6 +376,13 @@ export async function discoverCursorClientLogs(
         mtimeMs: info.mtimeMs,
         parse: parseClient
       })
+    }
+  }
+  if (coldSessionCache && seenSessions) {
+    for (const key of coldSessionCache.keys()) {
+      if (!seenSessions.has(key)) {
+        coldSessionCache.delete(key)
+      }
     }
   }
   return found.sort((a, b) => a.mtimeMs - b.mtimeMs)

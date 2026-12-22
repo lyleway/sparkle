@@ -1,8 +1,8 @@
 // [INPUT] 无外部模块依赖（纯数据结构与反序列化校验）
 // [OUTPUT] EVIDENCE_LEDGER_VERSION · NodeTally · DialBurstState · RouteHistoryEntry · RecentClientDisconnect · GroupLastRoute · ActivePoolPin · PendingConfirmedDead · PendingProbeEviction · ScanPosition · EvidenceLedger · emptyEvidenceLedger · parseEvidenceLedger
-// [POS] 节点稳定度台账的数据结构、空台账构造与落盘反序列化校验（v18：纯时间戳 `poolEvictions` 统一真实断连/故障损失口径、废除短命子标记，叠加滞留老连接 `bornAtMs` 防同事故双记、按组切叶历史 `routeHistory` 与纯探针零记账），供 cursorNodeEvidenceCore、cursorNodeEvidenceEviction、cursorNodeEvidenceDisconnect、cursorNodeEvidenceRoute 与 cursorNodeEvidenceScore 共用。
+// [POS] 节点稳定度台账的数据结构、空台账构造与落盘反序列化校验（v19：纯时间戳 `poolEvictions` 统一真实断连/故障损失口径，新增全系统代理传输层宕机与稳定池 3 轮连死踢出合并表 `outageEpisodes`，叠加滞留老连接 `bornAtMs` 防同事故双记、按组切叶历史 `routeHistory` 与纯探针零记账），供 cursorNodeEvidenceCore、cursorNodeEvidenceEviction、cursorNodeEvidenceDisconnect、cursorNodeEvidenceRoute 与 cursorNodeEvidenceScore 共用。
 
-export const EVIDENCE_LEDGER_VERSION = 18
+export const EVIDENCE_LEDGER_VERSION = 19
 
 export type NodeTally = [routed: number, failed: number, evictions: number]
 export type DialBurstState = [bucket: number, count: number]
@@ -76,6 +76,8 @@ export interface EvidenceLedger {
   poolEvictions: Record<string, number[]>
   /** 订阅原名 → 近 72 小时经 ±60 秒跨节点波动免责及与强换 5 分钟联合去重后的单节点孤立真实客户端断连时间戳列表。 */
   clientDisconnects: Record<string, number[]>
+  /** 订阅原名 → 近 72 小时全系统代理传输层大面积宕机波段或稳定池连续 3 轮探活死亡踢出时间戳列表（60 分钟双向幂等归并）。 */
+  outageEpisodes: Record<string, number[]>
   /** 近 2 分钟内的原始客户端断连节点滑动窗，用于跨增量扫描识别 ±60 秒跨节点群体波动并回溯免责。 */
   recentClientDisconnects: RecentClientDisconnect[]
   /** 最近一次内核启动时间戳（毫秒）：之后 60 秒内的失败与强换属于重启冲击，不记到节点头上。 */
@@ -102,6 +104,7 @@ export function emptyEvidenceLedger(): EvidenceLedger {
     lastNodeFailureAtMs: {},
     poolEvictions: {},
     clientDisconnects: {},
+    outageEpisodes: {},
     recentClientDisconnects: [],
     lastStartupAtMs: 0,
     lastLocalNetworkDownAtMs: 0,
@@ -179,6 +182,7 @@ export function parseEvidenceLedger(value: unknown): EvidenceLedger | undefined 
     lastNodeFailureAtMs,
     poolEvictions,
     clientDisconnects,
+    outageEpisodes,
     recentClientDisconnects,
     lastStartupAtMs,
     lastLocalNetworkDownAtMs,
@@ -208,6 +212,8 @@ export function parseEvidenceLedger(value: unknown): EvidenceLedger | undefined 
     Object.values(poolEvictions).every(isTimestampList) &&
     isRecord(clientDisconnects) &&
     Object.values(clientDisconnects).every(isTimestampList) &&
+    isRecord(outageEpisodes) &&
+    Object.values(outageEpisodes).every(isTimestampList) &&
     Array.isArray(recentClientDisconnects) &&
     recentClientDisconnects.every(isRecentClientDisconnect) &&
     isCount(lastStartupAtMs) &&

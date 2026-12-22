@@ -1,9 +1,10 @@
 // [INPUT] cursorNodeEvidenceDisconnect::removeNearbyClientDisconnects (POS: 真实客户端孤立断连联合去重) ·
 //         cursorNodeEvidenceRoute::CONNECTION_BIRTH_SWITCH_MARGIN_MS/POST_SWITCH_SETTLE_GRACE_MS (POS: 切叶站稳、握手重叠与佐证窗口常量) ·
 //         cursorNodeEvidenceSchema::EvidenceLedger/NodeTally/PendingConfirmedDead (POS: 节点稳定度台账的数据结构) ·
-//         cursorProxyGroup::CURSOR_DEDICATED_GROUP_NAMES/SINGLE_CURSOR_DEDICATED_GROUP_NAME (POS: Cursor 专用组清单)
+//         cursorProxyGroup::CURSOR_DEDICATED_GROUP_NAMES/SINGLE_CURSOR_DEDICATED_GROUP_NAME (POS: Cursor 专用组清单) ·
+//         proxyTransportOutageCore::OUTAGE_EPISODE_MERGE_MS (POS: 同节点宕机波段 60 分钟归并窗)
 // [OUTPUT] EVICTION_DEDUPE_MS · SAME_NODE_REPIN_FALSE_EVICTION_MS · EVICTION_CORROBORATION_WINDOW_MS ·
-//          hasRecentNodeFailure · recordPoolEvictionEvent · escalatePendingProbeEviction ·
+//          hasRecentNodeFailure · recordPoolEvictionEvent · recordOutageEpisode · escalatePendingProbeEviction ·
 //          tryEscalateDisconnectEviction · rollbackPoolEviction · pruneEvictionState
 // [POS] 节点稳定度台账的稳定池强换状态机纯逻辑：严格以真实业务故障损失为准——
 //       仅经真实故障（degraded switch 或 ±60 秒内真实客户端断连/拨号失败）佐证的强换才落入 `poolEvictions` 并计 10x；
@@ -20,6 +21,7 @@ import {
   CURSOR_DEDICATED_GROUP_NAMES,
   SINGLE_CURSOR_DEDICATED_GROUP_NAME
 } from './cursorProxyGroup'
+import { OUTAGE_EPISODE_MERGE_MS } from './proxyTransportOutageCore'
 
 /** 同节点稳定池强换事件 5 分钟去重（合并 `confirmed dead` 与紧随其后的 `pinned Y (left X)`）。 */
 export const EVICTION_DEDUPE_MS = 5 * 60_000
@@ -240,6 +242,27 @@ export function rollbackPoolEviction(
   }
 }
 
+/**
+ * 幂等记录一次节点宕机波段（全系统传输层建连崩溃波段或稳定池连续 3 轮探活死亡踢出）：
+ * 60 分钟内双向去重，确保实时总线入账、离线核心日志补扫与 app 日志探活踢出永不把同一场宕机双记为 2 次。
+ */
+export function recordOutageEpisode(
+  ledger: EvidenceLedger,
+  node: string,
+  atMs: number
+): boolean {
+  if (!node || !Number.isFinite(atMs) || atMs <= 0) {
+    return false
+  }
+  const list = (ledger.outageEpisodes[node] ??= [])
+  if (list.some((prevAtMs) => Math.abs(atMs - prevAtMs) <= OUTAGE_EPISODE_MERGE_MS)) {
+    return false
+  }
+  list.push(atMs)
+  list.sort((a, b) => a - b)
+  return true
+}
+
 export function pruneEvictionState(
   ledger: EvidenceLedger,
   nowMs: number,
@@ -254,6 +277,14 @@ export function pruneEvictionState(
       ledger.poolEvictions[node] = kept
     } else {
       delete ledger.poolEvictions[node]
+    }
+  }
+  for (const [node, records] of Object.entries(ledger.outageEpisodes)) {
+    const kept = records.filter((atMs) => atMs >= evictionFloor && atMs <= ceiling)
+    if (kept.length > 0) {
+      ledger.outageEpisodes[node] = kept
+    } else {
+      delete ledger.outageEpisodes[node]
     }
   }
   for (const [group, pending] of Object.entries(ledger.pendingConfirmedDeads)) {

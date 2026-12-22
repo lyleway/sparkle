@@ -73,6 +73,8 @@ export interface PoolPorts {
   ) => Promise<readonly string[]>
   /** 可选：按规范化主机名批量解析真实公网 IP 故障域（绕过 TUN fake-ip）。 */
   resolveDomains?: (servers: readonly string[]) => Promise<ReadonlyMap<string, readonly string[]>>
+  /** 可选：查询某物理入口主机是否处于 5 分钟双端口短路熔断期，供准入与替换主动避让。 */
+  isHostCircuitOpen?: (server: string) => boolean
   /** 可选：返回当前受活跃 Cursor 流量保护的原始成员名集合；undefined 表示无法确认，fail-safe 跳过淘汰。 */
   readProtectedMembers?: () => Promise<ReadonlySet<string> | undefined>
   loadState: () => Promise<PoolState | undefined>
@@ -179,11 +181,22 @@ async function ensureRankedWithDomains(
 }
 
 function admissionContextOf(context: RunContext): AdmissionContext {
+  const checkCircuit = context.ports.isHostCircuitOpen
   return {
     profileId: context.catalog.profileId,
     now: () => context.ports.now(),
     memberCandidates: (state) => memberCandidates(context, state),
     candidateOf: (name) => candidateOf(context, name),
+    ...(checkCircuit
+      ? {
+          isHostCircuitOpen: (name: string): boolean => {
+            const server = context.byName.get(name)?.record.server
+            return typeof server === 'string' && server.trim().length > 0
+              ? checkCircuit(server)
+              : false
+          }
+        }
+      : {}),
     ensureRankedWithDomains: (state) => ensureRankedWithDomains(context, state),
     walk: (candidates, profileId, options) => context.ports.walk(candidates, profileId, options),
     log: (message) => context.ports.log(message)

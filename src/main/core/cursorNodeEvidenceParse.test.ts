@@ -8,6 +8,7 @@ import {
   parseCursorLogLine,
   parseCursorMoltenLogLine
 } from './cursorNodeEvidenceParse'
+import { buildProxyEndpointIndex } from './proxyTransportOutageCore'
 
 const TIME = '2026-12-07T06:55:35.555640000+08:00'
 const AT_MS = Date.parse('2026-12-07T06:55:35.555+08:00')
@@ -108,8 +109,34 @@ describe('parseCursorLogLine', () => {
       }
     })
 
-    it('ignores failures to non-Cursor hosts', () => {
+    it('ignores failures to non-Cursor hosts when no endpointIndex is supplied, and parses exactNode + non-Cursor transport-dial-failure when endpointIndex is supplied', () => {
       assert.equal(parseCursorLogLine(failure('github.com', 'i/o timeout')), undefined)
+
+      const index = buildProxyEndpointIndex([
+        { name: '🇺🇸 美国 02', server: 'us.tls.yytls.top', port: 27001 },
+        { name: '🇯🇵 日本 02', server: 'jp.tls.yytls.top', port: 27004 }
+      ])
+      const cursorWithExact = parseCursorLogLine(
+        failure(
+          'api2.cursor.sh',
+          'failed to create session: dial tcp us.tls.yytls.top:27001: connect: connection refused'
+        ),
+        index
+      )
+      assert.equal(cursorWithExact?.kind, 'failure')
+      if (cursorWithExact?.kind === 'failure') {
+        assert.equal(cursorWithExact.exactNode, '🇺🇸 美国 02')
+        assert.equal(cursorWithExact.transportObservation?.node, '🇺🇸 美国 02')
+      }
+
+      const nonCursorOutage = parseCursorLogLine(
+        `time="${TIME}" level=warning msg="[TCP] dial 🔍 Google (match Match) 198.18.0.1:60433(Chrome) --> www.google.com:443 error: jp.tls.yytls.top:27004 connect error: context deadline exceeded"`,
+        index
+      )
+      assert.equal(nonCursorOutage?.kind, 'transport-dial-failure')
+      if (nonCursorOutage?.kind === 'transport-dial-failure') {
+        assert.equal(nonCursorOutage.observation.node, '🇯🇵 日本 02')
+      }
     })
   })
 
@@ -442,6 +469,16 @@ describe('parseCursorAppLogLine', () => {
         group: '🎯 Cursor 主专用',
         node: '🇯🇵 日本 02',
         nextNode: '韩国KR-HY2'
+      }
+    )
+    assert.deepEqual(
+      parseCursorAppLogLine(
+        `${ts} [CursorStablePool]: evicted 🇯🇵 日本 02, 🇺🇸 美国 02 (judged dead for 3 consecutive rounds)`
+      ),
+      {
+        kind: 'pool-dead-eviction',
+        atMs,
+        nodes: ['🇯🇵 日本 02', '🇺🇸 美国 02']
       }
     )
   })

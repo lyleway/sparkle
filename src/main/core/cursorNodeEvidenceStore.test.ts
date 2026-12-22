@@ -19,8 +19,14 @@ import {
   type EvidenceLedger,
   type NodeEvidence
 } from './cursorNodeEvidenceCore'
+import {
+  COLD_SESSION_RECHECK_INTERVAL_MS,
+  discoverCursorClientLogs,
+  type ColdSessionCacheEntry
+} from './cursorClientLogDiscovery'
 import { clearCursorH2CloseDiagCache } from './cursorH2CloseDiag'
 import type * as Store from './cursorNodeEvidenceStore'
+import { buildProxyEndpointIndex } from './proxyTransportOutageCore'
 
 const GROUP = '🎯 Cursor 专用'
 const NOW = Date.parse('2026-12-14T12:00:00Z')
@@ -914,6 +920,97 @@ describe('cursorNodeEvidenceStore', () => {
       // warmCursorNodeEvidenceCache 预热磁盘既有台账 JSON（零日志扫描），幂等不抛错
       await store.warmCursorNodeEvidenceCache()
       assert.equal(store.getCachedCursorNodeEvidence(NOW).get('稳健节点')?.tier, 'proven')
+    })
+
+    it('merges live outage episodes with offline core-*.log transport-dial-failure replay idempotently without double counting', async () => {
+      const index = buildProxyEndpointIndex([
+        { name: '🇯🇵 日本 02', server: 'jp.tls.yytls.top', port: 27004 }
+      ])
+      store.setCursorEvidenceEndpointIndex(index)
+      assert.equal(store.getCursorEvidenceEndpointIndex(), index)
+
+      const wave1Start = NOW - 4 * 60 * 60_000
+      const wave2Start = NOW - 1 * 60 * 60_000
+      const lines: string[] = [...traffic('🇯🇵 日本 02', wave1Start - 10 * 60_000, 3000, 0).lines]
+      for (const base of [wave1Start, wave2Start]) {
+        for (let m = 0; m < 3; m += 1) {
+          for (let c = 0; c < 2; c += 1) {
+            const t = base + m * 60_000 + c * 1000
+            lines.push(
+              `time="${stamp(t)}" level=warning msg="[TCP] dial 🔍 Google (match Match) 198.18.0.1:${50000 + m * 10 + c}(Chrome) --> www.google.com:443 error: jp.tls.yytls.top:27004 connect error: context deadline exceeded"`
+            )
+          }
+        }
+      }
+      writeLog('core-2026-12-14.log', lines, NOW / 1000)
+
+      // 实时总线先在内存里记录第 2 波宕机，随后离线日志全量回放同一波 -> 双向 60m 幂等合并，严格计 2 次而非 3 次
+      await refresh()
+      const firstEv = store.getCachedCursorNodeEvidence(NOW).get('🇯🇵 日本 02')
+      assert.equal(firstEv?.outages24h, 2)
+      assert.equal(firstEv?.tier, 'bad')
+
+      // 实时重复写入同一波（+10 分钟内）返回 false，不重复计数
+      assert.equal(store.recordLiveProxyOutageEpisode('🇯🇵 日本 02', wave2Start + 5 * 60_000), false)
+      assert.equal(store.getCachedCursorNodeEvidence(NOW).get('🇯🇵 日本 02')?.outages24h, 2)
+      store.setCursorEvidenceEndpointIndex(undefined)
+    })
+
+    it('caches cold Cursor session directories (>24h old) for 30m while keeping present keys and picking up re-awakened sessions after recheck', async () => {
+      const oldSessionDir = path.join(
+        root,
+        'Cursor-Latest-data',
+        'logs',
+        '20261210T010000',
+        'window1',
+        'exthost',
+        'anysphere.cursor-agent-host'
+      )
+      mkdirSync(oldSessionDir, { recursive: true })
+      const oldLog = path.join(oldSessionDir, 'Cursor Agent Host.workspaceId-cold.log')
+      writeFileSync(oldLog, '2026-12-10 01:00:00.000 [info] cold\n', 'utf8')
+      const coldMtimeSec = (NOW - 48 * 60 * 60_000) / 1000
+      utimesSync(oldLog, coldMtimeSec, coldMtimeSec)
+
+      const cache = new Map<string, ColdSessionCacheEntry>()
+      const first = await discoverCursorClientLogs(
+        root,
+        NOW,
+        21 * DAY_MS,
+        new Map(),
+        undefined,
+        undefined,
+        cache
+      )
+      assert.equal(first.length, 1)
+      assert.equal(cache.size, 1)
+
+      // 在 30 分钟冷缓存期内直接命中缓存，即便追加新文件也不重扫目录
+      const extraLog = path.join(oldSessionDir, 'Cursor Agent Host.workspaceId-reawakened.log')
+      writeFileSync(extraLog, '2026-12-14 11:59:00.000 [info] woke\n', 'utf8')
+      utimesSync(extraLog, (NOW + 60_000) / 1000, (NOW + 60_000) / 1000)
+      const cachedHit = await discoverCursorClientLogs(
+        root,
+        NOW + 60_000,
+        21 * DAY_MS,
+        new Map(),
+        undefined,
+        undefined,
+        cache
+      )
+      assert.equal(cachedHit.length, 1)
+
+      // 超过 30 分钟复查间隔后自动重扫，立刻发现苏醒窗口的新日志文件
+      const rechecked = await discoverCursorClientLogs(
+        root,
+        NOW + COLD_SESSION_RECHECK_INTERVAL_MS + 1000,
+        21 * DAY_MS,
+        new Map(),
+        undefined,
+        undefined,
+        cache
+      )
+      assert.equal(rechecked.length, 2)
     })
   })
 })

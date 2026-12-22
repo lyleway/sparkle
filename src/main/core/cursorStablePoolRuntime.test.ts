@@ -86,7 +86,8 @@ describe('cursorStablePoolRuntime', () => {
         mihomoChangeProxy: async () => true,
         mihomoUnfixedProxy: async () => ({}),
         mihomoProxyDelay: async () => ({ delay: 0 }),
-        mihomoProviderLeafDelay: async () => ({ delay: 50 })
+        mihomoProviderLeafDelay: async () => ({ delay: 50 }),
+        subscribeMihomoAlerts: () => undefined
       }
     })
 

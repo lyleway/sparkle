@@ -2,11 +2,18 @@ import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import {
   emptyEvidenceLedger,
+  isHealthyReplacementEvidence,
+  isSolidEvidence,
   openEventWindow,
+  rankByEvidence,
   recordCursorLogEvent,
   scoreNodeEvidence
 } from './cursorNodeEvidenceCore'
-import { parseCursorAppLogLine } from './cursorNodeEvidenceParse'
+import { parseCursorAppLogLine, parseCursorLogLine } from './cursorNodeEvidenceParse'
+import {
+  buildProxyEndpointIndex,
+  createProxyTransportOutageTracker
+} from './proxyTransportOutageCore'
 import {
   CURSOR_3_DEDICATED_GROUP_NAME,
   CURSOR_DEDICATED_GROUP_NAME,
@@ -625,5 +632,132 @@ describe('Cursor stable pool cross-module golden invariants', () => {
         `protected=${JSON.stringify(protectedSubset)} produced ${finalUdp} UDP seats`
       )
     }
+  })
+
+  it('Invariant 9: 7-day real-world transport health replay catches multi-wave outages, holds 24h burst bans, preserves exactNode attribution, isolates single-port failures, and suppresses ISP-wide jitter', () => {
+    const HOUR = 60 * 60_000
+    const MIN = 60_000
+    const index = buildProxyEndpointIndex([
+      { name: '🇯🇵 日本 02', server: 'jp.tls.yytls.top', port: 27004 },
+      { name: '🇺🇸 美国 02', server: 'us.tls.yytls.top', port: 27001 },
+      { name: '🇹🇼 台湾 02', server: 'tw.tls.yytls.top', port: 27005 },
+      { name: '🇯🇵 日本 V1', server: '56.155.4.204', port: 12001 }
+    ])
+
+    // Scenario 1: 🇯🇵 日本 02 跨非 Cursor 组（自动选择 / Google）多波宕机：
+    //   第 1 波立刻降到 Bucket 3（退出 Bucket 0/1）；第 2 波直接判 bad 并禁入，零等 12:44 误入池
+    const ledger = emptyEvidenceLedger()
+    const win = openEventWindow(ledger, NOW)
+    const tracker = createProxyTransportOutageTracker()
+    ledger.days['2026-12-18'] = {
+      '🇯🇵 日本 02': [30_000, 0, 0],
+      '🇺🇸 美国 02': [5000, 2, 2],
+      '🇹🇼 台湾 02': [6000, 0, 0],
+      '🇯🇵 日本 V1': [4000, 1, 1]
+    }
+    const pushWave = (startMs: number, group: string, err: string, basePort: number): void => {
+      for (let m = 0; m < 3; m += 1) {
+        for (let c = 0; c < 2; c += 1) {
+          const line = `time="${new Date(startMs + m * MIN + c * 1000).toISOString()}" level=warning msg="[TCP] dial ${group} (match Match) 198.18.0.1:${basePort + m * 10 + c}(Chrome) --> www.google.com:443 error: ${err}"`
+          const ev = parseCursorLogLine(line, index)
+          if (ev) {
+            recordCursorLogEvent(ledger, ev, win, tracker)
+          }
+        }
+      }
+    }
+    pushWave(NOW - 10 * HOUR, '🔍 Google', 'jp.tls.yytls.top:27004 connect error: context deadline exceeded', 50100)
+    const afterWave1 = scoreNodeEvidence(ledger, NOW)
+    assert.equal(afterWave1.get('🇯🇵 日本 02')?.tier, 'unknown')
+    assert.equal(isSolidEvidence(afterWave1.get('🇯🇵 日本 02')), false, 'single outage demotes out of Bucket 0/1')
+    assert.equal(isHealthyReplacementEvidence(afterWave1.get('🇯🇵 日本 02')), false)
+    assert.deepEqual(rankByEvidence(['🇯🇵 日本 02', '🇹🇼 台湾 02'], afterWave1), ['🇹🇼 台湾 02', '🇯🇵 日本 02'])
+
+    pushWave(NOW - 4 * HOUR, '自动选择', 'jp.tls.yytls.top:27004 connect error: context deadline exceeded', 50200)
+    const afterWave2 = scoreNodeEvidence(ledger, NOW)
+    assert.equal(afterWave2.get('🇯🇵 日本 02')?.tier, 'bad')
+    assert.equal(afterWave2.get('🇯🇵 日本 02')?.outages24h, 2)
+    assert.equal(rankByEvidence(['🇯🇵 日本 02', '🇹🇼 台湾 02'], afterWave2).includes('🇯🇵 日本 02'), false)
+
+    // Scenario 2: 🇺🇸 美国 02 24h 最低冷却锁（T-25h & T-6.6h -> 仍维持 bad，修复 6.6h 提前假释）+ 切后 1s 端点优先归因不误伤 🇯🇵 日本 V1
+    ledger.poolEvictions['🇺🇸 美国 02'] = [NOW - 25 * HOUR, NOW - 6.6 * HOUR]
+    recordCursorLogEvent(
+      ledger,
+      { kind: 'route', atMs: NOW - 30 * MIN, group: CURSOR_DEDICATED_GROUP_NAME, leaf: poolNodeNameOf('🇺🇸 美国 02') },
+      win,
+      tracker
+    )
+    recordCursorLogEvent(
+      ledger,
+      { kind: 'route', atMs: NOW - 30 * MIN + 1000, group: CURSOR_DEDICATED_GROUP_NAME, leaf: poolNodeNameOf('🇯🇵 日本 V1') },
+      win,
+      tracker
+    )
+    const lateUsFail = parseCursorLogLine(
+      `time="${new Date(NOW - 30 * MIN + 2000).toISOString()}" level=warning msg="[TCP] dial ${CURSOR_DEDICATED_GROUP_NAME} (match Match) 198.18.0.1:50301(Cursor) --> api2.cursor.sh:443 error: failed to create session: dial tcp us.tls.yytls.top:27001: i/o timeout"`,
+      index
+    )
+    assert.ok(lateUsFail)
+    recordCursorLogEvent(ledger, lateUsFail, win, tracker)
+    assert.equal(ledger.days['2026-12-18']['🇯🇵 日本 V1'][1], 1, 'successor 日本 V1 takes zero blame for late 美国 02 timeout')
+    assert.equal(scoreNodeEvidence(ledger, NOW).get('🇺🇸 美国 02')?.tier, 'bad')
+
+    // Scenario 3: 🇯🇵 日本 V1 1 次业务强切 + 1 次宕机波段 -> 两维独立绝不相加成 bad
+    ledger.poolEvictions['🇯🇵 日本 V1'] = [NOW - 3 * HOUR]
+    ledger.outageEpisodes['🇯🇵 日本 V1'] = [NOW - 2 * HOUR]
+    assert.equal(scoreNodeEvidence(ledger, NOW).get('🇯🇵 日本 V1')?.tier, 'unknown')
+
+    // Scenario 4 & 5: 单端口 connection refused 不熔断物理入口（保护 🇹🇼 台湾 02）；双端口同挂熔断 5m；60s >=3 不同 endpointHost 联动豁免
+    const hostTracker = createProxyTransportOutageTracker()
+    for (let i = 0; i < 6; i += 1) {
+      hostTracker.recordFailure({
+        atMs: NOW + i * 1000,
+        group: '自动选择',
+        connection: `198.18.0.1:${51000 + i}>a.com`,
+        endpointHost: '18.167.96.56',
+        endpointPort: 27005,
+        node: '🇹🇼 台湾 02',
+        configuredServer: 'tw.tls.yytls.top'
+      })
+    }
+    assert.equal(hostTracker.isHostCircuitOpen('18.167.96.56', NOW + 10_000), false)
+    hostTracker.recordFailure({
+      atMs: NOW + 12_000,
+      group: '自动选择',
+      connection: '198.18.0.1:51099>a.com',
+      endpointHost: '18.167.96.56',
+      endpointPort: 27004,
+      node: '🇯🇵 日本 02',
+      configuredServer: 'jp.tls.yytls.top'
+    })
+    assert.equal(hostTracker.isHostCircuitOpen('18.167.96.56', NOW + 15_000), true)
+
+    const ispTracker = createProxyTransportOutageTracker()
+    ispTracker.recordFailure({
+      atMs: NOW,
+      group: '自动选择',
+      connection: '198.18.0.1:52001>a.com',
+      endpointHost: '1.1.1.1',
+      endpointPort: 27001,
+      node: 'A'
+    })
+    ispTracker.recordFailure({
+      atMs: NOW + 5_000,
+      group: '自动选择',
+      connection: '198.18.0.1:52002>a.com',
+      endpointHost: '2.2.2.2',
+      endpointPort: 27002,
+      node: 'B'
+    })
+    const suppressed = ispTracker.recordFailure({
+      atMs: NOW + 10_000,
+      group: '自动选择',
+      connection: '198.18.0.1:52003>a.com',
+      endpointHost: '3.3.3.3',
+      endpointPort: 27003,
+      node: 'C'
+    })
+    assert.equal(suppressed.episodeTriggered, undefined)
+    assert.equal(suppressed.hostCircuitOpened, undefined)
   })
 })

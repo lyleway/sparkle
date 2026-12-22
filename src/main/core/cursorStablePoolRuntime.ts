@@ -1,6 +1,8 @@
 // [INPUT] cursorStablePoolMaintainer::maintainCursorStablePool/INITIAL_POOL_MEMORY/PoolPorts/PoolLivenessProbe (POS: Cursor 稳定池的维护编排) ·
 //         cursorStablePoolCore::POOL_HEALTH_CHECK/CursorProbeOutcome/originalNodeNameOf/selectPoolCatalog/resolvePoolLiveness/walkCursorPoolCandidates (POS: Cursor 稳定池的纯逻辑) ·
 //         cursorStablePoolDns::resolvePoolServerDomains (POS: 真实 IP 故障域解析) ·
+//         cursorStablePoolDnsCore::getCachedResolvedServerIps (POS: 缓存公网 IP 只读视图) ·
+//         proxyTransportHealthBus::isProxyTransportHostCircuitOpen/refreshProxyTransportEndpointIndex (POS: 代理传输健康实时总线与物理入口短路熔断) ·
 //         cursorStablePoolProbe::classifyCursorProbeError/probeCursorCandidate/probeCursorThroughput/probeCursorThroughputWithLog/probeLoadedPoolLiveness (POS: 准入直测与带宽实测、维护轮在位/热备存活直测与探测错误分类) ·
 //         cursorProxyGroup::CURSOR_DEDICATED_GROUP_NAME/CURSOR_DELAY_TEST_URL (POS: Sparkle 分组名与目标地址常量) ·
 //         cursorStablePoolPinRuntime::pollStablePoolPinNow (POS: Cursor 稳定池粘性固定接线) ·
@@ -38,6 +40,7 @@ import {
   walkCursorPoolCandidates
 } from './cursorStablePoolCore'
 import { resolvePoolServerDomains } from './cursorStablePoolDns'
+import { getCachedResolvedServerIps } from './cursorStablePoolDnsCore'
 import {
   INITIAL_POOL_MEMORY,
   maintainCursorStablePool,
@@ -66,6 +69,10 @@ import {
 import { withMihomoDelayProbeSlot } from './mihomoProbeCoordinator'
 import { overrideProfile } from './overrideProfile'
 import { extractProxies } from './provider'
+import {
+  isProxyTransportHostCircuitOpen,
+  refreshProxyTransportEndpointIndex
+} from './proxyTransportHealthBus'
 import { loadSparkleFastDelaySnapshot } from './sparkleFastLatencyOrder'
 import { collectNodeDelays } from './sparkleFastLatencyOrderCore'
 import {
@@ -121,7 +128,9 @@ async function loadCatalog(): Promise<PoolCatalog | undefined> {
     return undefined
   }
   const profile = await overrideProfile(current, await getProfile(current))
-  const entries = selectPoolCatalog(extractProxies(profile))
+  const rawProxies = extractProxies(profile)
+  refreshProxyTransportEndpointIndex(rawProxies)
+  const entries = selectPoolCatalog(rawProxies)
   const currentItem = items.find((item) => item.id === current)
   const owners = await resolveSubscriptionOwners(
     currentItem,
@@ -324,6 +333,8 @@ function createPorts(): PoolPorts {
           options?.isEmptyPool === true && bootstrapRetries < BOOTSTRAP_DELAY_WAIT_RETRIES
       }),
     resolveDomains: (servers) => resolvePoolServerDomains(servers),
+    isHostCircuitOpen: (server) =>
+      isProxyTransportHostCircuitOpen(server, Date.now(), getCachedResolvedServerIps(server)),
     readProtectedMembers: () => readProtectedCursorPoolMembers(),
     loadState: loadCursorStablePoolState,
     saveState: saveCursorStablePoolState,

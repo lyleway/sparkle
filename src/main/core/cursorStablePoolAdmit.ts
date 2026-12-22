@@ -40,6 +40,8 @@ export interface AdmissionContext {
   readonly now: () => number
   readonly memberCandidates: (state: PoolState) => PoolCandidate[]
   readonly candidateOf: (name: string) => PoolCandidate | undefined
+  /** 可选：判断候选所属物理入口是否处于 5 分钟双端口短路熔断期（非空池严格避让，空池兜底允许回退防饿死）。 */
+  readonly isHostCircuitOpen?: (candidateName: string) => boolean
   readonly ensureRankedWithDomains: (state: PoolState) => Promise<readonly PoolCandidate[]>
   readonly walk: (
     candidates: readonly string[],
@@ -204,25 +206,17 @@ function buildDeferredCandidates(
     })
 }
 
-/**
- * 为单个席位按三档严格顺序选取并验证下一名合格成员：
- * 1) 严守 UDP 上限的快速轮（不同域 → 同域，预算 `CURSOR_POOL_MAX_NON_UDP_PROBES_PER_SEAT`）；
- * 2) 严守 UDP 上限的已延后慢速非 UDP 兜底轮；
- * 3) 仅当允许 UDP 软回退且全订阅已无任何剩余未测/已延后非 UDP 候选时，才放宽 UDP 上限（快速轮 → 慢速兜底轮）。
- */
-export async function admitNext(
+async function admitNextWithExcluded(
   context: AdmissionContext,
   state: PoolState,
+  members: readonly PoolCandidate[],
   ranked: readonly PoolCandidate[],
-  extraExcluded: ReadonlySet<string>,
+  baseExcluded: ReadonlySet<string>,
   rejected: Set<string>,
   deferred: Map<string, number>,
-  options: AdmitOptions = {}
+  options: { readonly logAdmission: boolean; readonly allowUdpFallback: boolean }
 ): Promise<AdmitStep> {
-  const logAdmission = options.logAdmission ?? true
-  const allowUdpFallback = options.allowUdpFallback ?? true
-  const members = context.memberCandidates(state)
-  const baseExcluded = new Set([...Object.keys(state.retiredAtMs), ...extraExcluded])
+  const { logAdmission, allowUdpFallback } = options
   let walked = false
 
   const strictFast = await runDomainTiers(
@@ -329,6 +323,71 @@ export async function admitNext(
   }
 
   return { kind: walked ? 'exhausted' : 'empty' }
+}
+
+/**
+ * 为单个席位按三档严格顺序选取并验证下一名合格成员：
+ * 1) 严守 UDP 上限的快速轮（不同域 → 同域，预算 `CURSOR_POOL_MAX_NON_UDP_PROBES_PER_SEAT`）；
+ * 2) 严守 UDP 上限的已延后慢速非 UDP 兜底轮；
+ * 3) 仅当允许 UDP 软回退且全订阅已无任何剩余未测/已延后非 UDP 候选时，才放宽 UDP 上限（快速轮 → 慢速兜底轮）；
+ * 物理入口处于 5 分钟双端口短路熔断期的候选默认全程避让，仅空池应急冷建且其余全部耗尽时软回退防饿死。
+ */
+export async function admitNext(
+  context: AdmissionContext,
+  state: PoolState,
+  ranked: readonly PoolCandidate[],
+  extraExcluded: ReadonlySet<string>,
+  rejected: Set<string>,
+  deferred: Map<string, number>,
+  options: AdmitOptions = {}
+): Promise<AdmitStep> {
+  const logAdmission = options.logAdmission ?? true
+  const allowUdpFallback = options.allowUdpFallback ?? true
+  const members = context.memberCandidates(state)
+  const baseExcluded = new Set([...Object.keys(state.retiredAtMs), ...extraExcluded])
+  const circuitOpenExcluded = new Set(baseExcluded)
+  let hasCircuitOpen = false
+  if (context.isHostCircuitOpen) {
+    for (const candidate of ranked) {
+      if (!baseExcluded.has(candidate.name) && context.isHostCircuitOpen(candidate.name)) {
+        circuitOpenExcluded.add(candidate.name)
+        hasCircuitOpen = true
+      }
+    }
+  }
+
+  const primary = await admitNextWithExcluded(
+    context,
+    state,
+    members,
+    ranked,
+    circuitOpenExcluded,
+    rejected,
+    deferred,
+    { logAdmission, allowUdpFallback }
+  )
+  if (
+    primary.kind === 'admitted' ||
+    primary.kind === 'blocked' ||
+    !hasCircuitOpen ||
+    state.members.length > 0
+  ) {
+    return primary
+  }
+  const fallback = await admitNextWithExcluded(
+    context,
+    state,
+    members,
+    ranked,
+    baseExcluded,
+    rejected,
+    deferred,
+    { logAdmission, allowUdpFallback }
+  )
+  if (fallback.kind === 'empty' && primary.kind === 'exhausted') {
+    return primary
+  }
+  return fallback
 }
 
 /** 按稳定度与延迟序把空缺席位补齐至 {@link CURSOR_STABLE_POOL_SIZE}。 */

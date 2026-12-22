@@ -29,12 +29,14 @@ export interface CursorNodeLossStatusBadge {
 
 const LOSS_KIND_LABELS: Record<CursorNodeLossKind, string> = {
   eviction: '真实故障强切',
-  disconnect: '真实断流'
+  disconnect: '真实断流',
+  outage: '节点宕机'
 }
 
 const LOSS_KIND_SORT_ORDER: Record<CursorNodeLossKind, number> = {
   eviction: 0,
-  disconnect: 1
+  disconnect: 1,
+  outage: 2
 }
 
 function isWithinWindow(atMs: number, nowMs: number, windowMs: number): boolean {
@@ -42,29 +44,39 @@ function isWithinWindow(atMs: number, nowMs: number, windowMs: number): boolean 
   return age >= -FUTURE_TOLERANCE_MS && age <= windowMs
 }
 
-function collectNodeLossEvents(
+function collectNodeEvents(
   ledger: EvidenceLedger,
   node: string,
   nowMs: number
-): CursorNodeLossEvent[] {
-  const events: CursorNodeLossEvent[] = []
+): {
+  readonly businessEvents: CursorNodeLossEvent[]
+  readonly outageEvents: CursorNodeLossEvent[]
+  readonly combined: CursorNodeLossEvent[]
+} {
+  const businessEvents: CursorNodeLossEvent[] = []
+  const outageEvents: CursorNodeLossEvent[] = []
   for (const atMs of ledger.poolEvictions[node] ?? []) {
     if (isWithinWindow(atMs, nowMs, EVICTION_RETENTION_MS)) {
-      events.push({ atMs, kind: 'eviction' })
+      businessEvents.push({ atMs, kind: 'eviction' })
     }
   }
   for (const atMs of ledger.clientDisconnects[node] ?? []) {
     if (isWithinWindow(atMs, nowMs, EVICTION_RETENTION_MS)) {
-      events.push({ atMs, kind: 'disconnect' })
+      businessEvents.push({ atMs, kind: 'disconnect' })
     }
   }
-  events.sort(
+  for (const atMs of ledger.outageEpisodes[node] ?? []) {
+    if (isWithinWindow(atMs, nowMs, EVICTION_RETENTION_MS)) {
+      outageEvents.push({ atMs, kind: 'outage' })
+    }
+  }
+  const combined = [...businessEvents, ...outageEvents].sort(
     (a, b) => b.atMs - a.atMs || LOSS_KIND_SORT_ORDER[a.kind] - LOSS_KIND_SORT_ORDER[b.kind]
   )
-  return events
+  return { businessEvents, outageEvents, combined }
 }
 
-/** 从内存台账组装按订阅原名索引的近 72h Cursor 真实损失摘要映射（零 IO）。 */
+/** 从内存台账组装按订阅原名索引的近 72h Cursor 真实损失与节点宕机摘要映射（零 IO）。 */
 export function buildCursorNodeLossSummaries(
   ledger: EvidenceLedger,
   evidenceMap: ReadonlyMap<string, NodeEvidence>,
@@ -73,16 +85,20 @@ export function buildCursorNodeLossSummaries(
   const names = new Set<string>([
     ...evidenceMap.keys(),
     ...Object.keys(ledger.poolEvictions),
-    ...Object.keys(ledger.clientDisconnects)
+    ...Object.keys(ledger.clientDisconnects),
+    ...Object.keys(ledger.outageEpisodes)
   ])
   const result: Record<string, CursorPoolNodeLossSummary> = {}
   for (const name of names) {
     const ev = evidenceMap.get(name)
-    const events = collectNodeLossEvents(ledger, name, nowMs)
-    if (!ev && events.length === 0) {
+    const { businessEvents, outageEvents, combined } = collectNodeEvents(ledger, name, nowMs)
+    if (!ev && combined.length === 0) {
       continue
     }
-    const count24h = events.filter((event) =>
+    const count24h = businessEvents.filter((event) =>
+      isWithinWindow(event.atMs, nowMs, LOSS_WINDOW_24H_MS)
+    ).length
+    const outageCount24h = outageEvents.filter((event) =>
       isWithinWindow(event.atMs, nowMs, LOSS_WINDOW_24H_MS)
     ).length
     result[name] = {
@@ -90,8 +106,11 @@ export function buildCursorNodeLossSummaries(
       solid: isSolidEvidence(ev),
       degraded: isFrequentDeadEvidence(ev),
       count24h,
-      count72h: events.length,
-      recentLosses: events.slice(0, MAX_RECENT_LOSS_EVENTS)
+      count72h: businessEvents.length,
+      ...(outageEvents.length > 0
+        ? { outageCount24h, outageCount72h: outageEvents.length }
+        : {}),
+      recentLosses: combined.slice(0, MAX_RECENT_LOSS_EVENTS)
     }
   }
   return result
@@ -129,18 +148,24 @@ export function formatCursorLossTimestamp(atMs: number): string {
   return `${pad2(date.getMonth() + 1)}-${pad2(date.getDate())} ${pad2(date.getHours())}:${pad2(date.getMinutes())}`
 }
 
-/** 组装卡片行内实损徽标的悬停纯文本摘要（标题 + 最近明细）。 */
+/** 组装卡片行内实损/宕机徽标的悬停纯文本摘要（标题 + 最近明细）。 */
 export function formatCursorLossBadgeTooltip(summary: CursorPoolNodeLossSummary): string {
   const status = resolveCursorNodeLossStatus(summary)
-  const header = `近 72h 真实损失 ${summary.count72h} 次（24h ${summary.count24h} 次 · ${status.label}）`
+  const outages72h = summary.outageCount72h ?? 0
+  const outages24h = summary.outageCount24h ?? 0
+  const header =
+    summary.count72h === 0 && outages72h > 0
+      ? `近 72h 节点宕机 ${outages72h} 次（24h ${outages24h} 次 · ${status.label}）`
+      : `近 72h 真实损失 ${summary.count72h} 次（24h ${summary.count24h} 次${outages72h > 0 ? ` · 节点宕机 ${outages72h} 次` : ''} · ${status.label}）`
+  const totalEvents = summary.count72h + outages72h
   const lines = [
     header,
     ...summary.recentLosses.map(
       (event) => `${formatCursorLossTimestamp(event.atMs)} · ${formatCursorLossKindLabel(event.kind)}`
     )
   ]
-  if (summary.count72h > summary.recentLosses.length) {
-    lines.push(`…等共 ${summary.count72h} 次`)
+  if (totalEvents > summary.recentLosses.length) {
+    lines.push(`…等共 ${totalEvents} 次`)
   }
   return lines.join('\n')
 }

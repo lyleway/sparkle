@@ -305,17 +305,17 @@ interface CursorPoolStatus {
 /** 各 Cursor 专用组名 → 当前激活出口运行状态。 */
 type CursorPoolStatusMap = Record<string, CursorPoolStatus>
 
-/** Cursor 节点单次真实业务损失类型：真实故障强切、单节点孤立真实断流。 */
-type CursorNodeLossKind = 'eviction' | 'disconnect'
+/** Cursor 节点单次真实损失或宕机记录类型：真实故障强切、单节点孤立真实断流、全系统节点传输层宕机/连死踢出。 */
+type CursorNodeLossKind = 'eviction' | 'disconnect' | 'outage'
 
 interface CursorNodeLossEvent {
-  /** 真实损失发生时刻（毫秒时间戳）。 */
+  /** 事件发生时刻（毫秒时间戳）。 */
   atMs: number
-  /** 损失类型。 */
+  /** 事件类型。 */
   kind: CursorNodeLossKind
 }
 
-/** 单个节点近 72 小时的 Cursor 真实业务损失摘要（供代理页 Cursor 组节点卡片与悬停时间线展示）。 */
+/** 单个节点近 72 小时的 Cursor 真实业务损失与全系统宕机摘要（供代理页 Cursor 组节点卡片与悬停时间线展示）。 */
 interface CursorPoolNodeLossSummary {
   /** 台账稳定度分档。 */
   tier: 'proven' | 'unknown' | 'bad'
@@ -323,11 +323,15 @@ interface CursorPoolNodeLossSummary {
   solid: boolean
   /** 是否达到在位安全淘汰确凿劣化门槛（isFrequentDeadEvidence）。 */
   degraded: boolean
-  /** 滚动 24 小时真实业务损失次数（强换 + 孤立真实断连）。 */
+  /** 滚动 24 小时真实业务损失次数（强换 + 孤立真实断连，绝不混入传输宕机波段）。 */
   count24h: number
   /** 滚动 72 小时真实业务损失次数（强换 + 孤立真实断连）。 */
   count72h: number
-  /** 近 72 小时最近最多 5 条真实损失事件（按时间倒序）。 */
+  /** 滚动 24 小时全系统代理传输层宕机波段或稳定池 3 轮连死踢出次数。 */
+  outageCount24h?: number
+  /** 滚动 72 小时全系统代理传输层宕机波段或稳定池 3 轮连死踢出次数。 */
+  outageCount72h?: number
+  /** 近 72 小时最近最多 5 条真实损失/宕机事件（按时间倒序）。 */
   recentLosses: CursorNodeLossEvent[]
 }
 

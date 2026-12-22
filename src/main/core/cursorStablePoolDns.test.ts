@@ -3,6 +3,7 @@ import { beforeEach, describe, it } from 'node:test'
 import {
   clearPoolDnsCacheForTest,
   extractPublicIpsFromDnsResponse,
+  getCachedResolvedServerIps,
   isIpLiteral,
   isPublicRoutableIp,
   normalizeServerHost,
@@ -107,5 +108,8 @@ describe('resolvePoolServerDomains', () => {
     )
     assert.deepEqual(second.get('tw02.example.com'), ['203.0.113.0/24'])
     assert.equal(calls.length, callsBefore)
+    assert.deepEqual(getCachedResolvedServerIps('TW02.example.com', nowMs), ['203.0.113.10'])
+    assert.deepEqual(getCachedResolvedServerIps('1.1.1.1', nowMs), [])
+    assert.deepEqual(getCachedResolvedServerIps('uncached.example.com', nowMs), [])
   })
 })

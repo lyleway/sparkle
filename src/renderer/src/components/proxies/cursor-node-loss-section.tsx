@@ -16,13 +16,15 @@ interface Props {
 }
 
 function lossKindColorClass(kind: CursorNodeLossKind): string {
-  return kind === 'eviction' ? 'text-danger' : 'text-warning'
+  return kind === 'eviction' || kind === 'outage' ? 'text-danger' : 'text-warning'
 }
 
 const CursorNodeLossSection: React.FC<Props> = ({ summary }) => {
   const status = summary
     ? resolveCursorNodeLossStatus(summary)
     : { label: '观察中', color: 'default' as const }
+  const outages72h = summary?.outageCount72h ?? 0
+  const totalEvents = (summary?.count72h ?? 0) + outages72h
 
   return (
     <>
@@ -36,12 +38,13 @@ const CursorNodeLossSection: React.FC<Props> = ({ summary }) => {
         </div>
         {!summary ? (
           <span className="text-[10px] text-muted/60">暂无台账记录</span>
-        ) : summary.count72h === 0 ? (
+        ) : totalEvents === 0 ? (
           <span className="text-[10px] text-success">72h 零实损</span>
         ) : (
           <>
             <div className="text-[10px] text-muted mb-1">
               24h {summary.count24h} 次 · 72h {summary.count72h} 次
+              {outages72h > 0 ? ` · 宕机 ${outages72h} 次` : ''}
             </div>
             <div className="flex flex-col gap-0.5">
               {summary.recentLosses.map((event, index) => (
@@ -57,9 +60,9 @@ const CursorNodeLossSection: React.FC<Props> = ({ summary }) => {
                   </span>
                 </div>
               ))}
-              {summary.count72h > summary.recentLosses.length && (
+              {totalEvents > summary.recentLosses.length && (
                 <div className="text-[10px] text-muted/60 mt-0.5">
-                  …等共 {summary.count72h} 次
+                  …等共 {totalEvents} 次
                 </div>
               )}
             </div>

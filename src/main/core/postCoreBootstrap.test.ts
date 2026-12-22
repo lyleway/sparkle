@@ -76,6 +76,7 @@ describe('postCoreBootstrap', () => {
       'tun-route-guard',
       'stable-pool',
       'stable-pool-pin',
+      'transport-health-bus',
       'fast:bootstrap',
       'fast:loop',
       'sticky-pin',
@@ -193,7 +194,8 @@ describe('postCoreBootstrap', () => {
         'sticky-pin',
         'profile-updater',
         'stable-pool',
-        'stable-pool-pin'
+        'stable-pool-pin',
+        'transport-health-bus'
       ])
 
       await run()
@@ -215,7 +217,8 @@ describe('postCoreBootstrap', () => {
         '[AutoSelectSticky]: start failed: sticky-pin boom',
         '[ProfileUpdater]: init failed: profile-updater boom',
         '[CursorStablePool]: start failed: stable-pool boom',
-        '[CursorStablePool]: pin start failed: stable-pool-pin boom'
+        '[CursorStablePool]: pin start failed: stable-pool-pin boom',
+        '[ProxyTransportHealth]: start failed: transport-health-bus boom'
       ]) {
         assert.ok(
           logs.some((line) => line.startsWith(prefix)),

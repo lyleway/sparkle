@@ -64,6 +64,7 @@ export interface World {
   evidence?: ReadonlyMap<string, NodeEvidence>
   evidenceLoads: number
   resolvedDomains?: ReadonlyMap<string, readonly string[]>
+  openCircuitHosts?: ReadonlySet<string>
   protectedMembers?: ReadonlySet<string> | undefined | (() => ReadonlySet<string> | undefined)
   walkCalls: string[][]
   walkProfiles: string[]
@@ -84,6 +85,7 @@ export const worldOf = (overrides: Partial<World> = {}): World => ({
   evidence: undefined,
   evidenceLoads: 0,
   resolvedDomains: undefined,
+  openCircuitHosts: undefined,
   protectedMembers: new Set(),
   walkCalls: [],
   walkProfiles: [],
@@ -102,6 +104,9 @@ const portsOf = (world: World): PoolPorts => ({
   },
   rankCandidates: async () => world.ranked,
   resolveDomains: world.resolvedDomains ? async () => world.resolvedDomains! : undefined,
+  isHostCircuitOpen: world.openCircuitHosts
+    ? (server) => world.openCircuitHosts!.has(server)
+    : undefined,
   readProtectedMembers: async () =>
     typeof world.protectedMembers === 'function'
       ? world.protectedMembers()
