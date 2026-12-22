@@ -8,7 +8,7 @@ import { readDefaultInterface } from './corporateDefaultInterface'
 import { buildCorporateNameservers } from './corporateDnsCore'
 import { prependDirectRules } from './prependDirectRules'
 
-const CORPORATE_DIRECT_RULES = [
+export const CORPORATE_DIRECT_RULES = [
   'DOMAIN,gitlab.staff.xdf.cn,DIRECT',
   'DOMAIN-SUFFIX,staff.xdf.cn,DIRECT',
   'DOMAIN-SUFFIX,staff.neworiental.org,DIRECT',
@@ -18,7 +18,7 @@ const CORPORATE_DIRECT_RULES = [
   'DOMAIN-KEYWORD,neibu.koolearn.com,DIRECT'
 ] as const
 
-const CORPORATE_NAMESERVER_SUFFIXES = [
+export const CORPORATE_NAMESERVER_SUFFIXES = [
   '+.koolearn.com',
   '+.neibu.koolearn.com',
   '+.staff.neworiental.org',

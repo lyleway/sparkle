@@ -156,11 +156,7 @@ function prependStringList(preferred: readonly string[], existing: string[] | un
 
 const DOMESTIC_UDP_BOOTSTRAP_NAMESERVERS = ['223.5.5.5', '119.29.29.29'] as const
 const DOMESTIC_TLS_BOOTSTRAP_NAMESERVERS = ['tls://223.5.5.5', 'tls://1.12.12.12'] as const
-const DOMESTIC_PROXY_SERVER_NAMESERVERS = [
-  '223.5.5.5',
-  '119.29.29.29',
-  'tls://223.5.5.5'
-] as const
+const DOMESTIC_PROXY_SERVER_NAMESERVERS = ['223.5.5.5', '119.29.29.29', 'tls://223.5.5.5'] as const
 
 /** nameserver-policy bypasses fallback; strip overseas domains from subscription overlays. */
 const STRIP_NAMESERVER_POLICY_DOMAINS = [
@@ -223,6 +219,10 @@ export function ensureDnsBootstrapResilience(profile: MihomoConfig): void {
   const cleanedDirect = stripOverseasPublicDns(dns['direct-nameserver'])
   dns['direct-nameserver'] =
     cleanedDirect.length > 0 ? cleanedDirect : [...DOMESTIC_TLS_BOOTSTRAP_NAMESERVERS]
+
+  // DIRECT 出站默认只查 direct-nameserver 而忽略 nameserver-policy；开启后公司内网域名才会走内网 DNS，
+  // 否则公共 DoT 对内部域名返回空答案，TUN 嗅探回域名后二次解析失败。
+  dns['direct-nameserver-follow-policy'] = true
 
   // 仅在订阅未配置 proxy-server-nameserver 时补全纯国内解析器；
   // 若订阅已自带私有 DoH（如 IP-literal DoH），绝不混入公共 DNS 并发抢答毒化节点解析。
