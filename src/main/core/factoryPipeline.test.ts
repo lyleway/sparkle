@@ -77,12 +77,19 @@ describe('factory: runtime config pipeline', () => {
         '📧 邮件专用',
         '__sparkle_mail_probe__',
         '🎯 agy 专用',
+        'stripe 专用',
         'Sparkle-台湾',
         'Sparkle-日本',
         'Sparkle-香港',
         GROUP
       ])
       assert.deepEqual(groupOf(config, '自动选择')?.use, ['sparkle-fast'])
+      assert.deepEqual(groupOf(config, 'stripe 专用')?.proxies, [
+        '自动选择',
+        'Sparkle-台湾',
+        'Sparkle-日本',
+        'Sparkle-香港'
+      ])
       assert.equal(rulesOf(config).at(-1), `MATCH,${GROUP}`)
     })
 
@@ -106,7 +113,7 @@ describe('factory: runtime config pipeline', () => {
         'stringify_runtime'
       ]
       assert.deepEqual(rig.steps().slice(0, -1), expected)
-      assert.equal(rig.steps().at(-1), 'done groups=12')
+      assert.equal(rig.steps().at(-1), 'done groups=13')
     })
 
     it('adds every built-in rule set around the subscription’s rules', async () => {
@@ -121,6 +128,7 @@ describe('factory: runtime config pipeline', () => {
         'DOMAIN-SUFFIX,koolearn.com,DIRECT',
         'DOMAIN-SUFFIX,gemini.google.com,gemini专用',
         'DOMAIN-SUFFIX,aistudio.google.com,gemini专用',
+        'DOMAIN-SUFFIX,stripe.com,stripe 专用',
         'DOMAIN,imap.gmail.com,📧 邮件专用',
         'PROCESS-PATH-REGEX,/Applications/Cursor-Latest\\.app/,🎯 Cursor Latest 专用',
         'PROCESS-PATH-REGEX,/Applications/Cursor3\\.app/,🎯 Cursor 3 专用',

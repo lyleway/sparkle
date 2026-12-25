@@ -10,6 +10,7 @@ import {
   LEGACY_CURSOR_DEDICATED_GROUP_NAME,
   MAIL_DEDICATED_GROUP_NAME,
   MAIL_PROBE_HIDDEN_GROUP_NAME,
+  STRIPE_DEDICATED_GROUP_NAME,
   prependCursorDedicatedDirectOption
 } from './cursorProxyGroup'
 import { HONG_KONG_FILTER_GROUP_NAME, ensureCustomProxyGroups } from './customProxyGroups'
@@ -83,6 +84,11 @@ describe('customProxyGroups', () => {
           type: 'select',
           proxies: ['stale-hk']
         },
+        {
+          name: STRIPE_DEDICATED_GROUP_NAME,
+          type: 'select',
+          proxies: ['stale-stripe']
+        },
         { name: '套餐组', type: 'select', proxies: ['SG-01'] }
       ]
     } as unknown as MihomoConfig
@@ -100,6 +106,7 @@ describe('customProxyGroups', () => {
       groupNames(profile).filter((name) => name === CURSOR_DEDICATED_GROUP_NAME).length,
       1
     )
+    assert.ok(!groupNames(profile).includes(STRIPE_DEDICATED_GROUP_NAME))
   })
 
   it('builds Grok group as select over the verified provider (app probe picks one)', () => {

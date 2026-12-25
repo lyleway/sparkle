@@ -9,6 +9,7 @@ import {
 import {
   GROUP,
   groupNames,
+  groupOf,
   loadFactoryRig,
   rulesOf,
   subscription,
@@ -156,10 +157,17 @@ describe('factory: 专用组开关', () => {
       '🎯 Cursor Latest 专用',
       '🎯 Cursor 3 专用',
       '__sparkle_mail_probe__',
+      'stripe 专用',
       'Sparkle-台湾',
       'Sparkle-日本',
       'Sparkle-香港',
       GROUP
+    ])
+    assert.deepEqual(groupOf(config, 'stripe 专用')?.proxies, [
+      AUTO_SELECT,
+      'Sparkle-台湾',
+      'Sparkle-日本',
+      'Sparkle-香港'
     ])
     assert.deepEqual(config.listeners, [
       {

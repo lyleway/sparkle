@@ -1,6 +1,10 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
-import { CURSOR_DEDICATED_GROUP_NAME, GROK_DEDICATED_GROUP_NAME } from './cursorProxyGroup'
+import {
+  CURSOR_DEDICATED_GROUP_NAME,
+  GROK_DEDICATED_GROUP_NAME,
+  STRIPE_DEDICATED_GROUP_NAME
+} from './cursorProxyGroup'
 import { HONG_KONG_FILTER_GROUP_NAME } from './customProxyGroups'
 import {
   collectSubscriptionGroupNames,
@@ -22,6 +26,7 @@ describe('profileGroupNormalize', () => {
         { name: CURSOR_DEDICATED_GROUP_NAME, type: 'select' },
         { name: HONG_KONG_FILTER_GROUP_NAME, type: 'select' },
         { name: GROK_DEDICATED_GROUP_NAME, type: 'url-test' },
+        { name: STRIPE_DEDICATED_GROUP_NAME, type: 'select' },
         { name: '香港专用', type: 'select' },
         { name: 'SDK DNS', type: 'select' }
       ]
@@ -35,6 +40,7 @@ describe('profileGroupNormalize', () => {
       'proxy-groups': [
         { name: CURSOR_DEDICATED_GROUP_NAME, type: 'select' },
         { name: HONG_KONG_FILTER_GROUP_NAME, type: 'select' },
+        { name: STRIPE_DEDICATED_GROUP_NAME, type: 'select' },
         { name: 'SDK DNS', type: 'select' },
         { name: '🚀 节点选择', type: 'select', proxies: [CURSOR_DEDICATED_GROUP_NAME] },
         { name: '🌍 国外媒体', type: 'select', proxies: [CURSOR_DEDICATED_GROUP_NAME] }
@@ -46,6 +52,7 @@ describe('profileGroupNormalize', () => {
     assert.deepEqual(groupNames(profile), [
       CURSOR_DEDICATED_GROUP_NAME,
       HONG_KONG_FILTER_GROUP_NAME,
+      STRIPE_DEDICATED_GROUP_NAME,
       'SDK DNS'
     ])
   })

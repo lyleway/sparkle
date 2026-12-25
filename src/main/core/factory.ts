@@ -24,6 +24,7 @@
 //         regionalAutoSelectGroupsCore::buildProxyCatalog (POS: 地区 url-test 组构建) ·
 //         runtimeConfigSanitize::cleanProfile/dedupeProxyGroupProviderUse (POS: 配置清洗层) ·
 //         sparkleProviderFiles::writeSparkleProviderFiles (POS: sparkle provider 文件层) ·
+//         stripeDedicatedGroup::ensureStripeDedicatedGroup/refreshStripeDedicatedGroupMembers (POS: stripe 专用出口组) ·
 //         utils/dirs::mihomoProfileWorkDir/mihomoWorkConfigPath/mihomoWorkDir (POS: 应用目录与路径常量) ·
 //         utils/log::appendAppLog (POS: 应用日志与内核日志) ·
 //         utils/merge::deepMerge (POS: 对象深合并) ·
@@ -31,7 +32,7 @@
 //         utils/yaml::parseYaml/stringifyYaml (POS: YAML 解析与序列化) ·
 //         vlessVisionMuxGuardCore::applyVlessVisionMuxGuard/summarizeVlessVisionMuxGuard (POS: VLESS Vision 与 mux 互斥防护)
 // [OUTPUT] generateProfile: 生成 work/config.yaml · loadRuntimeConfigFromDisk · hydrateRuntimeConfigFromDiskIfEmpty · getRuntimeConfig(Str) · getRawProfileStr · getCurrentProfileStr · getOverrideProfileStr
-// [POS] runtime 配置生成流水线的编排与落盘：覆写 → 节点 provider 与基础配置 → Vision 防护 → Sparkle 分组与专用流量规则 → 规则目标修复 → 自动选路组 → Cursor 稳定池 → 分组排序与成员清理 → provider 文件 → Cursor / 公司直连规则、DNS 与 fake-ip 完整性 → agy 与地区组流量规则 → 国内直连基线 → 兜底 `MATCH` → QUIC 阻断 → DNS/内网路由不变量守卫 → 序列化写盘；每一步职责在各自模块；四个可开关专用组的开关在一次生成开头只读一次，基础配置、分组注入与 provider 文件写入共用这一份，避免出现悬空引用。
+// [POS] runtime 配置生成流水线的编排与落盘：覆写 → 节点 provider 与基础配置 → Vision 防护 → Sparkle 分组与专用流量规则 → 规则目标修复 → 自动选路组 → stripe 专用成员刷新 → Cursor 稳定池 → 分组排序与成员清理 → provider 文件 → Cursor / 公司直连规则、DNS 与 fake-ip 完整性 → agy 与地区组流量规则 → 国内直连基线 → 兜底 `MATCH` → QUIC 阻断 → DNS/内网路由不变量守卫 → 序列化写盘；每一步职责在各自模块；四个可开关专用组的开关在一次生成开头只读一次，基础配置、分组注入与 provider 文件写入共用这一份，避免出现悬空引用。
 
 import {
   getControledMihomoConfig,
@@ -56,6 +57,10 @@ import {
   rewriteMissingRuleProxyGroupTargets
 } from './profileGroupNormalize'
 import { ensureCustomProxyGroups } from './customProxyGroups'
+import {
+  ensureStripeDedicatedGroup,
+  refreshStripeDedicatedGroupMembers
+} from './stripeDedicatedGroup'
 import { resolveDedicatedGroupSwitches } from './dedicatedGroups'
 import { ensureCnDirectBaseline } from './cnDirectBaseline'
 import {
@@ -257,6 +262,7 @@ async function generateProfileImpl(): Promise<void> {
     dedicatedSwitches,
     providerProfileId
   )
+  ensureStripeDedicatedGroup(profile)
   injectDedicatedTrafficRules(profile)
   injectMailTrafficRules(profile)
   if (legacyCursorGroupMigrated && !cursorDedicatedGroupRenameNotified) {
@@ -283,6 +289,7 @@ async function generateProfileImpl(): Promise<void> {
     leafProxyCatalog,
     regionPriority: resolveEffectiveRegionPriority(proxySwitchPriority)
   })
+  refreshStripeDedicatedGroupMembers(profile)
   await logGenerateProfileStep('auto_switch_groups', stepStartedAtMs)
   // 池只在 Cursor 规则生效时有意义；成员来自池维护流程落盘的状态，状态属于别的订阅时为空
   const stablePoolNodeNames = cursorBidiOptimize

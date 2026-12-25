@@ -17,7 +17,8 @@ import {
   GROK_DEDICATED_GROUP_NAME,
   LEGACY_CURSOR_DEDICATED_GROUP_NAMES,
   MAIL_DEDICATED_GROUP_NAME,
-  MAIL_PROBE_HIDDEN_GROUP_NAME
+  MAIL_PROBE_HIDDEN_GROUP_NAME,
+  STRIPE_DEDICATED_GROUP_NAME
 } from './cursorProxyGroup'
 import { DEDICATED_GROUPS, DEDICATED_GROUP_IDS, type DedicatedGroupId } from './dedicatedGroups'
 
@@ -39,7 +40,8 @@ describe('resolveGroupRole', () => {
       [GEMINI_DEDICATED_GROUP_NAME, 'probe-dedicated'],
       [MAIL_DEDICATED_GROUP_NAME, 'probe-dedicated'],
       [AGY_DEDICATED_GROUP_NAME, 'probe-dedicated'],
-      [MAIL_PROBE_HIDDEN_GROUP_NAME, 'probe-dedicated']
+      [MAIL_PROBE_HIDDEN_GROUP_NAME, 'probe-dedicated'],
+      [STRIPE_DEDICATED_GROUP_NAME, 'dedicated-selector']
     ]
     for (const [name, role] of expectations) {
       for (const type of [undefined, 'select', 'url-test', 'URLTest', 'fallback']) {
@@ -83,6 +85,7 @@ describe('resolveGroupPolicy', () => {
       [CURSOR_DEDICATED_GROUP_NAME, 'fallback', false],
       [GROK_DEDICATED_GROUP_NAME, 'select', false],
       [MAIL_DEDICATED_GROUP_NAME, 'fallback', false],
+      [STRIPE_DEDICATED_GROUP_NAME, 'select', false],
       ['🚀 节点选择', 'select', false],
       ['订阅自动', 'url-test', false]
     ]
@@ -104,7 +107,8 @@ describe('resolveGroupPolicy', () => {
       GROK_DEDICATED_GROUP_NAME,
       MAIL_DEDICATED_GROUP_NAME,
       AGY_DEDICATED_GROUP_NAME,
-      MAIL_PROBE_HIDDEN_GROUP_NAME
+      MAIL_PROBE_HIDDEN_GROUP_NAME,
+      STRIPE_DEDICATED_GROUP_NAME
     ]) {
       assert.equal(resolveGroupPolicy({ name, type: 'select' }).acceptsAutoSwitchRefs, false, name)
     }
@@ -124,6 +128,7 @@ describe('resolveGroupPolicy', () => {
       [MAIL_DEDICATED_GROUP_NAME, 'fallback', true],
       [GROK_DEDICATED_GROUP_NAME, 'select', true],
       [AGY_DEDICATED_GROUP_NAME, 'select', true],
+      [STRIPE_DEDICATED_GROUP_NAME, 'select', false],
       ['🚀 节点选择', 'select', false],
       ['订阅自动', 'url-test', false]
     ]
@@ -178,7 +183,8 @@ describe('group name coverage', () => {
       'GROK_DEDICATED_GROUP_NAME',
       'GEMINI_DEDICATED_GROUP_NAME',
       'MAIL_DEDICATED_GROUP_NAME',
-      'AGY_DEDICATED_GROUP_NAME'
+      'AGY_DEDICATED_GROUP_NAME',
+      'STRIPE_DEDICATED_GROUP_NAME'
     ]) {
       assert.ok(names.includes(expected), `scan lost ${expected}`)
     }

@@ -32,7 +32,7 @@ describe('customProxyGroups · 香港组', () => {
     const hkGroup = (profile['proxy-groups'] as { name: string }[]).find(
       (group) => group.name === HONG_KONG_FILTER_GROUP_NAME
     )
-    // HK 组按规则路由 x.com/Stripe，探针 = x.com（它实际承载的流量）。
+    // HK 组按规则路由 x.com，探针 = x.com（它实际承载的流量）。
     assert.deepEqual(hkGroup, {
       name: HONG_KONG_FILTER_GROUP_NAME,
       type: 'url-test',

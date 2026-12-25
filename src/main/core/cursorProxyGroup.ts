@@ -64,6 +64,9 @@ export const GEMINI_DEDICATED_GROUP_NAME = DEDICATED_GROUPS.gemini.name
 /** Antigravity / Code Assist（cloudcode-pa）专用出口组：只收真实 agy 请求验证通过的节点。 */
 export const AGY_DEDICATED_GROUP_NAME = DEDICATED_GROUPS.agy.name
 
+/** Stripe 专用出口组：select，手动选择 自动选择 / Sparkle-<地区> 组。 */
+export const STRIPE_DEDICATED_GROUP_NAME = 'stripe 专用' as const
+
 export const GENERAL_PROXY_GROUP_NAME = '🚀 节点选择' as const
 
 export const GENERAL_PROXY_GROUP_NAMES = [GENERAL_PROXY_GROUP_NAME, AUTO_SELECT_GROUP_NAME] as const
@@ -84,7 +87,7 @@ export const GEMINI_REACHABILITY_PROBE_URL = 'https://gemini.google.com' as cons
 export const AUTO_SELECT_DELAY_TEST_URL = 'https://chatgpt.com' as const
 /** Grok 专用组探针：Cloudflare 对不可信出口回 403 challenge，只有 200 才代表真能打开 Grok。 */
 export const GROK_DELAY_TEST_URL = 'https://grok.com' as const
-/** Hong Kong url-test group serves X/Twitter/Stripe — probe X, the traffic it actually carries. */
+/** Hong Kong url-test group serves X/Twitter — probe X, the traffic it actually carries. */
 export const HONG_KONG_DELAY_TEST_URL = 'https://x.com' as const
 /** Mail dedicated url-test group measures RTT among IMAPS/SMTPS-verified nodes. */
 export const MAIL_DELAY_TEST_URL = 'https://mail.google.com' as const
@@ -115,6 +118,10 @@ export function isSparkleAutoSelectSubGroup(groupName: string): boolean {
 
 export function isHongKongFilterGroupName(groupName: string): boolean {
   return groupName === 'Sparkle-香港' || groupName === '🇭🇰 香港节点'
+}
+
+export function isStripeDedicatedGroupName(groupName: string): boolean {
+  return groupName === STRIPE_DEDICATED_GROUP_NAME
 }
 
 export function isGrokDedicatedGroupName(groupName: string): boolean {

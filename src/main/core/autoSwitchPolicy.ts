@@ -13,7 +13,8 @@ import {
   isHongKongFilterGroupName,
   isMailDedicatedGroupName,
   isMailProbeHiddenGroupName,
-  isSparkleAutoSelectSubGroup
+  isSparkleAutoSelectSubGroup,
+  isStripeDedicatedGroupName
 } from './cursorProxyGroup'
 
 export type GroupRole =
@@ -25,6 +26,8 @@ export type GroupRole =
   | 'cursor-dedicated'
   /** 邮件 / grok / agy 专用、gemini专用及邮件探测隐藏组：节点由各自的应用层探测选定（agy 与 gemini 另按内核的拨号失败告警核实出口是否失联或降级，agy 还按真实请求的传输失败处置卡死）。 */
   | 'probe-dedicated'
+  /** stripe 专用：手动在 自动选择 / Sparkle-<地区> 之间选择出口，自身不探测也不自动切换。 */
+  | 'dedicated-selector'
   /** 订阅自带的手动选择组：把自动选路组追加为可选成员，节点由用户选。 */
   | 'subscription-select'
   /** 订阅自带的 url-test / fallback / load-balance 等自动组：保持内核原生行为。 */
@@ -44,6 +47,7 @@ const GROUP_POLICY: Readonly<Record<GroupRole, GroupPolicy>> = {
   'regional-auto': { failover: true, acceptsAutoSwitchRefs: false, qualityGuard: true },
   'cursor-dedicated': { failover: false, acceptsAutoSwitchRefs: false, qualityGuard: false },
   'probe-dedicated': { failover: false, acceptsAutoSwitchRefs: false, qualityGuard: true },
+  'dedicated-selector': { failover: false, acceptsAutoSwitchRefs: false, qualityGuard: false },
   'subscription-select': { failover: false, acceptsAutoSwitchRefs: true, qualityGuard: false },
   'subscription-managed': { failover: false, acceptsAutoSwitchRefs: false, qualityGuard: false }
 }
@@ -70,6 +74,9 @@ export function resolveGroupRole(group: { name: string; type?: string }): GroupR
   }
   if (isCursorDedicatedGroupName(name)) {
     return 'cursor-dedicated'
+  }
+  if (isStripeDedicatedGroupName(name)) {
+    return 'dedicated-selector'
   }
   if (isSparkleAutoSelectSubGroup(name) || isHongKongFilterGroupName(name)) {
     return 'regional-auto'

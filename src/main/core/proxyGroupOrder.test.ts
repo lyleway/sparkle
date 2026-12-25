@@ -7,7 +7,8 @@ import {
   GEMINI_DEDICATED_GROUP_NAME,
   GROK_DEDICATED_GROUP_NAME,
   MAIL_DEDICATED_GROUP_NAME,
-  MAIL_PROBE_HIDDEN_GROUP_NAME
+  MAIL_PROBE_HIDDEN_GROUP_NAME,
+  STRIPE_DEDICATED_GROUP_NAME
 } from './cursorProxyGroup'
 import { orderProxyGroups } from './proxyGroupOrder'
 
@@ -26,6 +27,7 @@ describe('proxyGroupOrder', () => {
         group('🚀 节点选择'),
         group('Sparkle-台湾'),
         group(AGY_DEDICATED_GROUP_NAME),
+        group(STRIPE_DEDICATED_GROUP_NAME),
         group('🐟 漏网之鱼'),
         group(AUTO_SELECT_GROUP_NAME),
         group(CURSOR_DEDICATED_GROUP_NAME),
@@ -45,6 +47,7 @@ describe('proxyGroupOrder', () => {
       GEMINI_DEDICATED_GROUP_NAME,
       MAIL_DEDICATED_GROUP_NAME,
       AGY_DEDICATED_GROUP_NAME,
+      STRIPE_DEDICATED_GROUP_NAME,
       'Sparkle-台湾',
       'Sparkle-香港',
       '🚀 节点选择',

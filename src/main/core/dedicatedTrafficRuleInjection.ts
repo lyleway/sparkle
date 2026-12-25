@@ -1,17 +1,21 @@
-// [INPUT] cursorProxyGroup::GEMINI_DEDICATED_GROUP_NAME/GROK_DEDICATED_GROUP_NAME (POS: Sparkle 分组名常量与判定谓词) ·
+// [INPUT] cursorProxyGroup::GEMINI_DEDICATED_GROUP_NAME/GROK_DEDICATED_GROUP_NAME/STRIPE_DEDICATED_GROUP_NAME (POS: Sparkle 分组名常量与判定谓词) ·
 //         customProxyGroups::HONG_KONG_FILTER_GROUP_NAME (POS: Sparkle 自有分组注入) ·
 //         regionalAutoSelectGroupsCore::buildRegionalAutoSelectGroupName (POS: 地区 url-test 组构建)
-// [OUTPUT] injectDedicatedTrafficRules: X / Twitter / Stripe → Sparkle-香港，grok.com → grok 专用，Gemini 域名 → gemini专用 ·
+// [OUTPUT] injectDedicatedTrafficRules: X / Twitter → Sparkle-香港，Stripe → stripe 专用，grok.com → grok 专用，Gemini 域名 → gemini专用 ·
 //          injectRegionTrafficRules: muse.ai → Sparkle-美国（调用点必须在地区组生成之后） ·
 //          GEMINI_TRAFFIC_RULE_BASES: Gemini 专用流量规则基准清单
-// [POS] 香港、grok、Gemini 与地区组专用流量的前置规则：对应分组存在才注入，已有同文规则不重复，排在订阅的节点选择 / OpenAI 规则之前；
+// [POS] stripe、香港、grok、Gemini 与地区组专用流量的前置规则：对应分组存在才注入，已有同文规则不重复，排在订阅的节点选择 / OpenAI 规则之前；
 //       地区组由自动选路步骤生成、晚于其余专用组，所以地区规则单独一个入口，由流水线在地区组生成之后调用。
 
-import { GEMINI_DEDICATED_GROUP_NAME, GROK_DEDICATED_GROUP_NAME } from './cursorProxyGroup'
+import {
+  GEMINI_DEDICATED_GROUP_NAME,
+  GROK_DEDICATED_GROUP_NAME,
+  STRIPE_DEDICATED_GROUP_NAME
+} from './cursorProxyGroup'
 import { HONG_KONG_FILTER_GROUP_NAME } from './customProxyGroups'
 import { buildRegionalAutoSelectGroupName } from './regionalAutoSelectGroupsCore'
 
-/** X / Twitter / Stripe — routed to the HK url-test group. */
+/** X / Twitter — routed to the HK url-test group. */
 const HONG_KONG_TRAFFIC_RULE_BASES = [
   'DOMAIN-SUFFIX,x.com',
   'DOMAIN-KEYWORD,twitter',
@@ -19,12 +23,14 @@ const HONG_KONG_TRAFFIC_RULE_BASES = [
   'DOMAIN-SUFFIX,t.co',
   'DOMAIN-SUFFIX,twimg.co',
   'DOMAIN-SUFFIX,twimg.com',
-  'DOMAIN-SUFFIX,twimg.org',
-  'DOMAIN-SUFFIX,stripe.com'
+  'DOMAIN-SUFFIX,twimg.org'
 ] as const
 
 /** Grok web app — routed to the group that only accepts nodes returning HTTP 200. */
 const GROK_TRAFFIC_RULE_BASES = ['DOMAIN-SUFFIX,grok.com'] as const
+
+/** Stripe — routed to the selectable Stripe group (自动选择 + Sparkle region groups). */
+const STRIPE_TRAFFIC_RULE_BASES = ['DOMAIN-SUFFIX,stripe.com'] as const
 
 /**
  * Gemini 网页端、AI Studio 及其全套会话/生成后端与静态资源 — routed to the region-verified Gemini group.
@@ -94,6 +100,7 @@ function prependTrafficRules(
 }
 
 export function injectDedicatedTrafficRules(profile: MihomoConfig): void {
+  prependTrafficRules(profile, STRIPE_TRAFFIC_RULE_BASES, STRIPE_DEDICATED_GROUP_NAME)
   prependTrafficRules(profile, HONG_KONG_TRAFFIC_RULE_BASES, HONG_KONG_FILTER_GROUP_NAME)
   prependTrafficRules(profile, GROK_TRAFFIC_RULE_BASES, GROK_DEDICATED_GROUP_NAME)
   prependTrafficRules(profile, GEMINI_TRAFFIC_RULE_BASES, GEMINI_DEDICATED_GROUP_NAME)

@@ -6,7 +6,7 @@
 //         sparkleGrokProviderCore::GROK_NODE_PROVIDER_ID (POS: grok provider 与快照) ·
 //         sparkleMailProviderCore::buildMailGroupConfig/buildMailProbeHiddenGroupConfig/ensureMailProbeListener (POS: 邮件 provider 与分组配置)
 // [OUTPUT] HONG_KONG_FILTER_GROUP_NAME · ensureCustomProxyGroups: 注入 / 刷新 Sparkle 自有分组
-// [POS] Sparkle 自有分组注入：`🎯 Cursor 专用`、`Sparkle-香港`、`grok 专用`、`gemini专用`、`📧 邮件专用`、隐藏探测组与 `🎯 agy 专用` 放在订阅分组之前（grok / gemini / 邮件 / agy 四个专用组按 `DedicatedGroupSwitches` 开关注入，关闭即不注入；隐藏探测组为探测通道，常驻）；订阅自带分组原样保留，并迁移指向旧 Cursor 组名的引用与规则。
+// [POS] Sparkle 自有分组注入：`🎯 Cursor 专用`、`Sparkle-香港`、`grok 专用`、`gemini专用`、`📧 邮件专用`、隐藏探测组与 `🎯 agy 专用` 放在订阅分组之前（grok / gemini / 邮件 / agy 四个专用组按 `DedicatedGroupSwitches` 开关注入，关闭即不注入；隐藏探测组为探测通道，常驻；`stripe 专用` 由 `stripeDedicatedGroup` 建组，此处按注入名单去掉订阅同名副本）；订阅自带分组原样保留，并迁移指向旧 Cursor 组名的引用与规则。
 
 import {
   CURSOR_DEDICATED_GROUP_NAMES,
@@ -17,7 +17,8 @@ import {
   HONG_KONG_DELAY_TEST_URL,
   GROK_DEDICATED_GROUP_NAME,
   MAIL_DEDICATED_GROUP_NAME,
-  MAIL_PROBE_HIDDEN_GROUP_NAME
+  MAIL_PROBE_HIDDEN_GROUP_NAME,
+  STRIPE_DEDICATED_GROUP_NAME
 } from './cursorProxyGroup'
 import {
   migrateLegacyCursorDedicatedGroupReferences,
@@ -44,7 +45,8 @@ const SPARKLE_INJECTED_GROUP_NAMES = new Set<string>([
   GEMINI_DEDICATED_GROUP_NAME,
   MAIL_DEDICATED_GROUP_NAME,
   MAIL_PROBE_HIDDEN_GROUP_NAME,
-  AGY_DEDICATED_GROUP_NAME
+  AGY_DEDICATED_GROUP_NAME,
+  STRIPE_DEDICATED_GROUP_NAME
 ])
 
 /** mihomo provider filter — Hong Kong leaf nodes (provider mode). */
@@ -132,7 +134,7 @@ function buildHongKongGroupConfig(
   leafNames: string[],
   profileId: string | undefined
 ): ProxyGroupConfig | null {
-  // 香港组按规则路由 x.com / Stripe 流量，必须自动挑延迟最低的活节点——
+  // 香港组按规则路由 x.com 流量，必须自动挑延迟最低的活节点——
   // select 组会永远钉在第一个成员（哪怕超时），因此这里必须是 url-test（支持手动固定）。
   if (profileId) {
     return {

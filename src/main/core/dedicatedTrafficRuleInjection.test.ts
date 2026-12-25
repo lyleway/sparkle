@@ -1,6 +1,10 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
-import { GEMINI_DEDICATED_GROUP_NAME, GROK_DEDICATED_GROUP_NAME } from './cursorProxyGroup'
+import {
+  GEMINI_DEDICATED_GROUP_NAME,
+  GROK_DEDICATED_GROUP_NAME,
+  STRIPE_DEDICATED_GROUP_NAME
+} from './cursorProxyGroup'
 import { HONG_KONG_FILTER_GROUP_NAME } from './customProxyGroups'
 import {
   GEMINI_TRAFFIC_RULE_BASES,
@@ -10,15 +14,17 @@ import {
 import { buildRegionalAutoSelectGroupName } from './regionalAutoSelectGroupsCore'
 
 describe('dedicatedTrafficRuleInjection', () => {
-  it('prepends Grok rule to Grok group and X/Stripe rules to HK group', () => {
+  it('prepends Grok rule to Grok group, X/Twitter rules to HK group and Stripe rule to the Stripe group', () => {
     const profile = {
       'proxy-groups': [
         { name: HONG_KONG_FILTER_GROUP_NAME, type: 'url-test' },
-        { name: GROK_DEDICATED_GROUP_NAME, type: 'url-test' }
+        { name: GROK_DEDICATED_GROUP_NAME, type: 'url-test' },
+        { name: STRIPE_DEDICATED_GROUP_NAME, type: 'select' }
       ],
       rules: [
         'DOMAIN-SUFFIX,x.com,🚀 节点选择',
         'DOMAIN-SUFFIX,grok.com,🤖 OpenAI',
+        'DOMAIN-SUFFIX,stripe.com,🚀 节点选择',
         'DOMAIN-SUFFIX,example.com,DIRECT'
       ]
     } as unknown as MihomoConfig
@@ -29,12 +35,39 @@ describe('dedicatedTrafficRuleInjection', () => {
     assert.equal(rules[0], `DOMAIN-SUFFIX,grok.com,${GROK_DEDICATED_GROUP_NAME}`)
     assert.ok(rules.includes(`DOMAIN-SUFFIX,x.com,${HONG_KONG_FILTER_GROUP_NAME}`))
     assert.ok(rules.includes(`DOMAIN-KEYWORD,twitter,${HONG_KONG_FILTER_GROUP_NAME}`))
-    assert.ok(rules.includes(`DOMAIN-SUFFIX,stripe.com,${HONG_KONG_FILTER_GROUP_NAME}`))
+    assert.ok(
+      !rules.some((rule) => rule.includes('stripe') && rule.endsWith(HONG_KONG_FILTER_GROUP_NAME))
+    )
+    assert.ok(rules.includes(`DOMAIN-SUFFIX,stripe.com,${STRIPE_DEDICATED_GROUP_NAME}`))
     assert.equal(rules.at(-1), 'DOMAIN-SUFFIX,example.com,DIRECT')
     assert.ok(
       rules.indexOf(`DOMAIN-SUFFIX,x.com,${HONG_KONG_FILTER_GROUP_NAME}`) <
         rules.indexOf('DOMAIN-SUFFIX,x.com,🚀 节点选择')
     )
+    assert.ok(
+      rules.indexOf(`DOMAIN-SUFFIX,stripe.com,${STRIPE_DEDICATED_GROUP_NAME}`) <
+        rules.indexOf('DOMAIN-SUFFIX,stripe.com,🚀 节点选择')
+    )
+  })
+
+  it('leaves Stripe on the subscription rules while the Stripe group is absent', () => {
+    const profile = {
+      'proxy-groups': [{ name: HONG_KONG_FILTER_GROUP_NAME, type: 'url-test' }],
+      rules: ['DOMAIN-SUFFIX,stripe.com,🚀 节点选择']
+    } as unknown as MihomoConfig
+
+    injectDedicatedTrafficRules(profile)
+
+    assert.deepEqual(profile.rules, [
+      `DOMAIN-SUFFIX,x.com,${HONG_KONG_FILTER_GROUP_NAME}`,
+      `DOMAIN-KEYWORD,twitter,${HONG_KONG_FILTER_GROUP_NAME}`,
+      `DOMAIN-SUFFIX,twitter.com,${HONG_KONG_FILTER_GROUP_NAME}`,
+      `DOMAIN-SUFFIX,t.co,${HONG_KONG_FILTER_GROUP_NAME}`,
+      `DOMAIN-SUFFIX,twimg.co,${HONG_KONG_FILTER_GROUP_NAME}`,
+      `DOMAIN-SUFFIX,twimg.com,${HONG_KONG_FILTER_GROUP_NAME}`,
+      `DOMAIN-SUFFIX,twimg.org,${HONG_KONG_FILTER_GROUP_NAME}`,
+      'DOMAIN-SUFFIX,stripe.com,🚀 节点选择'
+    ])
   })
 
   it('prepends Gemini domains to the gemini group ahead of subscription rules', () => {
