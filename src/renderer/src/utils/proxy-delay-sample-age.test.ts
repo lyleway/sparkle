@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import {
   formatClockHms,
+  formatCursorProbeTimeoutCaption,
   formatFlakyDelayCaption,
   formatFlakyDelayTooltip,
   formatProxyDelaySampleAge,
@@ -55,6 +56,11 @@ describe('proxyDelaySampleAge', () => {
     assert.equal(formatFlakyDelayCaption('2026-07-01T10:05:10.000Z', now), '<1分前超时')
     assert.equal(formatFlakyDelayCaption('2026-07-01T09:50:00.000Z', now), '15分前超时')
     assert.equal(formatFlakyDelayCaption(undefined, now), undefined)
+  })
+
+  it('labels Cursor probe timeouts explicitly instead of generic business disconnect wording', () => {
+    assert.equal(formatCursorProbeTimeoutCaption('4分前'), '4分前探针超时')
+    assert.equal(formatCursorProbeTimeoutCaption(undefined), '探针超时')
   })
 
   it('derives tooltip status strictly from the latest verdict without contradiction', () => {

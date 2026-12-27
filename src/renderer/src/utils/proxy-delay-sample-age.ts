@@ -89,6 +89,11 @@ export function formatFlakyDelayCaption(
   return age ? `${age}超时` : undefined
 }
 
+/** Cursor 专用组延迟探针超时的卡片副标：明确写出「探针超时」，避免与业务断连混淆。 */
+export function formatCursorProbeTimeoutCaption(age: string | undefined): string {
+  return age ? `${age}探针超时` : '探针超时'
+}
+
 /** 「不稳定」状态的悬停提示：同时给出最新超时时刻与上次成功时刻及延迟，彻底消除先后歧义。 */
 export function formatFlakyDelayTooltip(
   lastSuccessDelay: number,

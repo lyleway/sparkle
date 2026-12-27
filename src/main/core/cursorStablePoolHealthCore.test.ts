@@ -12,7 +12,8 @@ import {
   CURSOR_HEALTH_SETTLE_MS,
   CURSOR_HEALTH_WINDOW_MS,
   formatContinuousDuration,
-  sortPoolMembersByEvidence
+  sortPoolMembersByEvidence,
+  withPoolDeadStrikes
 } from './cursorStablePoolHealthCore'
 
 const START = 1_700_000_000_000
@@ -302,6 +303,34 @@ describe('createCursorPoolHealthTracker', () => {
       upperBound: 0.03
     })
     assert.equal(sortPoolMembersByEvidence([KR_01, SG, KR_HY2], withBad).at(-1), KR_01)
+  })
+})
+
+describe('withPoolDeadStrikes', () => {
+  it('attaches deadStrikes and threshold only to status entries whose originalName is a pool member', () => {
+    const status: CursorPoolStatusMap = {
+      '🎯 Cursor 主专用': {
+        activeNode: poolNodeNameOf('台湾-优化'),
+        originalName: '台湾-优化',
+        sinceMs: 1
+      },
+      '🎯 Cursor Latest 专用': {
+        activeNode: poolNodeNameOf('韩国KR-HY2'),
+        originalName: '韩国KR-HY2',
+        sinceMs: 2
+      },
+      '🎯 Cursor 3 专用': { activeNode: '', originalName: '', sinceMs: 0 }
+    }
+    const next = withPoolDeadStrikes(status, [{ name: '台湾-优化', deadStrikes: 2 }], 3)
+    assert.deepEqual(next['🎯 Cursor 主专用'], {
+      ...status['🎯 Cursor 主专用'],
+      deadStrikes: 2,
+      deadStrikesToEvict: 3
+    })
+    assert.deepEqual(next['🎯 Cursor Latest 专用'], status['🎯 Cursor Latest 专用'])
+    assert.deepEqual(next['🎯 Cursor 3 专用'], status['🎯 Cursor 3 专用'])
+    // 纯函数不得改写输入快照
+    assert.equal(status['🎯 Cursor 主专用'].deadStrikes, undefined)
   })
 })
 

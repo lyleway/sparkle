@@ -274,8 +274,22 @@ export function registerIpcMainHandlers(): void {
   )
   ipcMain.handle('getCursorPoolStatus', () =>
     ipcErrorWrapper(async () => {
-      const { getCursorPoolStatus } = await import('../core/cursorStablePoolHealthRuntime')
-      return getCursorPoolStatus()
+      const [
+        { getCursorPoolStatus },
+        { withPoolDeadStrikes },
+        { loadCursorStablePoolState },
+        poolState
+      ] = await Promise.all([
+        import('../core/cursorStablePoolHealthRuntime'),
+        import('../core/cursorStablePoolHealthCore'),
+        import('../core/cursorStablePoolStore'),
+        import('../core/cursorStablePoolState')
+      ])
+      const status = getCursorPoolStatus()
+      const state = await loadCursorStablePoolState().catch(() => undefined)
+      return state
+        ? withPoolDeadStrikes(status, state.members, poolState.DEAD_STRIKES_TO_EVICT)
+        : status
     })()
   )
   ipcMain.handle('mihomoProxyProviders', ipcErrorWrapper(mihomoProxyProviders))

@@ -1,6 +1,6 @@
 // [INPUT] cursorNodeEvidenceCore::sortByEvidence/NodeEvidence (POS: 节点稳定度台账证据排序纯逻辑) ·
 //         cursorStablePoolCore::originalNodeNameOf (POS: Cursor 稳定池的纯逻辑)
-// [OUTPUT] CURSOR_HEALTH_SETTLE_MS · CURSOR_HEALTH_WINDOW_MS · CURSOR_HEALTH_DIAL_BURST_WINDOW_MS · CURSOR_HEALTH_DIAL_BURST_THRESHOLD · CURSOR_HEALTH_MIN_DEGRADED_FAILURES · CURSOR_HEALTH_FAST_PROBE_FAILURES · CURSOR_HEALTH_QUARANTINE_MS · CURSOR_HEALTH_JITTER_QUARANTINE_MS · CursorDegradedReason · CursorHealthVerdict · CursorActiveSnapshot · CursorPoolHealthTracker · sortPoolMembersByEvidence · createCursorPoolHealthTracker · formatContinuousDuration
+// [OUTPUT] CURSOR_HEALTH_SETTLE_MS · CURSOR_HEALTH_WINDOW_MS · CURSOR_HEALTH_DIAL_BURST_WINDOW_MS · CURSOR_HEALTH_DIAL_BURST_THRESHOLD · CURSOR_HEALTH_MIN_DEGRADED_FAILURES · CURSOR_HEALTH_FAST_PROBE_FAILURES · CURSOR_HEALTH_QUARANTINE_MS · CURSOR_HEALTH_JITTER_QUARANTINE_MS · CursorDegradedReason · CursorHealthVerdict · CursorActiveSnapshot · CursorPoolHealthTracker · sortPoolMembersByEvidence · createCursorPoolHealthTracker · formatContinuousDuration · withPoolDeadStrikes
 // [POS] Cursor 稳定池三组独立实时数据面自愈与连续运行时长纯逻辑（零 IO、零时钟、全内存）：
 //       1) 跟踪各 Cursor 专用组当前激活出口的连续在位起点（换节点或内核重置即归零）；
 //       2) 在站稳期（60s）后对内核拨号失败按 15 秒突发窗去重：单次突发 ≥ 2 条时立刻下发 `probe-now` 触发两轮独立复测（2–3 秒瞬抖零误切，真死秒切），
@@ -340,6 +340,24 @@ export function createCursorPoolHealthTracker(): CursorPoolHealthTracker {
     markSwitched,
     reset
   }
+}
+
+/** 把池状态里的连续判死轮次附加到各 Cursor 专用组激活节点状态（纯函数，不修改入参）。 */
+export function withPoolDeadStrikes(
+  status: CursorPoolStatusMap,
+  members: readonly { readonly name: string; readonly deadStrikes: number }[],
+  threshold: number
+): CursorPoolStatusMap {
+  const byName = new Map(members.map((member) => [member.name, member.deadStrikes]))
+  const result: CursorPoolStatusMap = {}
+  for (const [group, snapshot] of Object.entries(status)) {
+    const deadStrikes = snapshot.originalName ? byName.get(snapshot.originalName) : undefined
+    result[group] =
+      deadStrikes === undefined
+        ? snapshot
+        : { ...snapshot, deadStrikes, deadStrikesToEvict: threshold }
+  }
+  return result
 }
 
 /** 将连续运行时长（毫秒）格式化为紧凑可读文案：`<1m` / `12m` / `3h 20m` / `2d 5h`。 */

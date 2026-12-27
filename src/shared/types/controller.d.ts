@@ -296,6 +296,10 @@ interface CursorPoolStatus {
   failureRate?: number
   /** 台账稳定度分档（无记录时省略）。 */
   tier?: 'proven' | 'unknown' | 'bad'
+  /** 池状态里该成员连续判死轮次（无池记录时省略）。 */
+  deadStrikes?: number
+  /** 池状态里淘汰所需的连续判死轮次（无池记录时省略）。 */
+  deadStrikesToEvict?: number
 }
 
 /** 各 Cursor 专用组名 → 当前激活出口运行状态。 */

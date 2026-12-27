@@ -17,13 +17,20 @@ function formatClockTime(atMs: number): string {
 }
 
 function buildTooltip(status: CursorPoolStatus): string {
-  const since = `自 ${formatClockTime(status.sinceMs)} 起连续运行`
-  if (typeof status.attempts !== 'number' || status.attempts <= 0) {
-    return since
+  const parts = [`自 ${formatClockTime(status.sinceMs)} 起连续在位（未切换节点，不代表测速健康）`]
+  if (typeof status.deadStrikes === 'number' && typeof status.deadStrikesToEvict === 'number') {
+    parts.push(
+      status.deadStrikes > 0
+        ? `池内连续判死 ${status.deadStrikes}/${status.deadStrikesToEvict} 轮（达 ${status.deadStrikesToEvict} 轮淘汰）`
+        : `池内体检 0/${status.deadStrikesToEvict} 轮判死`
+    )
   }
-  const fails = status.failures ?? 0
-  const pct = ((status.failureRate ?? 0) * 100).toFixed(2)
-  return `${since} · 近期 ${status.attempts} 次 / ${fails} 失败 (${pct}%)`
+  if (typeof status.attempts === 'number' && status.attempts > 0) {
+    const fails = status.failures ?? 0
+    const pct = ((status.failureRate ?? 0) * 100).toFixed(2)
+    parts.push(`近期 ${status.attempts} 次 / ${fails} 失败 (${pct}%)`)
+  }
+  return parts.join(' · ')
 }
 
 const CursorUptimeBadge: React.FC<Props> = ({ status }) => {
@@ -32,8 +39,8 @@ const CursorUptimeBadge: React.FC<Props> = ({ status }) => {
   }
   const label = formatContinuousDuration(Date.now() - status.sinceMs)
   return (
-    <span className="ml-1.5 text-success-600 dark:text-success-400" title={buildTooltip(status)}>
-      · 连续 {label}
+    <span className="ml-1.5 text-foreground-500" title={buildTooltip(status)}>
+      · 在位 {label}
     </span>
   )
 }

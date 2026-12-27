@@ -9,12 +9,14 @@ import { formatUnknownErrorForUi } from '@renderer/utils/format-unknown-error'
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { FaMapPin } from 'react-icons/fa6'
 import {
+  formatCursorProbeTimeoutCaption,
   formatFlakyDelayCaption,
   formatFlakyDelayTooltip,
   formatProxyDelaySampleAge,
   formatProxyDelayTooltip
 } from '@renderer/utils/proxy-delay-sample-age'
 import { useSampleAgeNow } from '@renderer/hooks/use-sample-age-now'
+import { isCursorDedicatedGroupName } from '@sparkle-core/cursorProxyGroup'
 import { effectiveProxyDelay, judgeProxyForUrl } from '@sparkle-core/proxyDelayVerdictCore'
 import { resolveProxyTransport, type ProxyTransport } from '@sparkle-core/proxyTransportCore'
 import { mihomoUnfixedProxy } from '@renderer/utils/ipc'
@@ -71,6 +73,8 @@ interface ProxyDelayControlProps {
   loading: boolean
   /** 不稳定：最近一次失败但近期成功过，如实显示「超时」并同时标明超时时刻与上次成功样本。 */
   flaky: boolean
+  /** Cursor 专用组：延迟样本是 api2.cursor.sh 探针，文案明确写「探针超时」而非业务断连。 */
+  cursorProbe?: boolean
   onDelay: () => void
   buttonClassName: string
   textClassName?: string
@@ -83,6 +87,7 @@ const ProxyDelayControl: React.FC<ProxyDelayControlProps> = ({
   failedAt,
   loading,
   flaky,
+  cursorProbe = false,
   onDelay,
   buttonClassName,
   textClassName = 'text-xs'
@@ -90,16 +95,21 @@ const ProxyDelayControl: React.FC<ProxyDelayControlProps> = ({
   const ageNowMs = useSampleAgeNow(delay !== -1)
 
   const ageLabel = useMemo(() => {
+    if (cursorProbe && delay === 0) {
+      const age = formatProxyDelaySampleAge(flaky ? failedAt : sampleTime, ageNowMs, 'zh')
+      return formatCursorProbeTimeoutCaption(age)
+    }
     if (flaky) return formatFlakyDelayCaption(failedAt, ageNowMs)
     return delay === -1 ? undefined : formatProxyDelaySampleAge(sampleTime, ageNowMs, 'zh')
-  }, [ageNowMs, delay, failedAt, flaky, sampleTime])
-  const tooltip = useMemo(
-    () =>
-      flaky
-        ? formatFlakyDelayTooltip(historicalDelay ?? delay, sampleTime, failedAt, ageNowMs)
-        : formatProxyDelayTooltip(delay, sampleTime, ageNowMs, 'zh'),
-    [ageNowMs, delay, failedAt, flaky, historicalDelay, sampleTime]
-  )
+  }, [ageNowMs, cursorProbe, delay, failedAt, flaky, sampleTime])
+  const tooltip = useMemo(() => {
+    const base = flaky
+      ? formatFlakyDelayTooltip(historicalDelay ?? delay, sampleTime, failedAt, ageNowMs)
+      : formatProxyDelayTooltip(delay, sampleTime, ageNowMs, 'zh')
+    return cursorProbe && delay === 0 && base
+      ? `${base} · 延迟探针（api2.cursor.sh）样本，不代表实时业务状态`
+      : base
+  }, [ageNowMs, cursorProbe, delay, failedAt, flaky, historicalDelay, sampleTime])
 
   const button = (
     <Button
@@ -135,7 +145,9 @@ const ProxyDelayControl: React.FC<ProxyDelayControlProps> = ({
       )}
       {ageLabel ? (
         <span
-          className="text-[9px] text-foreground-400 leading-none mt-0.5 max-w-[56px] truncate"
+          className={`text-[9px] text-foreground-400 leading-none mt-0.5 truncate ${
+            cursorProbe && delay === 0 ? 'max-w-[84px]' : 'max-w-[56px]'
+          }`}
           title={tooltip}
         >
           {ageLabel}
@@ -177,6 +189,7 @@ const ProxyItem: React.FC<Props> = (props) => {
   const shouldShowGroupSelectedProxy =
     showGroupSelectedProxy && isGroup(proxy) && Boolean(proxy.now)
   const transport = isGroup(proxy) ? undefined : resolveProxyTransport(proxy.type)
+  const cursorProbe = isCursorDedicatedGroupName(group.name)
 
   const verdict = judgeProxyForUrl(isGroup(proxy) ? {} : proxy, probeUrl)
   const delay = effectiveProxyDelay(verdict)
@@ -385,6 +398,7 @@ const ProxyItem: React.FC<Props> = (props) => {
                       failedAt={delayFailedAt}
                       loading={loading}
                       flaky={flaky}
+                      cursorProbe={cursorProbe}
                       onDelay={onDelay}
                       buttonClassName="h-8 w-8 min-w-8 p-0 text-xs"
                     />
@@ -440,6 +454,7 @@ const ProxyItem: React.FC<Props> = (props) => {
                         failedAt={delayFailedAt}
                         loading={loading}
                         flaky={flaky}
+                        cursorProbe={cursorProbe}
                         onDelay={onDelay}
                         buttonClassName="h-full w-8 min-w-8 p-0 text-sm"
                         textClassName="text-sm"
