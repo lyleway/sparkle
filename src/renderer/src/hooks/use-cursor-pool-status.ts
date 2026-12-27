@@ -5,7 +5,7 @@
 import { useEffect, useState } from 'react'
 import { getCursorPoolStatus } from '@renderer/utils/ipc'
 
-const REFRESH_INTERVAL_MS = 60_000
+const REFRESH_INTERVAL_MS = 30_000
 
 const EMPTY_SNAPSHOT: CursorPoolSnapshot = { groups: {}, nodes: {} }
 

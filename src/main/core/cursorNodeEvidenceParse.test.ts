@@ -292,7 +292,8 @@ describe('parseCursorClientLogLine', () => {
     assert.deepEqual(
       parseCursorClientLogLine(canceledWithReqId, {
         confirmCanceledAbruptFin: () => ({ bornAtMs: expectedMs - 1_001_000 }),
-        resolveBornAtMs: (_atMs, reqId) => (reqId === '1a2b3c4d-5678-90ab' ? expectedMs - 1_003_400 : undefined)
+        resolveBornAtMs: (_atMs, reqId) =>
+          reqId === '1a2b3c4d-5678-90ab' ? expectedMs - 1_003_400 : undefined
       }),
       {
         kind: 'client-disconnect',
@@ -316,7 +317,9 @@ describe('parseCursorClientLogLine', () => {
     })
     assert.equal(parseCursorClientTurnStartLine(`${localTs} [info] unrelated line`), undefined)
     assert.equal(
-      parseCursorClientTurnStartLine(`${localTs} [info] Selected Agent Host turn runtime {"noId":true}`),
+      parseCursorClientTurnStartLine(
+        `${localTs} [info] Selected Agent Host turn runtime {"noId":true}`
+      ),
       undefined
     )
   })

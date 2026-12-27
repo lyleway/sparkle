@@ -394,7 +394,7 @@ const TIER_LABELS: Readonly<Record<'proven' | 'unknown' | 'bad', string>> = {
   bad: '异常'
 }
 
-/** 组装 `CursorUptimeBadge` 悬停提示：起算时刻 + 稳定度分档 + 近期路由/失败 + 24h 真实强换/孤立断连实损。 */
+/** 组装 `CursorUptimeBadge` 悬停提示：连续在位起始时刻 + 池内连续判死轮次 + 稳定度分档 + 近期路由/失败 + 24h 真实强换/孤立断连实损。 */
 export function formatCursorUptimeTooltip(status: CursorPoolStatus): string {
   const date = new Date(status.sinceMs)
   const clock = `${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`
