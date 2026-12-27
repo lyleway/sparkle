@@ -42,6 +42,22 @@ describe('parseTcpDialFailureGroup', () => {
     )
   })
 
+  it('parses multi-line errors joined by real newlines without losing the group', () => {
+    const group = '🎯 Cursor Latest 专用'
+    const payload = `[TCP] dial ${group} (match ProcessPathRegex(/Applications/Cursor-Latest\\.app/)) 198.18.0.1:53283(Cursor Helper) --> api3.cursor.sh:443 error: context deadline exceeded\ncontext deadline exceeded`
+    assert.deepEqual(parseTcpDialLine(payload), {
+      group,
+      error: 'context deadline exceeded\ncontext deadline exceeded'
+    })
+    assert.equal(groupOf(payload), group)
+
+    const joined = `[TCP] dial 自动选择 198.18.0.1:50000 --> api2.cursor.sh:443 error: dial tcp 1.2.3.4:443: i/o timeout\ncontext deadline exceeded`
+    assert.deepEqual(parseTcpDialLine(joined), {
+      group: '自动选择',
+      error: 'dial tcp 1.2.3.4:443: i/o timeout\ncontext deadline exceeded'
+    })
+  })
+
   it('ignores everything that is not a failed TCP dial', () => {
     const unrelated = [
       'because 自动选择 failed multiple times, activate health check',

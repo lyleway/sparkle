@@ -7,11 +7,12 @@
 // select 组（agy）连这个信号都没有。
 // 告警文案是外部契约：升级或切换内核后，`pnpm run verify:failover` 会在真实内核上复核这条解析。
 
-const DIAL_BODY = /^\[TCP\] dial (.+?) --> \S+? error: (.*)$/
+/** 错误体用 `[\s\S]*` 跨行捕获：mihomo 合并多条拨号错误时会以真实换行拼接（如 `context deadline exceeded\ncontext deadline exceeded`）。 */
+const DIAL_BODY = /^\[TCP\] dial (.+?) --> \S+? error: ([\s\S]*)$/
 const SOURCE_TAIL = /\s(?:\d{1,3}(?:\.\d{1,3}){3}|\[[0-9a-f:]+\]):\d+(?:\(.*\))?$/
 const MATCH_CLAUSE = ' (match '
 /** 兼容省略 `--> <host>:<port>` 的简化 `(match …) … error:` 告警格式（带必填 `(match `，不会发生空格截断）。 */
-const MATCH_ERROR_FALLBACK = /^\[TCP\] dial (.+?) \(match .+?\).*? error: (.*)$/
+const MATCH_ERROR_FALLBACK = /^\[TCP\] dial (.+?) \(match .+?\).*? error: ([\s\S]*)$/
 
 /** 至多记住最近几条失败的时间：内存与失败规模无关；调用方用 `recentFailures` 比较的阈值不得超过它。 */
 export const TCP_DIAL_FAILURE_MEMORY = 8

@@ -736,4 +736,29 @@ describe('cursorStablePoolHealthRuntime', () => {
     assert.equal(world.switched.length, 0)
     assert.equal(runtime.isCursorNodeQuarantined(JP, Date.now()), false)
   })
+
+  it('switches Latest when mihomo reports a real multi-line context deadline exceeded error', async () => {
+    mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1_700_400_000_000 })
+    const settledAt = Date.now() - CURSOR_HEALTH_SETTLE_MS - 5_000
+    runtime.observeCursorActiveNode(CURSOR_DEDICATED_GROUP_NAME, JP, settledAt)
+    runtime.observeCursorActiveNode(CURSOR_LATEST_DEDICATED_GROUP_NAME, KR, settledAt)
+    runtime.observeCursorActiveNode(CURSOR_3_DEDICATED_GROUP_NAME, US, settledAt)
+
+    world.delays.set(KR, new Error('timeout'))
+    const payload = `[TCP] dial ${CURSOR_LATEST_DEDICATED_GROUP_NAME} (match ProcessPathRegex//Applications/Cursor-Latest\\.app/) 198.18.0.1:53283(Cursor Helper) --> api3.cursor.sh:443 error: context deadline exceeded\ncontext deadline exceeded`
+    world.alertHandler?.({ type: 'warning', payload })
+    world.alertHandler?.({ type: 'warning', payload })
+    await flushAsync()
+    mock.timers.tick(runtime.LOST_PIN_REPROBE_DELAY_MS)
+    await flushAsync()
+
+    assert.deepEqual(world.probed, [KR, KR, SG_BAD])
+    assert.deepEqual(world.switched, [
+      { group: CURSOR_LATEST_DEDICATED_GROUP_NAME, target: SG_BAD, source: 'stable-pool-pin' }
+    ])
+    assert.match(
+      world.logs.join('\n'),
+      /\[🎯 Cursor Latest 专用\] dial-burst switch 韩国KR-HY2 -> 新加坡 I3 \(dial-burst, count=2\)/
+    )
+  })
 })

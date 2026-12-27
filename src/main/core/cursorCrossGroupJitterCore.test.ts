@@ -35,10 +35,19 @@ describe('parseExternalDialTimeoutGroup', () => {
       '🔍 Google'
     )
 
+    assert.equal(
+      parseExternalDialTimeoutGroup(
+        '[TCP] dial 🔍 Google (match DomainSuffix/google.com) 198.18.0.1:57080(Chrome) --> www.google.com:443 error: context deadline exceeded\ncontext deadline exceeded'
+      ),
+      '🔍 Google'
+    )
+
     const rejected = [
       '',
       '[UDP] dial 🔍 Google (match DomainSuffix/google.com) 198.18.0.1:1 --> a.com:443 error: i/o timeout',
+      '[TCP] dial 🔍 Google (match DomainSuffix/google.com) 198.18.0.1:1 --> www.google.com:443 error: dial tcp 1.2.3.4:443: connect: network is unreachable\ncontext deadline exceeded',
       `[TCP] dial ${CURSOR_DEDICATED_GROUP_NAME} (match ProcessPath/Cursor) 198.18.0.1:1 --> api2.cursor.sh:443 error: context deadline exceeded`,
+      `[TCP] dial ${CURSOR_LATEST_DEDICATED_GROUP_NAME} (match ProcessPath/Cursor) 198.18.0.1:1 --> api2.cursor.sh:443 error: context deadline exceeded\ncontext deadline exceeded`,
       `[TCP] dial ${CURSOR_LATEST_DEDICATED_GROUP_NAME} (match ProcessPath/Cursor) 198.18.0.1:1 --> api2.cursor.sh:443 error: i/o timeout`,
       `[TCP] dial ${CURSOR_3_DEDICATED_GROUP_NAME} (match ProcessPath/Cursor) 198.18.0.1:1 --> api2.cursor.sh:443 error: i/o timeout`,
       '[TCP] dial DIRECT (match IPCIDR/10.0.0.0/8) 198.18.0.1:1 --> test.staff.neworiental.org:80 error: dial tcp 10.104.130.226:80: i/o timeout',
