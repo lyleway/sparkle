@@ -311,10 +311,10 @@ pnpm run upgrade:mac         # 本地装 /Applications + PostCoreBootstrap 门�
 | 组件                                  | 职责                                                                                                                                                           |
 | ------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `src/main/core/buildDriftPureCore.ts` | 判定 SSOT：`detectBuildDrift` / `normalizeCommit` / `isBinaryRelevantPath`（纯函数，不碰 git）                                                                 |
-| `src/main/core/buildDriftGit.ts`      | git 读取（运行时与脚本共用）：`createGitRunner` / `readRepoGitFacts` / `listPathsChangedSince`（`git diff --name-only <app 提交> HEAD`）/ `evaluateBuildDrift` |
+| `src/main/core/buildDriftGit.ts`      | git 读取（运行时与脚本共用）：`createGitRunner` / `readRepoGitFacts` / `listPathsChangedSince`（`git diff --name-only <app 提交> HEAD`）/ `evaluateBuildDrift` / `checkUpstreamBase`（只读校验当前 HEAD 是否包含 upstream 全部提交，落后/分叉返回 `stale`，无 upstream 返回 `skipped`） |
 | `src/main/core/buildDriftCore.ts`     | 运行时入口：定位仓库、调 `evaluateBuildDrift`，写 `[BuildDrift]` 日志（进程内仅一次）                                                                          |
 | `src/main/core/factory.ts`            | `generateProfileImpl` 首步调用 `logBuildDriftAtStartup`                                                                                                        |
-| `scripts/check-build-drift.ts`        | `pnpm run check:drift` 主动查询（按内容读 app.asar 内的构建标记），退出码 1 = 漂移                                                                             |
+| `scripts/check-build-drift.ts`        | `pnpm run check:drift` 主动查询（按内容读 app.asar 内的构建标记，并校验当前 HEAD 包含 upstream 全部提交），退出码 1 = app 漂移或当前分支落后/分叉于 upstream                                                                             |
 
 五种判定结果：`match`（commit 相同）/ `non_binary_ahead`（commit 不同，但 app 构建提交之后
 只改了文档、测试、`src/shared/buildStamp.ts`，二进制内容没变，不算漂移）/ `commit_mismatch`

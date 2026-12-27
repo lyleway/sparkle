@@ -8,14 +8,15 @@
 #         scripts/upgrade-sparkle-local.sh (POS: 构建 + 安装的完整本地升级链路) ·
 #         scripts/sparkle-data-plane-readiness.mts (POS: 装后数据面就绪探测 SSOT) ·
 #         scripts/ciStatusCli.mts (POS: 远程分支 CI 状态提示的命令行入口，对 GitHub 状态徽章发一次限时请求，永远退出 0) ·
-#         SPARKLE_AGENT_FORCE_FULL_BUILD · SPARKLE_UPGRADE_ENTRY_LOCK_DIR · 本机 git 里已有的 upstream 引用（只读，不联网）
+#         SPARKLE_AGENT_FORCE_FULL_BUILD · SPARKLE_ALLOW_STALE_BASE · SPARKLE_UPGRADE_ENTRY_LOCK_DIR · 本机 git 里已有的 upstream 引用（只读，不联网）
 # [OUTPUT] 一次完整的本地升级（先过文档门禁与运行会话门禁，必要时构建，再安装，再过装后门禁与订阅 due-check）· 日志行
 #          AGENT_UPGRADE_RESULT: version=… data_plane=PASS | SKIPPED_ALREADY_HEALTHY · 非零退出 = 升级失败或被拒绝 ·
-#          日志行 Remote sync: 本地与远程同步 / 有未推送的提交 / 落后 / 分叉（只提示，不影响退出码）·
+#          日志行 Remote sync: 本地与远程同步 / 有未推送的提交 / 落后 / 分叉（落后或分叉默认阻断，SPARKLE_ALLOW_STALE_BASE=1 显式绕过）·
 #          日志行 CI status: 远程分支的 CI 是 passing / failing / 无状态，或「跳过」（只提示，不影响退出码）
 # [POS] Agent 本地升级的唯一入口（SSOT）：入口持原子锁，已有升级在跑就拒绝启动；文档与代码对不上就拒绝升级；
 #       默认在清理/构建/安装前执行运行会话硬门禁（检测到 Cursor running 会话或活跃流即拒绝，传 --force 或 SPARKLE_FORCE_UPGRADE=1 可强制跳过）；
-#       门禁之后先只读地提示本地与远程有没有分叉（不联网），再提示远程分支的 CI 是红是绿（构建与安装开始之前唯一联网的一步，限时、只警告）。
+#       门禁之后只读校验本地基线：落后或分叉于 upstream 默认阻断构建发布（仅 SPARKLE_ALLOW_STALE_BASE=1 显式绕过），
+#       再提示远程分支的 CI 是红是绿（构建与安装开始之前唯一联网的一步，限时、只警告）。
 # Usage: bash scripts/agent-sparkle-upgrade.sh [--force]
 set -euo pipefail
 
@@ -95,11 +96,12 @@ if ! "$TSX" "$ROOT/scripts/active-session-guard.mts"; then
   fail "active session guard blocked upgrade (re-run with --force or SPARKLE_FORCE_UPGRADE=1 when safe)"
 fi
 
-# 本地与远程分叉会在每个工作段里悄悄加重，而每次装包都要经过这里，所以顺带提示。
-# 只警告、不拦截：拦截会让紧急装包被一件与构建无关的事卡住。只读、不联网：读的是最近一次 fetch / push 之后的
-# upstream 引用，不让装包路径上多一个会被代理抖动打断的失败点；代价是看不到远端刚发生的新提交。
+# 本地与远程分叉会在每个工作段里悄悄加重，基于落后分支构建会把已修好的运行包回退掉。
+# 落后或分叉默认阻断（退出 1）；只有显式设置 SPARKLE_ALLOW_STALE_BASE=1 才放行并告警。
+# 只读、不联网：读的是最近一次 fetch / push 之后的 upstream 引用，不让装包路径上多一个会被代理抖动打断的失败点；
+# 代价是看不到远端刚发生的新提交，所以装包前需要先 fetch 并合入 upstream。
 report_remote_sync() {
-  local upstream counts behind="" ahead=""
+  local upstream counts behind="" ahead="" allow_stale="${SPARKLE_ALLOW_STALE_BASE:-0}"
   upstream="$(git rev-parse --abbrev-ref --symbolic-full-name '@{upstream}' 2>/dev/null || true)"
   if [[ -z "$upstream" ]]; then
     log "Remote sync: no upstream branch to compare with — skipped"
@@ -116,12 +118,24 @@ report_remote_sync() {
   elif [[ "$behind" -eq 0 ]]; then
     log "WARN remote sync: $ahead local commit(s) not pushed to $upstream — push so the remote always holds the latest code"
   elif [[ "$ahead" -eq 0 ]]; then
-    log "WARN remote sync: $upstream has $behind commit(s) this checkout lacks — fast-forward first (git merge --ff-only $upstream)"
+    if [[ "$allow_stale" == "1" ]]; then
+      log "WARN remote sync: $upstream has $behind commit(s) this checkout lacks — continuing because SPARKLE_ALLOW_STALE_BASE=1 (building from a stale base is unsafe)"
+      return 0
+    fi
+    log "FAIL remote sync: $upstream has $behind commit(s) this checkout lacks — fast-forward first (git merge --ff-only $upstream), or set SPARKLE_ALLOW_STALE_BASE=1 to override"
+    return 1
   else
-    log "WARN remote sync: DIVERGED from $upstream (behind $behind, ahead $ahead) — merge them before more work piles up; never rewrite history or force-push"
+    if [[ "$allow_stale" == "1" ]]; then
+      log "WARN remote sync: DIVERGED from $upstream (behind $behind, ahead $ahead) — continuing because SPARKLE_ALLOW_STALE_BASE=1 (building from a stale base is unsafe)"
+      return 0
+    fi
+    log "FAIL remote sync: DIVERGED from $upstream (behind $behind, ahead $ahead) — merge $upstream before building; never rewrite history or force-push, or set SPARKLE_ALLOW_STALE_BASE=1 to override"
+    return 1
   fi
 }
-report_remote_sync
+if ! report_remote_sync; then
+  fail "remote sync gate blocked upgrade — update the branch first (set SPARKLE_ALLOW_STALE_BASE=1 to build from a stale base)"
+fi
 
 # 远程分支的 CI 红了没人看到，就会一直红下去，所以每次装包也顺带提示一次它此刻是红是绿。
 # 只警告、不拦截；有且只有一行 `CI status:` 日志（取不到或探针没跑起来也说一声「跳过」）。

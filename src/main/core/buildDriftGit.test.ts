@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { after, describe, it } from 'node:test'
 import {
+  checkUpstreamBase,
   createGitRunner,
   evaluateBuildDrift,
   listPathsChangedSince,
@@ -64,6 +65,57 @@ function write(dir: string, relPath: string, content: string): void {
   const abs = path.join(dir, relPath)
   mkdirSync(path.dirname(abs), { recursive: true })
   writeFileSync(abs, content, 'utf8')
+}
+
+/** 带 bare remote + upstream 的真实克隆，可模拟别人推送新提交或本地领先/分叉。 */
+function createRepoWithUpstream(): {
+  work: string
+  git: (...args: string[]) => string
+  commit: (message: string) => string
+  pushFromOther: () => void
+} {
+  const root = makeScratchDir('sparkle-drift-upstream-')
+  const origin = path.join(root, 'origin.git')
+  const work = path.join(root, 'work')
+  const run = (cwd: string, ...args: string[]): string =>
+    execFileSync(
+      'git',
+      [
+        '-c',
+        'user.name=t',
+        '-c',
+        'user.email=t@example.com',
+        '-c',
+        'commit.gpgsign=false',
+        ...args
+      ],
+      { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }
+    ).trim()
+  run(root, 'init', '-q', '--bare', '-b', 'master', origin)
+  run(root, 'clone', '-q', origin, work)
+  const git = (...args: string[]): string => run(work, ...args)
+  write(work, 'base.txt', 'base')
+  git('add', '-A')
+  git('commit', '-q', '--no-verify', '-m', 'base')
+  git('push', '-q', '-u', 'origin', 'master')
+  return {
+    work,
+    git,
+    commit: (message) => {
+      git('add', '-A')
+      git('commit', '-q', '--no-verify', '-m', message)
+      return git('rev-parse', 'HEAD')
+    },
+    pushFromOther: () => {
+      const other = path.join(root, 'other')
+      run(root, 'clone', '-q', origin, other)
+      write(other, 'theirs.txt', 'theirs')
+      run(other, 'add', '-A')
+      run(other, 'commit', '-q', '--no-verify', '-m', 'theirs')
+      run(other, 'push', '-q', 'origin', 'master')
+      git('fetch', '-q')
+    }
+  }
 }
 
 describe('createGitRunner', () => {
@@ -238,6 +290,73 @@ describe('listPathsChangedSince', () => {
   it('returns undefined when git itself fails (a diff that cannot run is not "no changes")', () => {
     const failing = createGitRunner('/nonexistent/sparkle-drift')
     assert.equal(listPathsChangedSince(failing, 'a1b2c3d'), undefined)
+  })
+})
+
+describe('checkUpstreamBase', () => {
+  it('skips without guessing when there is no upstream or no repository', () => {
+    const repo = createRepo()
+    write(repo.dir, 'a.txt', 'a')
+    repo.commit('first')
+    assert.deepEqual(checkUpstreamBase(createGitRunner(repo.dir)), {
+      kind: 'skipped',
+      reason: 'no upstream branch'
+    })
+    assert.deepEqual(checkUpstreamBase(createGitRunner('/nonexistent/sparkle-drift')), {
+      kind: 'skipped',
+      reason: 'no upstream branch'
+    })
+  })
+
+  it('reports current when HEAD is equal to or ahead of upstream', () => {
+    const repo = createRepoWithUpstream()
+    const git = createGitRunner(repo.work)
+    assert.deepEqual(checkUpstreamBase(git), {
+      kind: 'current',
+      upstream: 'origin/master',
+      ahead: 0
+    })
+    write(repo.work, 'local.txt', 'local')
+    repo.commit('local work')
+    assert.deepEqual(checkUpstreamBase(git), {
+      kind: 'current',
+      upstream: 'origin/master',
+      ahead: 1
+    })
+  })
+
+  it('reports stale when upstream has commits HEAD lacks, including after divergence', () => {
+    const repo = createRepoWithUpstream()
+    const git = createGitRunner(repo.work)
+    repo.pushFromOther()
+    const behind = checkUpstreamBase(git)
+    assert.equal(behind.kind, 'stale')
+    if (behind.kind === 'stale') {
+      assert.equal(behind.upstream, 'origin/master')
+      assert.equal(behind.behind, 1)
+      assert.equal(behind.ahead, 0)
+      assert.match(behind.summary, /upstream=origin\/master behind=1 ahead=0/)
+    }
+    write(repo.work, 'local.txt', 'local')
+    repo.commit('local work')
+    const diverged = checkUpstreamBase(git)
+    assert.equal(diverged.kind, 'stale')
+    if (diverged.kind === 'stale') {
+      assert.equal(diverged.behind, 1)
+      assert.equal(diverged.ahead, 1)
+    }
+  })
+
+  it('skips on a detached HEAD and treats unreadable comparison output as skipped', () => {
+    const repo = createRepoWithUpstream()
+    repo.git('checkout', '-q', '--detach')
+    assert.equal(checkUpstreamBase(createGitRunner(repo.work)).kind, 'skipped')
+    const malformed: GitRunner = (args) =>
+      args[0] === 'rev-parse' ? 'origin/master' : 'not-a-count'
+    assert.deepEqual(checkUpstreamBase(malformed), {
+      kind: 'skipped',
+      reason: 'could not compare with origin/master'
+    })
   })
 })
 

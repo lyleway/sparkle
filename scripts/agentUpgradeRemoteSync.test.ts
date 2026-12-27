@@ -2,8 +2,9 @@
 //         testing/shellText::functionBody (POS: 按函数名从 shell 源码里切出一个函数) ·
 //         testing/tempDirs::makeTempDir (POS: 脚本测试共用的临时目录，退出时自动删除) · 本机 git
 // [OUTPUT] （无导出，仅测试）
-// [POS] 装包前「本地与远程有没有分叉」提示的行为测试：在临时的「远程 + 克隆」里造出同步、有未推送的提交、落后、
-//       分叉、没有 upstream 等状态，逐个断言提示文字；并证明它永远不拦截（退出码 0）、不联网（git 调用只有读本地引用的两种）。
+// [POS] 装包前「本地与远程基线」门禁的行为测试：在临时的「远程 + 克隆」里造出同步、有未推送的提交、落后、
+//       分叉、没有 upstream 等状态，逐个断言提示文字与退出码——落后/分叉默认阻断（退出 1），
+//       SPARKLE_ALLOW_STALE_BASE=1 显式放行；并证明它不联网（git 调用只有读本地引用的两种）。
 import assert from 'node:assert/strict'
 import { execFileSync, spawnSync } from 'node:child_process'
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'
@@ -23,7 +24,8 @@ const GIT_ENV: NodeJS.ProcessEnv = {
   GIT_AUTHOR_NAME: 't',
   GIT_AUTHOR_EMAIL: 't@example.com',
   GIT_COMMITTER_NAME: 't',
-  GIT_COMMITTER_EMAIL: 't@example.com'
+  GIT_COMMITTER_EMAIL: 't@example.com',
+  SPARKLE_ALLOW_STALE_BASE: ''
 }
 
 interface Repo {
@@ -78,7 +80,7 @@ interface Report {
  * 在 `cwd` 里用 `set -euo pipefail`（与升级入口同款）执行真实脚本里的 report_remote_sync。
  * PATH 最前面放一个记录子命令再转交真 git 的桩；`gitOnPath: false` 时 PATH 里没有 git。
  */
-function runReport(cwd: string, gitOnPath = true): Report {
+function runReport(cwd: string, gitOnPath = true, extraEnv: NodeJS.ProcessEnv = {}): Report {
   const stubDir = makeTempDir('remote-sync-stub-')
   const callsLog = path.join(stubDir, 'calls.log')
   writeFileSync(
@@ -101,7 +103,8 @@ function runReport(cwd: string, gitOnPath = true): Report {
         PATH: gitOnPath ? `${stubDir}:${process.env.PATH ?? ''}` : '/nonexistent',
         HOME: cwd,
         // 临时目录万一落在某个仓库里，也不让 git 往上找到它。
-        GIT_CEILING_DIRECTORIES: path.dirname(cwd)
+        GIT_CEILING_DIRECTORIES: path.dirname(cwd),
+        ...extraEnv
       }
     }
   )
@@ -129,29 +132,58 @@ describe('agent-sparkle-upgrade.sh report_remote_sync', () => {
     )
   })
 
-  it('warns when the remote has commits this checkout lacks, and names the safe way to catch up', () => {
+  it('blocks when the remote has commits this checkout lacks, and names the safe way to catch up', () => {
     const repo = createSyncedRepo()
     pushFromAnotherClone(repo)
     const report = runReport(repo.work)
-    assert.equal(report.status, 0, report.stderr)
+    assert.equal(report.status, 1, report.stderr)
     assert.match(
       report.stderr,
-      /WARN remote sync: origin\/master has 1 commit\(s\) this checkout lacks — fast-forward first \(git merge --ff-only origin\/master\)/
+      /FAIL remote sync: origin\/master has 1 commit\(s\) this checkout lacks — fast-forward first \(git merge --ff-only origin\/master\), or set SPARKLE_ALLOW_STALE_BASE=1 to override/
     )
   })
 
-  it('calls out a divergence with both counts', () => {
+  it('blocks on a divergence with both counts and the merge/override guidance', () => {
     const repo = createSyncedRepo()
     commitFile(repo.work, 'a1.txt')
     commitFile(repo.work, 'a2.txt')
     pushFromAnotherClone(repo)
     const report = runReport(repo.work)
-    assert.equal(report.status, 0, report.stderr)
+    assert.equal(report.status, 1, report.stderr)
     assert.match(
       report.stderr,
-      /WARN remote sync: DIVERGED from origin\/master \(behind 1, ahead 2\)/
+      /FAIL remote sync: DIVERGED from origin\/master \(behind 1, ahead 2\) — merge origin\/master before building/
     )
     assert.match(report.stderr, /never rewrite history or force-push/)
+    assert.match(report.stderr, /SPARKLE_ALLOW_STALE_BASE=1 to override/)
+  })
+
+  describe('explicit SPARKLE_ALLOW_STALE_BASE=1 override', () => {
+    const OVERRIDE = { SPARKLE_ALLOW_STALE_BASE: '1' }
+
+    it('lets a behind checkout continue with a warning', () => {
+      const repo = createSyncedRepo()
+      pushFromAnotherClone(repo)
+      const report = runReport(repo.work, true, OVERRIDE)
+      assert.equal(report.status, 0, report.stderr)
+      assert.match(
+        report.stderr,
+        /WARN remote sync: origin\/master has 1 commit\(s\) this checkout lacks — continuing because SPARKLE_ALLOW_STALE_BASE=1/
+      )
+    })
+
+    it('lets a diverged checkout continue with a warning', () => {
+      const repo = createSyncedRepo()
+      commitFile(repo.work, 'a1.txt')
+      commitFile(repo.work, 'a2.txt')
+      pushFromAnotherClone(repo)
+      const report = runReport(repo.work, true, OVERRIDE)
+      assert.equal(report.status, 0, report.stderr)
+      assert.match(
+        report.stderr,
+        /WARN remote sync: DIVERGED from origin\/master \(behind 1, ahead 2\) — continuing because SPARKLE_ALLOW_STALE_BASE=1/
+      )
+    })
   })
 
   describe('skips instead of guessing when there is nothing to compare with', () => {

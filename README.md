@@ -213,7 +213,7 @@ pnpm run agent:upgrade:mac
 
 必须经 `pnpm run` 启动（`upgrade:mac` 同理），不要直接用 `bash` 运行脚本：electron-builder 靠 pnpm 注入的环境变量识别包管理器，裸跑会退回 npm 的依赖收集路径，慢到不可用（原因与实测见 [scripts/\_ARCH.md](scripts/_ARCH.md) 的「Agent 升级」一节）。
 
-逻辑：先跑文档与代码一致性门禁（`pnpm run check:docs`，对不上就拒绝升级，此时没有任何清理、构建或安装发生）、本地与远程有没有分叉的提示（只读、只警告，不拦截）、装前卫生与 GUI 看门狗熔断门禁；若 `dist/mac-arm64/Sparkle.app` 版本已匹配、签名有效且源码指纹未过期 → 仅 `install-sparkle-local.sh`；否则 → `upgrade-sparkle-local.sh`。装后跑数据面就绪门禁（`sparkle-data-plane-readiness.mts`）与 profile due-check。入口持原子锁，已有升级在跑时直接拒绝启动。
+逻辑：先跑文档与代码一致性门禁（`pnpm run check:docs`，对不上就拒绝升级，此时没有任何清理、构建或安装发生）、本地与远程基线门禁（只读不联网；落后或分叉默认阻断并给出快进/合并命令，仅 `SPARKLE_ALLOW_STALE_BASE=1` 显式绕过）、装前卫生与 GUI 看门狗熔断门禁；若 `dist/mac-arm64/Sparkle.app` 版本已匹配、签名有效且源码指纹未过期 → 仅 `install-sparkle-local.sh`；否则 → `upgrade-sparkle-local.sh`。装后跑数据面就绪门禁（`sparkle-data-plane-readiness.mts`）与 profile due-check。入口持原子锁，已有升级在跑时直接拒绝启动。
 
 **人工 dev 一条龙**：
 

@@ -1,7 +1,8 @@
 /**
- * 漂移自检：对比 /Applications 运行的 app 二进制与仓库 HEAD。
+ * 漂移自检：对比 /Applications 运行的 app 二进制与仓库 HEAD，并校验当前 HEAD 包含 upstream 的最新提交。
  *
- * 退出码 0 = 已同步（含「仓库只多了文档 / 测试 / buildStamp 提交」）；1 = 漂移（app 旧于仓库，源码修复未生效）。
+ * 退出码 0 = 已同步（含「仓库只多了文档 / 测试 / buildStamp 提交」）且没有落后 upstream；
+ * 1 = 漂移（app 旧于仓库，源码修复未生效）或当前分支落后/分叉于 upstream（HEAD 缺少 upstream 提交）。
  * 供人/CI 主动查询；Sparkle 启动时另有一份同源判定写进 app 日志。
  */
 import fs from 'fs'
@@ -45,19 +46,37 @@ async function readAppFacts(
 
 async function main(): Promise<void> {
   const { normalizeCommit } = await import('../src/main/core/buildDriftPureCore')
-  const { createGitRunner, evaluateBuildDrift } = await import('../src/main/core/buildDriftGit')
-  const result = evaluateBuildDrift(
-    await readAppFacts(normalizeCommit),
-    createGitRunner(process.cwd())
-  )
+  const { checkUpstreamBase, createGitRunner, evaluateBuildDrift } =
+    await import('../src/main/core/buildDriftGit')
+  const git = createGitRunner(process.cwd())
+  const result = evaluateBuildDrift(await readAppFacts(normalizeCommit), git)
   console.log(`app_asar=${APP_ASAR}`)
   console.log(`[check-drift] ${result.summary}`)
+  let failed = result.drifted
   if (result.drifted) {
     console.log('[check-drift] app 落后于仓库：源码改动未进入二进制，运行时仍在跑旧逻辑。')
     console.log('[check-drift] 修复命令：pnpm run upgrade:mac')
+  } else {
+    console.log('[check-drift] app 与仓库一致。')
+  }
+  const upstream = checkUpstreamBase(git)
+  if (upstream.kind === 'stale') {
+    console.log(`[check-drift] 当前分支落后于 upstream：${upstream.summary}`)
+    console.log(
+      `[check-drift] 先 git fetch && git merge --ff-only ${upstream.upstream} 后再构建发布，避免基于过时分支产出运行包。`
+    )
+    failed = true
+  } else if (upstream.kind === 'current') {
+    console.log(
+      `[check-drift] upstream 基线一致：upstream=${upstream.upstream} behind=0 ahead=${upstream.ahead}`
+    )
+  } else {
+    console.log(`[check-drift] upstream 基线校验跳过：${upstream.reason}`)
+  }
+  if (failed) {
     process.exit(1)
   }
-  console.log('[check-drift] app 与仓库一致。')
+  console.log('[check-drift] app 与仓库一致，且当前 HEAD 已包含 upstream 最新提交。')
 }
 
 main().catch((error) => {

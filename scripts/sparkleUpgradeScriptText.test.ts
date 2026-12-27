@@ -277,10 +277,10 @@ describe('install transaction structure', () => {
     }
   })
 
-  it('reports remote state after the docs gate and before any step that touches files, and only ever warns', () => {
+  it('enforces remote base after the docs gate and before any step that touches files, refusing stale/diverged by default', () => {
     const script = readScript('agent-sparkle-upgrade.sh')
     const gate = script.indexOf('scripts/docDrift/docDriftCli.mts"')
-    const sync = script.indexOf('\nreport_remote_sync\n')
+    const sync = script.indexOf('\nif ! report_remote_sync; then')
     const ci = script.indexOf('\nreport_ci_status\n')
     const hygiene = script.indexOf('scripts/sparkle-pre-install-hygiene.mts"')
     assert.ok(
@@ -289,13 +289,16 @@ describe('install transaction structure', () => {
     )
     assert.ok(
       gate < sync && sync < ci && ci < hygiene,
-      'order: docs gate, remote sync report, CI status report, hygiene'
+      'order: docs gate, remote sync gate, CI status report, hygiene'
     )
-    // 同步提示只读本地引用：联网会让装包路径多一个被代理抖动打断的失败点；
-    // fail / exit 会让一件与构建无关的状态拦住装包。
+    // 同步门禁只读本地引用：联网会让装包路径多一个被代理抖动打断的失败点；
+    // 函数本身只返回退出码，由调用方 fail 终止；只有 SPARKLE_ALLOW_STALE_BASE=1 显式放行落后/分叉。
     const syncBody = code(functionBody(script, 'report_remote_sync'))
     assert.doesNotMatch(syncBody, /\bgit\s+(fetch|pull|push|ls-remote|remote|clone)\b/)
     assert.doesNotMatch(syncBody, /\b(fail|exit)\b/)
+    assert.match(syncBody, /SPARKLE_ALLOW_STALE_BASE/)
+    assert.match(syncBody, /return 1/)
+    assert.match(code(script), /if ! report_remote_sync; then\n\s+fail /)
     // CI 提示是构建与安装之前唯一联网的一步，所以它不能成为失败点：函数里没有 fail / exit，
     // 探针（唯一联网的部分）的失败被吞掉，stderr 里的 Node 警告不进日志。
     const ciBody = code(functionBody(script, 'report_ci_status'))
