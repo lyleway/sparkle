@@ -151,7 +151,12 @@ describe('cursorStablePoolRuntime maintenance loop', () => {
     })
     mock.module('./cursorNodeEvidenceStore', {
       exports: {
-        refreshCursorNodeEvidence: async () => world.evidence
+        refreshCursorNodeEvidence: async () => world.evidence,
+        getCachedCursorNodeEvidence: () => world.evidence,
+        getCursorEvidenceEndpointIndex: () => undefined,
+        registerCursorEvidenceEndpointIndexLoader: () => undefined,
+        recordLiveProxyOutageEpisode: () => false,
+        setCursorEvidenceEndpointIndex: () => undefined
       }
     })
     mock.module('./cursorStablePoolDns', {
@@ -226,7 +231,8 @@ describe('cursorStablePoolRuntime maintenance loop', () => {
             throw val
           }
           return { delay: val ?? 0 }
-        }
+        },
+        subscribeMihomoAlerts: () => undefined
       }
     })
 
@@ -279,7 +285,7 @@ describe('cursorStablePoolRuntime maintenance loop', () => {
     await runtime.runCursorStablePoolMaintenance()
 
     assert.deepEqual(world.syncCalls, ['p1'])
-    assert.equal(world.pinPollCalls, 1)
+    assert.equal(world.pinPollCalls, 2)
     const combinedLogs = world.logs.join('\n')
     assert.match(combinedLogs, /skipped 零延迟 \(api2\.cursor\.sh probe returned no delay\)/)
     assert.match(combinedLogs, /skipped 失败节点 \(api2\.cursor\.sh probe failed\)/)
@@ -368,10 +374,7 @@ describe('cursorStablePoolRuntime maintenance loop', () => {
     const protectedSet = await runtime.readProtectedCursorPoolMembers()
     assert.deepEqual(protectedSet, new Set())
     const viaLoadGroups = await runtime.readProtectedCursorPoolMembers({
-      loadGroups: async () => [{ now: poolNodeNameOf('日本 01') }],
-      loadConnections: async () => {
-        throw new Error('connections unavailable')
-      }
+      loadGroups: async () => [{ now: poolNodeNameOf('日本 01') }]
     })
     assert.deepEqual(viaLoadGroups, new Set(['日本 01']))
 

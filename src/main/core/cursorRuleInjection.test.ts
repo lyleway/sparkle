@@ -13,6 +13,7 @@ import {
 import {
   CURSOR_LAN_DIRECT_RULES,
   injectCursorDomainRules,
+  isCursorTrafficHost,
   stripUnscopedCursorDedicatedRules
 } from './cursorRuleInjection'
 
@@ -226,5 +227,25 @@ describe('injectCursorDomainRules', () => {
       'DOMAIN-SUFFIX,cursor.sh,🚀 节点选择,extra',
       `SUB-RULE,(DOMAIN,cursor.sh),${CURSOR_DEDICATED_GROUP_NAME}`
     ])
+  })
+})
+
+describe('isCursorTrafficHost', () => {
+  it('matches Cursor domains (case-insensitive and CNAME-expanded) while rejecting third-party hosts', () => {
+    for (const host of [
+      'api2.cursor.sh',
+      'API3.CURSOR.SH',
+      'api2.cursor.sh.cdn.cloudflare.net',
+      'agentn.global.api5lat.cursor.sh',
+      'api.origin.cursor.com',
+      'cursorapi.com',
+      'assets.cursor-cdn.com',
+      'foo.gcpp.cursor.sh'
+    ]) {
+      assert.equal(isCursorTrafficHost(host), true, host)
+    }
+    for (const host of ['', 'api.github.com', 'registry.npmjs.org', 'notcursor.sh', '1.1.1.1']) {
+      assert.equal(isCursorTrafficHost(host), false, host)
+    }
   })
 })

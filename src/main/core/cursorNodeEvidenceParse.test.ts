@@ -4,9 +4,11 @@ import {
   extractMoltenDaemonLogPaths,
   parseCursorAppLogLine,
   parseCursorClientLogLine,
+  parseCursorClientTurnStartLine,
   parseCursorLogLine,
   parseCursorMoltenLogLine
 } from './cursorNodeEvidenceParse'
+import { buildProxyEndpointIndex } from './proxyTransportOutageCore'
 
 const TIME = '2026-12-07T06:55:35.555640000+08:00'
 const AT_MS = Date.parse('2026-12-07T06:55:35.555+08:00')
@@ -107,8 +109,34 @@ describe('parseCursorLogLine', () => {
       }
     })
 
-    it('ignores failures to non-Cursor hosts', () => {
+    it('ignores failures to non-Cursor hosts when no endpointIndex is supplied, and parses exactNode + non-Cursor transport-dial-failure when endpointIndex is supplied', () => {
       assert.equal(parseCursorLogLine(failure('github.com', 'i/o timeout')), undefined)
+
+      const index = buildProxyEndpointIndex([
+        { name: '🇺🇸 美国 02', server: 'us.tls.yytls.top', port: 27001 },
+        { name: '🇯🇵 日本 02', server: 'jp.tls.yytls.top', port: 27004 }
+      ])
+      const cursorWithExact = parseCursorLogLine(
+        failure(
+          'api2.cursor.sh',
+          'failed to create session: dial tcp us.tls.yytls.top:27001: connect: connection refused'
+        ),
+        index
+      )
+      assert.equal(cursorWithExact?.kind, 'failure')
+      if (cursorWithExact?.kind === 'failure') {
+        assert.equal(cursorWithExact.exactNode, '🇺🇸 美国 02')
+        assert.equal(cursorWithExact.transportObservation?.node, '🇺🇸 美国 02')
+      }
+
+      const nonCursorOutage = parseCursorLogLine(
+        `time="${TIME}" level=warning msg="[TCP] dial 🔍 Google (match Match) 198.18.0.1:60433(Chrome) --> www.google.com:443 error: jp.tls.yytls.top:27004 connect error: context deadline exceeded"`,
+        index
+      )
+      assert.equal(nonCursorOutage?.kind, 'transport-dial-failure')
+      if (nonCursorOutage?.kind === 'transport-dial-failure') {
+        assert.equal(nonCursorOutage.observation.node, '🇯🇵 日本 02')
+      }
     })
 
     it('skips DNS failures and cancellations instead of blaming the node', () => {
@@ -192,6 +220,12 @@ describe('parseCursorClientLogLine', () => {
       kind: 'client-disconnect',
       atMs: expectedMs
     })
+    const withHexReqId = `${localTs} [warning] [AGENT_ERROR_DIAGNOSTICS] requestId=1a2b3c4d-5678 decision=RETRY (countAsServerError=false, countAsTransportError=true) {"transportFailureKind":"socket_reset","stallAborted":false}`
+    assert.deepEqual(parseCursorClientLogLine(withHexReqId), {
+      kind: 'client-disconnect',
+      atMs: expectedMs,
+      requestId: '1a2b3c4d-5678'
+    })
   })
 
   it('ignores non-stall Canceled (H2 CANCEL 0x8), ResourceExhausted, owner aborts, local network/DNS errors, and server H2 stream resets', () => {
@@ -216,6 +250,76 @@ describe('parseCursorClientLogLine', () => {
       assert.equal(parseCursorClientLogLine(line), undefined, line)
     }
   })
+
+  it('admits non-stall Canceled only when it has a requestId and passes optional confirmCanceledAbruptFin corroboration', () => {
+    const canceledWithReqId = `${localTs} [warning] [AGENT_ERROR_DIAGNOSTICS] requestId=1a2b3c4d-5678-90ab decision=THROW RetriableError {"decision":"THROW RetriableError","transportFailureKind":"socket_reset","stallAborted":false,"abortOrigin":"none","connectCode":"Canceled"}`
+    const canceledNoReqId = `${localTs} [warning] [AGENT_ERROR_DIAGNOSTICS] decision=THROW RetriableError {"decision":"THROW RetriableError","transportFailureKind":"socket_reset","stallAborted":false,"abortOrigin":"none","connectCode":"Canceled"}`
+    const ownerCanceled = `${localTs} [warning] [AGENT_ERROR_DIAGNOSTICS] requestId=1a2b3c4d-5678-90ab decision=THROW RetriableError {"decision":"THROW RetriableError","transportFailureKind":"socket_reset","stallAborted":false,"abortOrigin":"owner","connectCode":"Canceled"}`
+
+    assert.equal(parseCursorClientLogLine(canceledWithReqId), undefined)
+    assert.equal(
+      parseCursorClientLogLine(canceledWithReqId, { confirmCanceledAbruptFin: () => false }),
+      undefined
+    )
+
+    const observedAtMs: number[] = []
+    assert.deepEqual(
+      parseCursorClientLogLine(canceledWithReqId, {
+        confirmCanceledAbruptFin: (atMs) => {
+          observedAtMs.push(atMs)
+          return true
+        }
+      }),
+      {
+        kind: 'client-disconnect',
+        atMs: expectedMs,
+        requestId: '1a2b3c4d-5678-90ab'
+      }
+    )
+    assert.deepEqual(observedAtMs, [expectedMs])
+
+    // 缺少合法 requestId 或用户主动取消即使回调返回 true 也严禁放行
+    assert.equal(
+      parseCursorClientLogLine(canceledNoReqId, { confirmCanceledAbruptFin: () => true }),
+      undefined
+    )
+    assert.equal(
+      parseCursorClientLogLine(ownerCanceled, { confirmCanceledAbruptFin: () => true }),
+      undefined
+    )
+
+    // 合并 abrupt_fin 的 bornAtMs 与 turnStart 的 bornAtMs 时取更早合法值（兼容复用旧 H2 套接字与握手延迟）
+    assert.deepEqual(
+      parseCursorClientLogLine(canceledWithReqId, {
+        confirmCanceledAbruptFin: () => ({ bornAtMs: expectedMs - 1_001_000 }),
+        resolveBornAtMs: (_atMs, reqId) => (reqId === '1a2b3c4d-5678-90ab' ? expectedMs - 1_003_400 : undefined)
+      }),
+      {
+        kind: 'client-disconnect',
+        atMs: expectedMs,
+        requestId: '1a2b3c4d-5678-90ab',
+        bornAtMs: expectedMs - 1_003_400
+      }
+    )
+  })
+
+  it('parses Selected Agent Host turn runtime lines (local and UTC ISO timestamps) for per-request birth time', () => {
+    const localStart = `${localTs} [info] Selected Agent Host turn runtime {"runtime":"connect","generationUUID":"fe3b2ee6-9388-467d-840a-38e568b64fb9","actionCase":"resumeAction"}`
+    assert.deepEqual(parseCursorClientTurnStartLine(localStart), {
+      requestId: 'fe3b2ee6-9388-467d-840a-38e568b64fb9',
+      atMs: expectedMs
+    })
+    const isoStart = `2026-12-21T08:37:28.115Z INFO @anysphere/agent-host:turn-routing: Selected Agent Host turn runtime {"generationUUID":"df582f58-a523-40ce-be27-9c2dcb013f97"}`
+    assert.deepEqual(parseCursorClientTurnStartLine(isoStart), {
+      requestId: 'df582f58-a523-40ce-be27-9c2dcb013f97',
+      atMs: Date.parse('2026-12-21T08:37:28.115Z')
+    })
+    assert.equal(parseCursorClientTurnStartLine(`${localTs} [info] unrelated line`), undefined)
+    assert.equal(
+      parseCursorClientTurnStartLine(`${localTs} [info] Selected Agent Host turn runtime {"noId":true}`),
+      undefined
+    )
+  })
 })
 
 describe('parseCursorMoltenLogLine', () => {
@@ -234,6 +338,25 @@ describe('parseCursorMoltenLogLine', () => {
         line
       )
     }
+    const resetWithId = `${ts} [engine] info [composer] agent.turn.outcome {"outcome":"error","error_type":"non_retriable","error_code":"aborted","transport_error":"reset","transport_code":"ECONNRESET","request_id":"648eb40c-1234","duration_ms":"581771.8","pre_network_ms":"10964.8"}`
+    assert.deepEqual(parseCursorMoltenLogLine(resetWithId), {
+      kind: 'client-disconnect',
+      atMs: expectedMs,
+      requestId: '648eb40c-1234',
+      bornAtMs: expectedMs - 570_807
+    })
+    // 若 h2-close-diag 指示底层复用更老套接字，取更早者
+    assert.deepEqual(
+      parseCursorMoltenLogLine(resetWithId, {
+        resolveBornAtMs: () => expectedMs - 3_031_228
+      }),
+      {
+        kind: 'client-disconnect',
+        atMs: expectedMs,
+        requestId: '648eb40c-1234',
+        bornAtMs: expectedMs - 3_031_228
+      }
+    )
     assert.equal(parseCursorMoltenLogLine(prematureLine), undefined)
   })
 
@@ -355,6 +478,30 @@ describe('parseCursorAppLogLine', () => {
     )
     assert.deepEqual(
       parseCursorAppLogLine(
+        `${ts} [CursorStablePool]: [🎯 Cursor 主专用] rebalanced 日本JP-HY2 -> 台湾 02 (evacuate degraded node)`
+      ),
+      {
+        kind: 'pool-pin',
+        atMs,
+        group: '🎯 Cursor 主专用',
+        node: '台湾 02',
+        switched: true
+      }
+    )
+    assert.deepEqual(
+      parseCursorAppLogLine(
+        `${ts} [CursorStablePool]: [🎯 Cursor 3 专用] switched 越南VN-A -> 🇭🇰 日本 M2 | 深港隧道、Netflix(JP)、AI | 3x (cross-group jitter; short quarantine)`
+      ),
+      {
+        kind: 'pool-pin',
+        atMs,
+        group: '🎯 Cursor 3 专用',
+        node: '🇭🇰 日本 M2 | 深港隧道、Netflix(JP)、AI | 3x',
+        switched: true
+      }
+    )
+    assert.deepEqual(
+      parseCursorAppLogLine(
         `${ts} [CursorStablePool]: [🎯 Cursor 主专用] dial-burst switch 🇯🇵 日本 02 -> 韩国KR-HY2 (dial-burst, count=2)`
       ),
       {
@@ -363,6 +510,16 @@ describe('parseCursorAppLogLine', () => {
         group: '🎯 Cursor 主专用',
         node: '🇯🇵 日本 02',
         nextNode: '韩国KR-HY2'
+      }
+    )
+    assert.deepEqual(
+      parseCursorAppLogLine(
+        `${ts} [CursorStablePool]: evicted 🇯🇵 日本 02, 🇺🇸 美国 02 (judged dead for 3 consecutive rounds)`
+      ),
+      {
+        kind: 'pool-dead-eviction',
+        atMs,
+        nodes: ['🇯🇵 日本 02', '🇺🇸 美国 02']
       }
     )
   })
@@ -374,7 +531,8 @@ describe('Cursor3 agent-host-daemon log support', () => {
     const pingTimeout = `${isoTs} WARN @anysphere/agent-client:turn-runner: [AGENT_ERROR_DIAGNOSTICS] requestId=905aad35 decision=THROW RetriableError {"decision":"THROW RetriableError","transportFailureKind":"socket_reset","stallAborted":false,"abortOrigin":"none","connectCode":"Unavailable"}`
     assert.deepEqual(parseCursorClientLogLine(pingTimeout), {
       kind: 'client-disconnect',
-      atMs: Date.parse(isoTs)
+      atMs: Date.parse(isoTs),
+      requestId: '905aad35'
     })
 
     const canceled = `${isoTs} WARN @anysphere/agent-client:turn-runner: [AGENT_ERROR_DIAGNOSTICS] requestId=bbe5c9aa decision=THROW RetriableError {"decision":"THROW RetriableError","transportFailureKind":"socket_reset","stallAborted":false,"abortOrigin":"none","connectCode":"Canceled"}`

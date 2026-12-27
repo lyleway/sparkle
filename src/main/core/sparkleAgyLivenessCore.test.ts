@@ -196,6 +196,36 @@ describe('pickLivenessCandidates', () => {
     assert.deepEqual(pick([]), [])
     assert.deepEqual(pick(['台湾-1'], { excluded: () => true }), [])
   })
+
+  it('全系统传输层劣化节点（outageBad/5m 熔断）即使曾放行也降级到健康候选之后，仅小池全员耗尽时兜底', () => {
+    const cache = new Map([
+      [fingerprint('日本-02'), record(true)],
+      [fingerprint('台湾-1'), record(true)]
+    ])
+    const degraded = new Set(['日本-02'])
+
+    // 健康已放行（台湾-1）> 健康未放行（日本-1）> 传输劣化已放行（日本-02）
+    assert.deepEqual(
+      pickCandidates(['日本-02', '日本-1', '台湾-1'], {
+        cache,
+        transportDegraded: degraded
+      }),
+      [
+        { name: '台湾-1', proven: true },
+        { name: '日本-1', proven: false },
+        { name: '日本-02', proven: true }
+      ]
+    )
+
+    // 极小池仅剩传输劣化节点时仍保留为最后兜底，不饿死
+    assert.deepEqual(
+      pickCandidates(['日本-02'], {
+        cache,
+        transportDegraded: degraded
+      }),
+      [{ name: '日本-02', proven: true }]
+    )
+  })
 })
 
 describe('pickLastResort', () => {

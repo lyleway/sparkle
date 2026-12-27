@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import {
   appendFileSync,
   chmodSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -19,7 +20,14 @@ import {
   type EvidenceLedger,
   type NodeEvidence
 } from './cursorNodeEvidenceCore'
+import {
+  COLD_SESSION_RECHECK_INTERVAL_MS,
+  discoverCursorClientLogs,
+  type ColdSessionCacheEntry
+} from './cursorClientLogDiscovery'
+import { clearCursorH2CloseDiagCache } from './cursorH2CloseDiag'
 import type * as Store from './cursorNodeEvidenceStore'
+import { buildProxyEndpointIndex } from './proxyTransportOutageCore'
 
 const GROUP = '🎯 Cursor 专用'
 const NOW = Date.parse('2026-12-14T12:00:00Z')
@@ -122,6 +130,7 @@ describe('cursorNodeEvidenceStore', () => {
 
   beforeEach(() => {
     afterRead = undefined
+    clearCursorH2CloseDiagCache()
     rmSync(root, { recursive: true, force: true })
     dataDir = path.join(root, 'data')
     logDir = path.join(root, 'logs')
@@ -534,6 +543,203 @@ describe('cursorNodeEvidenceStore', () => {
       // 2 条成功路由 + 1 条来自 daemon.log 的真实 Unavailable 断连（Canceled 与 ERR_STREAM_PREMATURE_CLOSE 均已排除）
       assert.equal(evidence.get('荷兰 JMS-s5')?.attempts, 3)
       assert.ok(Math.abs((evidence.get('荷兰 JMS-s5')?.failureRate ?? 0) - 1 / 3) < 1e-6)
+
+      // 增量追加第二个 daemon.log 路径时仅读新增字节即可发现（无需整文件重读）
+      const secondDaemon = path.join(daemonDir, 'daemon-2.log')
+      const secondDisconnect = `${new Date(start + 190_000).toISOString()} WARN @anysphere/agent-client:turn-runner: [AGENT_ERROR_DIAGNOSTICS] requestId=a1b2c3d4 decision=THROW RetriableError {"decision":"THROW RetriableError","transportFailureKind":"socket_reset","stallAborted":false,"abortOrigin":"none","connectCode":"Unavailable"}`
+      writeFileSync(secondDaemon, `${secondDisconnect}\n`, 'utf8')
+      utimesSync(secondDaemon, NOW / 1000, NOW / 1000)
+      appendFileSync(
+        moltenLog,
+        `${new Date(start + 185_000).toISOString()} [engine] info spawned agent-host-daemon pid=100 log=${secondDaemon}\n`,
+        'utf8'
+      )
+      const afterSecond = await refresh()
+      assert.equal(afterSecond.get('荷兰 JMS-s5')?.attempts, 4)
+      assert.ok(Math.abs((afterSecond.get('荷兰 JMS-s5')?.failureRate ?? 0) - 2 / 4) < 1e-6)
+    })
+
+    it('records Canceled abrupt TCP FIN corroborated by h2-close-diag.jsonl while ignoring GOAWAY, DarkWake, and missing diag file', async () => {
+      const start = NOW - 300_000
+      const latestRoute = (ms: number, leaf: string): string =>
+        `time="${stamp(ms)}" level=info msg="[TCP] 198.18.0.1:2100(Cursor Helper) --> api2.cursor.sh:443 match ProcessPathRegex(^/Applications/Cursor-Latest\\\\.app/) using 🎯 Cursor Latest 专用[${leaf}]"`
+      writeLog(
+        'core-2026-12-14.log',
+        [
+          latestRoute(start, '稳定池·日本-优化2'),
+          latestRoute(start + 70_000, '稳定池·日本-优化2')
+        ],
+        NOW / 1000
+      )
+      const hostDir = path.join(
+        root,
+        'Cursor-Latest-data',
+        'logs',
+        '20261214T120000',
+        'window1',
+        'exthost',
+        'anysphere.cursor-agent-host'
+      )
+      mkdirSync(hostDir, { recursive: true })
+      const clientLog = path.join(hostDir, 'Cursor Agent Host.wb3.log')
+      const canceledLine = (atMs: number, reqId: string): string =>
+        `${formatLocal(atMs)} [warning] [AGENT_ERROR_DIAGNOSTICS] requestId=${reqId} decision=THROW RetriableError {"decision":"THROW RetriableError","transportFailureKind":"socket_reset","stallAborted":false,"abortOrigin":"none","connectCode":"Canceled"}`
+
+      const abruptMs = start + 80_000
+      const goawayMs = start + 140_000
+      const darkwakeMs = start + 200_000
+      writeFileSync(
+        clientLog,
+        [
+          canceledLine(abruptMs, 'aaaa1111-0001'),
+          canceledLine(goawayMs, 'bbbb2222-0002'),
+          canceledLine(darkwakeMs, 'cccc3333-0003')
+        ].join('\n') + '\n',
+        'utf8'
+      )
+      utimesSync(clientLog, NOW / 1000, NOW / 1000)
+
+      const h2DiagFile = path.join(root, 'h2-close-diag.jsonl')
+      writeFileSync(
+        h2DiagFile,
+        [
+          JSON.stringify({
+            ts: abruptMs - 10,
+            pid: 76424,
+            home: '.cursor-latest',
+            event: 'socket_end',
+            openStreams: 1,
+            sawGoaway: false
+          }),
+          JSON.stringify({
+            ts: abruptMs - 9,
+            pid: 76424,
+            home: '.cursor-latest',
+            event: 'stream_rst',
+            rstCode: 8,
+            gotResponse: true
+          }),
+          JSON.stringify({
+            ts: goawayMs - 10,
+            pid: 76425,
+            home: '.cursor-latest',
+            event: 'socket_end',
+            openStreams: 1,
+            sawGoaway: true
+          }),
+          JSON.stringify({
+            ts: darkwakeMs - 10,
+            pid: 76426,
+            home: '.cursor-latest',
+            event: 'socket_end',
+            openStreams: 2,
+            sawGoaway: false
+          }),
+          JSON.stringify({
+            ts: darkwakeMs - 9,
+            pid: 76426,
+            home: '.cursor-latest',
+            event: 'stream_rst',
+            rstCode: 8,
+            gotResponse: false
+          })
+        ].join('\n') + '\n',
+        'utf8'
+      )
+
+      const evidence = await store.refreshCursorNodeEvidence(NOW, h2DiagFile)
+      // 2 条成功路由 + 仅 1 条经 abrupt_fin(gotResponse=true) 佐证的 Canceled 断连（GOAWAY 与 DarkWake 均忽略）
+      assert.equal(evidence.get('日本-优化2')?.attempts, 3)
+      assert.equal(evidence.get('日本-优化2')?.clientDisconnects72h, 1)
+      assert.ok(Math.abs((evidence.get('日本-优化2')?.failureRate ?? 0) - 1 / 3) < 1e-6)
+      assert.equal(store.getCachedCursorNodeEvidence(NOW).get('日本-优化2')?.attempts, 3)
+
+      // 诊断文件缺失时自动安全降级，新追加的 Canceled 不会被误记
+      const missingDiag = path.join(root, 'no-such-h2-diag.jsonl')
+      appendFileSync(clientLog, `${canceledLine(start + 250_000, 'dddd4444-0004')}\n`, 'utf8')
+      const degraded = await store.refreshCursorNodeEvidence(NOW, missingDiag)
+      assert.equal(degraded.get('日本-优化2')?.attempts, 3)
+      assert.equal(degraded.get('日本-优化2')?.clientDisconnects72h, 1)
+    })
+
+    it('replays 17:33:59 end-to-end: credits pre-switch abrupt FIN back to 日本-优化2 instead of successor 韩国KR-HY2 and exposes getCachedGroupLastSwitchAtMs', async () => {
+      const start = NOW - 25 * 60_000
+      const switchAt = NOW - 16 * 60_000
+      const failAt = NOW - 5_000
+      const latestRoute = (ms: number, leaf: string): string =>
+        `time="${stamp(ms)}" level=info msg="[TCP] 198.18.0.1:2100(Cursor Helper) --> api2.cursor.sh:443 match ProcessPathRegex(^/Applications/Cursor-Latest\\\\.app/) using 🎯 Cursor Latest 专用[${leaf}]"`
+      writeLog(
+        'core-2026-12-14.log',
+        [
+          latestRoute(start, '稳定池·日本-优化2'),
+          latestRoute(switchAt + 2_000, '稳定池·韩国KR-HY2'),
+          latestRoute(failAt - 5_000, '稳定池·韩国KR-HY2')
+        ],
+        NOW / 1000
+      )
+      writeLog(
+        'app-2026-12-14.log',
+        [
+          `${new Date(switchAt).toISOString()} [CursorStablePool]: [🎯 Cursor Latest 专用] pin lost on 日本-优化2, confirmed dead; switched to 韩国KR-HY2`
+        ],
+        NOW / 1000
+      )
+      const hostDir = path.join(
+        root,
+        'Cursor-Latest-data',
+        'logs',
+        '20261214T120000',
+        'window1',
+        'exthost',
+        'anysphere.cursor-agent-host'
+      )
+      mkdirSync(hostDir, { recursive: true })
+      const clientLog = path.join(hostDir, 'Cursor Agent Host.wb3.log')
+      writeFileSync(
+        clientLog,
+        [
+          `${formatLocal(switchAt - 2_000)} [info] Selected Agent Host turn runtime {"generationUUID":"fe3b2ee6-9388-467d-840a-38e568b64fb9"}`,
+          `${formatLocal(failAt)} [warning] [AGENT_ERROR_DIAGNOSTICS] requestId=fe3b2ee6-9388-467d-840a-38e568b64fb9 decision=THROW RetriableError {"decision":"THROW RetriableError","transportFailureKind":"socket_reset","stallAborted":false,"abortOrigin":"none","connectCode":"Canceled"}`
+        ].join('\n') + '\n',
+        'utf8'
+      )
+      utimesSync(clientLog, NOW / 1000, NOW / 1000)
+
+      const h2DiagFile = path.join(root, 'h2-173359.jsonl')
+      writeFileSync(
+        h2DiagFile,
+        [
+          JSON.stringify({
+            ts: failAt - 6,
+            pid: 76424,
+            home: '.cursor-latest',
+            event: 'socket_end',
+            openStreams: 1,
+            sawGoaway: false,
+            ageMs: failAt - 6 - (switchAt + 307)
+          }),
+          JSON.stringify({
+            ts: failAt - 5,
+            pid: 76424,
+            home: '.cursor-latest',
+            event: 'stream_rst',
+            rstCode: 8,
+            gotResponse: true
+          })
+        ].join('\n') + '\n',
+        'utf8'
+      )
+
+      const evidence = await store.refreshCursorNodeEvidence(NOW, h2DiagFile)
+      // 17:33:59 滞留老连接必须归回原建连节点 日本-优化2，接盘新节点 韩国KR-HY2 零故障
+      assert.equal(evidence.get('日本-优化2')?.clientDisconnects72h, 1)
+      assert.equal(evidence.get('韩国KR-HY2')?.clientDisconnects72h, 0)
+      assert.equal(evidence.get('韩国KR-HY2')?.failureRate, 0)
+      assert.equal(
+        store.getCachedGroupLastSwitchAtMs('🎯 Cursor Latest 专用', '韩国KR-HY2'),
+        switchAt
+      )
+      assert.equal(store.getCachedGroupLastSwitchAtMs('🎯 Cursor Latest 专用', '日本-优化2'), 0)
     })
   })
 
@@ -599,18 +805,326 @@ describe('cursorNodeEvidenceStore', () => {
 
       const evidence = await refresh()
       assert.equal(evidence.get('美国 02')?.tier, 'bad')
-      assert.equal(evidence.get('美国 02')?.shortLivedEvictions24h, 2)
+      assert.equal(evidence.get('美国 02')?.evictions24h, 2)
       assert.equal(persisted().poolEvictions['美国 02']?.length, 2)
-      // 无真实故障佐证的长寿/短命纯探针强换与断网宽限期内事件均零污蔑
+      // 无真实故障佐证的纯探针强换与断网宽限期内事件均零污蔑
       assert.equal(evidence.get('日本JP-HY2')?.tier, 'proven')
-      assert.equal(evidence.get('日本JP-HY2')?.shortLivedEvictions24h, 0)
+      assert.equal(evidence.get('日本JP-HY2')?.evictions24h, 0)
       assert.equal(evidence.get('日本JP-HY2')?.evictions72h, 0)
       assert.equal(evidence.get('日本JP-HY2')?.failureRate, 0)
       assert.equal(evidence.get('韩国 01')?.tier, 'proven')
-      assert.equal(evidence.get('韩国 01')?.shortLivedEvictions24h, 0)
+      assert.equal(evidence.get('韩国 01')?.evictions24h, 0)
       assert.equal(evidence.get('韩国 01')?.failureRate, 0)
       assert.equal(persisted().poolEvictions['日本JP-HY2'], undefined)
       assert.equal(persisted().poolEvictions['韩国 01'], undefined)
+    })
+
+    it('drops pre-trim historical disconnects during cold rebuild instead of blaming stale pre-trim app pins', async () => {
+      const coreHeadMs = NOW - 60 * 60_000
+      const stalePinMs = NOW - 24 * 60 * 60_000
+      const preTrimDiscMs = NOW - 4 * 60 * 60_000
+      const postTrimDiscMs = NOW - 10 * 60_000
+      const formatLocalTs = (ms: number): string => {
+        const d = new Date(ms)
+        const pad = (n: number, w = 2): string => String(n).padStart(w, '0')
+        return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}.${pad(d.getMilliseconds(), 3)}`
+      }
+
+      writeLog(
+        'core-2026-12-12.log',
+        [
+          `time="${stamp(NOW - 30 * 60 * 60_000)}" level=info msg="[TCP] 198.18.0.1:44001(Cursor Helper) --> api2.cursor.sh:443 match ProcessPathRegex(^/Applications/Cursor主\\\\.app/) using 🎯 Cursor 主专用[稳定池·🇯🇵 日本 02]"`
+        ],
+        (NOW - 28 * 60 * 60_000) / 1000
+      )
+      writeLog(
+        'app-2026-12-13.log',
+        [
+          `${new Date(stalePinMs).toISOString()} [CursorStablePool]: [🎯 Cursor 主专用] pinned 韩国KR-HY2`
+        ],
+        NOW / 1000
+      )
+      writeLog(
+        'core-2026-12-14.log',
+        [
+          `time="${stamp(coreHeadMs)}" level=info msg="[TCP] 198.18.0.1:45001(Cursor Helper) --> api2.cursor.sh:443 match ProcessPathRegex(^/Applications/Cursor主\\\\.app/) using 🎯 Cursor 主专用[稳定池·🇯🇵 日本 V1]"`
+        ],
+        NOW / 1000
+      )
+      const hostDir = path.join(
+        root,
+        'Cursor-Zhu-data',
+        'logs',
+        '20261214T080000',
+        'window1',
+        'exthost',
+        'anysphere.cursor-agent-host'
+      )
+      mkdirSync(hostDir, { recursive: true })
+      const clientLog = path.join(hostDir, 'Cursor Agent Host.trim.log')
+      writeFileSync(
+        clientLog,
+        [
+          `${formatLocalTs(preTrimDiscMs - 300_000)} [info] Selected Agent Host turn runtime {"generationUUID":"11111111-1111-4111-8111-111111111111"}`,
+          `${formatLocalTs(preTrimDiscMs)} [warning] [AGENT_ERROR_DIAGNOSTICS] requestId=11111111-1111-4111-8111-111111111111 decision=THROW RetriableError {"decision":"THROW RetriableError","transportFailureKind":"socket_reset","stallAborted":false,"abortOrigin":"none","connectCode":"Unavailable"}`,
+          `${formatLocalTs(postTrimDiscMs - 300_000)} [info] Selected Agent Host turn runtime {"generationUUID":"22222222-2222-4222-8222-222222222222"}`,
+          `${formatLocalTs(postTrimDiscMs)} [warning] [AGENT_ERROR_DIAGNOSTICS] requestId=22222222-2222-4222-8222-222222222222 decision=THROW RetriableError {"decision":"THROW RetriableError","transportFailureKind":"socket_reset","stallAborted":false,"abortOrigin":"none","connectCode":"Unavailable"}`
+        ].join('\n') + '\n',
+        'utf8'
+      )
+      utimesSync(clientLog, NOW / 1000, NOW / 1000)
+
+      const evidence = await refresh()
+      // 裁剪盲区内的 12-21 10:26 型历史断连绝不跨日嫁祸 韩国KR-HY2
+      assert.equal(evidence.get('韩国KR-HY2'), undefined)
+      // core 覆盖区间内的真实断连依然精准归属 🇯🇵 日本 V1
+      assert.equal(evidence.get('🇯🇵 日本 V1')?.clientDisconnects24h, 1)
+    })
+
+    it('exposes cached 72h real-loss summaries from memory without disk IO', async () => {
+      // 未载入台账前纯内存读取恒返回空对象
+      assert.deepEqual(store.getCachedCursorNodeLosses(NOW), {})
+
+      const evMs = NOW - 30 * 60_000
+      const pinMs = NOW - 50 * 60_000
+      const formatCoreTs = (ms: number): string => new Date(ms).toISOString()
+      writeLog(
+        'core-2026-12-14.log',
+        [
+          ...traffic('稳健节点', NOW - 3_000_000, 3000, 0).lines,
+          `time="${formatCoreTs(evMs - 10_000)}" level=info msg="[TCP] 198.18.0.1:46001(Cursor) --> api2.cursor.sh:443 match ProcessPathRegex(/Applications/Cursor主\\\\.app/) using 🎯 Cursor 主专用[稳定池·短命节点]"`,
+          `time="${formatCoreTs(evMs - 5_000)}" level=warning msg="[TCP] dial 🎯 Cursor 主专用 (match ProcessPathRegex) 198.18.0.1:46002(Cursor) --> api2.cursor.sh:443 error: dial tcp: connection reset by peer"`
+        ],
+        NOW / 1000
+      )
+      writeLog(
+        'app-2026-12-14.log',
+        [
+          `${new Date(pinMs).toISOString()} [CursorStablePool]: [🎯 Cursor 主专用] pinned 短命节点`,
+          `${new Date(evMs).toISOString()} [CursorStablePool]: [🎯 Cursor 主专用] pin lost on 短命节点, confirmed dead; switched to 稳健节点`
+        ],
+        NOW / 1000
+      )
+
+      const evidence = await refresh()
+      const fromDefault = store.getCachedCursorNodeLosses(NOW)
+      const fromExplicit = store.getCachedCursorNodeLosses(NOW, evidence)
+
+      assert.deepEqual(fromDefault, fromExplicit)
+      assert.equal(fromDefault['稳健节点']?.tier, 'proven')
+      assert.equal(fromDefault['稳健节点']?.count72h, 0)
+      assert.deepEqual(fromDefault['稳健节点']?.recentLosses, [])
+      assert.equal(fromDefault['短命节点']?.count24h, 1)
+      assert.equal(fromDefault['短命节点']?.count72h, 1)
+      assert.deepEqual(fromDefault['短命节点']?.recentLosses, [{ atMs: evMs, kind: 'eviction' }])
+
+      // warmCursorNodeEvidenceCache 预热磁盘既有台账 JSON（零日志扫描），幂等不抛错
+      await store.warmCursorNodeEvidenceCache()
+      assert.equal(store.getCachedCursorNodeEvidence(NOW).get('稳健节点')?.tier, 'proven')
+    })
+
+    it('merges live outage episodes with offline core-*.log transport-dial-failure replay idempotently without double counting', async () => {
+      const index = buildProxyEndpointIndex([
+        { name: '🇯🇵 日本 02', server: 'jp.tls.yytls.top', port: 27004 }
+      ])
+      store.setCursorEvidenceEndpointIndex(index)
+      assert.equal(store.getCursorEvidenceEndpointIndex(), index)
+
+      const wave1Start = NOW - 4 * 60 * 60_000
+      const wave2Start = NOW - 1 * 60 * 60_000
+      const lines: string[] = [...traffic('🇯🇵 日本 02', wave1Start - 10 * 60_000, 3000, 0).lines]
+      for (const base of [wave1Start, wave2Start]) {
+        for (let m = 0; m < 3; m += 1) {
+          for (let c = 0; c < 2; c += 1) {
+            const t = base + m * 60_000 + c * 1000
+            lines.push(
+              `time="${stamp(t)}" level=warning msg="[TCP] dial 🔍 Google (match Match) 198.18.0.1:${50000 + m * 10 + c}(Chrome) --> www.google.com:443 error: jp.tls.yytls.top:27004 connect error: context deadline exceeded"`
+            )
+          }
+        }
+      }
+      writeLog('core-2026-12-14.log', lines, NOW / 1000)
+
+      // 实时总线先在内存里记录第 2 波宕机，随后离线日志全量回放同一波 -> 双向 60m 幂等合并，严格计 2 次而非 3 次
+      await refresh()
+      const firstEv = store.getCachedCursorNodeEvidence(NOW).get('🇯🇵 日本 02')
+      assert.equal(firstEv?.outages24h, 2)
+      assert.equal(firstEv?.tier, 'bad')
+
+      // 实时重复写入同一波（+10 分钟内）返回 false，不重复计数
+      let dupCallbackCalled = false
+      assert.equal(
+        store.recordLiveProxyOutageEpisode('🇯🇵 日本 02', wave2Start + 5 * 60_000, () => {
+          dupCallbackCalled = true
+        }),
+        false
+      )
+      assert.equal(dupCallbackCalled, false)
+      assert.equal(store.getCachedCursorNodeEvidence(NOW).get('🇯🇵 日本 02')?.outages24h, 2)
+      store.setCursorEvidenceEndpointIndex(undefined)
+    })
+
+    it('lazy-loads endpoint index before cold rebuild, persists offline outageTracker across incremental scans, and waits for cache warm before firing live callback', async () => {
+      // 1) 未显式注入索引时通过 registerCursorEvidenceEndpointIndexLoader 按需加载，避免冷重建永久漏扫历史宕机
+      const index = buildProxyEndpointIndex([
+        { name: '🇯🇵 日本 02', server: 'jp.tls.yytls.top', port: 27004 }
+      ])
+      let loaderCalls = 0
+      store.registerCursorEvidenceEndpointIndexLoader(async () => {
+        loaderCalls += 1
+        return index
+      })
+      const base = NOW - 10 * 60_000
+      const makeFail = (atMs: number, port: number): string =>
+        `time="${stamp(atMs)}" level=warning msg="[TCP] dial 🔍 Google (match Match) 198.18.0.1:${port}(Chrome) --> www.google.com:443 error: jp.tls.yytls.top:27004 connect error: context deadline exceeded"`
+
+      // 第 1 批写入前 2 分钟（4 条连接，跨 2 分钟 < 3 分钟，尚未触发）
+      const coreFile = writeLog(
+        'core-2026-12-14.log',
+        [
+          makeFail(base, 51001),
+          makeFail(base + 1000, 51002),
+          makeFail(base + 60_000, 51003),
+          makeFail(base + 61_000, 51004)
+        ],
+        NOW / 1000
+      )
+      const first = await refresh()
+      assert.equal(loaderCalls, 1)
+      assert.equal(first.get('🇯🇵 日本 02')?.outages24h ?? 0, 0)
+
+      // 第 2 批增量追加第 3 分钟的 2 条连接 -> 持久化 offlineOutageTracker 跨增量扫描准确合成为 1 波宕机
+      appendFileSync(
+        coreFile,
+        `${makeFail(base + 120_000, 51005)}\n${makeFail(base + 121_000, 51006)}\n`,
+        'utf8'
+      )
+      const second = await refresh()
+      assert.equal(second.get('🇯🇵 日本 02')?.outages24h, 1)
+
+      // 2) 冷态（cachedLedger 未加载）调用 recordLiveProxyOutageEpisode：
+      //    - 同一节点 60m 内跨重启重报被幂等去重，不双记、不误触发 onRecorded；
+      //    - 新节点冷态写入先完成磁盘预热再落账，随后触发 onRecorded 且缓存立即可见 outages24h === 1。
+      const coldStore = freshStore()
+      let dupCallbackFired = false
+      let newCallbackOutages = 0
+      assert.equal(
+        coldStore.recordLiveProxyOutageEpisode('🇯🇵 日本 02', NOW - 1000, () => {
+          dupCallbackFired = true
+        }),
+        false
+      )
+      assert.equal(
+        coldStore.recordLiveProxyOutageEpisode('🇹🇼 台湾 02', NOW - 1000, () => {
+          newCallbackOutages =
+            coldStore.getCachedCursorNodeEvidence(NOW).get('🇹🇼 台湾 02')?.outages24h ?? 0
+        }),
+        false
+      )
+      await coldStore.warmCursorNodeEvidenceCache()
+      // 等待冷态异步落盘（writeFile + rename）完成，既验证持久化又避免下个用例 beforeEach 的 rmSync 撞上在途写盘
+      const ledgerFile = path.join(dataDir, 'cursor-node-evidence.json')
+      let persisted = false
+      for (let attempt = 0; attempt < 50; attempt += 1) {
+        if (existsSync(ledgerFile) && readFileSync(ledgerFile, 'utf8').includes('🇹🇼 台湾 02')) {
+          persisted = true
+          break
+        }
+        await new Promise<void>((resolve) => {
+          setTimeout(resolve, 10)
+        })
+      }
+      assert.equal(persisted, true)
+      assert.equal(dupCallbackFired, false)
+      assert.equal(coldStore.getCachedCursorNodeEvidence(NOW).get('🇯🇵 日本 02')?.outages24h, 1)
+      assert.equal(newCallbackOutages, 1)
+      store.registerCursorEvidenceEndpointIndexLoader(undefined)
+      store.setCursorEvidenceEndpointIndex(undefined)
+    })
+
+    it('caches historical exited Cursor session dirs (>24h old) for 30m while NEVER caching the latest active session dir (zero re-awakening blindness)', async () => {
+      const exitedSessionDir = path.join(
+        root,
+        'Cursor-Latest-data',
+        'logs',
+        '20261210T010000',
+        'window1',
+        'exthost',
+        'anysphere.cursor-agent-host'
+      )
+      const latestSessionDir = path.join(
+        root,
+        'Cursor-Latest-data',
+        'logs',
+        '20261212T010000',
+        'window1',
+        'exthost',
+        'anysphere.cursor-agent-host'
+      )
+      mkdirSync(exitedSessionDir, { recursive: true })
+      mkdirSync(latestSessionDir, { recursive: true })
+      const exitedLog = path.join(exitedSessionDir, 'Cursor Agent Host.workspaceId-old.log')
+      const latestLog = path.join(latestSessionDir, 'Cursor Agent Host.workspaceId-live.log')
+      writeFileSync(exitedLog, '2026-12-10 01:00:00.000 [info] exited\n', 'utf8')
+      writeFileSync(latestLog, '2026-12-12 01:00:00.000 [info] idle\n', 'utf8')
+      const coldMtimeSec = (NOW - 48 * 60 * 60_000) / 1000
+      utimesSync(exitedLog, coldMtimeSec, coldMtimeSec)
+      utimesSync(latestLog, coldMtimeSec, coldMtimeSec)
+
+      const cache = new Map<string, ColdSessionCacheEntry>()
+      const first = await discoverCursorClientLogs(
+        root,
+        NOW,
+        21 * DAY_MS,
+        new Map(),
+        undefined,
+        undefined,
+        cache
+      )
+      assert.equal(first.length, 2)
+      // 仅历史退出目录入冷缓存，最新常驻会话目录即使闲置 48h 也永不入冷缓存
+      assert.equal(cache.size, 1)
+
+      // 闲置 48h 的常驻最新窗口突然恢复聊天（10m 实时热窗查询）-> 0ms 盲窗，立即被发现！
+      appendFileSync(latestLog, '2026-12-14 12:01:00.000 [info] resumed\n', 'utf8')
+      utimesSync(latestLog, (NOW + 60_000) / 1000, (NOW + 60_000) / 1000)
+      const hotDiscovery = await discoverCursorClientLogs(
+        root,
+        NOW + 60_000,
+        10 * 60_000,
+        new Map(),
+        undefined,
+        undefined,
+        cache
+      )
+      assert.equal(hotDiscovery.length, 1)
+      assert.equal(hotDiscovery[0].filePath, latestLog)
+
+      // 历史退出目录在 30 分钟冷缓存期内直接命中缓存；超过 30 分钟复查后自动重扫
+      const extraExited = path.join(exitedSessionDir, 'Cursor Agent Host.workspaceId-extra.log')
+      writeFileSync(extraExited, '2026-12-14 11:59:00.000 [info] extra\n', 'utf8')
+      utimesSync(extraExited, (NOW + 60_000) / 1000, (NOW + 60_000) / 1000)
+      const duringCache = await discoverCursorClientLogs(
+        root,
+        NOW + 60_000,
+        21 * DAY_MS,
+        new Map(),
+        undefined,
+        undefined,
+        cache
+      )
+      assert.equal(duringCache.length, 2)
+
+      const rechecked = await discoverCursorClientLogs(
+        root,
+        NOW + COLD_SESSION_RECHECK_INTERVAL_MS + 1000,
+        21 * DAY_MS,
+        new Map(),
+        undefined,
+        undefined,
+        cache
+      )
+      assert.equal(rechecked.length, 3)
     })
   })
 })

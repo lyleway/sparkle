@@ -5,6 +5,7 @@
 //         sparkleAgyLogLines::formatGuardSwitchLog/formatGuardWarnLog/AgyAdmissionBasis/AgyGuardCause (POS: agy 出口换节点与守卫告警的日志行) ·
 //         mihomoApi::mihomoProviderLeafDelay/mihomoProxyProviders (POS: mihomo 控制器访问层) ·
 //         proxyNodeFingerprintCore::computeProxyNodeFingerprint (POS: 节点指纹) ·
+//         proxyTransportHealthView::getDegradedTransportNodeNamesSnapshot (POS: 全系统传输层宕机与物理入口熔断只读视图) ·
 //         sparkleAgyLivenessCore::AGY_GUARD_VERIFY_BUDGET_MS/createLeafProviderResolver/pickLastResort/pickLivenessCandidates/LivenessCandidate (POS: agy 出口存活守卫的纯规则) ·
 //         sparkleAgyProviderCore::AGY_NODE_PROVIDER_ID/agyProxyName/AgyProxyRecord (POS: agy provider 与分组配置) ·
 //         sparkleAgyRound::AgyRound/convergeRoundProvider/isRoundCurrent/roundRejections/selectPin (POS: agy 一轮巡检上下文) ·
@@ -44,6 +45,7 @@ import {
 import { findFirstAlive, type LivenessWalk } from './livenessWalkCore'
 import { mihomoProviderLeafDelay, mihomoProxyProviders } from './mihomoApi'
 import { computeProxyNodeFingerprint } from './proxyNodeFingerprintCore'
+import { getDegradedTransportNodeNamesSnapshot } from './proxyTransportHealthView'
 import {
   AGY_GUARD_VERIFY_BUDGET_MS,
   createLeafProviderResolver,
@@ -233,6 +235,7 @@ export async function reviveAgyExit(
     proofs: state.proofs,
     attempted: state.attempts,
     excluded: (name) => name === pinName || quarantine.has(name, checkedAtMs),
+    transportDegraded: getDegradedTransportNodeNamesSnapshot(checkedAtMs),
     nowMs: checkedAtMs
   })
   const walk = await findReachableCandidate(candidates.map(({ name }) => name))

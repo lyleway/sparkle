@@ -93,9 +93,52 @@ describe('cursorStablePoolPin (select single-arbitrator alignment controller)', 
     })
     const inflight = slowPin.pollOnce()
     await Promise.resolve()
+    slowPin.adoptPin('')
     slowPin.adoptPin(B)
     releaseLoad()
     await inflight
     assert.equal(selected.length, 0)
+  })
+
+  it('handles empty group, orphan without pool members, pickInitial, and reset cleanly', async () => {
+    const empty = makeHarness({ now: '', all: [] })
+    await empty.pin.pollOnce()
+    assert.equal(empty.world.selected.length, 0)
+    assert.equal(empty.world.activeReported.length, 0)
+
+    const noPool = makeHarness({ now: 'missing', all: ['非池节点'] })
+    await noPool.pin.pollOnce()
+    assert.equal(noPool.world.selected.length, 0)
+
+    const picked = createStablePoolPin({
+      loadGroup: async () => ({ now: '', all: [A, B] }),
+      pickInitial: () => B,
+      select: async (node) => {
+        empty.world.selected.push(node)
+      },
+      log: async () => undefined
+    })
+    await picked.pollOnce()
+    assert.deepEqual(empty.world.selected, [B])
+
+    let releaseLoad = (): void => undefined
+    const resetPin = createStablePoolPin({
+      loadGroup: async () => {
+        await new Promise<void>((r) => {
+          releaseLoad = r
+        })
+        return { now: '', all: [A] }
+      },
+      select: async (node) => {
+        noPool.world.selected.push(node)
+      },
+      log: async () => undefined
+    })
+    const inflight = resetPin.pollOnce()
+    await Promise.resolve()
+    resetPin.reset()
+    releaseLoad()
+    await inflight
+    assert.equal(noPool.world.selected.length, 0)
   })
 })

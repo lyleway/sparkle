@@ -1,5 +1,5 @@
 // [INPUT] 无本地依赖
-// [OUTPUT] normalizeServerHost · isIpLiteral · isPublicRoutableIp · formatIpFailureDomain · extractPublicIpsFromDnsResponse · resolvePoolServerDomainsWithQuery · clearPoolDnsCacheForTest
+// [OUTPUT] normalizeServerHost · isIpLiteral · isPublicRoutableIp · formatIpFailureDomain · extractPublicIpsFromDnsResponse · resolvePoolServerDomainsWithQuery · getCachedResolvedServerIps · clearPoolDnsCacheForTest
 // [POS] Cursor 稳定池真实 IP 故障域解析的纯逻辑与并发缓存调度：识别 IP 字面量、过滤 TUN fake-ip（198.18.0.0/15）与保留/内网段、
 //       解析 mihomo `/dns/query` JSON 响应，并提供有限并发 + 内存 TTL 缓存的批量解析调度；零本地依赖，可直接单测。
 
@@ -12,6 +12,7 @@ const MAX_CACHE_ENTRIES = 512
 
 interface DnsCacheEntry {
   readonly domains: readonly string[]
+  readonly ips: readonly string[]
   readonly expiresAtMs: number
 }
 
@@ -124,7 +125,7 @@ export function extractPublicIpsFromDnsResponse(response: unknown): string[] {
   return [...ips].sort()
 }
 
-function readCached(host: string, nowMs: number): readonly string[] | undefined {
+function readCached(host: string, nowMs: number): DnsCacheEntry | undefined {
   const entry = dnsCache.get(host)
   if (!entry) {
     return undefined
@@ -133,10 +134,15 @@ function readCached(host: string, nowMs: number): readonly string[] | undefined 
     dnsCache.delete(host)
     return undefined
   }
-  return entry.domains
+  return entry
 }
 
-function writeCached(host: string, domains: readonly string[], nowMs: number): void {
+function writeCached(
+  host: string,
+  domains: readonly string[],
+  ips: readonly string[],
+  nowMs: number
+): void {
   if (dnsCache.size >= MAX_CACHE_ENTRIES) {
     for (const [key, entry] of dnsCache) {
       if (entry.expiresAtMs <= nowMs) {
@@ -148,7 +154,7 @@ function writeCached(host: string, domains: readonly string[], nowMs: number): v
     }
   }
   const ttl = domains.length > 0 ? CACHE_HIT_TTL_MS : CACHE_MISS_TTL_MS
-  dnsCache.set(host, { domains, expiresAtMs: nowMs + ttl })
+  dnsCache.set(host, { domains, ips, expiresAtMs: nowMs + ttl })
 }
 
 /** 将规范化 IP 或主机名映射为故障域（IPv4 `/24`、IPv6 `/48`、其余保留规范化主机名）。 */
@@ -171,13 +177,25 @@ async function resolveSingleHost(
 ): Promise<readonly string[]> {
   const cached = readCached(host, nowMs)
   if (cached !== undefined) {
-    return cached
+    return cached.domains
   }
   const v4 = await query(host, 'A')
   const ips = v4.length > 0 ? v4 : await query(host, 'AAAA')
   const domains = [...new Set(ips.map((ip) => formatIpFailureDomain(ip)))].sort()
-  writeCached(host, domains, nowMs)
+  writeCached(host, domains, ips, nowMs)
   return domains
+}
+
+/** 只读返回最近一次 DNS 解析缓存的公网 IP 列表（零网络调用），供传输层物理入口短路熔断精确匹配。 */
+export function getCachedResolvedServerIps(
+  server: string,
+  nowMs: number = Date.now()
+): readonly string[] {
+  const host = normalizeServerHost(server)
+  if (!host || isIpLiteral(host)) {
+    return []
+  }
+  return readCached(host, nowMs)?.ips ?? []
 }
 
 /**

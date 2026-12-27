@@ -1,3 +1,8 @@
+// [INPUT] @renderer/utils/cursor-proxy-groups（POS: 探测地址显示名解析） · @renderer/utils/proxy-delay-sample-age（POS: 详情弹窗状态栏唯一真值判定） ·
+//         @sparkle-core/proxyDelayVerdictCore（POS: 延迟与跨探测地址判定） · @sparkle-core/proxyProbeHistoryCore（POS: 节点探测样本唯一取数口径） ·
+//         @sparkle-core/proxyTransportCore（POS: 节点底层传输协议 TCP/UDP 判定） · ./cursor-node-loss-section（POS: Cursor 专用组近 72h 实损时间线分区）
+// [OUTPUT] ProxyDetailTooltip: 节点悬停详情浮窗（完整节点名、协议与底层传输层、测速柱图、跨探测地址表现、状态栏与 Cursor 72h 实损分区）
+// [POS] 代理页节点卡片的 Portal 悬停详情浮层：展示 mihomo 探测柱图与能力标签，并对三组 Cursor 专用组叶节点追加 `Cursor 72h 实损` 分区。
 import { Chip, Separator, Surface } from '@heroui-v3/react'
 import { formatDelayTestUrlDisplay } from '@renderer/utils/cursor-proxy-groups'
 import { resolveProxyTooltipStatus } from '@renderer/utils/proxy-delay-sample-age'
@@ -11,6 +16,7 @@ import { resolveProbeRecord } from '@sparkle-core/proxyProbeHistoryCore'
 import { resolveProxyTransport } from '@sparkle-core/proxyTransportCore'
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
+import CursorNodeLossSection from './cursor-node-loss-section'
 
 interface Props {
   proxy: ControllerProxiesDetail | ControllerGroupDetail
@@ -18,6 +24,8 @@ interface Props {
   probeUrl: string
   anchorEl: HTMLElement | null
   visible: boolean
+  /** Cursor 专用组叶节点专属：undefined = 非 Cursor 组；null = Cursor 组但暂无台账记录。 */
+  cursorNodeLoss?: CursorPoolNodeLossSummary | null
 }
 
 const TOOLTIP_WIDTH = 264
@@ -67,7 +75,13 @@ function getDelaySvgColor(delay: number): string {
   return 'var(--color-warning)'
 }
 
-const ProxyDetailTooltip: React.FC<Props> = ({ proxy, probeUrl, anchorEl, visible }) => {
+const ProxyDetailTooltip: React.FC<Props> = ({
+  proxy,
+  probeUrl,
+  anchorEl,
+  visible,
+  cursorNodeLoss
+}) => {
   const [pos, setPos] = useState<{ top: number; left: number; side: 'left' | 'right' } | null>(null)
   const [finalTop, setFinalTop] = useState<number | null>(null)
   const panelRef = useRef<HTMLDivElement>(null)
@@ -92,7 +106,7 @@ const ProxyDetailTooltip: React.FC<Props> = ({ proxy, probeUrl, anchorEl, visibl
     const h = panelRef.current.offsetHeight
     const clamped = Math.min(pos.top, vh - h - 8)
     setFinalTop(Math.max(8, clamped))
-  }, [pos, anchorEl])
+  }, [pos, anchorEl, cursorNodeLoss])
 
   if (!visible || !pos || !anchorEl) return null
 
@@ -398,6 +412,9 @@ const ProxyDetailTooltip: React.FC<Props> = ({ proxy, probeUrl, anchorEl, visibl
             <span className="text-[10px] text-muted/50">暂无记录</span>
           )}
         </div>
+        {!isGroup && cursorNodeLoss !== undefined && (
+          <CursorNodeLossSection summary={cursorNodeLoss} />
+        )}
       </Surface>
     </div>,
     document.body

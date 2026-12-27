@@ -1,6 +1,8 @@
 // [INPUT] cursorStablePoolMaintainer::maintainCursorStablePool/INITIAL_POOL_MEMORY/PoolPorts/PoolLivenessProbe (POS: Cursor 稳定池的维护编排) ·
 //         cursorStablePoolCore::POOL_HEALTH_CHECK/CursorProbeOutcome/originalNodeNameOf/selectPoolCatalog/resolvePoolLiveness/walkCursorPoolCandidates (POS: Cursor 稳定池的纯逻辑) ·
 //         cursorStablePoolDns::resolvePoolServerDomains (POS: 真实 IP 故障域解析) ·
+//         cursorStablePoolDnsCore::getCachedResolvedServerIps (POS: 缓存公网 IP 只读视图) ·
+//         proxyTransportHealthBus::isProxyTransportHostCircuitOpen/refreshProxyTransportEndpointIndex (POS: 代理传输健康实时总线与物理入口短路熔断) ·
 //         cursorStablePoolProbe::classifyCursorProbeError/probeCursorCandidate/probeCursorThroughput/probeCursorThroughputWithLog/probeLoadedPoolLiveness (POS: 准入直测与带宽实测、维护轮在位/热备存活直测与探测错误分类) ·
 //         cursorProxyGroup::CURSOR_DEDICATED_GROUP_NAME/CURSOR_DELAY_TEST_URL (POS: Sparkle 分组名与目标地址常量) ·
 //         cursorStablePoolPinRuntime::pollStablePoolPinNow (POS: Cursor 稳定池粘性固定接线) ·
@@ -13,12 +15,12 @@
 //         subscriptionQuotaCore::filterHealthySubscriptionEntries/formatExcludedSubscriptions/resolveSubscriptionOwners (POS: 订阅余量与到期健康判定) ·
 //         systemPowerGuard::isSystemPowerReady (POS: 全局电源与网络就绪守卫) ·
 //         overrideProfile::overrideProfile (POS: 覆写层) · provider::extractProxies (POS: provider 文件热刷新) ·
-//         mihomoApi::mihomoGetConnections/mihomoGroupDetail/mihomoProxies/mihomoProxyDelay/mihomoProxyProviders/mihomoProviderLeafDelay (POS: mihomo 控制器访问层) ·
+//         mihomoApi::mihomoGroupDetail/mihomoProxies/mihomoProxyDelay/mihomoProxyProviders/mihomoProviderLeafDelay (POS: mihomo 控制器访问层) ·
 //         mihomoProbeCoordinator::withMihomoDelayProbeSlot (POS: 全局 delay 并发槽) ·
 //         runtimeConfigSync::regenerateAndSyncProfile (POS: 运行时配置对齐接线) · utils/dirs::profilesDir · utils/yaml::parseYaml · utils/log::appendAppLog
 // [OUTPUT] RankCandidateDeps · classifyCursorProbeError · probeCursorThroughput · loadFastDelays · rankPoolCandidates · readProtectedCursorPoolMembers · runCursorStablePoolMaintenance · startCursorStablePoolLoop
 // [POS] Cursor 稳定池维护的运行时接线：把订阅、真实 IP 故障域 DNS 解析、活跃连接保护、台账刷新、主 provider 双次直测 api2.cursor.sh + 独立下载吞吐底线、控制器与配置对齐装配成维护编排的端口；
-// 排序严格以稳定度台账优先、延迟次之，严禁按地区偏置，并配合真实 IP 去重与 UDP/QUIC 软上限 2 席防传输层团灭；常规 30 分钟一轮，冷启动缺实测样本 15 秒补查、成员首次判死 5 分钟复核淘汰；`cursorBidiOptimize` 关闭时池既不注入也不维护。
+// 排序严格以稳定度台账优先、延迟次之，严禁按地区偏置，并配合真实 IP 去重与 UDP/QUIC 软上限 1 席防传输层团灭；常规 30 分钟一轮，冷启动缺实测样本 15 秒补查、成员首次判死 5 分钟复核淘汰；`cursorBidiOptimize` 关闭时池既不注入也不维护。
 
 import { readFile } from 'fs/promises'
 import path from 'path'
@@ -38,6 +40,7 @@ import {
   walkCursorPoolCandidates
 } from './cursorStablePoolCore'
 import { resolvePoolServerDomains } from './cursorStablePoolDns'
+import { getCachedResolvedServerIps } from './cursorStablePoolDnsCore'
 import {
   INITIAL_POOL_MEMORY,
   maintainCursorStablePool,
@@ -57,7 +60,6 @@ import {
 import { loadCursorStablePoolState, saveCursorStablePoolState } from './cursorStablePoolStore'
 import { AUTO_SELECT_DELAY_PROBE_URL } from './defaultAutoSwitchProxy'
 import {
-  mihomoGetConnections,
   mihomoGroupDetail,
   mihomoProviderLeafDelay,
   mihomoProxies,
@@ -67,6 +69,10 @@ import {
 import { withMihomoDelayProbeSlot } from './mihomoProbeCoordinator'
 import { overrideProfile } from './overrideProfile'
 import { extractProxies } from './provider'
+import {
+  isProxyTransportHostCircuitOpen,
+  refreshProxyTransportEndpointIndex
+} from './proxyTransportHealthBus'
 import { loadSparkleFastDelaySnapshot } from './sparkleFastLatencyOrder'
 import { collectNodeDelays } from './sparkleFastLatencyOrderCore'
 import {
@@ -122,7 +128,9 @@ async function loadCatalog(): Promise<PoolCatalog | undefined> {
     return undefined
   }
   const profile = await overrideProfile(current, await getProfile(current))
-  const entries = selectPoolCatalog(extractProxies(profile))
+  const rawProxies = extractProxies(profile)
+  refreshProxyTransportEndpointIndex(rawProxies)
+  const entries = selectPoolCatalog(rawProxies)
   const currentItem = items.find((item) => item.id === current)
   const owners = await resolveSubscriptionOwners(
     currentItem,
@@ -261,15 +269,15 @@ const runtimeRankDeps: RankCandidateDeps = {
 }
 
 /**
- * 读取当前受活跃 Cursor 连接保护的原始节点名集合：
- * - 任何正在承载任一 Cursor 专用组活跃连接的池成员一律受保护，严禁频死在位淘汰引发整配置重载连坐其它健康组；
- * - 若连接接口短暂失败，保守保护所有可读分组的当前出口（`now` / `fixed`）；若连分组详情都不可读则返回 undefined（整步跳过）。
+ * 读取当前受 Cursor 专用组在位选路保护的原始节点名集合：
+ * - 真实 mihomo 内核实证：移出已无组选中的顶层内联副本（`PUT /configs?force=true`）不切断其上仍在结束的旧 TCP 长流；
+ *   因此仅需保护当前仍被任一 Cursor 专用组选中（`now` / `fixed`）的池成员，彻底消除空闲 HTTP/2 keepalive 锁死坏节点淘汰；
+ * - 若全部 Cursor 分组详情均不可读则返回 undefined（fail-safe 跳过淘汰）。
  */
 export async function readProtectedCursorPoolMembers(
   deps: {
     loadGroups?: () => Promise<readonly ({ now?: string; fixed?: string } | undefined)[]>
     loadGroup?: () => Promise<{ now?: string; fixed?: string } | undefined>
-    loadConnections?: () => Promise<ControllerConnections>
   } = {}
 ): Promise<ReadonlySet<string> | undefined> {
   const rawGroups = deps.loadGroups
@@ -285,7 +293,6 @@ export async function readProtectedCursorPoolMembers(
   if (loadedGroups.length === 0) {
     return undefined
   }
-  const cursorGroupSet = new Set<string>(CURSOR_DEDICATED_GROUP_NAMES)
   const protectedMembers = new Set<string>()
   const protect = (poolName: string | undefined): void => {
     if (!poolName) {
@@ -296,24 +303,11 @@ export async function readProtectedCursorPoolMembers(
       protectedMembers.add(original)
     }
   }
-  try {
-    const { connections } = await (deps.loadConnections ?? mihomoGetConnections)()
-    for (const conn of connections ?? []) {
-      if (!conn.chains?.some((hop) => cursorGroupSet.has(hop))) {
-        continue
-      }
-      for (const hop of conn.chains) {
-        protect(hop)
-      }
-    }
-    return protectedMembers
-  } catch {
-    for (const group of loadedGroups) {
-      protect(group.now)
-      protect(group.fixed)
-    }
-    return protectedMembers
+  for (const group of loadedGroups) {
+    protect(group.now)
+    protect(group.fixed)
   }
+  return protectedMembers
 }
 
 async function applyMembership(profileId: string): Promise<void> {
@@ -327,13 +321,20 @@ function createPorts(): PoolPorts {
   return {
     now: Date.now,
     loadCatalog,
-    loadEvidence: () => refreshCursorNodeEvidence(),
+    loadEvidence: async () => {
+      const evidence = await refreshCursorNodeEvidence()
+      // 刷新台账后立刻触发一次无损对齐，确保新晋 bad 席位在进入淘汰保护检查前先无损疏散，破除冷启动与在位死锁
+      await pollStablePoolPinNow().catch(() => undefined)
+      return evidence
+    },
     rankCandidates: (catalog, evidence, options) =>
       rankPoolCandidates(catalog, runtimeRankDeps, evidence, {
         waitForDelays:
           options?.isEmptyPool === true && bootstrapRetries < BOOTSTRAP_DELAY_WAIT_RETRIES
       }),
     resolveDomains: (servers) => resolvePoolServerDomains(servers),
+    isHostCircuitOpen: (server) =>
+      isProxyTransportHostCircuitOpen(server, Date.now(), getCachedResolvedServerIps(server)),
     readProtectedMembers: () => readProtectedCursorPoolMembers(),
     loadState: loadCursorStablePoolState,
     saveState: saveCursorStablePoolState,

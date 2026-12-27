@@ -2,10 +2,15 @@
 //         dirname(dataDir())/Cursor*/logs/*/window*/exthost/anysphere.cursor-agent-host/Cursor Agent Host.*.log (Cursor 客户端传输断连日志) ·
 //         dirname(dataDir())/Cursor*/molten/logs/molten.log* 与其引用的 `agent-host-daemon/daemon.log` (Cursor 3.34+ Molten 引擎与恢复续聊传输断连日志) ·
 //         utils/dirs::dataDir/logDir ·
-//         cursorNodeEvidenceParse::extractMoltenDaemonLogPaths/parseCursorLogLine/parseCursorClientLogLine/parseCursorMoltenLogLine/parseCursorAppLogLine/CursorLogEvent (POS: 节点稳定度台账的日志解析) ·
-//         cursorNodeEvidenceCore (POS: 节点稳定度台账的纯逻辑)
-// [OUTPUT] refreshCursorNodeEvidence · getCachedCursorNodeEvidence
-// [POS] 节点稳定度台账的 IO：增量读取 mihomo 核心日志、Cursor 客户端 `Cursor Agent Host.*.log`、`molten/logs/molten.log*`、其派生的 `agent-host-daemon/daemon.log` 与 Sparkle `app-*.log` 中的稳定池钉住起算与强制换出记录，
+//         cursorClientLogDiscovery::discoverCursorClientLogs/readLogFileHead/readLogFileChunkedLines/ColdSessionCacheEntry/LogSourceFile/MoltenDaemonCacheEntry (POS: Cursor 客户端热日志枚举、冷会话缓存与安全分块续读) ·
+//         cursorH2CloseDiag::readCursorH2CloseDiag/CursorH2CloseDiagIndex (POS: 可选 HTTP/2 关流诊断协议层佐证) ·
+//         cursorNodeEvidenceParse::parseCursorLogLine/parseCursorAppLogLine/CursorLogEvent (POS: 节点稳定度台账的日志解析) ·
+//         cursorNodeEvidenceRoute::getGroupLastSwitchAtMs (POS: 分组最近切叶时间只读查询) ·
+//         cursorNodeEvidenceCore (POS: 节点稳定度台账的纯逻辑) ·
+//         cursorPoolNodeLossCore::buildCursorNodeLossSummaries (POS: 近 72h Cursor 真实损失记录纯汇总) ·
+//         proxyTransportOutageCore::createProxyTransportOutageTracker/ProxyEndpointIndex (POS: 代理端点精确索引与传输层宕机波段追踪器)
+// [OUTPUT] LogSourceFile · listCursorClientLogs · scanLogFile · readLogFileTailInit · setCursorEvidenceEndpointIndex · getCursorEvidenceEndpointIndex · registerCursorEvidenceEndpointIndexLoader · recordLiveProxyOutageEpisode · warmCursorNodeEvidenceCache · refreshCursorNodeEvidence · getCachedCursorNodeEvidence · getCachedCursorNodeLosses · getCachedGroupLastSwitchAtMs
+// [POS] 节点稳定度台账的 IO：增量读取 mihomo 核心日志、Cursor 客户端 `Cursor Agent Host.*.log`、`molten/logs/molten.log*`、其派生的 `agent-host-daemon/daemon.log` 与 Sparkle `app-*.log` 中的稳定池钉住起算与强制换出记录（在存在未读客户端日志时可选加载 `h2-close-diag.jsonl` 佐证活跃 TCP FIN 强拆），
 // 合并按时间排序后并入台账并落盘，给出每个节点的稳定度证据。
 // 首次运行会回填现存核心日志与近 21 天活跃 Cursor 客户端日志，之后每次只读各文件新增的完整行。
 // 台账内存为准、写穿到磁盘，重启后接着上次的读取位置继续；文件缺失、损坏或不可读都按「没有证据」处理，永不抛出。
@@ -15,63 +20,61 @@
 // 发现中途被裁剪则按新开头重读一次，重读到的旧行由台账的时间水位线滤掉，保证幂等且零撕裂提交。
 
 import { open, readdir, readFile, rename, stat, writeFile } from 'fs/promises'
-import type { FileHandle } from 'fs/promises'
 import path from 'path'
 import { dataDir, logDir } from '../utils/dirs'
+import {
+  discoverCursorClientLogs,
+  readLogFileChunkedLines,
+  readLogFileHead,
+  type ColdSessionCacheEntry,
+  type LogSourceFile,
+  type MoltenDaemonCacheEntry
+} from './cursorClientLogDiscovery'
+import { readCursorH2CloseDiag, type CursorH2CloseDiagIndex } from './cursorH2CloseDiag'
 import {
   emptyEvidenceLedger,
   openEventWindow,
   parseEvidenceLedger,
   pruneEvidenceLedger,
   recordCursorLogEvent,
+  recordOutageEpisode,
   scoreNodeEvidence,
+  type CoreCoverageSpan,
   type EvidenceLedger,
   type NodeEvidence,
   type ScanPosition
 } from './cursorNodeEvidenceCore'
 import {
-  extractMoltenDaemonLogPaths,
   parseCursorAppLogLine,
-  parseCursorClientLogLine,
   parseCursorLogLine,
-  parseCursorMoltenLogLine,
-  type ClientDisconnectEvent,
   type CursorLogEvent
 } from './cursorNodeEvidenceParse'
-import { resolveCursorDedicatedGroupForDataDir } from './cursorProxyGroup'
+import { getGroupLastSwitchAtMs } from './cursorNodeEvidenceRoute'
+import { buildCursorNodeLossSummaries } from './cursorPoolNodeLossCore'
+import {
+  createProxyTransportOutageTracker,
+  type ProxyEndpointIndex
+} from './proxyTransportOutageCore'
+
+export type { LogSourceFile }
 
 const LEDGER_FILENAME = 'cursor-node-evidence.json'
 const CORE_LOG_NAME = /^core-.*\.log$/
 const APP_LOG_NAME = /^app-.*\.log$/
-const MOLTEN_LOG_NAME = /^molten\.log(?:\.\d+)?$/
-const CURSOR_CLIENT_DIR_PREFIX = 'Cursor'
-const CURSOR_AGENT_HOST_LOG_PREFIX = 'Cursor Agent Host.'
-const CURSOR_CLIENT_SCAN_PREFIX = 'cursor-client:'
 const CLIENT_LOG_MAX_AGE_MS = 21 * 24 * 60 * 60_000
-/** 稳定池强换事件同时计入 21 天长期 Wilson 台账与 72 小时短命熔断，扫描近 21 天内更新过的 app-*.log 即可完整覆盖。 */
+/** 稳定池强换事件同时计入 21 天长期 Wilson 台账与 72 小时真实损失熔断，扫描近 21 天内更新过的 app-*.log 即可完整覆盖。 */
 const APP_LOG_MAX_AGE_MS = CLIENT_LOG_MAX_AGE_MS
-/** 单次读取的块大小：块内的行在同一个同步段里解析完，块越大事件循环被占得越久。 */
-const READ_CHUNK_BYTES = 1024 * 1024
-/** 文件开头取这么多字节做指纹：每行以高精度时间戳起头，这段足以把文件的任意两个开头区分开。 */
-const HEAD_FINGERPRINT_BYTES = 64
-const NEWLINE = 0x0a
-
-interface LogSourceFile {
-  readonly key: string
-  readonly filePath: string
-  readonly size: number
-  readonly mtimeMs: number
-  readonly parse: (line: string) => CursorLogEvent | undefined
-}
 
 const EVENT_KIND_ORDER: Readonly<Record<CursorLogEvent['kind'], number>> = {
   startup: 0,
   'local-network-down': 0,
   route: 1,
   failure: 2,
+  'transport-dial-failure': 2,
   'client-disconnect': 3,
   'pool-pin': 4,
-  'pool-eviction': 5
+  'pool-eviction': 5,
+  'pool-dead-eviction': 5
 }
 
 /** 首次访问时从磁盘载入，之后以内存为准。 */
@@ -81,6 +84,32 @@ let cachedLedger: EvidenceLedger | undefined
 /** 写盘串行化：重叠的写入会交错出损坏的 JSON；排队后最后一次快照即最终内容。 */
 let persisting: Promise<void> = Promise.resolve()
 let refreshing: Promise<ReadonlyMap<string, NodeEvidence>> | undefined
+/** 活跃订阅的代理端点精确反查索引（由 `factory`、`proxyTransportHealthBus` 与稳定池目录加载时注入）。 */
+let activeEndpointIndex: ProxyEndpointIndex | undefined
+/** 可选的按需端点索引加载器：防止冷重建首次扫描 `core-*.log` 时因索引尚未注入而永久丢失历史宕机波段。 */
+let endpointIndexLoader: (() => Promise<ProxyEndpointIndex | undefined>) | undefined
+/** 跨增量刷新保持的离线传输层宕机追踪器（仅冷重建时清空，防止 3 分钟宕机波段跨两次增量扫描被切碎漏抓）。 */
+const offlineOutageTracker = createProxyTransportOutageTracker()
+/** `molten.log*` 增量 `daemon.log` 路径缓存（避免每次枚举重复整读数 MB 文件，同时解除 8MB 上限）。 */
+const moltenDaemonCache = new Map<string, MoltenDaemonCacheEntry>()
+/** 离线台账与热文件枚举共享的冷会话目录缓存（超过 24h 无写入的历史退出目录每 30 分钟复查一次，最新活跃会话目录永不缓存）。 */
+const coldSessionCache = new Map<string, ColdSessionCacheEntry>()
+/** 离线台账增量扫描的客户端请求启动时刻缓存（`generationUUID -> atMs`，供跨扫描补齐连接出生时刻）。 */
+const clientTurnStarts = new Map<string, number>()
+
+export function setCursorEvidenceEndpointIndex(index: ProxyEndpointIndex | undefined): void {
+  activeEndpointIndex = index
+}
+
+export function getCursorEvidenceEndpointIndex(): ProxyEndpointIndex | undefined {
+  return activeEndpointIndex
+}
+
+export function registerCursorEvidenceEndpointIndexLoader(
+  loader: (() => Promise<ProxyEndpointIndex | undefined>) | undefined
+): void {
+  endpointIndexLoader = loader
+}
 
 const ledgerPath = (): string => path.join(dataDir(), LEDGER_FILENAME)
 
@@ -96,26 +125,30 @@ async function readLedger(): Promise<EvidenceLedger> {
 
 function persist(ledger: EvidenceLedger): Promise<void> {
   const snapshot = JSON.stringify(ledger)
-  persisting = persisting
-    .then(async () => {
+  persisting = persisting.then(async () => {
+    try {
       // 先写临时文件再改名：写到一半被打断时旧台账依然完整
       const temporary = `${ledgerPath()}.tmp`
       await writeFile(temporary, snapshot, 'utf8')
       await rename(temporary, ledgerPath())
-    })
-    .catch(() => undefined)
+    } catch {
+      // 写盘失败不影响内存台账
+    }
+  })
   return persisting
 }
 
 /** 按修改时间从旧到新：核心日志按大小轮转、文件名不带零填充日期，名字排序不等于时间顺序。 */
-async function listCoreLogs(): Promise<LogSourceFile[]> {
+async function listCoreLogs(endpointIndex?: ProxyEndpointIndex): Promise<LogSourceFile[]> {
   try {
     const names = (await readdir(logDir())).filter((name) => CORE_LOG_NAME.test(name))
+    const parseCore = (line: string): CursorLogEvent | undefined =>
+      parseCursorLogLine(line, endpointIndex)
     const stats = await Promise.all(
       names.map(async (name): Promise<LogSourceFile> => {
         const filePath = path.join(logDir(), name)
         const { size, mtimeMs } = await stat(filePath)
-        return { key: name, filePath, size, mtimeMs, parse: parseCursorLogLine }
+        return { key: name, filePath, size, mtimeMs, parse: parseCore }
       })
     )
     return stats.sort((a, b) => a.mtimeMs - b.mtimeMs)
@@ -129,173 +162,68 @@ async function listAppLogs(nowMs: number): Promise<LogSourceFile[]> {
   try {
     const cutoffMs = nowMs - APP_LOG_MAX_AGE_MS
     const names = (await readdir(logDir())).filter((name) => APP_LOG_NAME.test(name))
-    const stats = await Promise.all(
-      names.map(async (name): Promise<LogSourceFile | undefined> => {
-        const filePath = path.join(logDir(), name)
-        const info = await stat(filePath).catch(() => undefined)
-        if (!info || info.mtimeMs < cutoffMs) {
-          return undefined
+    const found: LogSourceFile[] = []
+    for (const name of names) {
+      const filePath = path.join(logDir(), name)
+      try {
+        const info = await stat(filePath)
+        if (info.mtimeMs >= cutoffMs) {
+          found.push({
+            key: name,
+            filePath,
+            size: info.size,
+            mtimeMs: info.mtimeMs,
+            parse: parseCursorAppLogLine
+          })
         }
-        return {
-          key: name,
-          filePath,
-          size: info.size,
-          mtimeMs: info.mtimeMs,
-          parse: parseCursorAppLogLine
-        }
-      })
-    )
-    return stats
-      .filter((item): item is LogSourceFile => item !== undefined)
-      .sort((a, b) => a.mtimeMs - b.mtimeMs)
+      } catch {
+        // 单个日志读取失败跳过，不影响其余文件
+      }
+    }
+    return found.sort((a, b) => a.mtimeMs - b.mtimeMs)
   } catch {
     return []
   }
 }
 
-// 扫描与 Sparkle 同级的应用数据目录下的 Cursor* 实例：
-// 1) logs/<session>/window*/exthost/anysphere.cursor-agent-host/Cursor Agent Host.*.log
-// 2) molten/logs/molten.log*（Cursor 3.34+ Molten 引擎）
-async function listCursorClientLogs(nowMs: number): Promise<LogSourceFile[]> {
-  const appDataRoot = path.dirname(dataDir())
-  const cutoffMs = nowMs - CLIENT_LOG_MAX_AGE_MS
-  const found: LogSourceFile[] = []
-  const topEntries = await readdir(appDataRoot).catch(() => [])
-  for (const appDir of topEntries) {
-    if (!appDir.startsWith(CURSOR_CLIENT_DIR_PREFIX)) {
-      continue
-    }
-    const group = resolveCursorDedicatedGroupForDataDir(appDir)
-    const tagGroup =
-      (parser: (line: string) => ClientDisconnectEvent | undefined) =>
-      (line: string): ClientDisconnectEvent | undefined => {
-        const event = parser(line)
-        return event ? { ...event, group } : undefined
-      }
-    const parseClient = tagGroup(parseCursorClientLogLine)
-    const parseMolten = tagGroup(parseCursorMoltenLogLine)
-    const logsRoot = path.join(appDataRoot, appDir, 'logs')
-    const sessions = await readdir(logsRoot).catch(() => [])
-    for (const session of sessions) {
-      const sessionDir = path.join(logsRoot, session)
-      const windows = await readdir(sessionDir).catch(() => [])
-      for (const win of windows) {
-        if (!win.startsWith('window')) {
-          continue
-        }
-        const hostDir = path.join(sessionDir, win, 'exthost', 'anysphere.cursor-agent-host')
-        const files = await readdir(hostDir).catch(() => [])
-        for (const name of files) {
-          if (!name.startsWith(CURSOR_AGENT_HOST_LOG_PREFIX) || !name.endsWith('.log')) {
-            continue
-          }
-          const filePath = path.join(hostDir, name)
-          const info = await stat(filePath).catch(() => undefined)
-          if (!info || info.mtimeMs < cutoffMs) {
-            continue
-          }
-          const rel = path.relative(appDataRoot, filePath)
-          found.push({
-            key: `${CURSOR_CLIENT_SCAN_PREFIX}${rel}`,
-            filePath,
-            size: info.size,
-            mtimeMs: info.mtimeMs,
-            parse: parseClient
-          })
-        }
-      }
-    }
-    const moltenDir = path.join(appDataRoot, appDir, 'molten', 'logs')
-    const moltenFiles = await readdir(moltenDir).catch(() => [])
-    const daemonPaths = new Set<string>()
-    for (const name of moltenFiles) {
-      if (!MOLTEN_LOG_NAME.test(name)) {
-        continue
-      }
-      const filePath = path.join(moltenDir, name)
-      const info = await stat(filePath).catch(() => undefined)
-      if (!info || info.mtimeMs < cutoffMs) {
-        continue
-      }
-      const rel = path.relative(appDataRoot, filePath)
-      found.push({
-        key: `${CURSOR_CLIENT_SCAN_PREFIX}${rel}`,
-        filePath,
-        size: info.size,
-        mtimeMs: info.mtimeMs,
-        parse: parseMolten
-      })
-      if (info.size <= 8 * 1024 * 1024) {
-        const text = await readFile(filePath, 'utf8').catch(() => '')
-        for (const daemonPath of extractMoltenDaemonLogPaths(text)) {
-          daemonPaths.add(daemonPath)
-        }
-      }
-    }
-    for (const daemonPath of daemonPaths) {
-      const info = await stat(daemonPath).catch(() => undefined)
-      if (!info || info.mtimeMs < cutoffMs) {
-        continue
-      }
-      found.push({
-        key: `${CURSOR_CLIENT_SCAN_PREFIX}daemon:${appDir}:${daemonPath}`,
-        filePath: daemonPath,
-        size: info.size,
-        mtimeMs: info.mtimeMs,
-        parse: parseClient
-      })
-    }
-  }
-  return found.sort((a, b) => a.mtimeMs - b.mtimeMs)
+// 扫描与 Sparkle 同级的应用数据目录下的 Cursor* 实例（可指定 `maxAgeMs` 仅枚举近期热文件，并可注入实时 `h2-close-diag` getter、请求启动时刻与冷会话缓存）。
+export function listCursorClientLogs(
+  nowMs: number,
+  maxAgeMs: number = CLIENT_LOG_MAX_AGE_MS,
+  getH2Diag?: () => CursorH2CloseDiagIndex | undefined,
+  turnStarts: Map<string, number> = clientTurnStarts,
+  sessionCache: Map<string, ColdSessionCacheEntry> = coldSessionCache
+): Promise<LogSourceFile[]> {
+  return discoverCursorClientLogs(
+    path.dirname(dataDir()),
+    nowMs,
+    maxAgeMs,
+    moltenDaemonCache,
+    getH2Diag,
+    turnStarts,
+    sessionCache
+  )
 }
 
-async function readHead(handle: FileHandle): Promise<string> {
-  const buffer = Buffer.alloc(HEAD_FINGERPRINT_BYTES)
-  const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0)
-  return buffer.toString('hex', 0, bytesRead)
-}
-
-/**
- * 读 `[from, size)` 里的完整行并解析成事件列表，返回已消费到的字节位置（只落到最后一个换行）。
- * 先暂存事件、待外层复核文件开头未被中途裁剪后再统一归并入账，防止服务原地裁头与分块读取撞车造成撕裂提交。
- */
-async function readEvents(
-  handle: FileHandle,
-  from: number,
-  size: number,
-  parse: (line: string) => CursorLogEvent | undefined
-): Promise<{ consumed: number; events: CursorLogEvent[] }> {
-  let consumed = from
-  const events: CursorLogEvent[] = []
+/** 仅捕获文件当前末尾偏移与 64B 文件头指纹（零历史回放），供实时尾读首次接入热文件时跳过旧记录。 */
+export async function readLogFileTailInit(
+  source: Pick<LogSourceFile, 'filePath' | 'size'>
+): Promise<ScanPosition | undefined> {
+  let handle: Awaited<ReturnType<typeof open>> | undefined
   try {
-    let position = from
-    let carry = Buffer.alloc(0)
-    while (position < size) {
-      const chunk = Buffer.allocUnsafe(Math.min(READ_CHUNK_BYTES, size - position))
-      const { bytesRead } = await handle.read(chunk, 0, chunk.length, position)
-      if (bytesRead === 0) {
-        break
-      }
-      position += bytesRead
-      const data = Buffer.concat([carry, chunk.subarray(0, bytesRead)])
-      const lastNewline = data.lastIndexOf(NEWLINE)
-      if (lastNewline < 0) {
-        carry = data
-        continue
-      }
-      for (const line of data.toString('utf8', 0, lastNewline).split('\n')) {
-        const event = parse(line)
-        if (event) {
-          events.push(event)
-        }
-      }
-      carry = Buffer.from(data.subarray(lastNewline + 1))
-      consumed = position - carry.length
-    }
+    handle = await open(source.filePath, 'r')
+    return { offset: source.size, head: await readLogFileHead(handle) }
   } catch {
-    // 读到一半出错：已解析的部分都在 consumed 之内，外层校验开头一致后才入账
+    return undefined
+  } finally {
+    if (handle) {
+      try {
+        await handle.close()
+      } catch {
+        // 忽略关闭异常
+      }
+    }
   }
-  return { consumed, events }
 }
 
 /**
@@ -303,24 +231,64 @@ async function readEvents(
  * 开头与上次不同、或文件比上次读到的位置还短，说明它被裁剪、截断或同名重建过，旧位置已不可信，只能从头读。
  * 读取结束后复核开头：若中途恰好撞上原地裁剪，不提交撕裂结果，立即按新开头重读一次。
  */
-async function scanFile(
+function extractCoreLineMs(line: string): number | undefined {
+  if (!line.startsWith('time="')) return undefined
+  const end = line.indexOf('"', 6)
+  if (end <= 6) return undefined
+  const atMs = Date.parse(line.slice(6, end))
+  return Number.isFinite(atMs) ? atMs : undefined
+}
+
+export async function scanLogFile(
   source: LogSourceFile,
-  known: ScanPosition | undefined
-): Promise<{ position: ScanPosition | undefined; events: CursorLogEvent[] }> {
-  const handle = await open(source.filePath, 'r').catch(() => undefined)
-  if (!handle) {
-    return { position: known, events: [] }
-  }
+  known: ScanPosition | undefined,
+  onLine?: (line: string) => void
+): Promise<{
+  position: ScanPosition | undefined
+  events: CursorLogEvent[]
+  lineSpan?: CoreCoverageSpan
+}> {
+  let handle: Awaited<ReturnType<typeof open>> | undefined
   try {
+    handle = await open(source.filePath, 'r')
     let size = source.size
     for (let attempt = 0; attempt < 2; attempt += 1) {
-      const headBefore = await readHead(handle)
+      const headBefore = await readLogFileHead(handle)
       const from =
         attempt === 0 && known?.head === headBefore && known.offset <= size ? known.offset : 0
-      const { consumed, events } = await readEvents(handle, from, size, source.parse)
-      const headAfter = await readHead(handle)
+      const events: CursorLogEvent[] = []
+      const pendingLines: string[] | undefined = onLine ? [] : undefined
+      let firstDatedLine: string | undefined
+      let lastDatedLine: string | undefined
+      const consumed = await readLogFileChunkedLines(handle, from, size, (line) => {
+        pendingLines?.push(line)
+        if (line.startsWith('time="')) {
+          firstDatedLine ??= line
+          lastDatedLine = line
+        }
+        const event = source.parse(line)
+        if (event) {
+          events.push(event)
+        }
+      })
+      const headAfter = await readLogFileHead(handle)
       if (headAfter === headBefore) {
-        return { position: { offset: consumed, head: headBefore }, events }
+        if (pendingLines && onLine) {
+          for (const line of pendingLines) {
+            onLine(line)
+          }
+        }
+        const firstMs = firstDatedLine ? extractCoreLineMs(firstDatedLine) : undefined
+        const lastMs = lastDatedLine ? extractCoreLineMs(lastDatedLine) : undefined
+        const lineSpan: CoreCoverageSpan | undefined =
+          firstMs !== undefined && lastMs !== undefined && lastMs >= firstMs
+            ? [firstMs, lastMs]
+            : undefined
+        return {
+          position: { offset: consumed, head: headBefore },
+          events,
+          ...(lineSpan ? { lineSpan } : {})
+        }
       }
       // 读取途中发生了原地裁剪：丢弃本轮未提交的事件，用最新文件大小重读一次
       size = (await stat(source.filePath)).size
@@ -329,37 +297,71 @@ async function scanFile(
   } catch {
     return { position: known, events: [] }
   } finally {
-    await handle.close().catch(() => undefined)
+    if (handle) {
+      try {
+        await handle.close()
+      } catch {
+        // 忽略关闭异常
+      }
+    }
   }
 }
 
-async function absorbNewLogLines(ledger: EvidenceLedger, nowMs: number): Promise<boolean> {
+async function absorbNewLogLines(
+  ledger: EvidenceLedger,
+  nowMs: number,
+  h2DiagPath?: string
+): Promise<boolean> {
   const watermarkBefore = ledger.watermarkMs
-  const window = openEventWindow(ledger, nowMs)
   let changed = false
+  let h2Diag: CursorH2CloseDiagIndex | undefined
+  if (!activeEndpointIndex && endpointIndexLoader) {
+    const loaded = await endpointIndexLoader().catch(() => undefined)
+    if (loaded && !activeEndpointIndex) {
+      activeEndpointIndex = loaded
+    }
+  }
   const [coreFiles, clientFiles, appFiles] = await Promise.all([
-    listCoreLogs(),
-    listCursorClientLogs(nowMs),
+    listCoreLogs(activeEndpointIndex),
+    listCursorClientLogs(nowMs, CLIENT_LOG_MAX_AGE_MS, () => h2Diag),
     listAppLogs(nowMs)
   ])
+  const hasUnreadClientLogs = clientFiles.some((source) => {
+    const known = ledger.scanned[source.key]
+    return !known || known.offset !== source.size
+  })
+  if (hasUnreadClientLogs) {
+    h2Diag = await readCursorH2CloseDiag(h2DiagPath)
+  }
   const sources = [...coreFiles, ...clientFiles, ...appFiles]
   const batch: CursorLogEvent[] = []
-  for (const source of sources) {
+  const coreSpans: CoreCoverageSpan[] = []
+  for (let i = 0; i < sources.length; i += 1) {
+    const source = sources[i]
+    const isCoreSource = i < coreFiles.length
     const known = ledger.scanned[source.key]
-    const { position, events } = await scanFile(source, known)
+    const { position, events, lineSpan } = await scanLogFile(source, known)
     for (const event of events) {
       batch.push(event)
+    }
+    if (isCoreSource && lineSpan) {
+      coreSpans.push(lineSpan)
     }
     if (position && !(known && position.offset === known.offset && position.head === known.head)) {
       ledger.scanned[source.key] = position
       changed = true
     }
   }
+  const window = openEventWindow(ledger, nowMs, coreSpans)
+  if (window.floorMs === 0) {
+    offlineOutageTracker.reset()
+  }
   // 核心日志与 Cursor 客户端日志统一按时间排序喂入，确保 client-disconnect 能精准归属到当时活跃的出口节点
   batch.sort((a, b) => a.atMs - b.atMs || EVENT_KIND_ORDER[a.kind] - EVENT_KIND_ORDER[b.kind])
   for (const event of batch) {
-    recordCursorLogEvent(ledger, event, window)
+    recordCursorLogEvent(ledger, event, window, offlineOutageTracker)
   }
+  offlineOutageTracker.prune(nowMs)
   // 日志被清理后不再保留它的读取位置，台账不会随历史文件无限增长
   const present = new Set(sources.map((source) => source.key))
   for (const name of Object.keys(ledger.scanned)) {
@@ -371,11 +373,14 @@ async function absorbNewLogLines(ledger: EvidenceLedger, nowMs: number): Promise
   return changed || ledger.watermarkMs !== watermarkBefore
 }
 
-async function runRefresh(nowMs: number): Promise<ReadonlyMap<string, NodeEvidence>> {
+async function runRefresh(
+  nowMs: number,
+  h2DiagPath?: string
+): Promise<ReadonlyMap<string, NodeEvidence>> {
   const ledger = await (current ??= readLedger())
   cachedLedger = ledger
   try {
-    const changed = await absorbNewLogLines(ledger, nowMs)
+    const changed = await absorbNewLogLines(ledger, nowMs, h2DiagPath)
     pruneEvidenceLedger(ledger, nowMs)
     if (changed) {
       await persist(ledger)
@@ -386,6 +391,46 @@ async function runRefresh(nowMs: number): Promise<ReadonlyMap<string, NodeEviden
   return scoreNodeEvidence(ledger, nowMs)
 }
 
+/**
+ * 实时传输哨兵捕获到节点宕机波段时立即幂等写入内存台账并异步落盘（60 分钟双向去重，绝不与离线扫描双记）。
+ * 当内存台账尚未预热时先完成预热再落账并执行 `onRecorded` 回调，确保订阅方永远读取到已更新的评分而非空缓存。
+ */
+export function recordLiveProxyOutageEpisode(
+  node: string,
+  atMs: number,
+  onRecorded?: () => void
+): boolean {
+  if (cachedLedger) {
+    const added = recordOutageEpisode(cachedLedger, node, atMs)
+    if (added) {
+      void persist(cachedLedger)
+      onRecorded?.()
+    }
+    return added
+  }
+  void warmCursorNodeEvidenceCache()
+    .then(() => {
+      if (cachedLedger && recordOutageEpisode(cachedLedger, node, atMs)) {
+        void persist(cachedLedger)
+        onRecorded?.()
+      }
+    })
+    .catch(() => undefined)
+  return false
+}
+
+/** 仅预热磁盘既有台账 JSON 到内存（零日志扫描、约 1ms，与 `refreshCursorNodeEvidence` 共用同一读盘 Promise 单例），消灭冷启动首轮空台账盲窗。 */
+export async function warmCursorNodeEvidenceCache(): Promise<void> {
+  if (cachedLedger) {
+    return
+  }
+  try {
+    cachedLedger = await (current ??= readLedger())
+  } catch {
+    // 读盘失败保持空缓存，等待后续增量刷新补齐
+  }
+}
+
 /** 纯内存读取已载入的稳定度评分（0 磁盘 I/O，未载入时返回空 Map）。 */
 export function getCachedCursorNodeEvidence(
   nowMs: number = Date.now()
@@ -393,14 +438,36 @@ export function getCachedCursorNodeEvidence(
   return cachedLedger ? scoreNodeEvidence(cachedLedger, nowMs) : new Map()
 }
 
+/** 纯内存读取按订阅原名索引的近 72h Cursor 真实损失摘要（0 磁盘 I/O，未载入时返回空对象）。 */
+export function getCachedCursorNodeLosses(
+  nowMs: number = Date.now(),
+  evidenceMap?: ReadonlyMap<string, NodeEvidence>
+): Record<string, CursorPoolNodeLossSummary> {
+  if (!cachedLedger) {
+    return {}
+  }
+  const evidence = evidenceMap ?? scoreNodeEvidence(cachedLedger, nowMs)
+  return buildCursorNodeLossSummaries(cachedLedger, evidence, nowMs)
+}
+
+/** 纯内存读取某分组最近一次切入当前在位节点的时刻（0 磁盘 I/O，未载入或无前任切叶时返回 0），供实时断流守卫跨重启识别滞留老连接。 */
+export function getCachedGroupLastSwitchAtMs(group: string, activeOriginalName: string): number {
+  return cachedLedger ? getGroupLastSwitchAtMs(cachedLedger.routeHistory, group, activeOriginalName) : 0
+}
+
 /** 并发调用共用同一次刷新：两次扫描叠在一起会把同一段日志记两遍。 */
 export function refreshCursorNodeEvidence(
-  nowMs: number = Date.now()
+  nowMs: number = Date.now(),
+  h2DiagPath?: string
 ): Promise<ReadonlyMap<string, NodeEvidence>> {
-  refreshing ??= runRefresh(nowMs)
-    .catch(() => new Map<string, NodeEvidence>())
-    .finally(() => {
+  refreshing ??= (async (): Promise<ReadonlyMap<string, NodeEvidence>> => {
+    try {
+      return await runRefresh(nowMs, h2DiagPath)
+    } catch {
+      return new Map<string, NodeEvidence>()
+    } finally {
       refreshing = undefined
-    })
+    }
+  })()
   return refreshing
 }

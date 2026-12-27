@@ -8,6 +8,7 @@
 import assert from 'node:assert/strict'
 import { describe, it, mock } from 'node:test'
 import { LIVENESS_LOG_INTERVAL_MS } from './dedicatedLivenessCore'
+import { registerDegradedTransportNodeNamesReader } from './proxyTransportHealthView'
 import { AGY_NODE_PROVIDER_ID } from './sparkleAgyProviderCore'
 import {
   AGY_GROUP,
@@ -218,6 +219,21 @@ describe('agy 存活守卫：挑选候选', () => {
       'p1:台湾-AnyTLS',
       'p1:韩国-1'
     ])
+  })
+
+  it('传输健康总线标记宕机/物理入口熔断的节点即使曾放行，存活守卫也会先挑健康候选', async () => {
+    try {
+      writeCache({ [cacheKey(US1)]: cacheRecord(true, 80) })
+      world.members = ['台湾-1', '美国-1']
+      registerDegradedTransportNodeNamesReader(() => new Set(['美国-1']))
+      killNodes('台湾-1')
+
+      await revive()
+
+      assert.equal(world.selection, '台湾-2')
+    } finally {
+      registerDegradedTransportNodeNamesReader(undefined)
+    }
   })
 
   it('不采纳 Google 刚拒绝过的出口：缓存里判不可用的、被拒记忆里的都排除', async () => {

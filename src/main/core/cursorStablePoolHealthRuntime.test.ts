@@ -16,10 +16,12 @@ import {
   CURSOR_HEALTH_QUARANTINE_MS,
   CURSOR_HEALTH_SETTLE_MS
 } from './cursorStablePoolHealthCore'
+import type { ClientDisconnectGuardDeps } from './cursorStablePoolHealthDisconnect'
 import type * as HealthRuntime from './cursorStablePoolHealthRuntime'
 import { ServiceAPIError } from '../service/serviceErrors'
 import { resetSystemPowerGuardForTests, setSystemPowerGuardForTests } from './systemPowerGuard'
 import { createSystemPowerGuard } from './systemPowerGuardCore'
+import { LOCAL_NETWORK_GRACE_MS } from './tcpDialFailureCore'
 
 const JP = poolNodeNameOf('日本 02')
 const KR = poolNodeNameOf('韩国KR-HY2')
@@ -35,13 +37,19 @@ interface GroupDetail {
 const world = {
   cursorBidiOptimize: true,
   evidence: new Map<string, NodeEvidence>(),
+  nodeLosses: {} as Record<string, CursorPoolNodeLossSummary>,
+  cachedLastSwitchAtMs: new Map<string, number>(),
   refreshCalls: 0,
   groups: {} as Record<string, GroupDetail>,
   delays: new Map<string, number | Error>(),
+  changeResult: true,
   changeError: undefined as Error | undefined,
   detailError: undefined as Error | undefined,
   subscribeCalls: 0,
   alertHandler: undefined as ((entry: { type: string; payload: string }) => void) | undefined,
+  disconnectDeps: undefined as ClientDisconnectGuardDeps | undefined,
+  disconnectClearedGroups: [] as string[],
+  disconnectResetCalls: 0,
   probed: [] as string[],
   switched: [] as Array<{ group: string; target: string; source?: string }>,
   logs: [] as string[],
@@ -51,6 +59,8 @@ const world = {
 function resetWorld(): void {
   world.cursorBidiOptimize = true
   world.evidence = new Map()
+  world.nodeLosses = {}
+  world.cachedLastSwitchAtMs = new Map()
   world.refreshCalls = 0
   world.groups = {
     [CURSOR_DEDICATED_GROUP_NAME]: { type: 'Selector', now: JP, all: [JP, KR, US, SG_BAD] },
@@ -63,18 +73,25 @@ function resetWorld(): void {
     [US, 90],
     [SG_BAD, 60]
   ])
+  world.changeResult = true
   world.changeError = undefined
   world.detailError = undefined
   world.probed = []
   world.switched = []
   world.logs = []
+  world.disconnectClearedGroups = []
+  world.disconnectResetCalls = 0
   world.holdChange = undefined
 }
 
-function dialAlert(group: string, detail = 'i/o timeout'): { type: string; payload: string } {
+function dialAlert(
+  group: string,
+  detail = 'i/o timeout',
+  target = 'api2.cursor.sh:443'
+): { type: string; payload: string } {
   return {
     type: 'warning',
-    payload: `[TCP] dial ${group} (match ProcessPath/Cursor) 127.0.0.1:1234 --> api2.cursor.sh:443 error: ${detail}`
+    payload: `[TCP] dial ${group} (match ProcessPath/Cursor) 127.0.0.1:1234 --> ${target} error: ${detail}`
   }
 }
 
@@ -100,13 +117,34 @@ describe('cursorStablePoolHealthRuntime', () => {
         }
       }
     })
+    mock.module('./cursorStablePoolHealthDisconnect', {
+      exports: {
+        startClientDisconnectGuard: (deps: ClientDisconnectGuardDeps): void => {
+          world.disconnectDeps = deps
+        },
+        clearClientDisconnectGroup: (group: string): void => {
+          world.disconnectClearedGroups.push(group)
+        },
+        resetClientDisconnectGuard: (): void => {
+          world.disconnectResetCalls += 1
+        }
+      }
+    })
     mock.module('./cursorNodeEvidenceStore', {
       exports: {
+        warmCursorNodeEvidenceCache: async (): Promise<void> => undefined,
         getCachedCursorNodeEvidence: (): ReadonlyMap<string, NodeEvidence> => world.evidence,
+        getCachedCursorNodeLosses: (): Record<string, CursorPoolNodeLossSummary> =>
+          world.nodeLosses,
+        getCachedGroupLastSwitchAtMs: (group: string, activeOriginalName: string): number =>
+          world.cachedLastSwitchAtMs.get(`${group}::${activeOriginalName}`) ?? 0,
         refreshCursorNodeEvidence: async (): Promise<ReadonlyMap<string, NodeEvidence>> => {
           world.refreshCalls += 1
           return world.evidence
-        }
+        },
+        listCursorClientLogs: async () => [],
+        readLogFileTailInit: async () => undefined,
+        scanLogFile: async (_source: unknown, known: unknown) => ({ position: known, events: [] })
       }
     })
     mock.module('./mihomoApi', {
@@ -149,6 +187,9 @@ describe('cursorStablePoolHealthRuntime', () => {
           if (world.changeError) {
             throw world.changeError
           }
+          if (!world.changeResult) {
+            return false
+          }
           world.switched.push({ group, target, source: options?.source })
           world.groups[group].now = target
           return true
@@ -188,28 +229,43 @@ describe('cursorStablePoolHealthRuntime', () => {
       tier: 'proven',
       failureRate: 0.001,
       upperBound: 0.0015,
-      attempts: 1000
+      attempts: 1000,
+      evictions24h: 0,
+      clientDisconnects24h: 1
     })
+    world.nodeLosses = {
+      '韩国KR-HY2': {
+        tier: 'bad',
+        solid: false,
+        degraded: true,
+        count24h: 2,
+        count72h: 3,
+        recentLosses: [{ atMs: now - 30_000, kind: 'eviction' }]
+      }
+    }
     const status = runtime.getCursorPoolStatus(now)
-    assert.deepEqual(status[CURSOR_DEDICATED_GROUP_NAME], {
+    assert.deepEqual(status.groups[CURSOR_DEDICATED_GROUP_NAME], {
       activeNode: JP,
       originalName: '日本 02',
       sinceMs: now - 120_000,
       attempts: 1000,
       failures: 1,
       failureRate: 0.001,
-      tier: 'proven'
+      tier: 'proven',
+      evictions24h: 0,
+      clientDisconnects24h: 1
     })
-    assert.deepEqual(status[CURSOR_LATEST_DEDICATED_GROUP_NAME], {
+    assert.deepEqual(status.groups[CURSOR_LATEST_DEDICATED_GROUP_NAME], {
       activeNode: KR,
       originalName: '韩国KR-HY2',
       sinceMs: now - 60_000
     })
-    assert.deepEqual(status[CURSOR_3_DEDICATED_GROUP_NAME], {
+    assert.deepEqual(status.groups[CURSOR_3_DEDICATED_GROUP_NAME], {
       activeNode: '',
       originalName: '',
       sinceMs: 0
     })
+    assert.deepEqual(status.nodes, world.nodeLosses)
 
     runtime.resetCursorHealthTracker(CURSOR_LATEST_DEDICATED_GROUP_NAME)
     assert.equal(runtime.getCursorActiveSinceMs(CURSOR_LATEST_DEDICATED_GROUP_NAME, KR), 0)
@@ -233,6 +289,7 @@ describe('cursorStablePoolHealthRuntime', () => {
       attempts: 500
     })
     assert.equal(runtime.isCursorNodeEvidenceDegraded(SG_BAD, now), true)
+    assert.equal(runtime.getCursorEvidenceMap(now).get('日本 02')?.tier, 'proven')
   })
 
   it('absorbs transient 2-3s dial bursts when fast reprobe passes, and switches only when 2-round reprobe confirms dead', async () => {
@@ -314,7 +371,7 @@ describe('cursorStablePoolHealthRuntime', () => {
     runtime.observeCursorActiveNode(CURSOR_3_DEDICATED_GROUP_NAME, failingSeat, settledAt)
 
     world.evidence.set('新加坡 I3', {
-      tier: 'unknown',
+      tier: 'bad',
       failureRate: 0.004,
       upperBound: 0.012,
       attempts: 1500,
@@ -328,6 +385,8 @@ describe('cursorStablePoolHealthRuntime', () => {
     world.alertHandler?.(dialAlert(CURSOR_3_DEDICATED_GROUP_NAME, 'network is unreachable'))
     world.alertHandler?.(dialAlert('自动选择'))
     assert.equal(world.switched.length, 0)
+    // Wait past the 30s LOCAL_NETWORK_GRACE_MS opened by global IPv4 'network is unreachable'
+    mock.timers.tick(LOCAL_NETWORK_GRACE_MS + 1)
 
     const notified: Array<{ group: string; toNode: string }> = []
     runtime.registerCursorHealthSwitchListener((group, toNode) => {
@@ -550,24 +609,26 @@ describe('cursorStablePoolHealthRuntime', () => {
       now: JP,
       all: [JP, SG_BAD, KR, US]
     }
-    // SG_BAD is not degraded yet, only worse evidence (shortLived=1) than solid KR -> failover must pick KR directly.
+    // SG_BAD is not degraded yet, only worse evidence (2 losses in 72h, Bucket 3) than solid KR -> failover must pick KR directly.
     world.evidence.set('新加坡 I3', {
       tier: 'unknown',
       failureRate: 0.00462,
       upperBound: 0.00848,
       attempts: 2165,
       evictions24h: 1,
-      evictions72h: 1,
-      shortLivedEvictions24h: 1
+      evictions72h: 2
     })
     world.evidence.set('韩国KR-HY2', {
       tier: 'unknown',
       failureRate: 0.0008,
       upperBound: 0.00122,
       attempts: 26509,
-      evictions24h: 1,
-      evictions72h: 2,
-      shortLivedEvictions24h: 0
+      evictions24h: 0,
+      evictions72h: 1
+    })
+    let refreshListenerCalls = 0
+    runtime.registerCursorEvidenceRefreshListener(() => {
+      refreshListenerCalls += 1
     })
     runtime.observeCursorActiveNode(CURSOR_DEDICATED_GROUP_NAME, JP, Date.now() - 120_000)
 
@@ -592,10 +653,12 @@ describe('cursorStablePoolHealthRuntime', () => {
     )
     assert.equal(world.refreshCalls, 0)
 
-    // At t=65s: first refresh executes, then schedules one follow-up refresh 65s later.
+    // At t=65s: first refresh executes, invokes registered refresh listener, then schedules one follow-up refresh 65s later.
     mock.timers.tick(runtime.EVICTION_REFRESH_DELAY_MS - 40_000)
     await flushAsync()
     assert.equal(world.refreshCalls, 1)
+    assert.equal(refreshListenerCalls, 1)
+    runtime.registerCursorEvidenceRefreshListener(undefined)
 
     mock.timers.tick(runtime.EVICTION_REFRESH_DELAY_MS - 1_000)
     await flushAsync()
@@ -735,6 +798,362 @@ describe('cursorStablePoolHealthRuntime', () => {
     assert.deepEqual(world.probed, [SG_BAD, JP])
     assert.equal(world.switched.length, 0)
     assert.equal(runtime.isCursorNodeQuarantined(JP, Date.now()), false)
+  })
+
+  it('ignores non-Cursor hosts and opens 30s grace only on global IPv4 local-network-down (not IPv6/LAN)', async () => {
+    mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1_700_400_000_000 })
+    const startMs = Date.now() - CURSOR_HEALTH_SETTLE_MS - 10_000
+    runtime.observeCursorActiveNode(CURSOR_DEDICATED_GROUP_NAME, JP, startMs)
+    world.delays.set(JP, 45)
+    world.delays.set(KR, 50)
+
+    // 1. Third-party extension hosts and hostless fallback alerts must never trigger failover or probes
+    for (let i = 0; i < 4; i += 1) {
+      world.alertHandler?.(
+        dialAlert(CURSOR_DEDICATED_GROUP_NAME, 'i/o timeout', 'api.github.com:443')
+      )
+      world.alertHandler?.({
+        type: 'warning',
+        payload: `[TCP] dial ${CURSOR_DEDICATED_GROUP_NAME} (match ProcessPath/Cursor) error: i/o timeout`
+      })
+    }
+    await flushAsync()
+    assert.deepEqual(world.probed, [])
+    assert.deepEqual(world.switched, [])
+
+    // 2. IPv6/LAN no route to host skips the line WITHOUT opening the 30s grace window
+    world.alertHandler?.(
+      dialAlert(
+        '🎯 全球直连',
+        'dial tcp6 [2001:db8::1]:443: connect: no route to host',
+        '[2001:db8::1]:443'
+      )
+    )
+    world.alertHandler?.(
+      dialAlert('DIRECT', 'dial tcp 192.168.1.50:22: connect: no route to host', '192.168.1.50:22')
+    )
+    world.alertHandler?.(
+      dialAlert(CURSOR_DEDICATED_GROUP_NAME, 'i/o timeout', 'api3.cursor.sh:443')
+    )
+    world.alertHandler?.(
+      dialAlert(CURSOR_DEDICATED_GROUP_NAME, 'i/o timeout', 'agentn.global.api5lat.cursor.sh:443')
+    )
+    await flushAsync()
+    assert.deepEqual(world.probed, [JP])
+
+    // 3. Global IPv4 local-network-down opens 30s LOCAL_NETWORK_GRACE_MS (residual timeouts ignored)
+    runtime.resetCursorHealthTracker()
+    runtime.observeCursorActiveNode(CURSOR_DEDICATED_GROUP_NAME, JP, startMs)
+    world.probed = []
+    world.alertHandler?.({
+      type: 'warning',
+      payload:
+        '[TCP] dial 🎯 全球直连 (match DomainSuffix/qq.com) 192.168.1.5:1234(WeChat) --> 111.30.144.1:443 error: dial tcp 111.30.144.1:443: connect: network is unreachable'
+    })
+    world.alertHandler?.(
+      dialAlert(CURSOR_DEDICATED_GROUP_NAME, 'i/o timeout', 'api2.cursor.sh:443')
+    )
+    world.alertHandler?.(
+      dialAlert(CURSOR_DEDICATED_GROUP_NAME, 'i/o timeout', 'api2.cursor.sh:443')
+    )
+    await flushAsync()
+    assert.deepEqual(world.probed, [])
+
+    // 4. After 30s grace expires, real Cursor dial burst triggers normally
+    mock.timers.tick(LOCAL_NETWORK_GRACE_MS + 1)
+    world.alertHandler?.(
+      dialAlert(CURSOR_DEDICATED_GROUP_NAME, 'i/o timeout', 'api2.cursor.sh:443')
+    )
+    world.alertHandler?.(
+      dialAlert(CURSOR_DEDICATED_GROUP_NAME, 'i/o timeout', 'api2.cursor.sh:443')
+    )
+    await flushAsync()
+    assert.deepEqual(world.probed, [JP])
+
+    // 5. Clock rollback clears grace window immediately instead of freezing failover
+    runtime.resetCursorHealthTracker()
+    runtime.observeCursorActiveNode(CURSOR_DEDICATED_GROUP_NAME, JP, startMs - 60_000)
+    world.probed = []
+    world.alertHandler?.({
+      type: 'warning',
+      payload:
+        '[TCP] dial 🎯 全球直连 192.168.1.5:1234 --> 111.30.144.1:443 error: connect: network is down'
+    })
+    mock.timers.setTime(Date.now() - 10_000)
+    world.alertHandler?.(
+      dialAlert(CURSOR_DEDICATED_GROUP_NAME, 'i/o timeout', 'api2.cursor.sh:443')
+    )
+    world.alertHandler?.(
+      dialAlert(CURSOR_DEDICATED_GROUP_NAME, 'i/o timeout', 'api2.cursor.sh:443')
+    )
+    await flushAsync()
+    assert.deepEqual(world.probed, [JP])
+  })
+
+  it('preserves degraded dial-failures trigger when jitter ends during 3s reprobe', async () => {
+    mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1_700_500_000_000 })
+    const startMs = Date.now() - CURSOR_HEALTH_SETTLE_MS - 10_000
+    runtime.observeCursorActiveNode(CURSOR_DEDICATED_GROUP_NAME, JP, startMs)
+    runtime.observeCursorActiveNode(CURSOR_LATEST_DEDICATED_GROUP_NAME, KR, startMs)
+    runtime.observeCursorActiveNode(CURSOR_3_DEDICATED_GROUP_NAME, US, startMs)
+
+    world.delays.set(JP, 45)
+    world.delays.set(SG_BAD, 55)
+    // First 2 bursts pass fast reprobe cleanly
+    for (let i = 0; i < 2; i += 1) {
+      if (i > 0) {
+        mock.timers.tick(CURSOR_HEALTH_DIAL_BURST_WINDOW_MS + 1_000)
+      }
+      world.alertHandler?.(dialAlert(CURSOR_DEDICATED_GROUP_NAME))
+      world.alertHandler?.(dialAlert(CURSOR_DEDICATED_GROUP_NAME))
+      await flushAsync()
+    }
+
+    // 3rd burst arrives during external jitter (30s window); push clock 28s after external alert so jitter expires during the 3s reprobe
+    mock.timers.tick(CURSOR_HEALTH_DIAL_BURST_WINDOW_MS + 1_000)
+    world.alertHandler?.(dialAlert('📲 电报信息', 'i/o timeout'))
+    world.alertHandler?.(dialAlert('🐟 漏网之鱼', 'context deadline exceeded'))
+    mock.timers.tick(28_000)
+    world.delays.set(JP, new Error('timeout'))
+    world.logs = []
+    world.switched = []
+    world.alertHandler?.(dialAlert(CURSOR_DEDICATED_GROUP_NAME))
+    world.alertHandler?.(dialAlert(CURSOR_DEDICATED_GROUP_NAME))
+    await flushAsync()
+    mock.timers.tick(runtime.LOST_PIN_REPROBE_DELAY_MS)
+    await flushAsync()
+
+    assert.equal(world.switched.length, 1)
+    assert.match(
+      world.logs.join('\n'),
+      /\[🎯 Cursor 主专用\] degraded switch 日本 02 -> 新加坡 I3 \(dial-failures, count=6\)/
+    )
+    assert.equal(world.logs.join('\n').includes('dial-burst'), false)
+  })
+
+  it('covers remaining probe, burst-guard, and failover exit branches', async () => {
+    mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1_700_600_000_000 })
+    const startMs = Date.now() - CURSOR_HEALTH_SETTLE_MS - 10_000
+
+    // 1. delay: 0 maps to 'failed'; shouldContinue false aborts before round 1, between rounds, and after round 2
+    world.delays.set(JP, 0)
+    assert.equal(await runtime.probePoolNodeOnce(JP), 'failed')
+    assert.equal(await runtime.probePoolNodeTwoRounds(JP, () => false), 'unavailable')
+    let calls = 0
+    assert.equal(
+      await runtime.probePoolNodeTwoRounds(JP, () => {
+        calls += 1
+        return calls <= 1
+      }),
+      'unavailable'
+    )
+    calls = 0
+    const pMid = runtime.probePoolNodeTwoRounds(JP, () => {
+      calls += 1
+      return calls <= 2
+    })
+    await flushAsync()
+    mock.timers.tick(runtime.LOST_PIN_REPROBE_DELAY_MS)
+    assert.equal(await pMid, 'unavailable')
+
+    // 2. Non-pool manual node and cursorBidiOptimize === false skip verifyAndFailoverOnBurst cleanly
+    runtime.resetCursorHealthTracker()
+    world.probed = []
+    runtime.observeCursorActiveNode(CURSOR_DEDICATED_GROUP_NAME, 'manual-node', startMs)
+    world.alertHandler?.(dialAlert(CURSOR_DEDICATED_GROUP_NAME))
+    world.alertHandler?.(dialAlert(CURSOR_DEDICATED_GROUP_NAME))
+    await flushAsync()
+    assert.deepEqual(world.probed, [])
+
+    runtime.resetCursorHealthTracker()
+    runtime.observeCursorActiveNode(CURSOR_DEDICATED_GROUP_NAME, JP, startMs)
+    world.cursorBidiOptimize = false
+    world.alertHandler?.(dialAlert(CURSOR_DEDICATED_GROUP_NAME))
+    world.alertHandler?.(dialAlert(CURSOR_DEDICATED_GROUP_NAME))
+    await flushAsync()
+    assert.deepEqual(world.probed, [])
+    world.cursorBidiOptimize = true
+
+    // 3. Local IPv4 outage during the 3s dial-burst reprobe aborts before switching
+    runtime.resetCursorHealthTracker()
+    runtime.observeCursorActiveNode(CURSOR_DEDICATED_GROUP_NAME, JP, startMs)
+    world.delays.set(JP, new Error('timeout'))
+    world.switched = []
+    world.alertHandler?.(dialAlert(CURSOR_DEDICATED_GROUP_NAME))
+    world.alertHandler?.(dialAlert(CURSOR_DEDICATED_GROUP_NAME))
+    await flushAsync()
+    world.alertHandler?.({
+      type: 'warning',
+      payload:
+        '[TCP] dial 🎯 全球直连 192.168.1.5:1234 --> 111.30.144.1:443 error: connect: network is unreachable'
+    })
+    mock.timers.tick(runtime.LOST_PIN_REPROBE_DELAY_MS)
+    await flushAsync()
+    assert.equal(world.switched.length, 0)
+
+    // 4. mihomoChangeProxy returning false and jitter latestDetail.now drift return false without quarantining
+    runtime.resetCursorHealthTracker()
+    runtime.observeCursorActiveNode(CURSOR_DEDICATED_GROUP_NAME, JP, startMs)
+    world.delays.set(KR, 50)
+    world.changeResult = false
+    assert.equal(
+      await runtime.failoverCursorGroup(CURSOR_DEDICATED_GROUP_NAME, JP, {
+        kind: 'dial-burst',
+        count: 2
+      }),
+      false
+    )
+    assert.equal(runtime.isCursorNodeQuarantined(JP, Date.now()), false)
+    world.changeResult = true
+
+    world.alertHandler?.(dialAlert('📲 电报信息', 'i/o timeout'))
+    world.alertHandler?.(dialAlert('🐟 漏网之鱼', 'context deadline exceeded'))
+    world.delays.set(JP, new Error('timeout'))
+    world.delays.set(KR, 50)
+    const pDrift = runtime.failoverCursorGroup(CURSOR_DEDICATED_GROUP_NAME, JP, {
+      kind: 'dial-burst',
+      count: 2
+    })
+    await flushAsync()
+    world.groups[CURSOR_DEDICATED_GROUP_NAME].now = KR
+    mock.timers.tick(runtime.LOST_PIN_REPROBE_DELAY_MS)
+    assert.equal(await pDrift, false)
+  })
+
+  it('skips 3s jitter probe recheck on client-disconnects, enforces 15m quarantine and alive replacement, and logs degraded switch', async () => {
+    mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1_700_700_000_000 })
+    const startMs = Date.now() - CURSOR_HEALTH_SETTLE_MS - 10_000
+    runtime.observeCursorActiveNode(CURSOR_DEDICATED_GROUP_NAME, JP, startMs)
+    runtime.observeCursorActiveNode(CURSOR_LATEST_DEDICATED_GROUP_NAME, KR, startMs)
+
+    // 即使跨组抖动激活且原节点延迟探活仍为绿灯（静默黑洞典型特征），client-disconnects 仍跳过 3s 复测直接切到 alive 替补
+    world.alertHandler?.(dialAlert('📲 电报信息', 'i/o timeout'))
+    world.alertHandler?.(dialAlert('🐟 漏网之鱼', 'context deadline exceeded'))
+    world.delays.set(JP, 40)
+    world.delays.set(US, 55)
+    world.probed = []
+    world.switched = []
+    world.logs = []
+
+    const switched = await runtime.failoverCursorGroup(CURSOR_DEDICATED_GROUP_NAME, JP, {
+      kind: 'client-disconnects',
+      count: 10
+    })
+    assert.equal(switched, true)
+    assert.deepEqual(world.probed, [US])
+    assert.deepEqual(world.switched, [
+      { group: CURSOR_DEDICATED_GROUP_NAME, target: US, source: 'stable-pool-pin' }
+    ])
+    assert.equal(
+      runtime.isCursorNodeQuarantined(JP, Date.now() + CURSOR_HEALTH_JITTER_QUARANTINE_MS + 1_000),
+      true
+    )
+    assert.equal(
+      runtime.isCursorNodeQuarantined(JP, Date.now() + CURSOR_HEALTH_QUARANTINE_MS - 1),
+      true
+    )
+    assert.match(
+      world.logs.join('\n'),
+      /\[🎯 Cursor 主专用\] degraded switch 日本 02 -> 美国 02 \(client-disconnects, count=10\)/
+    )
+
+    // 全部替补探活失败（本机断网 / ISP 全挂）→ 原地保底不切换、不隔离（用尚未被隔离的 US 验证隔离未被误写）
+    runtime.resetCursorHealthTracker()
+    world.groups[CURSOR_DEDICATED_GROUP_NAME].now = US
+    runtime.observeCursorActiveNode(CURSOR_DEDICATED_GROUP_NAME, US, startMs)
+    for (const node of [JP, KR, US, SG_BAD]) {
+      world.delays.set(node, new Error('timeout'))
+    }
+    world.switched = []
+    assert.equal(
+      await runtime.failoverCursorGroup(CURSOR_DEDICATED_GROUP_NAME, US, {
+        kind: 'client-disconnects',
+        count: 6
+      }),
+      false
+    )
+    assert.deepEqual(world.switched, [])
+    assert.equal(runtime.isCursorNodeQuarantined(US, Date.now()), false)
+  })
+
+  it('exposes getCursorActiveSwitchedAtMs with in-process priority and zero-IO ledger fallback across cold GUI restarts', () => {
+    const t0 = 1_700_800_000_000
+    assert.equal(runtime.getCursorActiveSwitchedAtMs(CURSOR_LATEST_DEDICATED_GROUP_NAME, ''), 0)
+    assert.equal(runtime.getCursorActiveSwitchedAtMs(CURSOR_LATEST_DEDICATED_GROUP_NAME, KR), 0)
+
+    // 1) 冷启动首次观测：switchedAtMs 为 0，无历史切叶时返回 0（不误伤 GUI 重启前的合法老连接）
+    runtime.observeCursorActiveNode(CURSOR_LATEST_DEDICATED_GROUP_NAME, KR, t0)
+    assert.equal(runtime.getCursorActiveSwitchedAtMs(CURSOR_LATEST_DEDICATED_GROUP_NAME, KR), 0)
+    assert.equal(runtime.getCursorActiveSwitchedAtMs(CURSOR_LATEST_DEDICATED_GROUP_NAME, JP), 0)
+
+    // 2) 冷启动但离线台账 routeHistory 记有跨重启切叶基线：零 I/O 回退返回缓存切叶时刻
+    world.cachedLastSwitchAtMs.set(
+      `${CURSOR_LATEST_DEDICATED_GROUP_NAME}::韩国KR-HY2`,
+      t0 - 300_000
+    )
+    assert.equal(
+      runtime.getCursorActiveSwitchedAtMs(CURSOR_LATEST_DEDICATED_GROUP_NAME, KR),
+      t0 - 300_000
+    )
+
+    // 3) 进程内真正换节点：优先返回进程内 switchedAtMs 而非旧缓存
+    runtime.observeCursorActiveNode(CURSOR_LATEST_DEDICATED_GROUP_NAME, JP, t0 + 60_000)
+    assert.equal(
+      runtime.getCursorActiveSwitchedAtMs(CURSOR_LATEST_DEDICATED_GROUP_NAME, JP),
+      t0 + 60_000
+    )
+    assert.equal(runtime.getCursorActiveSwitchedAtMs(CURSOR_LATEST_DEDICATED_GROUP_NAME, KR), 0)
+  })
+
+  it('wires startClientDisconnectGuard callbacks with active node, switchedAtMs, power/local-network guards, and failover', async () => {
+    const deps = world.disconnectDeps
+    assert.ok(deps, 'startClientDisconnectGuard must be wired on guard startup')
+
+    const now = Date.now()
+    runtime.observeCursorActiveNode(CURSOR_DEDICATED_GROUP_NAME, JP, now - 120_000)
+    assert.equal(deps.getActiveNode(CURSOR_DEDICATED_GROUP_NAME), JP)
+    assert.equal(deps.getActiveNode(CURSOR_3_DEDICATED_GROUP_NAME), '')
+    assert.equal(deps.getActiveSinceMs(CURSOR_DEDICATED_GROUP_NAME, JP), now - 120_000)
+    assert.equal(deps.getActiveSwitchedAtMs?.(CURSOR_DEDICATED_GROUP_NAME, JP), 0)
+
+    const wave = {
+      group: CURSOR_DEDICATED_GROUP_NAME,
+      node: JP,
+      count: 3,
+      atMs: now
+    }
+    // 1) 节点已失配时直接拒绝，不误切
+    assert.equal(await deps.onWave({ ...wave, node: KR }), false)
+
+    // 2) 本机 IPv4 断网宽限期内拒绝
+    world.alertHandler?.(dialAlert(CURSOR_DEDICATED_GROUP_NAME, 'network is unreachable'))
+    assert.equal(deps.isInLocalNetworkGrace(Date.now()), true)
+    assert.equal(await deps.onWave(wave), false)
+
+    // 3) 暗唤醒未就绪时拒绝
+    runtime.resetCursorHealthTracker()
+    runtime.observeCursorActiveNode(CURSOR_DEDICATED_GROUP_NAME, JP, now - 120_000)
+    const powerGuard = createSystemPowerGuard({
+      nowWallMs: () => now,
+      nowMonoMs: () => 10_000,
+      isOnline: () => true,
+      getIdleTimeSec: () => 3600
+    })
+    powerGuard.onSuspend()
+    powerGuard.onResume()
+    setSystemPowerGuardForTests(powerGuard)
+    try {
+      assert.equal(await deps.onWave(wave), false)
+    } finally {
+      resetSystemPowerGuardForTests()
+    }
+
+    // 4) 正常就绪态下通过 failoverCursorGroup 无重载切走
+    world.delays.set(KR, 55)
+    world.switched = []
+    assert.equal(await deps.onWave(wave), true)
+    assert.equal(world.switched.length, 1)
+    assert.equal(world.switched[0]?.group, CURSOR_DEDICATED_GROUP_NAME)
   })
 
   it('switches Latest when mihomo reports a real multi-line context deadline exceeded error', async () => {

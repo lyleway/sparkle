@@ -6,6 +6,7 @@
 import assert from 'node:assert/strict'
 import { describe, it, mock } from 'node:test'
 import { AGY_PIN_CHECK_INTERVAL_MS, AGY_UPGRADE_SCAN_INTERVAL_MS } from './sparkleAgyProbeCore'
+import { registerDegradedTransportNodeNamesReader } from './proxyTransportHealthView'
 import {
   HANG,
   JP1,
@@ -63,6 +64,21 @@ describe('首选地区升级：扫描并落地', () => {
     await runBootstrap(agy())
 
     assert.deepEqual(world.probedVia, ['台湾-1', '日本-1'])
+  })
+
+  it('严格升级扫描跳过全系统传输层劣化（宕机/物理入口熔断）的日本节点，直接升级到健康日本节点', async () => {
+    try {
+      addJapanNodes([JP1, JP2])
+      writeState(DUE)
+      registerDegradedTransportNodeNamesReader(() => new Set(['日本-1']))
+
+      await runBootstrap(agy())
+
+      assert.deepEqual(world.probedVia, ['台湾-1', '日本-2'])
+      assert.equal(world.selection, '日本-2')
+    } finally {
+      registerDegradedTransportNodeNamesReader(undefined)
+    }
   })
 
   it('前面的日本节点被地区拒绝：继续试下一个日本节点，被拒的记入被拒记忆', async () => {

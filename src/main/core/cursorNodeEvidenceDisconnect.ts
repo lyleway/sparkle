@@ -1,8 +1,10 @@
-// [INPUT] cursorNodeEvidenceSchema::EvidenceLedger/RecentClientDisconnect (POS: 节点稳定度台账的数据结构)
-// [OUTPUT] CORRELATED_DISCONNECT_WINDOW_MS · ISOLATED_DISCONNECT_DEDUPE_MS · noteCorrelatedClientDisconnect · recordIsolatedClientDisconnect · removeNearbyClientDisconnects · pruneClientDisconnects
+// [INPUT] cursorNodeEvidenceRoute::CONNECTION_BIRTH_SWITCH_MARGIN_MS (POS: 切叶握手重叠余量常量) ·
+//         cursorNodeEvidenceSchema::EvidenceLedger/RecentClientDisconnect (POS: 节点稳定度台账的数据结构)
+// [OUTPUT] CORRELATED_DISCONNECT_WINDOW_MS · ISOLATED_DISCONNECT_DEDUPE_MS · isPreEvictionLingeringDisconnect · noteCorrelatedClientDisconnect · recordIsolatedClientDisconnect · removeNearbyClientDisconnects · pruneClientDisconnects
 // [POS] 节点稳定度台账的真实客户端孤立断连追踪纯逻辑：负责 ±60 秒跨节点群体波动双向免责（后到断连同步回溯撤销先到节点记录）、
-//       与稳定池强换（poolEvictions）5 分钟联合去重防双重处罚，以及 72 小时保留窗与 2 分钟滑动关联窗裁剪。
+//       与稳定池真实故障强切（poolEvictions）5 分钟联合去重及强切前滞留老连接（bornAtMs <= evAtMs + 5s）防同事故双记，以及 72 小时保留窗与 2 分钟滑动关联窗裁剪。
 
+import { CONNECTION_BIRTH_SWITCH_MARGIN_MS } from './cursorNodeEvidenceRoute'
 import type { EvidenceLedger, RecentClientDisconnect } from './cursorNodeEvidenceSchema'
 
 /** ±60 秒内不同节点同时出现真实客户端断连视为共享本地/上游群体波动，免责不计为单节点长连接杀手罪证。 */
@@ -64,16 +66,31 @@ export function noteCorrelatedClientDisconnect(
   appendRecentUnique(ledger.recentClientDisconnects, node, atMs)
 }
 
+/** 判断一条断连是否属于某次真实故障强切之前就已建立的滞留老连接（强切后超时不应重复记成第 2 次独立实损）。 */
+export function isPreEvictionLingeringDisconnect(
+  evictions: readonly number[] | undefined,
+  atMs: number,
+  bornAtMs?: number
+): boolean {
+  if (!evictions || evictions.length === 0 || bornAtMs === undefined || !Number.isFinite(bornAtMs)) {
+    return false
+  }
+  return evictions.some(
+    (evAtMs) => atMs >= evAtMs && bornAtMs <= evAtMs + CONNECTION_BIRTH_SWITCH_MARGIN_MS
+  )
+}
+
 /**
  * 记录一条独立真实客户端传输断连：
  * 1) 若 ±60 秒内存在不同节点断连，判定为跨节点群体波动，回溯撤销他节点记录且本条不落账；
- * 2) 若同节点 5 分钟内已有强换或已落账孤立断连，联合去重防双重处罚；
+ * 2) 若同节点 5 分钟内已有强换/孤立断连，或该连接出生在某次强换之前并在强换后才断流，归并到同一次事故防双记；
  * 3) 否则落入 `ledger.clientDisconnects[node]`。
  */
 export function recordIsolatedClientDisconnect(
   ledger: EvidenceLedger,
   node: string,
-  atMs: number
+  atMs: number,
+  bornAtMs?: number
 ): boolean {
   ledger.recentClientDisconnects = pruneRecentWindow(
     ledger.recentClientDisconnects,
@@ -86,7 +103,10 @@ export function recordIsolatedClientDisconnect(
     return false
   }
   const evictions = ledger.poolEvictions[node]
-  if (evictions?.some(([evAtMs]) => Math.abs(atMs - evAtMs) < ISOLATED_DISCONNECT_DEDUPE_MS)) {
+  if (
+    evictions?.some((evAtMs) => Math.abs(atMs - evAtMs) < ISOLATED_DISCONNECT_DEDUPE_MS) ||
+    isPreEvictionLingeringDisconnect(evictions, atMs, bornAtMs)
+  ) {
     return false
   }
   const list = (ledger.clientDisconnects[node] ??= [])

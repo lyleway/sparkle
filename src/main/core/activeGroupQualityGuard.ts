@@ -4,6 +4,7 @@
 //         mihomoApi::mihomoChangeProxy/mihomoCloseConnections/mihomoGetConnections/mihomoGroups/subscribeMihomoLogs (POS: mihomo 控制器访问层) ·
 //         nodeThroughputMemory (POS: 跨组 30 分钟健康吞吐缓存) ·
 //         provider::extractProxies (POS: 订阅节点提取) ·
+//         proxyTransportHealthBus::getDegradedTransportNodeNames (POS: 全系统传输层宕机劣化节点共享视图) ·
 //         sparkleAgyProbeCache/sparkleAgyProviderCore/sparkleAgyReputation/sparkleAgyState (POS: agy 已放行节点校验) ·
 //         sparkleManagedPins (POS: Sparkle 带宽守护托管固定表) ·
 //         sparkleNodeQualityCache::loadSunkNodeNames/markNodesSunk (POS: 共享沉底节点缓存) ·
@@ -30,6 +31,7 @@ import {
   rememberHealthyThroughputNode
 } from './nodeThroughputMemory'
 import { extractProxies } from './provider'
+import { getDegradedTransportNodeNames } from './proxyTransportHealthBus'
 import { loadSparkleAgyProbeCache } from './sparkleAgyProbeCache'
 import { agyProxyName, type AgyProxyRecord } from './sparkleAgyProviderCore'
 import { agyProvenAt } from './sparkleAgyReputation'
@@ -105,7 +107,19 @@ const defaultGuard = createActiveGroupQualityGuard({
       ? reading
       : { kind: 'unavailable', reason: 'system power/network settling' }
   },
-  loadSunk: loadSunkNodeNames,
+  loadSunk: async () => {
+    const nowMs = Date.now()
+    const sunk = await loadSunkNodeNames(nowMs)
+    const degraded = getDegradedTransportNodeNames(nowMs)
+    if (degraded.size === 0) {
+      return sunk
+    }
+    const merged = new Set(sunk)
+    for (const name of degraded) {
+      merged.add(name)
+    }
+    return merged
+  },
   markSunk: markNodesSunk,
   isRecentlyHealthy: isRecentlyHealthyThroughputNode,
   rememberHealthy: rememberHealthyThroughputNode,

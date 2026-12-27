@@ -1,6 +1,6 @@
 // [INPUT] cursorNodeEvidenceCore::sortByEvidence/NodeEvidence (POS: 节点稳定度台账证据排序纯逻辑) ·
 //         cursorStablePoolCore::originalNodeNameOf (POS: Cursor 稳定池的纯逻辑)
-// [OUTPUT] CURSOR_HEALTH_SETTLE_MS · CURSOR_HEALTH_WINDOW_MS · CURSOR_HEALTH_DIAL_BURST_WINDOW_MS · CURSOR_HEALTH_DIAL_BURST_THRESHOLD · CURSOR_HEALTH_MIN_DEGRADED_FAILURES · CURSOR_HEALTH_FAST_PROBE_FAILURES · CURSOR_HEALTH_QUARANTINE_MS · CURSOR_HEALTH_JITTER_QUARANTINE_MS · CursorDegradedReason · CursorHealthVerdict · CursorActiveSnapshot · CursorPoolHealthTracker · sortPoolMembersByEvidence · createCursorPoolHealthTracker · formatContinuousDuration · withPoolDeadStrikes
+// [OUTPUT] CURSOR_HEALTH_SETTLE_MS · CURSOR_HEALTH_WINDOW_MS · CURSOR_HEALTH_DIAL_BURST_WINDOW_MS · CURSOR_HEALTH_DIAL_BURST_THRESHOLD · CURSOR_HEALTH_MIN_DEGRADED_FAILURES · CURSOR_HEALTH_FAST_PROBE_FAILURES · CURSOR_HEALTH_QUARANTINE_MS · CURSOR_HEALTH_JITTER_QUARANTINE_MS · CursorDegradedReason · CursorHealthVerdict · CursorActiveSnapshot · CursorPoolHealthTracker · sortPoolMembersByEvidence · createCursorPoolHealthTracker · formatContinuousDuration · formatCursorUptimeTooltip · withPoolDeadStrikes
 // [POS] Cursor 稳定池三组独立实时数据面自愈与连续运行时长纯逻辑（零 IO、零时钟、全内存）：
 //       1) 跟踪各 Cursor 专用组当前激活出口的连续在位起点（换节点或内核重置即归零）；
 //       2) 在站稳期（60s）后对内核拨号失败按 15 秒突发窗去重：单次突发 ≥ 2 条时立刻下发 `probe-now` 触发两轮独立复测（2–3 秒瞬抖零误切，真死秒切），
@@ -62,6 +62,8 @@ export interface CursorActiveSnapshot {
   readonly originalName: string
   /** 本次连续在位起始时间戳（毫秒）；0 表示尚未建立观测。 */
   readonly sinceMs: number
+  /** 最近一次真实换节点切入当前出口的时间戳（毫秒）；首次冷观测或重置后为 0（区别于 GUI 重启后的初始观测）。 */
+  readonly switchedAtMs: number
 }
 
 export interface CursorPoolHealthTracker {
@@ -140,6 +142,7 @@ export function sortPoolMembersByEvidence(
 export function createCursorPoolHealthTracker(): CursorPoolHealthTracker {
   let activeNode = ''
   let sinceMs = 0
+  let switchedAtMs = 0
   let burstWindows: number[] = []
   let rawFailures: number[] = []
   let currentBurstRawCount = 0
@@ -162,6 +165,9 @@ export function createCursorPoolHealthTracker(): CursorPoolHealthTracker {
       return
     }
     if (node !== activeNode) {
+      if (activeNode.length > 0) {
+        switchedAtMs = nowMs
+      }
       activeNode = node
       sinceMs = nowMs
       clearEvents()
@@ -172,7 +178,8 @@ export function createCursorPoolHealthTracker(): CursorPoolHealthTracker {
     return {
       activeNode,
       originalName: activeNode ? (originalNodeNameOf(activeNode) ?? activeNode) : '',
-      sinceMs
+      sinceMs,
+      switchedAtMs
     }
   }
 
@@ -316,12 +323,14 @@ export function createCursorPoolHealthTracker(): CursorPoolHealthTracker {
     quarantine(fromNode, nowMs, quarantineMs)
     activeNode = toNode
     sinceMs = nowMs
+    switchedAtMs = nowMs
     clearEvents()
   }
 
   function reset(): void {
     activeNode = ''
     sinceMs = 0
+    switchedAtMs = 0
     clearEvents()
   }
 
@@ -377,4 +386,46 @@ export function formatContinuousDuration(elapsedMs: number): string {
   const days = Math.floor(totalHours / 24)
   const hours = totalHours % 24
   return hours > 0 ? `${days}d ${hours}h` : `${days}d`
+}
+
+const TIER_LABELS: Readonly<Record<'proven' | 'unknown' | 'bad', string>> = {
+  proven: '稳健',
+  unknown: '观察中',
+  bad: '异常'
+}
+
+/** 组装 `CursorUptimeBadge` 悬停提示：起算时刻 + 稳定度分档 + 近期路由/失败 + 24h 真实强换/孤立断连实损。 */
+export function formatCursorUptimeTooltip(status: CursorPoolStatus): string {
+  const date = new Date(status.sinceMs)
+  const clock = `${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`
+  const parts: string[] = [`自 ${clock} 起连续在位（未切换节点，不代表测速健康）`]
+  if (typeof status.deadStrikes === 'number' && typeof status.deadStrikesToEvict === 'number') {
+    parts.push(
+      status.deadStrikes > 0
+        ? `池内连续判死 ${status.deadStrikes}/${status.deadStrikesToEvict} 轮（达 ${status.deadStrikesToEvict} 轮淘汰）`
+        : `池内体检 0/${status.deadStrikesToEvict} 轮判死`
+    )
+  }
+  if (status.tier) {
+    parts.push(TIER_LABELS[status.tier])
+  }
+  if (typeof status.attempts === 'number' && status.attempts > 0) {
+    const fails = status.failures ?? 0
+    const pct = ((status.failureRate ?? 0) * 100).toFixed(2)
+    parts.push(`近期 ${status.attempts} 次 / ${fails} 失败 (${pct}%)`)
+  }
+  if (
+    status.evictions24h !== undefined ||
+    status.clientDisconnects24h !== undefined ||
+    (status.outages24h ?? 0) > 0
+  ) {
+    const ev = status.evictions24h ?? 0
+    const disc = status.clientDisconnects24h ?? 0
+    const out = status.outages24h ?? 0
+    const base =
+      ev === 0 && disc === 0 ? (out > 0 ? '' : '24h 零实损') : `24h 强换 ${ev} / 断连 ${disc}`
+    if (base) parts.push(base)
+    if (out > 0) parts.push(`24h 宕机 ${out}`)
+  }
+  return parts.join(' · ')
 }
