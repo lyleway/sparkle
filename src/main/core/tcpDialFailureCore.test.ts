@@ -8,6 +8,7 @@ import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import {
   createTcpDialFailureWatch,
+  isNonNodeDialFailure,
   parseTcpDialFailureGroup,
   parseTcpDialLine,
   TCP_DIAL_FAILURE_MEMORY,
@@ -70,6 +71,43 @@ describe('parseTcpDialFailureGroup', () => {
     for (const payload of unrelated) {
       assert.equal(groupOf(payload), undefined, String(payload))
     }
+  })
+})
+
+describe('isNonNodeDialFailure', () => {
+  it('recognizes local network, DNS, and cancellation failures as non-node', () => {
+    for (const error of [
+      'dial tcp: connect: network is unreachable',
+      'connect: no route to host',
+      'network is down',
+      'failed to create session: dns resolve failed: context deadline exceeded',
+      'failed to create session: dns resolve failed: all DNS requests failed, first error: opening quic connection',
+      'dial tcp: lookup api2.cursor.sh: no such host',
+      "couldn't find ip",
+      'context canceled',
+      'context cancelled'
+    ]) {
+      assert.equal(isNonNodeDialFailure(error), true, error)
+    }
+  })
+
+  it('keeps timeouts and node-tunnel EOF/reset/refused failures as node-relevant', () => {
+    for (const error of [
+      'context deadline exceeded',
+      'context deadline exceeded\ncontext deadline exceeded',
+      'dial tcp 56.155.134.216:27001: i/o timeout',
+      'failed to create session: read tcp 192.168.1.12:55013->56.155.134.216:27001: read: connection reset by peer',
+      'gpfq1.linuxlh.xin:16617 connect error: unexpected EOF',
+      'dial tcp: connect: connection refused',
+      'failed to create session: EOF'
+    ]) {
+      assert.equal(isNonNodeDialFailure(error), false, error)
+    }
+  })
+
+  it('returns false for empty or missing error text', () => {
+    assert.equal(isNonNodeDialFailure(undefined), false)
+    assert.equal(isNonNodeDialFailure(''), false)
   })
 })
 

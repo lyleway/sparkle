@@ -110,6 +110,35 @@ describe('parseCursorLogLine', () => {
     it('ignores failures to non-Cursor hosts', () => {
       assert.equal(parseCursorLogLine(failure('github.com', 'i/o timeout')), undefined)
     })
+
+    it('skips DNS failures and cancellations instead of blaming the node', () => {
+      for (const error of [
+        'failed to create session: dns resolve failed: context deadline exceeded',
+        'failed to create session: dns resolve failed: all DNS requests failed, first error: opening quic connection',
+        'dial tcp: lookup api2.cursor.sh: no such host',
+        'context canceled'
+      ]) {
+        assert.equal(parseCursorLogLine(failure('api2.cursor.sh', error)), undefined, error)
+      }
+    })
+
+    it('still records node-tunnel resets and EOFs as failures', () => {
+      for (const error of [
+        'failed to create session: read tcp 192.168.1.12:55013->56.155.134.216:27001: read: connection reset by peer',
+        'gpfq1.linuxlh.xin:16617 connect error: unexpected EOF'
+      ]) {
+        assert.deepEqual(
+          parseCursorLogLine(failure('api2.cursor.sh', error)),
+          {
+            kind: 'failure',
+            atMs: AT_MS,
+            group: '🎯 Cursor 专用',
+            connection: '198.18.0.1:60432>api2.cursor.sh'
+          },
+          error
+        )
+      }
+    })
   })
 
   describe('startup lines', () => {

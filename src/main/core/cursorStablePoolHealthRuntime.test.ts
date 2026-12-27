@@ -761,4 +761,51 @@ describe('cursorStablePoolHealthRuntime', () => {
       /\[🎯 Cursor Latest 专用\] dial-burst switch 韩国KR-HY2 -> 新加坡 I3 \(dial-burst, count=2\)/
     )
   })
+
+  it('ignores DNS resolution failures without probing, switching, or quarantining', async () => {
+    mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1_700_500_000_000 })
+    const settledAt = Date.now() - CURSOR_HEALTH_SETTLE_MS - 5_000
+    runtime.observeCursorActiveNode(CURSOR_DEDICATED_GROUP_NAME, JP, settledAt)
+    runtime.observeCursorActiveNode(CURSOR_LATEST_DEDICATED_GROUP_NAME, KR, settledAt)
+    runtime.observeCursorActiveNode(CURSOR_3_DEDICATED_GROUP_NAME, US, settledAt)
+
+    world.delays.set(KR, new Error('timeout'))
+    const payload = `[TCP] dial ${CURSOR_LATEST_DEDICATED_GROUP_NAME} (match ProcessPathRegex(/Applications/Cursor-Latest\\.app/)) 198.18.0.1:51203(Cursor Helper (Plugin)) --> agentn.global.api5.cursor.sh:443 error: failed to create session: dns resolve failed: context deadline exceeded`
+    world.alertHandler?.({ type: 'warning', payload })
+    world.alertHandler?.({ type: 'warning', payload })
+    world.alertHandler?.({ type: 'warning', payload })
+    await flushAsync()
+    mock.timers.tick(runtime.LOST_PIN_REPROBE_DELAY_MS)
+    await flushAsync()
+
+    assert.deepEqual(world.probed, [])
+    assert.deepEqual(world.switched, [])
+    assert.deepEqual(world.logs, [])
+    assert.equal(runtime.isCursorNodeQuarantined(KR, Date.now()), false)
+  })
+
+  it('still switches on proxy-tunnel reset bursts (EOF/RST from the node port)', async () => {
+    mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1_700_600_000_000 })
+    const settledAt = Date.now() - CURSOR_HEALTH_SETTLE_MS - 5_000
+    runtime.observeCursorActiveNode(CURSOR_DEDICATED_GROUP_NAME, JP, settledAt)
+    runtime.observeCursorActiveNode(CURSOR_LATEST_DEDICATED_GROUP_NAME, KR, settledAt)
+    runtime.observeCursorActiveNode(CURSOR_3_DEDICATED_GROUP_NAME, US, settledAt)
+
+    world.delays.set(KR, new Error('timeout'))
+    const payload = `[TCP] dial ${CURSOR_LATEST_DEDICATED_GROUP_NAME} (match ProcessPathRegex(/Applications/Cursor-Latest\\.app/)) 198.18.0.1:55013(Cursor Helper) --> api2.cursor.sh:443 error: failed to create session: read tcp 192.168.1.12:55013->56.155.134.216:27001: read: connection reset by peer`
+    world.alertHandler?.({ type: 'warning', payload })
+    world.alertHandler?.({ type: 'warning', payload })
+    await flushAsync()
+    mock.timers.tick(runtime.LOST_PIN_REPROBE_DELAY_MS)
+    await flushAsync()
+
+    assert.deepEqual(world.probed, [KR, KR, SG_BAD])
+    assert.deepEqual(world.switched, [
+      { group: CURSOR_LATEST_DEDICATED_GROUP_NAME, target: SG_BAD, source: 'stable-pool-pin' }
+    ])
+    assert.match(
+      world.logs.join('\n'),
+      /\[🎯 Cursor Latest 专用\] dial-burst switch 韩国KR-HY2 -> 新加坡 I3 \(dial-burst, count=2\)/
+    )
+  })
 })

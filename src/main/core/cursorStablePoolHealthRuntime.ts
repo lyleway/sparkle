@@ -9,7 +9,7 @@
 //         mihomoProxyDelayCore::isMihomoApiResourceNotFoundError (POS: 节点延迟探测错误判定) ·
 //         service/serviceErrors::isServiceConnectionError (POS: service API 连接错误分类) ·
 //         systemPowerGuard::getSystemPowerEpoch/isPowerEpochStillValid/isSystemPowerReady (POS: 全局电源与网络就绪守卫) ·
-//         tcpDialFailureCore::parseTcpDialFailureGroup (POS: 内核拨号失败告警纯解析) ·
+//         tcpDialFailureCore::parseTcpDialLine/isNonNodeDialFailure (POS: 内核拨号失败告警纯解析与非节点失败判定) ·
 //         mihomoApi::mihomoChangeProxy/mihomoGroupDetail/mihomoProxyDelay/subscribeMihomoAlerts (POS: mihomo 控制器访问层) ·
 //         config::getAppConfig · utils/errorMessage::describeError · utils/log::appendAppLog
 // [OUTPUT] LOST_PIN_REPROBE_DELAY_MS · EVICTION_REFRESH_DELAY_MS · PoolNodeProbeStatus · observeCursorActiveNode · getCursorActiveSinceMs · quarantineCursorNode · isCursorNodeQuarantined · isCursorNodeEvidenceDegraded · getCursorEvidenceMap · registerCursorHealthSwitchListener · resetCursorHealthTracker · cancelPostFailoverEvidenceRefresh · getCursorPoolStatus · probePoolNodeOnce · probePoolNodeTwoRounds · failoverCursorGroup · startCursorStablePoolHealthGuard
@@ -50,7 +50,7 @@ import {
 } from './mihomoApi'
 import { isMihomoApiResourceNotFoundError } from './mihomoProxyDelayCore'
 import { getSystemPowerEpoch, isPowerEpochStillValid, isSystemPowerReady } from './systemPowerGuard'
-import { parseTcpDialFailureGroup } from './tcpDialFailureCore'
+import { isNonNodeDialFailure, parseTcpDialLine } from './tcpDialFailureCore'
 
 const LOCAL_NETWORK_FAILURE = /network is unreachable|no route to host|network is down/i
 
@@ -349,12 +349,21 @@ export async function failoverCursorGroup(
       let duringCrossGroupJitter = false
       if (jitterGuard.isActive(Date.now())) {
         await sleepUnref(LOST_PIN_REPROBE_DELAY_MS)
-        if (!isPowerEpochStillValid(startEpoch) || tracker.snapshot().activeNode !== failedNode) return false
+        if (!isPowerEpochStillValid(startEpoch) || tracker.snapshot().activeNode !== failedNode)
+          return false
         const recheck = await probePoolNodeOnce(failedNode)
-        if (recheck === 'unavailable' || !isPowerEpochStillValid(startEpoch) || tracker.snapshot().activeNode !== failedNode) return false
+        if (
+          recheck === 'unavailable' ||
+          !isPowerEpochStillValid(startEpoch) ||
+          tracker.snapshot().activeNode !== failedNode
+        )
+          return false
         if (recheck === 'alive') {
           tracker.clearDialFailures()
-          await logGroup(group, `failover suppressed on ${displayName(failedNode)} (cross-group jitter, recovered on recheck)`)
+          await logGroup(
+            group,
+            `failover suppressed on ${displayName(failedNode)} (cross-group jitter, recovered on recheck)`
+          )
           return false
         }
         const latestDetail = await mihomoGroupDetail(group)
@@ -367,14 +376,19 @@ export async function failoverCursorGroup(
       const switched = await mihomoChangeProxy(group, candidate, { source: 'stable-pool-pin' })
       if (!switched) return false
       const switchedAtMs = Date.now()
-      const quarantineMs = duringCrossGroupJitter ? CURSOR_HEALTH_JITTER_QUARANTINE_MS : CURSOR_HEALTH_QUARANTINE_MS
+      const quarantineMs = duringCrossGroupJitter
+        ? CURSOR_HEALTH_JITTER_QUARANTINE_MS
+        : CURSOR_HEALTH_QUARANTINE_MS
       tracker.markSwitched(failedNode, candidate, switchedAtMs, quarantineMs)
       for (const [otherGroup, otherTracker] of trackers) {
         if (otherGroup !== group) otherTracker.quarantine(failedNode, switchedAtMs, quarantineMs)
       }
       switchListener?.(group, candidate)
       if (duringCrossGroupJitter) {
-        await logGroup(group, `switched ${displayName(failedNode)} -> ${displayName(candidate)} (cross-group jitter; short quarantine)`)
+        await logGroup(
+          group,
+          `switched ${displayName(failedNode)} -> ${displayName(candidate)} (cross-group jitter; short quarantine)`
+        )
         return true
       }
       if (trigger.kind === 'dial-burst') {
@@ -457,9 +471,10 @@ export function startCursorStablePoolHealthGuard(): void {
       jitterGuard.recordExternalDialTimeout(externalGroup, nowMs)
       return
     }
-    const dialGroup = parseTcpDialFailureGroup(entry) as CursorDedicatedGroupName | undefined
+    const dial = parseTcpDialLine(entry.payload)
+    const dialGroup = dial?.group as CursorDedicatedGroupName | undefined
     const tracker = dialGroup ? trackers.get(dialGroup) : undefined
-    if (!dialGroup || !tracker) {
+    if (!dial || !dialGroup || !tracker || isNonNodeDialFailure(dial.error)) {
       return
     }
     const verdict = tracker.recordDialFailure(nowMs)

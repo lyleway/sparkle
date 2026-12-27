@@ -1,4 +1,5 @@
-// [INPUT] cursorRuleInjection::CURSOR_RULE_HOST_MARKERS (POS: Cursor 路由规则注入)
+// [INPUT] cursorRuleInjection::CURSOR_RULE_HOST_MARKERS (POS: Cursor 路由规则注入) ·
+//         tcpDialFailureCore::isNonNodeDialFailure (POS: 明确非节点拨号失败的统一判定)
 // [OUTPUT] RouteEvent · FailureEvent · StartupEvent · LocalNetworkDownEvent · ClientDisconnectEvent · PoolPinEvent · PoolEvictionEvent · CursorLogEvent · parseCursorLogLine · parseCursorClientLogLine · parseCursorMoltenLogLine · extractMoltenDaemonLogPaths · parseCursorAppLogLine
 // [POS] 节点稳定度台账的日志解析：把四类日志解析成事件——
 // ① mihomo 核心日志里的 Cursor 成功路由(info)、拨号失败(warning)、本机 IPv4 路由中断(warning，触发 30 秒本机网络恢复宽限窗)与内核启动行(info，触发 60 秒重启宽限窗)；
@@ -7,6 +8,7 @@
 // ④ Sparkle `app-*.log` 里的 `[CursorStablePool]` 钉住起算与强制换出事件（`dial-burst switch`、`degraded switch`、冷却放弃与历史 `confirmed dead`），用于统一并入 Wilson 评分并核算真实在位存活时长。纯函数，不碰 IO。
 
 import { CURSOR_RULE_HOST_MARKERS } from './cursorRuleInjection'
+import { isNonNodeDialFailure } from './tcpDialFailureCore'
 
 export interface RouteEvent {
   readonly kind: 'route'
@@ -158,7 +160,7 @@ export function parseCursorLogLine(line: string): CursorLogEvent | undefined {
   }
   const [, time, group, source, host] = failure
   const atMs = Date.parse(time)
-  if (!CURSOR_HOST.test(host) || Number.isNaN(atMs) || LOCAL_NETWORK_FAILURE.test(line)) {
+  if (!CURSOR_HOST.test(host) || Number.isNaN(atMs) || isNonNodeDialFailure(line)) {
     return undefined
   }
   return { kind: 'failure', atMs, group, connection: `${source}>${host}` }

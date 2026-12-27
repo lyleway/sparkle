@@ -1,5 +1,5 @@
 // [INPUT] 内核 warning 告警（`ControllerLog.payload`）· 调用方注入的时钟（毫秒）
-// [OUTPUT] ParsedTcpDialLine · parseTcpDialLine · parseTcpDialFailureGroup · createTcpDialFailureWatch · TcpDialFailureWatch · TCP_DIAL_FAILURE_MEMORY
+// [OUTPUT] ParsedTcpDialLine · parseTcpDialLine · parseTcpDialFailureGroup · isNonNodeDialFailure · createTcpDialFailureWatch · TcpDialFailureWatch · TCP_DIAL_FAILURE_MEMORY
 // [POS] 内核逐连接「TCP 拨号失败」告警的纯解析与按组观察（无 I/O）：mihomo 对每条拨号失败的连接打一条
 // `[TCP] dial <出口组> (match <规则>) <来源> --> <目标> error: <原因>`，组名是规则指向的出口组。
 // agy 与 gemini 两个专用组靠它得知「真实流量正在这个出口上失败」，再去核实出口是失联还是降级——
@@ -53,6 +53,18 @@ export function parseTcpDialLine(payload: string | undefined): ParsedTcpDialLine
 /** 一条「TCP 拨号失败」告警所属的出口组；不是这类告警返回 undefined。 */
 export function parseTcpDialFailureGroup(log: { payload?: string }): string | undefined {
   return parseTcpDialLine(log.payload)?.group
+}
+
+/**
+ * 明确属于本机/解析层而非代理节点的拨号失败：本机无路由、DNS 解析失败、调用被取消。
+ * 不包含 EOF / connection reset / refused：它们可能是代理节点隧道自身的故障，仍需进入节点复测。
+ */
+const NON_NODE_DIAL_FAILURE =
+  /network is unreachable|no route to host|network is down|dns resolve failed|couldn't find ip|no such host|\bcontext cancell?ed\b/i
+
+/** 判断拨号失败错误是否明确不是节点故障；调用方应先判 DNS/本机/取消再判超时（`dns resolve failed: context deadline exceeded` 属于 DNS 失败）。 */
+export function isNonNodeDialFailure(error: string | undefined): boolean {
+  return typeof error === 'string' && NON_NODE_DIAL_FAILURE.test(error)
 }
 
 export interface TcpDialFailureWatch {
