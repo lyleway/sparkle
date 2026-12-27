@@ -60,7 +60,7 @@ export function parseTcpDialFailureGroup(log: { payload?: string }): string | un
  * 不包含 EOF / connection reset / refused：它们可能是代理节点隧道自身的故障，仍需进入节点复测。
  */
 const NON_NODE_DIAL_FAILURE =
-  /network is unreachable|no route to host|network is down|dns resolve failed|couldn't find ip|no such host|\bcontext cancell?ed\b/i
+  /network is unreachable|no route to host|network is down|dns resolve failed|couldn't find ip|no such host|temporary failure in name resolution|server misbehaving|\bEAI_AGAIN\b|\bENOTFOUND\b|\blookup\s+\S[^\n]*:\s*i\/o timeout|\bcontext cancell?ed\b/i
 
 /** 判断拨号失败错误是否明确不是节点故障；调用方应先判 DNS/本机/取消再判超时（`dns resolve failed: context deadline exceeded` 属于 DNS 失败）。 */
 export function isNonNodeDialFailure(error: string | undefined): boolean {
@@ -90,7 +90,8 @@ export function createTcpDialFailureWatch(
 
   return {
     observe(log, nowMs) {
-      if (parseTcpDialFailureGroup(log) !== groupName) {
+      const parsed = parseTcpDialLine(log.payload)
+      if (!parsed || parsed.group !== groupName || isNonNodeDialFailure(parsed.error)) {
         return false
       }
       failedAtMs.push(nowMs)

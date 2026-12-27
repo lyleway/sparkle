@@ -83,6 +83,11 @@ describe('isNonNodeDialFailure', () => {
       'failed to create session: dns resolve failed: context deadline exceeded',
       'failed to create session: dns resolve failed: all DNS requests failed, first error: opening quic connection',
       'dial tcp: lookup api2.cursor.sh: no such host',
+      'dial tcp: lookup api2.cursor.sh: i/o timeout',
+      'dial tcp: lookup api2.cursor.sh on 127.0.0.1:53: server misbehaving',
+      'temporary failure in name resolution',
+      'getaddrinfo ENOTFOUND api2.cursor.sh',
+      'EAI_AGAIN',
       "couldn't find ip",
       'context canceled',
       'context cancelled'
@@ -190,6 +195,19 @@ describe('createTcpDialFailureWatch', () => {
     assert.deepEqual(feed(watch, healthCheckAlert, 100, 1), [])
     assert.equal(watch.observe({}, 0), false)
     assert.equal(watch.recentFailures(100, Number.POSITIVE_INFINITY), 0)
+  })
+
+  it('ignores non-node dial failures such as DNS and local no-route', () => {
+    const watch = createTcpDialFailureWatch(AGY_GROUP, COOLDOWN_MS)
+    for (const payload of [
+      `[TCP] dial ${AGY_GROUP} (match DomainKeyword/cloudcode-pa) 127.0.0.1:1(curl) --> daily-cloudcode-pa.googleapis.com:443 error: failed to create session: dns resolve failed: context deadline exceeded`,
+      `[TCP] dial ${AGY_GROUP} (match DomainKeyword/cloudcode-pa) 127.0.0.1:1(curl) --> daily-cloudcode-pa.googleapis.com:443 error: dial tcp: lookup daily-cloudcode-pa.googleapis.com: i/o timeout`,
+      `[TCP] dial ${AGY_GROUP} (match DomainKeyword/cloudcode-pa) 127.0.0.1:1(curl) --> daily-cloudcode-pa.googleapis.com:443 error: dial tcp: connect: network is unreachable`,
+      `[TCP] dial ${AGY_GROUP} (match DomainKeyword/cloudcode-pa) 127.0.0.1:1(curl) --> daily-cloudcode-pa.googleapis.com:443 error: context canceled`
+    ]) {
+      assert.equal(watch.observe({ payload }, 1_000), false, payload)
+    }
+    assert.equal(watch.recentFailures(2_000, 60 * SECOND), 0)
   })
 
   describe('recentFailures', () => {
