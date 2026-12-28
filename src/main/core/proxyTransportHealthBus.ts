@@ -6,7 +6,8 @@
 //         mihomoApi::subscribeMihomoAlerts (POS: 共享的 mihomo warning 级实时告警 WebSocket Hub) ·
 //         overrideProfile::overrideProfile (POS: 订阅覆写层) ·
 //         provider::extractProxies (POS: 代理列表提取) ·
-//         proxyTransportHealthView::registerDegradedTransportNodeNamesReader (POS: 全系统传输劣化节点零依赖只读视图桥接) ·
+//         proxyTransportCore::collectUdpProxyNodeNames (POS: 活跃订阅 UDP/QUIC 节点原名集合提取) ·
+//         proxyTransportHealthView::registerDegradedTransportNodeNamesReader/setUdpProxyNodeNames (POS: 全系统传输劣化与 UDP 节点零依赖只读视图桥接) ·
 //         proxyTransportOutageCore::buildProxyEndpointIndex/createProxyTransportOutageTracker/EMPTY_PROXY_ENDPOINT_INDEX/parseProxyTransportDialError/ProxyEndpointIndex (POS: 端点精准反查、宕机波段聚类与物理入口双端口熔断纯逻辑) ·
 //         systemPowerGuard::isSystemPowerReady (POS: 全局电源与网络就绪守卫) ·
 //         tcpDialFailureCore::isLocalIpv4NetworkDown/LOCAL_NETWORK_GRACE_MS (POS: 本机 IPv4 断网恢复宽限窗) ·
@@ -33,7 +34,11 @@ import { isFrequentDeadEvidence } from './cursorStablePoolRetireCore'
 import { subscribeMihomoAlerts } from './mihomoApi'
 import { overrideProfile } from './overrideProfile'
 import { extractProxies } from './provider'
-import { registerDegradedTransportNodeNamesReader } from './proxyTransportHealthView'
+import { collectUdpProxyNodeNames } from './proxyTransportCore'
+import {
+  registerDegradedTransportNodeNamesReader,
+  setUdpProxyNodeNames
+} from './proxyTransportHealthView'
 import {
   buildProxyEndpointIndex,
   createProxyTransportOutageTracker,
@@ -68,10 +73,11 @@ function isInGrace(nowMs: number): boolean {
   return false
 }
 
-/** 用已知的活跃订阅代理列表即时更新端点反查索引（零磁盘读，与稳定池目录刷新零开销同步）。 */
+/** 用已知的活跃订阅代理列表即时更新端点反查索引与 UDP 节点名集合（零磁盘读，与稳定池目录刷新零开销同步）。 */
 export function refreshProxyTransportEndpointIndex(proxies: readonly unknown[]): ProxyEndpointIndex {
   endpointIndex = buildProxyEndpointIndex(proxies)
   setCursorEvidenceEndpointIndex(endpointIndex)
+  setUdpProxyNodeNames(collectUdpProxyNodeNames(proxies))
   return endpointIndex
 }
 
@@ -212,6 +218,7 @@ export function resetProxyTransportHealthBusForTest(): void {
   started = false
   endpointIndex = EMPTY_PROXY_ENDPOINT_INDEX
   setCursorEvidenceEndpointIndex(undefined)
+  setUdpProxyNodeNames(undefined)
   registerCursorEvidenceEndpointIndexLoader(undefined)
   registerDegradedTransportNodeNamesReader(undefined)
   lastLocalNetworkDownAtMs = 0

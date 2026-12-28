@@ -1,8 +1,10 @@
-// [INPUT] 无外部模块依赖（Cursor 客户端与 Molten 日志纯解析函数）
-// [OUTPUT] ClientDisconnectEvent · ClientTurnStartEvent · ClientLogParseOptions · MoltenLogParseOptions · parseCursorClientTurnStartLine · parseCursorClientLogLine · extractMoltenDaemonLogPaths · parseCursorMoltenLogLine
+// [INPUT] 无外部模块依赖（仅用 node:path；Cursor 客户端与 Molten 日志纯解析函数与隔离家目录候选构造）
+// [OUTPUT] ClientDisconnectEvent · ClientTurnStartEvent · ClientLogParseOptions · MoltenLogParseOptions · parseCursorClientTurnStartLine · parseCursorClientLogLine · extractMoltenDaemonLogPaths · parseCursorMoltenLogLine · parseCursorMoltenCorroborationAtMs · isolatedCursorDaemonLogCandidates
 // [POS] Cursor 客户端日志（`Cursor Agent Host.*.log`、`agent-host-daemon/daemon.log` 与 `molten/logs/molten.log*`）的纯解析子模块（由 `cursorNodeEvidenceParse` 统一转出）：
-//       解析真实传输断连、`Selected Agent Host turn runtime` 起始时刻、Molten `duration_ms - pre_network_ms` 与 `spawned agent-host-daemon` 路径，
-//       支持按 `confirmCanceledAbruptFin` 佐证放行活跃 TCP FIN 强拆并合并连接出生时刻 `bornAtMs`。
+//       解析真实传输断连、`Selected Agent Host turn runtime` 起始时刻、Molten `duration_ms - pre_network_ms`、`spawned agent-host-daemon` 路径、
+//       Molten 引擎后台流并发掉线佐证时刻（仅用于实时单轮黑洞止损，不计入离线台账），以及按实例目录直探隔离家目录 `daemon.log` 的兜底候选路径。
+
+import path from 'node:path'
 
 /** Cursor 客户端真实传输断连（socket_reset / stallAborted）：用于捕捉拨号成功但数据面静默断流的节点。 */
 export interface ClientDisconnectEvent {
@@ -229,4 +231,64 @@ export function parseCursorMoltenLogLine(
     ...(requestId ? { requestId } : {}),
     ...(bornAtMs !== undefined ? { bornAtMs } : {})
   }
+}
+
+const MOLTEN_CORROBORATION_LOCAL_ERR =
+  /\b(?:EHOSTUNREACH|ENETUNREACH|ENETDOWN|ENOTFOUND|EAI_AGAIN)\b/i
+const MOLTEN_CLOUD_UPDATES_TRANSPORT_CUT =
+  /(?:PING timed out|ECONNRESET|before secure TLS connection|ETIMEDOUT|Premature close)/i
+const MOLTEN_RETRYING_TRANSPORT_CUT =
+  /(?:before secure TLS connection|ECONNRESET|ETIMEDOUT|PING timed out)/i
+
+/**
+ * 解析 Molten 引擎后台同步流或 TLS 建连重试的并发传输掉线时刻：
+ * 仅作实时单轮黑洞守卫的同节点佐证信号（不产出 `client-disconnect`，绝不膨胀离线台账实损计数）。
+ */
+export function parseCursorMoltenCorroborationAtMs(line: string): number | undefined {
+  const isCloudUpdatesDrop =
+    line.includes('cloud updates stream ended:') && MOLTEN_CLOUD_UPDATES_TRANSPORT_CUT.test(line)
+  const isRetryingDrop =
+    line.includes('[engine] retrying ') && MOLTEN_RETRYING_TRANSPORT_CUT.test(line)
+  if (!isCloudUpdatesDrop && !isRetryingDrop) {
+    return undefined
+  }
+  if (MOLTEN_CORROBORATION_LOCAL_ERR.test(line)) {
+    return undefined
+  }
+  const match = MOLTEN_TIMESTAMP.exec(line)
+  if (!match) {
+    return undefined
+  }
+  const atMs = Date.parse(match[1])
+  return Number.isNaN(atMs) ? undefined : atMs
+}
+
+/**
+ * 根据 Cursor 应用数据目录名返回其隔离启动家目录下已知的 `agent-host-daemon/daemon.log` 候选路径：
+ * 当 `molten.log*` 已轮转掉早期 `spawned agent-host-daemon` 行时，仍能无盲区直探存活的 `daemon.log`。
+ */
+export function isolatedCursorDaemonLogCandidates(appDir: string, userHomeDir: string): string[] {
+  if (!userHomeDir) {
+    return []
+  }
+  let homes: string[]
+  if (/cursor3/i.test(appDir)) {
+    homes = [path.join(userHomeDir, '.cursor3')]
+  } else if (/cursor-latest/i.test(appDir)) {
+    homes = [path.join(userHomeDir, '.cursor-latest')]
+  } else if (/cursor-zhu/i.test(appDir)) {
+    homes = [path.join(userHomeDir, '.cursor-zhu')]
+  } else if (appDir === 'Cursor') {
+    homes = [userHomeDir]
+  } else {
+    return []
+  }
+  const candidates: string[] = []
+  for (const home of homes) {
+    candidates.push(
+      path.join(home, '.cursor', 'agent-host-daemon', 'daemon.log'),
+      path.join(home, '.grok', 'agent-host-daemon', 'daemon.log')
+    )
+  }
+  return candidates
 }

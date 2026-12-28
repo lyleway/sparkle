@@ -3,7 +3,7 @@
 //         dirname(dataDir())/Cursor*/molten/logs/molten.log* 与其引用的 `agent-host-daemon/daemon.log` (Cursor 3.34+ Molten 引擎与恢复续聊传输断连日志) ·
 //         utils/dirs::dataDir/logDir ·
 //         cursorClientLogDiscovery::discoverCursorClientLogs/readLogFileHead/readLogFileChunkedLines/ColdSessionCacheEntry/LogSourceFile/MoltenDaemonCacheEntry (POS: Cursor 客户端热日志枚举、冷会话缓存与安全分块续读) ·
-//         cursorH2CloseDiag::readCursorH2CloseDiag/CursorH2CloseDiagIndex (POS: 可选 HTTP/2 关流诊断协议层佐证) ·
+//         cursorH2CloseDiag::readCursorH2CloseDiag/resolveRealHomeDir/CursorH2CloseDiagIndex (POS: 可选 HTTP/2 关流诊断协议层佐证与真实用户家目录解析) ·
 //         cursorNodeEvidenceParse::parseCursorLogLine/parseCursorAppLogLine/CursorLogEvent (POS: 节点稳定度台账的日志解析) ·
 //         cursorNodeEvidenceRoute::getGroupLastSwitchAtMs (POS: 分组最近切叶时间只读查询) ·
 //         cursorNodeEvidenceCore (POS: 节点稳定度台账的纯逻辑) ·
@@ -30,7 +30,11 @@ import {
   type LogSourceFile,
   type MoltenDaemonCacheEntry
 } from './cursorClientLogDiscovery'
-import { readCursorH2CloseDiag, type CursorH2CloseDiagIndex } from './cursorH2CloseDiag'
+import {
+  readCursorH2CloseDiag,
+  resolveRealHomeDir,
+  type CursorH2CloseDiagIndex
+} from './cursorH2CloseDiag'
 import {
   emptyEvidenceLedger,
   openEventWindow,
@@ -192,7 +196,8 @@ export function listCursorClientLogs(
   maxAgeMs: number = CLIENT_LOG_MAX_AGE_MS,
   getH2Diag?: () => CursorH2CloseDiagIndex | undefined,
   turnStarts: Map<string, number> = clientTurnStarts,
-  sessionCache: Map<string, ColdSessionCacheEntry> = coldSessionCache
+  sessionCache: Map<string, ColdSessionCacheEntry> = coldSessionCache,
+  userHomeDir: string | undefined = resolveRealHomeDir()
 ): Promise<LogSourceFile[]> {
   return discoverCursorClientLogs(
     path.dirname(dataDir()),
@@ -201,7 +206,8 @@ export function listCursorClientLogs(
     moltenDaemonCache,
     getH2Diag,
     turnStarts,
-    sessionCache
+    sessionCache,
+    userHomeDir
   )
 }
 

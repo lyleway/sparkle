@@ -1,6 +1,7 @@
-// [INPUT] cursorClientDisconnectGuardCore::createCursorClientDisconnectGuard/ClientDisconnectWaveVerdict (POS: 断流波次守卫纯逻辑) ·
+// [INPUT] cursorClientDisconnectGuardCore::createCursorClientDisconnectGuard/ClientDisconnectCorroboration/ClientDisconnectWaveVerdict/LoneDisconnectDiagRequest (POS: 断流波次与孤立诊断守卫纯逻辑) ·
 //         cursorClientLogDiscovery::createCursorClientLineParser (POS: 共享按组客户端断连解析器与连接出生时刻溯源) ·
-//         cursorH2CloseDiag::readCursorH2CloseDiag/CursorH2CloseDiagIndex (POS: 可选 HTTP/2 关流诊断协议层佐证) ·
+//         cursorClientLogParse::parseCursorMoltenCorroborationAtMs (POS: Molten 后台流并发掉线佐证解析) ·
+//         cursorH2CloseDiag::readCursorH2CloseDiag/CursorH2CloseDiagIndex (POS: 可选 HTTP/2 关流诊断协议层佐证与多会话塌方判定) ·
 //         cursorNodeEvidenceParse::extractMoltenDaemonLogPaths (POS: 增量提取 molten 新增 daemon.log 路径) ·
 //         cursorNodeEvidenceStore::listCursorClientLogs/readLogFileTailInit/scanLogFile/LogSourceFile (POS: 节点稳定度台账热文件枚举与防撕裂续读) ·
 //         cursorNodeEvidenceCore::CONNECTION_BIRTH_SWITCH_MARGIN_MS/ScanPosition (POS: 切叶握手重叠余量与扫描位置类型) ·
@@ -9,7 +10,7 @@
 //         cursorStablePoolHealthCore::CURSOR_HEALTH_SETTLE_MS (POS: 新出口 60 秒站稳期常量) ·
 //         systemPowerGuard::isSystemPowerReady (POS: 全局电源与网络就绪守卫) ·
 //         config::getAppConfig
-// [OUTPUT] CLIENT_DISCONNECT_POLL_INTERVAL_MS · CLIENT_DISCONNECT_HOT_FILE_MAX_AGE_MS · CLIENT_DISCONNECT_DISCOVERY_INTERVAL_MS · ClientDisconnectGuardDeps · pollClientDisconnectsOnce · clearClientDisconnectGroup · resetClientDisconnectGuard · stopClientDisconnectGuard · startClientDisconnectGuard
+// [OUTPUT] CLIENT_DISCONNECT_POLL_INTERVAL_MS · CLIENT_DISCONNECT_HOT_FILE_MAX_AGE_MS · CLIENT_DISCONNECT_DISCOVERY_INTERVAL_MS · ClientDisconnectGuardDeps · ingestClientDisconnectCorroboration · pollClientDisconnectsOnce · clearClientDisconnectGroup · resetClientDisconnectGuard · stopClientDisconnectGuard · startClientDisconnectGuard
 // [POS] Cursor 稳定池实时业务断流快路径运行时（零写盘、不改离线台账偏移、不重扫 21 天历史）：
 //       每 10 秒仅续读近 10 分钟活跃热文件（首次遇存量文件直接定位 EOF 跳过历史；空闲轮零 I/O，有文件增长时先按需刷新 `h2-close-diag.jsonl` 佐证未见 `GOAWAY` 的活跃 TCP FIN 强拆与连接出生时刻再扫增量行），
 //       在 `molten.log` 增量行中顺手发现新 `daemon.log`（零重复整读），
@@ -20,9 +21,12 @@ import { stat } from 'fs/promises'
 import { getAppConfig } from '../config'
 import {
   createCursorClientDisconnectGuard,
-  type ClientDisconnectWaveVerdict
+  type ClientDisconnectCorroboration,
+  type ClientDisconnectWaveVerdict,
+  type LoneDisconnectDiagRequest
 } from './cursorClientDisconnectGuardCore'
 import { createCursorClientLineParser } from './cursorClientLogDiscovery'
+import { parseCursorMoltenCorroborationAtMs } from './cursorClientLogParse'
 import { readCursorH2CloseDiag, type CursorH2CloseDiagIndex } from './cursorH2CloseDiag'
 import { CONNECTION_BIRTH_SWITCH_MARGIN_MS, type ScanPosition } from './cursorNodeEvidenceCore'
 import { extractMoltenDaemonLogPaths } from './cursorNodeEvidenceParse'
@@ -60,6 +64,8 @@ export interface ClientDisconnectGuardDeps {
   readonly getActiveSwitchedAtMs?: (group: CursorDedicatedGroupName, node: string) => number
   readonly isInLocalNetworkGrace: (nowMs: number) => boolean
   readonly onWave: (verdict: ClientDisconnectWaveVerdict) => Promise<boolean>
+  /** 满 15s 无跨组波动且未升级波次的孤立单次断流诊断回调（限频 60s/组）。 */
+  readonly onLoneDisconnect?: (req: LoneDisconnectDiagRequest) => Promise<void>
   /** 可选 `h2-close-diag.jsonl` 路径覆盖（缺省读 `defaultCursorH2CloseDiagPath()`，测试可显式注入）。 */
   readonly h2DiagPath?: string
 }
@@ -70,6 +76,7 @@ const scannedMtimeMs = new Map<string, number>()
 const turnStarts = new Map<string, number>()
 let cachedSources: LogSourceFile[] = []
 let currentH2Diag: CursorH2CloseDiagIndex | undefined
+let activeDeps: ClientDisconnectGuardDeps | undefined
 let lastDiscoveryAtMs = 0
 let bootstrapped = false
 let resetEpoch = 0
@@ -168,6 +175,17 @@ export function clearClientDisconnectGroup(group: CursorDedicatedGroupName): voi
   guard.clearGroup(group)
 }
 
+/** 由 mihomo 实时告警流或外围模块喂入同节点隧道黑洞佐证（单独自绝不切走，仅加速单轮真实断流确认）。 */
+export function ingestClientDisconnectCorroboration(
+  signal: ClientDisconnectCorroboration,
+  nowMs: number = Date.now()
+): void {
+  guard.ingestCorroboration(signal, nowMs)
+  if (activeDeps) {
+    scheduleFlushWakeup(activeDeps, nowMs)
+  }
+}
+
 /** 清空断流守卫内存状态与热文件偏移，但保留已启动的轮询定时器（防止运行期 reset 永久停摆）。 */
 export function resetClientDisconnectGuard(): void {
   resetEpoch += 1
@@ -188,6 +206,7 @@ export function stopClientDisconnectGuard(): void {
     clearInterval(timer)
     timer = undefined
   }
+  activeDeps = undefined
   resetClientDisconnectGuard()
 }
 
@@ -250,6 +269,7 @@ export async function pollClientDisconnectsOnce(
       requestId?: string
       source: string
     }[] = []
+    const corroborations: ClientDisconnectCorroboration[] = []
     const discoveredDaemons: { appDir: string; daemonPath: string }[] = []
     const toScan: { source: LogSourceFile; known: ScanPosition | undefined }[] = []
 
@@ -291,11 +311,36 @@ export async function pollClientDisconnectsOnce(
 
     for (const { source, known } of toScan) {
       const moltenAppDir = isMoltenKey(source.key) ? appDirFromSourceKey(source.key) : undefined
+      const moltenGroup = moltenAppDir
+        ? resolveCursorDedicatedGroupForDataDir(moltenAppDir)
+        : undefined
+      const moltenCorrSeconds = new Set<number>()
       const onLine = moltenAppDir
         ? (line: string): void => {
             if (line.includes('spawned agent-host-daemon')) {
               for (const daemonPath of extractMoltenDaemonLogPaths(line)) {
                 discoveredDaemons.push({ appDir: moltenAppDir, daemonPath })
+              }
+            }
+            if (moltenGroup) {
+              const corrAtMs = parseCursorMoltenCorroborationAtMs(line)
+              if (corrAtMs !== undefined) {
+                const sec = Math.floor(corrAtMs / 1_000)
+                if (!moltenCorrSeconds.has(sec)) {
+                  moltenCorrSeconds.add(sec)
+                  const activeNode = deps.getActiveNode(moltenGroup)
+                  if (activeNode && originalNodeNameOf(activeNode) !== undefined) {
+                    const sinceMs = deps.getActiveSinceMs(moltenGroup, activeNode)
+                    if (sinceMs <= 0 || corrAtMs - sinceMs >= CURSOR_HEALTH_SETTLE_MS) {
+                      corroborations.push({
+                        group: moltenGroup,
+                        node: activeNode,
+                        atMs: corrAtMs,
+                        kind: 'molten-peer'
+                      })
+                    }
+                  }
+                }
               }
             }
           }
@@ -336,6 +381,14 @@ export async function pollClientDisconnectsOnce(
           ...(event.requestId ? { requestId: event.requestId } : {}),
           source: sourceTag(source.key)
         })
+        if (currentH2Diag?.hasMultiSessionCollapseAt(group, event.atMs)) {
+          corroborations.push({
+            group,
+            node: activeNode,
+            atMs: event.atMs,
+            kind: 'h2-collapse'
+          })
+        }
       }
     }
 
@@ -368,15 +421,24 @@ export async function pollClientDisconnectsOnce(
       return []
     }
 
-    // 必须先按时间升序把全部组的新增断流喂入守卫，再统一 flush，确保同轮到达的跨组事件能彼此拦截。
+    // 必须先按时间升序把全部组的新增断流与同节点佐证喂入守卫，再统一 flush，确保同轮到达的跨组事件能彼此拦截。
     collected.sort((a, b) => a.atMs - b.atMs)
+    corroborations.sort((a, b) => a.atMs - b.atMs)
     for (const signal of collected) {
       guard.ingest(signal, tickMs)
+    }
+    for (const corr of corroborations) {
+      guard.ingestCorroboration(corr, tickMs)
     }
     const verdicts = guard.flush(tickMs)
     const completionNow = hasExplicitNow ? (): number => tickMs : Date.now
     for (const verdict of verdicts) {
       void dispatchWave(deps, verdict, completionNow)
+    }
+    if (deps.onLoneDisconnect) {
+      for (const req of guard.drainReadyLoneDiags(tickMs)) {
+        void deps.onLoneDisconnect(req).catch(() => undefined)
+      }
     }
     scheduleFlushWakeup(deps, tickMs)
     return verdicts
@@ -387,6 +449,7 @@ export async function pollClientDisconnectsOnce(
 
 /** 幂等启动每 10 秒一次的热文件真实断流巡检。 */
 export function startClientDisconnectGuard(deps: ClientDisconnectGuardDeps): void {
+  activeDeps = deps
   if (timer) {
     return
   }

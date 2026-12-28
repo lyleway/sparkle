@@ -1,15 +1,34 @@
-// [INPUT] cursorProxyGroup::CURSOR_DEDICATED_GROUP_NAME/CURSOR_LATEST_DEDICATED_GROUP_NAME/CURSOR_3_DEDICATED_GROUP_NAME/CursorDedicatedGroupName (POS: Sparkle 分组命名唯一出处)
-// [OUTPUT] H2_DIAG_BEFORE_MS · H2_DIAG_AFTER_MS · H2_DIAG_TIGHT_MS · H2_DIAG_FAR_MS · H2_DIAG_MAX_AGE_MS · H2_DIAG_GOAWAY_CLOSE_MAX_MS · CursorH2CloseDiagEvent · CursorH2AbruptFinMatch · CursorH2CloseDiagIndex · groupFromCursorH2Home · parseCursorH2CloseDiag
-// [POS] HTTP/2 关流诊断（P14 `h2-close-diag.jsonl`）纯解析与查询核心（零 IO、零时钟）：
-//       区分服务端 `GOAWAY` 正常排水（关流前 `≤ 5s` 收到终结 `goaway` 帧）与代理节点直接 TCP FIN 强拆（含早期软 `GOAWAY` 后未收到终结 `GOAWAY` 即被中途强断，并过滤无响应 DarkWake 后台断开），
-//       并同步提取 `socket_end` / `session_error` / 非 `goaway` `session_close` 的连接出生时刻 `bornAtMs = ts - ageMs`。
+// [INPUT] cursorH2CloseDiagParse (POS: HTTP/2 关流诊断行级解析与数据结构子模块) ·
+//         cursorProxyGroup::CursorDedicatedGroupName (POS: Sparkle 分组命名类型)
+// [OUTPUT] H2_DIAG_BEFORE_MS · H2_DIAG_AFTER_MS · H2_DIAG_TIGHT_MS · H2_DIAG_FAR_MS · H2_DIAG_MAX_AGE_MS · H2_DIAG_GOAWAY_CLOSE_MAX_MS · H2_COLLAPSE_WINDOW_MS · H2_COLLAPSE_CROSS_GROUP_WINDOW_MS · CursorH2CloseDiagEvent · CursorH2AbruptFinMatch · CursorH2CloseDiagIndex · groupFromCursorH2Home · parseCursorH2CloseDiag
+// [POS] HTTP/2 关流诊断（P14 `h2-close-diag.jsonl`）纯索引与查询核心（零 IO、零时钟）：
+//       区分服务端 `GOAWAY` 正常排水（关流前 `≤ 5s` 收到终结 `goaway` 帧）与代理节点直接 TCP FIN 强拆（含早期软 `GOAWAY` 后中途强断与过滤无响应 DarkWake 后台断开），
+//       同步提取连接出生时刻 `bornAtMs = ts - ageMs`，并提供单组 ±15s ≥2 条独立 H2 会话连环塌方佐证（含 ±30s 跨组隔离护栏）。
 
 import {
-  CURSOR_3_DEDICATED_GROUP_NAME,
-  CURSOR_DEDICATED_GROUP_NAME,
-  CURSOR_LATEST_DEDICATED_GROUP_NAME,
-  type CursorDedicatedGroupName
-} from './cursorProxyGroup'
+  groupFromCursorH2Home,
+  H2_DIAG_MAX_AGE_MS,
+  lowerBoundTs,
+  parseRawH2DiagLine,
+  sameProcess,
+  type ConnectionAgeRecord,
+  type CursorH2AbruptFinMatch,
+  type CursorH2CloseDiagEvent,
+  type CursorH2CloseDiagIndex,
+  type DeferredGoawayCloseRecord,
+  type GoawayRecord,
+  type H2SessionCollapseRecord,
+  type RstRecord
+} from './cursorH2CloseDiagParse'
+import type { CursorDedicatedGroupName } from './cursorProxyGroup'
+
+export {
+  groupFromCursorH2Home,
+  H2_DIAG_MAX_AGE_MS,
+  type CursorH2AbruptFinMatch,
+  type CursorH2CloseDiagEvent,
+  type CursorH2CloseDiagIndex
+}
 
 /** 协议层关流早于客户端诊断日志的最大匹配窗口（3.5 秒）。 */
 export const H2_DIAG_BEFORE_MS = 3_500
@@ -19,150 +38,17 @@ export const H2_DIAG_AFTER_MS = 250
 export const H2_DIAG_TIGHT_MS = 150
 /** 同组冲突消歧时，落败方必须远离日志时刻（> 500 毫秒），否则保守判为模糊不放行。 */
 export const H2_DIAG_FAR_MS = 500
-/** 连接存活时长合法上限（7 天）：过滤损坏或异常时钟导致的极端 `ageMs`。 */
-export const H2_DIAG_MAX_AGE_MS = 7 * 24 * 60 * 60_000
 /** 服务端正常 `GOAWAY` 排水时终结 `goaway` 帧与 `socket_end` 的最大间隔（5 秒；实测正常排水 ≤ 1s，提前中途强断 ≥ 74s）。 */
 export const H2_DIAG_GOAWAY_CLOSE_MAX_MS = 5_000
+/** 同组多会话塌方佐证窗口（各 ±15 秒）：捕捉单节点隧道黑洞同时击穿 2+ 条独立 H2 会话。 */
+export const H2_COLLAPSE_WINDOW_MS = 15_000
+/** 跨组隔离护栏窗口（各 ±30 秒）：任一兄弟组同期出现 H2 会话塌方则判为共享出口波动，绝不误切单节点。 */
+export const H2_COLLAPSE_CROSS_GROUP_WINDOW_MS = 30_000
 
 const PAIR_COMPANION_MS = 50
-
-export interface CursorH2CloseDiagEvent {
-  readonly ts: number
-  readonly group: CursorDedicatedGroupName
-  readonly kind: 'goaway' | 'abrupt_fin'
-  readonly pid?: number
-  readonly bornAtMs?: number
-  /** 对 `abrupt_fin`：`true` 表示配套 `stream_rst` 已收到过服务端响应，`false` 表示全部配套流均无响应（DarkWake 后台连接）。 */
-  hasResponse?: boolean
-}
-
-export interface CursorH2AbruptFinMatch {
-  readonly bornAtMs?: number
-}
-
-export interface CursorH2CloseDiagIndex {
-  readonly events: readonly CursorH2CloseDiagEvent[]
-  /** 匹配 `(group, atMs)` 附近 `[-3500ms, +250ms]` 无 `GOAWAY` 冲突的活跃 TCP FIN 强拆并返回其连接出生时刻。 */
-  readonly matchAbruptFinAt: (
-    group: CursorDedicatedGroupName,
-    atMs: number
-  ) => CursorH2AbruptFinMatch | undefined
-  /** 判断 `(group, atMs)` 附近是否存在明确且无 `GOAWAY` 冲突的活跃 TCP FIN 强拆。 */
-  readonly isAbruptFinAt: (group: CursorDedicatedGroupName, atMs: number) => boolean
-  /** 为任意已放行的非 `GOAWAY` 客户端断连查询最近一条协议层关流记录的 TCP/H2 连接出生时刻（`ts - ageMs`）。 */
-  readonly findConnectionBornAt: (
-    group: CursorDedicatedGroupName,
-    atMs: number
-  ) => number | undefined
-}
-
-interface ConnectionAgeRecord {
-  readonly ts: number
-  readonly group: CursorDedicatedGroupName
-  readonly bornAtMs: number
-  readonly pid?: number
-  hasResponse?: boolean
-}
-
-interface RawDiagRecord {
-  readonly ts: number
-  readonly pid?: number
-  readonly home: string
-  readonly event: string
-  readonly openStreams?: number
-  readonly sawGoaway?: boolean
-  readonly socketEnd?: boolean
-  readonly gotResponse?: boolean
-  readonly ageMs?: number
-}
-
-/** 将启动器 `HOME` 末级目录名映射到对应的 Cursor 专用组。 */
-export function groupFromCursorH2Home(
-  home: string,
-  realHomeBasename: string
-): CursorDedicatedGroupName | undefined {
-  const clean = home.trim()
-  if (!clean) {
-    return undefined
-  }
-  if (clean === '.cursor-zhu') {
-    return CURSOR_DEDICATED_GROUP_NAME
-  }
-  if (clean === '.cursor-latest') {
-    return CURSOR_LATEST_DEDICATED_GROUP_NAME
-  }
-  if (clean === '.cursor3') {
-    return CURSOR_3_DEDICATED_GROUP_NAME
-  }
-  return realHomeBasename && clean === realHomeBasename ? CURSOR_DEDICATED_GROUP_NAME : undefined
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null
-}
-
-function parseRawLine(line: string): RawDiagRecord | undefined {
-  const trimmed = line.trim()
-  if (!trimmed || trimmed[0] !== '{') {
-    return undefined
-  }
-  let parsed: unknown
-  try {
-    parsed = JSON.parse(trimmed)
-  } catch {
-    return undefined
-  }
-  if (!isRecord(parsed)) {
-    return undefined
-  }
-  const { ts, home, event } = parsed
-  if (
-    typeof ts !== 'number' ||
-    !Number.isFinite(ts) ||
-    typeof home !== 'string' ||
-    typeof event !== 'string'
-  ) {
-    return undefined
-  }
-  const validAge =
-    typeof parsed.ageMs === 'number' &&
-    Number.isFinite(parsed.ageMs) &&
-    parsed.ageMs >= 0 &&
-    parsed.ageMs <= H2_DIAG_MAX_AGE_MS
-      ? parsed.ageMs
-      : undefined
-  return {
-    ts,
-    home,
-    event,
-    ...(typeof parsed.pid === 'number' && Number.isFinite(parsed.pid) ? { pid: parsed.pid } : {}),
-    ...(typeof parsed.openStreams === 'number' && Number.isFinite(parsed.openStreams)
-      ? { openStreams: parsed.openStreams }
-      : {}),
-    ...(typeof parsed.sawGoaway === 'boolean' ? { sawGoaway: parsed.sawGoaway } : {}),
-    ...(typeof parsed.socketEnd === 'boolean' ? { socketEnd: parsed.socketEnd } : {}),
-    ...(typeof parsed.gotResponse === 'boolean' ? { gotResponse: parsed.gotResponse } : {}),
-    ...(validAge !== undefined ? { ageMs: validAge } : {})
-  }
-}
-
-function sameProcess(a: number | undefined, b: number | undefined): boolean {
-  return a === undefined || b === undefined || a === b
-}
-
-function lowerBoundTs<T extends { readonly ts: number }>(events: readonly T[], targetTs: number): number {
-  let low = 0
-  let high = events.length
-  while (low < high) {
-    const mid = (low + high) >>> 1
-    if (events[mid].ts < targetTs) {
-      low = mid + 1
-    } else {
-      high = mid
-    }
-  }
-  return low
-}
+const MIN_LONG_LIVED_ABRUPT_AGE_MS = 60_000
+const SESSION_DEDUP_TS_MS = 500
+const SESSION_DEDUP_BORN_MS = 2_000
 
 function annotateRstResponses(
   targets: readonly {
@@ -171,12 +57,7 @@ function annotateRstResponses(
     readonly pid?: number
     hasResponse?: boolean
   }[],
-  rstRecords: readonly {
-    readonly ts: number
-    readonly group: CursorDedicatedGroupName
-    readonly pid?: number
-    readonly gotResponse: boolean
-  }[]
+  rstRecords: readonly RstRecord[]
 ): void {
   let rstCursor = 0
   for (const ev of targets) {
@@ -204,19 +85,6 @@ function annotateRstResponses(
       ev.hasResponse = sawRespTrue
     }
   }
-}
-
-interface GoawayRecord {
-  readonly ts: number
-  readonly group: CursorDedicatedGroupName
-  readonly pid?: number
-}
-
-interface DeferredGoawayCloseRecord {
-  readonly ts: number
-  readonly group: CursorDedicatedGroupName
-  readonly pid?: number
-  readonly bornAtMs?: number
 }
 
 function findLatestGoawayBefore(
@@ -252,8 +120,6 @@ function isStaleSoftGoaway(
   ts: number
 ): boolean {
   const latestGoawayTs = findLatestGoawayBefore(goawayRecords, group, pid, ts)
-  // 若缓冲区内从未见过该进程的前导 goaway（例如 2 MiB 尾读截断边界），保守按正常 goaway 处理以防误报；
-  // 仅当明确见到更早的软 goaway 且临近关闭前 5 秒内未收到终结 goaway 帧，才判定为排水途中被代理节点强断。
   return latestGoawayTs !== undefined && ts - latestGoawayTs > H2_DIAG_GOAWAY_CLOSE_MAX_MS
 }
 
@@ -273,6 +139,26 @@ function hasRecentGoawayEvent(
   return false
 }
 
+function isDistinctSessionCollapse(
+  a: H2SessionCollapseRecord,
+  b: H2SessionCollapseRecord
+): boolean {
+  if (Math.abs(a.ts - b.ts) >= SESSION_DEDUP_TS_MS) {
+    return true
+  }
+  if (a.pid !== undefined && b.pid !== undefined && a.pid !== b.pid) {
+    return true
+  }
+  if (
+    a.bornAtMs !== undefined &&
+    b.bornAtMs !== undefined &&
+    Math.abs(a.bornAtMs - b.bornAtMs) >= SESSION_DEDUP_BORN_MS
+  ) {
+    return true
+  }
+  return false
+}
+
 /** 解析 `h2-close-diag.jsonl` 文本为按时间戳升序的只读索引（纯函数，不碰 IO）。 */
 export function parseCursorH2CloseDiag(
   text: string,
@@ -280,13 +166,14 @@ export function parseCursorH2CloseDiag(
 ): CursorH2CloseDiagIndex {
   const events: CursorH2CloseDiagEvent[] = []
   const ageEvents: ConnectionAgeRecord[] = []
-  const rstRecords: { ts: number; group: CursorDedicatedGroupName; pid?: number; gotResponse: boolean }[] = []
+  const collapseEvents: H2SessionCollapseRecord[] = []
+  const rstRecords: RstRecord[] = []
   const goawayRecords: GoawayRecord[] = []
   const sawGoawaySocketEnds: DeferredGoawayCloseRecord[] = []
   const sawGoawaySessionCloses: DeferredGoawayCloseRecord[] = []
 
   for (const line of text.split('\n')) {
-    const raw = parseRawLine(line)
+    const raw = parseRawH2DiagLine(line)
     if (!raw) {
       continue
     }
@@ -304,15 +191,27 @@ export function parseCursorH2CloseDiag(
       rstRecords.push({ ts: raw.ts, group, ...pidField, gotResponse: raw.gotResponse })
     } else if (raw.event === 'socket_end' && (raw.openStreams ?? 0) >= 1) {
       if (raw.sawGoaway === true) {
-        sawGoawaySocketEnds.push({ ts: raw.ts, group, ...pidField, ...bornField })
+        sawGoawaySocketEnds.push({
+          ts: raw.ts,
+          group,
+          ...pidField,
+          ...bornField,
+          ...(raw.ageMs !== undefined ? { ageMs: raw.ageMs } : {})
+        })
       } else if (raw.sawGoaway === false) {
         events.push({ ts: raw.ts, group, kind: 'abrupt_fin', ...pidField, ...bornField })
         if (bornAtMs !== undefined) {
           ageEvents.push({ ts: raw.ts, group, bornAtMs, ...pidField })
         }
+        if (raw.ageMs !== undefined && raw.ageMs >= MIN_LONG_LIVED_ABRUPT_AGE_MS) {
+          collapseEvents.push({ ts: raw.ts, group, ...pidField, ...bornField })
+        }
       }
-    } else if (raw.event === 'session_error' && raw.sawGoaway !== true && bornAtMs !== undefined) {
-      ageEvents.push({ ts: raw.ts, group, bornAtMs, ...pidField })
+    } else if (raw.event === 'session_error' && raw.sawGoaway !== true) {
+      if (bornAtMs !== undefined) {
+        ageEvents.push({ ts: raw.ts, group, bornAtMs, ...pidField })
+      }
+      collapseEvents.push({ ts: raw.ts, group, ...pidField, ...bornField })
     } else if (raw.event === 'session_close') {
       if (raw.sawGoaway === true && raw.socketEnd === true) {
         sawGoawaySessionCloses.push({ ts: raw.ts, group, ...pidField, ...bornField })
@@ -330,6 +229,9 @@ export function parseCursorH2CloseDiag(
       events.push({ ts: rec.ts, group: rec.group, kind: 'abrupt_fin', ...pidField, ...bornField })
       if (rec.bornAtMs !== undefined) {
         ageEvents.push({ ts: rec.ts, group: rec.group, bornAtMs: rec.bornAtMs, ...pidField })
+      }
+      if (rec.ageMs !== undefined && rec.ageMs >= MIN_LONG_LIVED_ABRUPT_AGE_MS) {
+        collapseEvents.push({ ts: rec.ts, group: rec.group, ...pidField, ...bornField })
       }
     } else {
       events.push({ ts: rec.ts, group: rec.group, kind: 'goaway', ...pidField, ...bornField })
@@ -363,18 +265,21 @@ export function parseCursorH2CloseDiag(
     events.sort((a, b) => a.ts - b.ts)
   }
   ageEvents.sort((a, b) => a.ts - b.ts)
+  collapseEvents.sort((a, b) => a.ts - b.ts)
   rstRecords.sort((a, b) => a.ts - b.ts)
   annotateRstResponses(
     events.filter((ev) => ev.kind === 'abrupt_fin'),
     rstRecords
   )
   annotateRstResponses(ageEvents, rstRecords)
-  return buildIndex(events, ageEvents)
+  annotateRstResponses(collapseEvents, rstRecords)
+  return buildIndex(events, ageEvents, collapseEvents)
 }
 
 function buildIndex(
   events: readonly CursorH2CloseDiagEvent[],
-  ageEvents: readonly ConnectionAgeRecord[]
+  ageEvents: readonly ConnectionAgeRecord[],
+  collapseEvents: readonly H2SessionCollapseRecord[]
 ): CursorH2CloseDiagIndex {
   const matchAbruptFinAt = (
     group: CursorDedicatedGroupName,
@@ -417,7 +322,8 @@ function buildIndex(
     ) {
       return undefined
     }
-    const clamped = bestAbruptBornAtMs !== undefined ? Math.min(atMs, bestAbruptBornAtMs) : undefined
+    const clamped =
+      bestAbruptBornAtMs !== undefined ? Math.min(atMs, bestAbruptBornAtMs) : undefined
     return clamped !== undefined ? { bornAtMs: clamped } : {}
   }
 
@@ -449,10 +355,52 @@ function buildIndex(
     return bestBornAtMs !== undefined ? Math.min(atMs, bestBornAtMs) : undefined
   }
 
+  const hasMultiSessionCollapseAt = (
+    group: CursorDedicatedGroupName,
+    atMs: number
+  ): boolean => {
+    if (!Number.isFinite(atMs) || collapseEvents.length < 2) {
+      return false
+    }
+    const crossLo = atMs - H2_COLLAPSE_CROSS_GROUP_WINDOW_MS
+    const crossHi = atMs + H2_COLLAPSE_CROSS_GROUP_WINDOW_MS
+    for (
+      let i = lowerBoundTs(collapseEvents, crossLo);
+      i < collapseEvents.length && collapseEvents[i].ts <= crossHi;
+      i += 1
+    ) {
+      const ev = collapseEvents[i]
+      if (ev.group !== group && ev.hasResponse !== false) {
+        return false
+      }
+    }
+    const lo = atMs - H2_COLLAPSE_WINDOW_MS
+    const hi = atMs + H2_COLLAPSE_WINDOW_MS
+    const distinct: H2SessionCollapseRecord[] = []
+    for (
+      let i = lowerBoundTs(collapseEvents, lo);
+      i < collapseEvents.length && collapseEvents[i].ts <= hi;
+      i += 1
+    ) {
+      const ev = collapseEvents[i]
+      if (ev.group !== group || ev.hasResponse === false) {
+        continue
+      }
+      if (distinct.every((prev) => isDistinctSessionCollapse(prev, ev))) {
+        distinct.push(ev)
+        if (distinct.length >= 2) {
+          return true
+        }
+      }
+    }
+    return false
+  }
+
   return {
     events,
     matchAbruptFinAt,
     isAbruptFinAt: (group, atMs) => matchAbruptFinAt(group, atMs) !== undefined,
-    findConnectionBornAt
+    findConnectionBornAt,
+    hasMultiSessionCollapseAt
   }
 }

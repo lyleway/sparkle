@@ -78,6 +78,7 @@ export interface CursorPoolHealthTracker {
    * 1) 健康 + 未隔离 + 空闲；2) 健康 + 未隔离 + 兄弟占用；
    * 3) 台账劣化 + 未隔离 + 空闲；4) 台账劣化 + 未隔离 + 兄弟占用；
    * 5) 冷却中空闲（健康优先、再按最早到期）；6) 冷却中兄弟占用（健康优先、再按最早到期）。
+   * 传入 `isUdpOriginalName` 时，同健康档位内严格 TCP 优先于 UDP（健康 UDP 仍优先于 `bad` TCP）。
    */
   pickReplacements: (
     allMembers: readonly string[],
@@ -85,7 +86,8 @@ export interface CursorPoolHealthTracker {
     nowMs: number,
     occupiedBySiblings?: ReadonlySet<string>,
     degradedOriginalNames?: ReadonlySet<string>,
-    evidence?: ReadonlyMap<string, NodeEvidence>
+    evidence?: ReadonlyMap<string, NodeEvidence>,
+    isUdpOriginalName?: (originalName: string) => boolean
   ) => string[]
   /** 判断某节点当前是否处于 15 分钟隔离期内（顺带清理过期或时钟回拨条目）。 */
   isQuarantined: (node: string, nowMs: number) => boolean
@@ -109,12 +111,20 @@ function pruneTimestamps(timestamps: number[], nowMs: number, maxLen: number): v
   }
 }
 
-/** 按订阅原名复用 {@link sortByEvidence} 重排带 `稳定池·` 前缀的成员列表；无证据时保持原错峰序，永不丢元素。 */
+/**
+ * 按订阅原名复用 {@link sortByEvidence} 重排带 `稳定池·` 前缀的成员列表；
+ * 传入 `isUdpOriginalName` 时执行四档保序分区（健康 TCP > 健康 UDP > 异常 TCP > 异常 UDP），无证据时仍保序把 TCP 排在 UDP 前，永不丢元素。
+ */
 export function sortPoolMembersByEvidence(
   members: readonly string[],
-  evidence?: ReadonlyMap<string, NodeEvidence>
+  evidence?: ReadonlyMap<string, NodeEvidence>,
+  isUdpOriginalName?: (originalName: string) => boolean
 ): string[] {
-  if (!evidence || evidence.size === 0 || members.length < 2) {
+  if (members.length < 2) {
+    return [...members]
+  }
+  const hasEvidence = evidence !== undefined && evidence.size > 0
+  if (!hasEvidence && !isUdpOriginalName) {
     return [...members]
   }
   const byOriginal = new Map<string, string[]>()
@@ -129,8 +139,26 @@ export function sortPoolMembersByEvidence(
       originalNames.push(key)
     }
   }
+  const rankedNames = hasEvidence ? sortByEvidence(originalNames, evidence) : originalNames
+  let finalNames = rankedNames
+  if (isUdpOriginalName) {
+    const healthyTcp: string[] = []
+    const healthyUdp: string[] = []
+    const badTcp: string[] = []
+    const badUdp: string[] = []
+    for (const name of rankedNames) {
+      const isBad = evidence?.get(name)?.tier === 'bad'
+      const isUdp = isUdpOriginalName(name)
+      if (isBad) {
+        ;(isUdp ? badUdp : badTcp).push(name)
+      } else {
+        ;(isUdp ? healthyUdp : healthyTcp).push(name)
+      }
+    }
+    finalNames = [...healthyTcp, ...healthyUdp, ...badTcp, ...badUdp]
+  }
   const ordered: string[] = []
-  for (const name of sortByEvidence(originalNames, evidence)) {
+  for (const name of finalNames) {
     const list = byOriginal.get(name)
     if (list) {
       ordered.push(...list)
@@ -247,7 +275,8 @@ export function createCursorPoolHealthTracker(): CursorPoolHealthTracker {
     nowMs: number,
     occupiedBySiblings?: ReadonlySet<string>,
     degradedOriginalNames?: ReadonlySet<string>,
-    evidence?: ReadonlyMap<string, NodeEvidence>
+    evidence?: ReadonlyMap<string, NodeEvidence>,
+    isUdpOriginalName?: (originalName: string) => boolean
   ): string[] {
     for (const [node, until] of quarantinedUntil) {
       // 时钟回拨（until 远超一个隔离期）或已到期一律清除
@@ -255,7 +284,7 @@ export function createCursorPoolHealthTracker(): CursorPoolHealthTracker {
         quarantinedUntil.delete(node)
       }
     }
-    const orderedMembers = sortPoolMembersByEvidence(allMembers, evidence)
+    const orderedMembers = sortPoolMembersByEvidence(allMembers, evidence, isUdpOriginalName)
     const evidenceRank = new Map<string, number>()
     for (let i = 0; i < orderedMembers.length; i += 1) {
       evidenceRank.set(orderedMembers[i], i)

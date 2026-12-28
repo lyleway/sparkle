@@ -1,15 +1,16 @@
 // [INPUT] 无本地依赖
-// [OUTPUT] registerDegradedTransportNodeNamesReader · getDegradedTransportNodeNamesSnapshot
-// [POS] 全系统代理传输层劣化节点集的零依赖只读内存桥接：
-//       由 `proxyTransportHealthBus` 注册实时查询函数，供 `sparkleFastProviderExclusions`、`autoSelectQualityGuard`、
-//       `sparkleAgyLiveness`、`sparkleAgyScan` 等需避免循环/Electron/配置耦合的模块 O(1) 读取「传输层宕机 `outageBad` ∪ 5 分钟物理入口熔断」节点集合；
+// [OUTPUT] registerDegradedTransportNodeNamesReader · getDegradedTransportNodeNamesSnapshot · setUdpProxyNodeNames · isUdpProxyNodeName · getUdpProxyNodeNamesSnapshot
+// [POS] 全系统代理传输层劣化节点集与 UDP/QUIC 节点原名集的零依赖只读内存桥接：
+//       由 `proxyTransportHealthBus` / `factory` 同步，供 `sparkleFastProviderExclusions`、`autoSelectQualityGuard`、
+//       `sparkleAgyLiveness`、`sparkleAgyScan` 及 Cursor 稳定池排序/防撞/自愈模块 O(1) 读取，避免循环与配置耦合；
 //       未注册时默认返回空集，零 I/O、零副作用。
 
-const EMPTY_DEGRADED_NODES: ReadonlySet<string> = new Set()
+const EMPTY_NODE_NAMES: ReadonlySet<string> = new Set()
 
 type DegradedTransportNodesReader = (nowMs?: number) => ReadonlySet<string>
 
 let degradedNodesReader: DegradedTransportNodesReader | undefined
+let udpProxyNodeNames: ReadonlySet<string> = EMPTY_NODE_NAMES
 
 export function registerDegradedTransportNodeNamesReader(
   reader: DegradedTransportNodesReader | undefined
@@ -20,5 +21,18 @@ export function registerDegradedTransportNodeNamesReader(
 export function getDegradedTransportNodeNamesSnapshot(
   nowMs: number = Date.now()
 ): ReadonlySet<string> {
-  return degradedNodesReader ? degradedNodesReader(nowMs) : EMPTY_DEGRADED_NODES
+  return degradedNodesReader ? degradedNodesReader(nowMs) : EMPTY_NODE_NAMES
+}
+
+/** 同步当前活跃订阅中底层传输为 UDP/QUIC 的节点原名集合，供稳定池 O(1) 实现 TCP 严优先于 UDP。 */
+export function setUdpProxyNodeNames(names: ReadonlySet<string> | undefined): void {
+  udpProxyNodeNames = names && names.size > 0 ? new Set(names) : EMPTY_NODE_NAMES
+}
+
+export function isUdpProxyNodeName(originalName: string): boolean {
+  return originalName.length > 0 && udpProxyNodeNames.has(originalName)
+}
+
+export function getUdpProxyNodeNamesSnapshot(): ReadonlySet<string> {
+  return udpProxyNodeNames
 }

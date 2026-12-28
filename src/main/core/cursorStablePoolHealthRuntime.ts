@@ -1,12 +1,13 @@
 // [INPUT] cursorCrossGroupJitterCore::createCursorCrossGroupJitterGuard/parseExternalDialTimeoutGroup (POS: 跨物理节点/跨外部代理组共享抖动检测纯逻辑) ·
 //         cursorStablePoolHealthCore::createCursorPoolHealthTracker/CursorPoolHealthTracker (POS: Cursor 稳定池实时数据面自愈与连续时长纯逻辑) ·
-//         cursorStablePoolHealthDisconnect::clearClientDisconnectGroup/resetClientDisconnectGuard/startClientDisconnectGuard (POS: 实时客户端业务断流波次快路径) ·
+//         cursorStablePoolHealthDisconnect::clearClientDisconnectGroup/ingestClientDisconnectCorroboration/resetClientDisconnectGuard/startClientDisconnectGuard (POS: 实时客户端业务断流波次、单轮佐证与孤立诊断快路径) ·
 //         cursorProxyGroup::CURSOR_DEDICATED_GROUP_NAMES (POS: Sparkle 分组命名唯一出处) ·
 //         cursorRuleInjection::isCursorTrafficHost (POS: Cursor 域名判定唯一出处) ·
 //         cursorStablePoolCore::originalNodeNameOf (POS: Cursor 稳定池纯逻辑) ·
 //         cursorStablePoolHealthEvidence::EVICTION_REFRESH_DELAY_MS/warmCursorEvidenceCache/getCachedGroupLastSwitchAtMs/getCursorEvidenceMap/isCursorNodeEvidenceDegraded/collectDegradedOriginalNames/registerCursorEvidenceRefreshListener/cancelPostFailoverEvidenceRefresh/schedulePostFailoverEvidenceRefresh/buildCursorPoolStatus (POS: 稳定池离线台账只读视图、启动预热与去抖补刷) ·
-//         cursorStablePoolHealthProbe::LOST_PIN_REPROBE_DELAY_MS/PoolNodeProbeStatus/sleepUnref/probePoolNodeOnce/probePoolNodeTwoRounds (POS: Cursor 稳定池单点与两轮复测探测原语) ·
+//         cursorStablePoolHealthProbe::LOST_PIN_REPROBE_DELAY_MS/PoolNodeProbeStatus/sleepUnref/probePoolNodeOnce/probePoolNodeTwoRounds/probeLoneDisconnectForGroup/collectSiblingOccupiedNodes (POS: Cursor 稳定池单点、两轮复测与孤立断流双探测诊断原语) ·
 //         mihomoProxyDelayCore::isMihomoApiResourceNotFoundError (POS: 节点延迟探测错误判定) ·
+//         proxyTransportHealthView::isUdpProxyNodeName (POS: 活跃订阅 UDP/QUIC 节点原名只读判定) ·
 //         service/serviceErrors::isServiceConnectionError (POS: service API 连接错误分类) ·
 //         systemPowerGuard::getSystemPowerEpoch/isPowerEpochStillValid/isSystemPowerReady (POS: 全局电源与网络就绪守卫) ·
 //         tcpDialFailureCore::LOCAL_NETWORK_GRACE_MS/isLocalNetworkFailure/isLocalIpv4NetworkDown/parseTcpDialTarget/isNonNodeDialFailure (POS: 内核拨号失败、本机 IPv4 断网与非节点失败纯判定唯一出处) ·
@@ -35,13 +36,16 @@ import {
   createCursorPoolHealthTracker,
   CURSOR_HEALTH_JITTER_QUARANTINE_MS,
   CURSOR_HEALTH_QUARANTINE_MS,
+  CURSOR_HEALTH_SETTLE_MS,
   type CursorPoolHealthTracker
 } from './cursorStablePoolHealthCore'
 import {
   clearClientDisconnectGroup,
+  ingestClientDisconnectCorroboration,
   resetClientDisconnectGuard,
   startClientDisconnectGuard
 } from './cursorStablePoolHealthDisconnect'
+import type { ClientDisconnectCorroborationKind } from './cursorClientDisconnectGuardCore'
 import {
   buildCursorPoolStatus,
   cancelPostFailoverEvidenceRefresh,
@@ -55,7 +59,9 @@ import {
   warmCursorEvidenceCache
 } from './cursorStablePoolHealthEvidence'
 import {
+  collectSiblingOccupiedNodes,
   LOST_PIN_REPROBE_DELAY_MS,
+  probeLoneDisconnectForGroup,
   probePoolNodeOnce,
   probePoolNodeTwoRounds as probeNodeTwoRounds,
   sleepUnref,
@@ -63,6 +69,7 @@ import {
 } from './cursorStablePoolHealthProbe'
 import { mihomoChangeProxy, mihomoGroupDetail, subscribeMihomoAlerts } from './mihomoApi'
 import { isMihomoApiResourceNotFoundError } from './mihomoProxyDelayCore'
+import { isUdpProxyNodeName } from './proxyTransportHealthView'
 import { getSystemPowerEpoch, isPowerEpochStillValid, isSystemPowerReady } from './systemPowerGuard'
 import {
   isLocalIpv4NetworkDown,
@@ -102,6 +109,7 @@ const displayName = (poolNode: string): string => originalNodeNameOf(poolNode) ?
 export type CursorFailoverTrigger = {
   readonly kind: 'dial-burst' | 'dial-failures' | 'client-disconnects'
   readonly count: number
+  readonly corroboratedBy?: ClientDisconnectCorroborationKind | 'diag-probe'
 }
 
 function isInLocalNetworkGrace(nowMs: number): boolean {
@@ -211,8 +219,26 @@ export function getCursorPoolStatus(nowMs: number = Date.now()): CursorPoolSnaps
   return buildCursorPoolStatus(trackers, nowMs)
 }
 
-/**
- * 唯一故障切换执行器（快路径拨号守卫与慢路径 60s 探活共用，按组互斥）：
+function pickGroupReplacements(
+  group: CursorDedicatedGroupName,
+  tracker: CursorPoolHealthTracker,
+  allMembers: readonly string[],
+  failedNode: string,
+  nowMs: number
+): string[] {
+  const evidence = getCursorEvidenceMap(nowMs)
+  return tracker.pickReplacements(
+    allMembers,
+    failedNode,
+    nowMs,
+    collectSiblingOccupiedNodes(trackers, group),
+    collectDegradedOriginalNames(evidence),
+    evidence,
+    isUdpProxyNodeName
+  )
+}
+
+/** 唯一故障切换执行器（快路径拨号守卫与慢路径 60s 探活共用，按组互斥）：
  * 仅在池内实测找到至少 1 个存活替补时才执行无重载改选并隔离旧节点；若全池不可达（如本机静默断网），原地保底不误切、不隔离。
  */
 export async function failoverCursorGroup(
@@ -240,23 +266,7 @@ export async function failoverCursorGroup(
       return false
     }
     jitterGuard.recordNodeFailure(failedNode, Date.now())
-    const siblingOccupied = new Set<string>()
-    for (const [otherGroup, otherTracker] of trackers) {
-      const active = otherGroup !== group ? otherTracker.snapshot().activeNode : ''
-      if (active) {
-        siblingOccupied.add(active)
-      }
-    }
-    const nowMs = Date.now()
-    const evidence = getCursorEvidenceMap(nowMs)
-    const candidates = tracker.pickReplacements(
-      detail.all,
-      failedNode,
-      nowMs,
-      siblingOccupied,
-      collectDegradedOriginalNames(evidence),
-      evidence
-    )
+    const candidates = pickGroupReplacements(group, tracker, detail.all, failedNode, Date.now())
     for (const candidate of candidates) {
       if (!isPowerEpochStillValid(startEpoch)) {
         return false
@@ -321,17 +331,14 @@ export async function failoverCursorGroup(
         )
         return true
       }
-      if (trigger.kind === 'dial-burst') {
-        await logGroup(
-          group,
-          `dial-burst switch ${displayName(failedNode)} -> ${displayName(candidate)} (${trigger.kind}, count=${trigger.count})`
-        )
-      } else {
-        await logGroup(
-          group,
-          `degraded switch ${displayName(failedNode)} -> ${displayName(candidate)} (${trigger.kind}, count=${trigger.count})`
-        )
-      }
+      const reasonLabel = trigger.corroboratedBy
+        ? `${trigger.kind}+${trigger.corroboratedBy}`
+        : trigger.kind
+      const verb = trigger.kind === 'dial-burst' ? 'dial-burst switch' : 'degraded switch'
+      await logGroup(
+        group,
+        `${verb} ${displayName(failedNode)} -> ${displayName(candidate)} (${reasonLabel}, count=${trigger.count})`
+      )
       schedulePostFailoverEvidenceRefresh()
       return true
     }
@@ -354,11 +361,7 @@ async function verifyAndFailoverOnBurst(
   node: string,
   trigger: CursorFailoverTrigger
 ): Promise<void> {
-  if (
-    originalNodeNameOf(node) === undefined ||
-    switchingGroups.has(group) ||
-    verifyingGroups.has(group)
-  ) {
+  if (originalNodeNameOf(node) === undefined || switchingGroups.has(group) || verifyingGroups.has(group)) {
     return
   }
   verifyingGroups.add(group)
@@ -366,17 +369,16 @@ async function verifyAndFailoverOnBurst(
     const { cursorBidiOptimize = true } = await getAppConfig().catch(() => ({
       cursorBidiOptimize: true
     }))
-    if (cursorBidiOptimize === false) {
-      return
-    }
+    if (cursorBidiOptimize === false) return
     const status = await probePoolNodeTwoRounds(
       node,
       () => trackers.get(group)?.snapshot().activeNode === node
     )
-    if (status !== 'failed' || isInLocalNetworkGrace(Date.now())) {
-      return
-    }
-    if (trackers.get(group)?.snapshot().activeNode !== node) {
+    if (
+      status !== 'failed' ||
+      isInLocalNetworkGrace(Date.now()) ||
+      trackers.get(group)?.snapshot().activeNode !== node
+    ) {
       return
     }
     await failoverCursorGroup(group, node, trigger)
@@ -392,37 +394,36 @@ export function startCursorStablePoolHealthGuard(): void {
   }
   started = true
   subscribeMihomoAlerts((entry) => {
-    if (!isSystemPowerReady()) {
-      return
-    }
+    if (!isSystemPowerReady()) return
     const nowMs = Date.now()
     if (isLocalNetworkFailure(entry.payload)) {
-      if (isLocalIpv4NetworkDown(entry.payload)) {
-        lastLocalNetworkDownAtMs = nowMs
-      }
+      if (isLocalIpv4NetworkDown(entry.payload)) lastLocalNetworkDownAtMs = nowMs
       return
     }
-    if (isInLocalNetworkGrace(nowMs)) {
-      return
-    }
+    if (isInLocalNetworkGrace(nowMs)) return
     const externalGroup = parseExternalDialTimeoutGroup(entry.payload)
     if (externalGroup) {
       jitterGuard.recordExternalDialTimeout(externalGroup, nowMs)
       return
     }
     const parsed = parseTcpDialTarget(entry.payload)
-    if (
-      !parsed ||
-      !parsed.host ||
-      !isCursorTrafficHost(parsed.host) ||
-      isNonNodeDialFailure(parsed.error)
-    ) {
+    if (!parsed?.host || !isCursorTrafficHost(parsed.host) || isNonNodeDialFailure(parsed.error)) {
       return
     }
     const dialGroup = parsed.group as CursorDedicatedGroupName
     const tracker = trackers.get(dialGroup)
-    if (!tracker) {
-      return
+    if (!tracker) return
+    const activeSnap = tracker.snapshot()
+    if (
+      activeSnap.activeNode &&
+      originalNodeNameOf(activeSnap.activeNode) !== undefined &&
+      activeSnap.sinceMs > 0 &&
+      nowMs - activeSnap.sinceMs >= CURSOR_HEALTH_SETTLE_MS
+    ) {
+      ingestClientDisconnectCorroboration(
+        { group: dialGroup, node: activeSnap.activeNode, atMs: nowMs, kind: 'mihomo-dial' },
+        nowMs
+      )
     }
     const verdict = tracker.recordDialFailure(nowMs)
     if (!verdict) {
@@ -457,8 +458,26 @@ export function startCursorStablePoolHealthGuard(): void {
       }
       return failoverCursorGroup(verdict.group, verdict.node, {
         kind: 'client-disconnects',
-        count: verdict.count
+        count: verdict.count,
+        ...(verdict.corroboratedBy ? { corroboratedBy: verdict.corroboratedBy } : {})
       })
-    }
+    },
+    onLoneDisconnect: (req) =>
+      probeLoneDisconnectForGroup({
+        group: req.group,
+        poolNode: req.node,
+        trackers,
+        isBusy: () => switchingGroups.has(req.group) || verifyingGroups.has(req.group),
+        isInLocalNetworkGrace,
+        pickReplacements: pickGroupReplacements,
+        log: (message) => logGroup(req.group, message),
+        onConfirmedNodeFailure: async () => {
+          await failoverCursorGroup(req.group, req.node, {
+            kind: 'client-disconnects',
+            count: 1,
+            corroboratedBy: 'diag-probe'
+          })
+        }
+      })
   })
 }

@@ -1,4 +1,5 @@
-// [INPUT] cursorH2CloseDiag::CursorH2CloseDiagIndex (POS: 可选 HTTP/2 关流诊断协议层佐证索引) ·
+// [INPUT] cursorClientLogParse::isolatedCursorDaemonLogCandidates (POS: 按 Cursor 实例目录推导隔离家目录 daemon.log 兜底路径) ·
+//         cursorH2CloseDiag::CursorH2CloseDiagIndex (POS: 可选 HTTP/2 关流诊断协议层佐证索引) ·
 //         cursorNodeEvidenceParse::extractMoltenDaemonLogPaths/parseCursorClientTurnStartLine/parseCursorClientLogLine/parseCursorMoltenLogLine/ClientDisconnectEvent/CursorLogEvent (POS: 节点稳定度台账的日志解析) ·
 //         cursorProxyGroup::CursorDedicatedGroupName/resolveCursorDedicatedGroupForDataDir (POS: Cursor 客户端目录到专用组的映射)
 // [OUTPUT] COLD_SESSION_MAX_AGE_MS · COLD_SESSION_RECHECK_INTERVAL_MS · ColdSessionFileMeta · ColdSessionCacheEntry · LogSourceFile · MoltenDaemonCacheEntry · readLogFileHead · readLogFileChunkedLines · createCursorClientLineParser · createCursorMoltenLineParser · discoverCursorClientLogs
@@ -11,6 +12,7 @@ import type { Stats } from 'fs'
 import { open, readdir, stat } from 'fs/promises'
 import type { FileHandle } from 'fs/promises'
 import path from 'path'
+import { isolatedCursorDaemonLogCandidates } from './cursorClientLogParse'
 import type { CursorH2CloseDiagIndex } from './cursorH2CloseDiag'
 import {
   extractMoltenDaemonLogPaths,
@@ -267,11 +269,13 @@ export async function discoverCursorClientLogs(
   moltenDaemonCache: Map<string, MoltenDaemonCacheEntry>,
   getH2Diag?: () => CursorH2CloseDiagIndex | undefined,
   turnStarts?: Map<string, number>,
-  coldSessionCache?: Map<string, ColdSessionCacheEntry>
+  coldSessionCache?: Map<string, ColdSessionCacheEntry>,
+  userHomeDir?: string
 ): Promise<LogSourceFile[]> {
   const cutoffMs = nowMs - maxAgeMs
   const coldCutoffMs = nowMs - COLD_SESSION_MAX_AGE_MS
   const found: LogSourceFile[] = []
+  const seenDaemonPaths = new Set<string>()
   const seenSessions = coldSessionCache ? new Set<string>() : undefined
   const topEntries = await safeReaddir(appDataRoot)
   for (const appDir of topEntries) {
@@ -370,14 +374,23 @@ export async function discoverCursorClientLogs(
         parse: parseMolten
       })
       for (const daemonPath of await readMoltenDaemonPaths(filePath, info.size, moltenDaemonCache)) {
-        daemonPaths.add(daemonPath)
+        daemonPaths.add(path.resolve(daemonPath))
+      }
+    }
+    if (userHomeDir) {
+      for (const candidatePath of isolatedCursorDaemonLogCandidates(appDir, userHomeDir)) {
+        daemonPaths.add(path.resolve(candidatePath))
       }
     }
     for (const daemonPath of daemonPaths) {
+      if (seenDaemonPaths.has(daemonPath)) {
+        continue
+      }
       const info = await safeStat(daemonPath)
       if (!info || info.mtimeMs < cutoffMs) {
         continue
       }
+      seenDaemonPaths.add(daemonPath)
       found.push({
         key: `${CURSOR_CLIENT_SCAN_PREFIX}daemon:${appDir}:${daemonPath}`,
         filePath: daemonPath,

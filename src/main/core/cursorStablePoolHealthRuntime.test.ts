@@ -49,6 +49,7 @@ const world = {
   alertHandler: undefined as ((entry: { type: string; payload: string }) => void) | undefined,
   disconnectDeps: undefined as ClientDisconnectGuardDeps | undefined,
   disconnectClearedGroups: [] as string[],
+  disconnectCorroborations: [] as Array<{ group: string; node: string; atMs: number; kind: string }>,
   disconnectResetCalls: 0,
   probed: [] as string[],
   switched: [] as Array<{ group: string; target: string; source?: string }>,
@@ -80,6 +81,7 @@ function resetWorld(): void {
   world.switched = []
   world.logs = []
   world.disconnectClearedGroups = []
+  world.disconnectCorroborations = []
   world.disconnectResetCalls = 0
   world.holdChange = undefined
 }
@@ -124,6 +126,14 @@ describe('cursorStablePoolHealthRuntime', () => {
         },
         clearClientDisconnectGroup: (group: string): void => {
           world.disconnectClearedGroups.push(group)
+        },
+        ingestClientDisconnectCorroboration: (signal: {
+          group: string
+          node: string
+          atMs: number
+          kind: string
+        }): void => {
+          world.disconnectCorroborations.push(signal)
         },
         resetClientDisconnectGuard: (): void => {
           world.disconnectResetCalls += 1
@@ -1225,6 +1235,49 @@ describe('cursorStablePoolHealthRuntime', () => {
     assert.match(
       world.logs.join('\n'),
       /\[🎯 Cursor Latest 专用\] dial-burst switch 韩国KR-HY2 -> 新加坡 I3 \(dial-burst, count=2\)/
+    )
+    assert.ok(
+      world.disconnectCorroborations.some(
+        (c) =>
+          c.group === CURSOR_LATEST_DEDICATED_GROUP_NAME &&
+          c.node === KR &&
+          c.kind === 'mihomo-dial'
+      )
+    )
+  })
+
+  it('wires onLoneDisconnect 1-shot dual-probe diag and triggers failover when node=failed peer=alive', async () => {
+    const settledAt = Date.now() - CURSOR_HEALTH_SETTLE_MS - 5_000
+    runtime.observeCursorActiveNode(CURSOR_DEDICATED_GROUP_NAME, JP, settledAt)
+    runtime.observeCursorActiveNode(CURSOR_LATEST_DEDICATED_GROUP_NAME, KR, settledAt)
+    runtime.observeCursorActiveNode(CURSOR_3_DEDICATED_GROUP_NAME, US, settledAt)
+
+    // Case 1: node=alive -> logs diag, zero switch
+    world.delays.set(US, 40)
+    await world.disconnectDeps?.onLoneDisconnect?.({
+      group: CURSOR_3_DEDICATED_GROUP_NAME,
+      node: US,
+      atMs: Date.now() - 16_000
+    })
+    assert.deepEqual(world.switched, [])
+    assert.match(world.logs.join('\n'), /disconnect diag on 美国 02: node=alive peer=none/)
+
+    // Case 2: node=failed, peer=alive -> logs diag + triggers failoverCursorGroup
+    world.logs = []
+    world.delays.set(US, new Error('timeout'))
+    world.delays.set(SG_BAD, 50)
+    await world.disconnectDeps?.onLoneDisconnect?.({
+      group: CURSOR_3_DEDICATED_GROUP_NAME,
+      node: US,
+      atMs: Date.now() - 16_000
+    })
+    assert.match(world.logs.join('\n'), /disconnect diag on 美国 02: node=failed peer=alive/)
+    assert.deepEqual(world.switched, [
+      { group: CURSOR_3_DEDICATED_GROUP_NAME, target: SG_BAD, source: 'stable-pool-pin' }
+    ])
+    assert.match(
+      world.logs.join('\n'),
+      /degraded switch 美国 02 -> 新加坡 I3 \(client-disconnects\+diag-probe, count=1\)/
     )
   })
 })

@@ -20,7 +20,9 @@
 //         profileGroupNormalize::collectSubscriptionGroupNames/dropUnknownGroupMembers/ensureMatchFallbackRule/removeNonSubscriptionProxyGroups… (POS: 订阅分组归一与规则目标修复) ·
 //         provider::extractProxies/setupProfileProviders/generateBaseConfigWithProvider (POS: 订阅节点 → provider 文件) ·
 //         proxyGroupOrder::orderProxyGroups (POS: 分组展示顺序与档位) ·
+//         proxyTransportCore::collectUdpProxyNodeNames (POS: 订阅 UDP/QUIC 节点原名提取) ·
 //         proxyTransportEndpointCore::buildProxyEndpointIndex (POS: 订阅代理端点零冲突索引) ·
+//         proxyTransportHealthView::setUdpProxyNodeNames (POS: UDP 节点原名只读内存同步) ·
 //         quicTrafficRuleInjection::injectQuicTrafficRules (POS: QUIC / STUN 阻断规则) ·
 //         regionPriority::resolveEffectiveRegionPriority (POS: 地区优先级与地区匹配) ·
 //         regionalAutoSelectGroupsCore::buildProxyCatalog (POS: 地区 url-test 组构建) ·
@@ -87,7 +89,9 @@ import { injectCursorDomainRules } from './cursorRuleInjection'
 import { injectCursorStablePool, resolveStablePoolMembers } from './cursorStablePoolCore'
 import { loadCursorStablePoolState } from './cursorStablePoolStore'
 import { setCursorEvidenceEndpointIndex } from './cursorNodeEvidenceStore'
+import { collectUdpProxyNodeNames } from './proxyTransportCore'
 import { buildProxyEndpointIndex } from './proxyTransportEndpointCore'
+import { setUdpProxyNodeNames } from './proxyTransportHealthView'
 import { ensureCorporateDirectRules, ensureCorporateDnsPolicy } from './corporateDirectRules'
 import { ensureDomesticDirectRules } from './domesticDirectRules'
 import { ensureFakeIpRoutingIntegrity } from './fakeIpRoutingIntegrity'
@@ -257,6 +261,7 @@ async function generateProfileImpl(): Promise<void> {
   const subscriptionNodes = extractProxies(currentProfile)
   if (subscriptionNodes.length > 0) {
     setCursorEvidenceEndpointIndex(buildProxyEndpointIndex(subscriptionNodes))
+    setUdpProxyNodeNames(collectUdpProxyNodeNames(subscriptionNodes))
   }
   const leafProxyNames = (subscriptionNodes as { name?: string }[])
     .map((proxy) => proxy.name)

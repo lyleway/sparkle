@@ -217,7 +217,8 @@ const CONFIRMED_DEAD_EVICTION = /^pin lost on (.+?), confirmed dead;(?: switched
 const COOLDOWN_LEFT_EVICTION = /^pinned (.+?) \(left (.+)\)$/
 const DIAL_BURST_SWITCH_EVICTION = /^dial-burst switch (.+?) -> (.+) \(dial-burst, count=\d+\)$/
 const DEGRADED_SWITCH_EVICTION = /^degraded switch (.+?) -> (.+) \([^()]+, count=\d+\)$/
-const REBALANCED_PIN = /^rebalanced (.+?) -> (.+) \((?:avoid shared node|evacuate degraded node)\)$/
+const REBALANCED_PIN =
+  /^rebalanced (.+?) -> (.+) \((?:avoid shared node|evacuate degraded node|prefer tcp over udp)\)$/
 const JITTER_SWITCH_PIN = /^switched (.+?) -> (.+) \(cross-group jitter; short quarantine\)$/
 const DEAD_STRIKE_EVICTION = /^evicted (.+) \(judged dead for \d+ consecutive rounds\)$/
 const PLAIN_PIN = /^pinned (.+)$/

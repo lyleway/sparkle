@@ -364,7 +364,18 @@ export function injectCursorStablePool(
     return []
   }
 
-  const nodes = members.map((member) => ({
+  // 席位注入阶段稳定分区：非 UDP（TCP）节点恒排在主用与前排热备席，UDP/QUIC 节点后置兜底，避免冷启动把活跃 Cursor 组落到易黑洞的 HY2/UDP 席位
+  const tcpMembers: ProxyRecord[] = []
+  const udpMembers: ProxyRecord[] = []
+  for (const member of members) {
+    if (resolveProxyTransport(member.type, member) === 'udp') {
+      udpMembers.push(member)
+    } else {
+      tcpMembers.push(member)
+    }
+  }
+  const orderedMembers = [...tcpMembers, ...udpMembers]
+  const nodes = orderedMembers.map((member) => ({
     ...structuredClone(member),
     name: poolNodeNameOf(String(member.name))
   }))

@@ -6,6 +6,7 @@
 //         cursorStablePoolRetireCore::isFrequentDeadEvidence (POS: 确凿劣化判定单一事实源) ·
 //         cursorProxyGroup::CURSOR_DEDICATED_GROUP_NAMES (POS: Sparkle 分组命名的唯一出处) ·
 //         mihomoApi::mihomoGroupDetail/mihomoChangeProxy (POS: mihomo 控制器访问层) ·
+//         proxyTransportHealthView::isUdpProxyNodeName (POS: 活跃订阅 UDP/QUIC 节点原名只读判定) ·
 //         systemPowerGuard::isSystemPowerReady (POS: 全局电源与网络就绪守卫) ·
 //         utils/log::appendAppLog (POS: 应用日志)
 // [OUTPUT] LOST_PIN_REPROBE_DELAY_MS · PIN_ALIGN_INTERVAL_MS · startCursorStablePoolPin · notifyStablePoolUnfixed · pollStablePoolPinNow
@@ -37,6 +38,7 @@ import {
 import { createStablePoolPin, type StablePoolPin } from './cursorStablePoolPin'
 import { isFrequentDeadEvidence } from './cursorStablePoolRetireCore'
 import { mihomoChangeProxy, mihomoGroupDetail } from './mihomoApi'
+import { isUdpProxyNodeName } from './proxyTransportHealthView'
 import { isSystemPowerReady } from './systemPowerGuard'
 
 export { LOST_PIN_REPROBE_DELAY_MS }
@@ -45,6 +47,10 @@ export { LOST_PIN_REPROBE_DELAY_MS }
 export const PIN_ALIGN_INTERVAL_MS = POOL_HEALTH_CHECK.interval * 1000
 
 const displayName = (poolNode: string): string => originalNodeNameOf(poolNode) ?? poolNode
+const isUdpPoolNode = (poolNode: string): boolean => {
+  const originalName = originalNodeNameOf(poolNode)
+  return originalName !== undefined && isUdpProxyNodeName(originalName)
+}
 
 /** 各组最近一次观测到的 `select` 快照，支持一组在复测等待期间其余两组继续独立检查与防撞散开。 */
 const roundSnapshots = new Map<CursorDedicatedGroupName, GroupPinSnapshot>()
@@ -68,7 +74,8 @@ function pickHealthyInitialSeat(
   }
   const poolMembers = sortPoolMembersByEvidence(
     all.filter((node) => originalNodeNameOf(node) !== undefined),
-    evidence
+    evidence,
+    isUdpProxyNodeName
   )
   const isHealthy = (node: string): boolean => {
     const originalName = originalNodeNameOf(node)
@@ -133,7 +140,7 @@ async function rebalanceSharedPins(): Promise<void> {
         (originalName !== undefined && isFrequentDeadEvidence(evidence.get(originalName)))
       )
     }
-    if (ordered.length === 0 || !hasPotentialUnoccupiedTarget(ordered, isAvoided)) {
+    if (ordered.length === 0 || !hasPotentialUnoccupiedTarget(ordered, isAvoided, isUdpPoolNode)) {
       return
     }
     const snapshotGens = new Map(
@@ -151,7 +158,7 @@ async function rebalanceSharedPins(): Promise<void> {
         ordered,
         (node) => !isAvoided(node) && !deadCandidates.has(node),
         evidence,
-        { isAvoided }
+        { isAvoided, isUdp: isUdpPoolNode }
       )
       if (moves.length === 0) {
         return
@@ -196,7 +203,11 @@ async function rebalanceSharedPins(): Promise<void> {
           }
           observeCursorActiveNode(move.group, move.to, Date.now())
           const reasonText =
-            move.reason === 'degraded' ? 'evacuate degraded node' : 'avoid shared node'
+            move.reason === 'degraded'
+              ? 'evacuate degraded node'
+              : move.reason === 'prefer-tcp'
+                ? 'prefer tcp over udp'
+                : 'avoid shared node'
           await appendAppLog(
             `[CursorStablePool]: [${move.group}] rebalanced ${displayName(move.from)} -> ${displayName(move.to)} (${reasonText})\n`
           )
