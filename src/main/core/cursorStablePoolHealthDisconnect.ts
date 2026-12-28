@@ -18,6 +18,7 @@
 
 import type { Stats } from 'fs'
 import { stat } from 'fs/promises'
+import path from 'path'
 import { getAppConfig } from '../config'
 import {
   createCursorClientDisconnectGuard,
@@ -302,10 +303,26 @@ export async function pollClientDisconnectsOnce(
       }
     }
 
-    if (toScan.length > 0) {
+    const pendingLoneDiags = guard.listPendingLoneDiags()
+    if (toScan.length > 0 || pendingLoneDiags.length > 0) {
       currentH2Diag = await readCursorH2CloseDiag(deps.h2DiagPath)
       if (epoch !== resetEpoch) {
         return []
+      }
+    }
+    if (currentH2Diag && pendingLoneDiags.length > 0) {
+      for (const pending of pendingLoneDiags) {
+        if (
+          deps.getActiveNode(pending.group) === pending.node &&
+          currentH2Diag.hasMultiSessionCollapseAt(pending.group, pending.atMs)
+        ) {
+          corroborations.push({
+            group: pending.group,
+            node: pending.node,
+            atMs: pending.atMs,
+            kind: 'h2-collapse'
+          })
+        }
       }
     }
 
@@ -395,11 +412,12 @@ export async function pollClientDisconnectsOnce(
     if (discoveredDaemons.length > 0) {
       const knownKeys = new Set(cachedSources.map((item) => item.key))
       for (const { appDir, daemonPath } of discoveredDaemons) {
-        const key = `${CURSOR_CLIENT_SCAN_PREFIX}daemon:${appDir}:${daemonPath}`
+        const resolvedPath = path.resolve(daemonPath)
+        const key = `${CURSOR_CLIENT_SCAN_PREFIX}daemon:${appDir}:${resolvedPath}`
         if (knownKeys.has(key)) {
           continue
         }
-        const info = await safeStat(daemonPath)
+        const info = await safeStat(resolvedPath)
         if (epoch !== resetEpoch) {
           return []
         }
@@ -408,7 +426,13 @@ export async function pollClientDisconnectsOnce(
         }
         const group = resolveCursorDedicatedGroupForDataDir(appDir)
         const parse = createCursorClientLineParser(group, getH2Diag, turnStarts)
-        cachedSources.push({ key, filePath: daemonPath, size: info.size, mtimeMs: info.mtimeMs, parse })
+        cachedSources.push({
+          key,
+          filePath: resolvedPath,
+          size: info.size,
+          mtimeMs: info.mtimeMs,
+          parse
+        })
         knownKeys.add(key)
       }
     }

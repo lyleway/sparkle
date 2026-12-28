@@ -10,6 +10,7 @@ import {
 import type { NodeEvidence } from './cursorNodeEvidenceCore'
 import { originalNodeNameOf, poolNodeNameOf } from './cursorStablePoolCore'
 import type * as PinRuntime from './cursorStablePoolPinRuntime'
+import { setUdpProxyNodeNames } from './proxyTransportHealthView'
 import { resetSystemPowerGuardForTests, setSystemPowerGuardForTests } from './systemPowerGuard'
 import { createSystemPowerGuard } from './systemPowerGuardCore'
 
@@ -40,6 +41,7 @@ const world = {
   changeError: undefined as Error | undefined,
   detailError: undefined as Error | undefined,
   detailCalls: 0,
+  probeHook: undefined as ((node: string) => Promise<void> | void) | undefined,
   calls: [] as string[],
   failoverCalls: [] as Array<{ group: string; failedNode: string }>,
   logs: [] as string[]
@@ -63,6 +65,8 @@ function resetWorld(): void {
   world.changeResult = true
   world.changeError = undefined
   world.detailCalls = 0
+  world.probeHook = undefined
+  setUdpProxyNodeNames(undefined)
   world.calls = []
   world.failoverCalls = []
   world.logs = []
@@ -113,6 +117,7 @@ function installMocks(): void {
       },
       probePoolNodeOnce: async (node: string): Promise<'alive' | 'failed' | 'unavailable'> => {
         world.calls.push(`probeOnce:${node}`)
+        await world.probeHook?.(node)
         if (world.unavailable.has(node)) return 'unavailable'
         return world.alive.has(node) ? 'alive' : 'failed'
       },
@@ -350,6 +355,31 @@ describe('cursorStablePoolPinRuntime (select single-arbitrator)', () => {
     await flush()
     assert.notEqual(world.groups[CURSOR_3_DEDICATED_GROUP_NAME].now, C)
     assert.ok([B, D].includes(world.groups[CURSOR_3_DEDICATED_GROUP_NAME].now))
+  })
+
+  it('re-runs rebalance immediately when UDP node set finishes loading while a rebalance probe is already in flight', async () => {
+    world.groups[CURSOR_DEDICATED_GROUP_NAME].now = A
+    world.groups[CURSOR_LATEST_DEDICATED_GROUP_NAME].now = A
+    world.groups[CURSOR_3_DEDICATED_GROUP_NAME].now = D
+    world.activeSince.set(CURSOR_DEDICATED_GROUP_NAME, { node: A, sinceMs: 1_000 })
+    world.activeSince.set(CURSOR_LATEST_DEDICATED_GROUP_NAME, { node: A, sinceMs: 5_000 })
+    world.activeSince.set(CURSOR_3_DEDICATED_GROUP_NAME, { node: D, sinceMs: 2_000 })
+
+    let injectedUdp = false
+    world.probeHook = async (node) => {
+      if (node === B && !injectedUdp) {
+        injectedUdp = true
+        setUdpProxyNodeNames(new Set(['新加坡 02']))
+      }
+    }
+
+    await runtime.pollStablePoolPinNow()
+    await flush()
+
+    assert.equal(world.groups[CURSOR_DEDICATED_GROUP_NAME].now, A)
+    assert.equal(world.groups[CURSOR_LATEST_DEDICATED_GROUP_NAME].now, B)
+    assert.equal(world.groups[CURSOR_3_DEDICATED_GROUP_NAME].now, C)
+    assert.match(world.logs.join('\n'), /rebalanced 新加坡 02 -> 新加坡 01 \(prefer tcp over udp\)/)
   })
 
   it('covers initial-seat fallbacks, rebalance write failure, health switch listener, and start idempotency', async () => {

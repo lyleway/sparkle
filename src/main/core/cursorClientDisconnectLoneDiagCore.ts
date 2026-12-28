@@ -68,6 +68,7 @@ export interface LoneDisconnectDiagTracker {
     isCrossGroupImpacted: (group: CursorDedicatedGroupName, node: string, atMs: number) => boolean
   ) => void
   readonly prune: (nowMs: number) => void
+  readonly listPending: () => readonly LoneDisconnectDiagRequest[]
   readonly drainReady: (
     nowMs: number,
     shouldSkip: (group: CursorDedicatedGroupName, node: string, atMs: number) => boolean
@@ -141,6 +142,13 @@ export function createLoneDisconnectDiagTracker(): LoneDisconnectDiagTracker {
           pendingByGroup.delete(group)
         }
       }
+    },
+    listPending(): readonly LoneDisconnectDiagRequest[] {
+      const list: LoneDisconnectDiagRequest[] = []
+      for (const [group, lone] of pendingByGroup) {
+        list.push({ group, node: lone.node, atMs: lone.atMs })
+      }
+      return list
     },
     drainReady(nowMs, shouldSkip): LoneDisconnectDiagRequest[] {
       const ready: LoneDisconnectDiagRequest[] = []

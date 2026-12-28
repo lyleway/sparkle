@@ -538,6 +538,92 @@ describe('Layer 2: Cursor3 rotated daemon.log discovery + single-turn blackout c
       )
       assert.equal(loneRequests.length, 1)
       assert.equal(loneRequests[0].group, CURSOR_3_DEDICATED_GROUP_NAME)
+
+      // Delayed 2nd H2 session collapse (T+1.63s after 1st poll at T+0.5s) promotes pending lone disconnect even with zero new daemon.log lines
+      disconnectMod.stopClientDisconnectGuard()
+      const raceWaves: Array<{ count: number; corroboratedBy?: string }> = []
+      const raceLones: Array<{ group: string; node: string }> = []
+      const t3 = t2 + 120_000
+      const raceH2Path = path.join(root, 'h2-race.jsonl')
+      await writeFile(raceH2Path, '')
+      const raceDeps = {
+        getActiveNode: (group: string) => (group === CURSOR_3_DEDICATED_GROUP_NAME ? node : ''),
+        getActiveSinceMs: () => t3 - 300_000,
+        isInLocalNetworkGrace: () => false,
+        h2DiagPath: raceH2Path,
+        onWave: async (v: { count: number; corroboratedBy?: string }) => {
+          raceWaves.push({ count: v.count, corroboratedBy: v.corroboratedBy })
+          return true
+        },
+        onLoneDisconnect: async (req: { group: string; node: string }) => {
+          raceLones.push({ group: req.group, node: req.node })
+        }
+      }
+      await disconnectMod.pollClientDisconnectsOnce(raceDeps, t3 - 5_000, listSources)
+      await writeFile(
+        raceH2Path,
+        JSON.stringify({
+          ts: t3 + 42,
+          pid: 1001,
+          home: '.cursor3',
+          event: 'session_error',
+          sawGoaway: false,
+          ageMs: 151_000
+        }) + '\n'
+      )
+      await writeFile(
+        daemonPath,
+        `${new Date(t3).toISOString()} [warning] [AGENT_ERROR_DIAGNOSTICS] countAsTransportError=true requestId=req-h2-race {"transportFailureKind":"socket_reset","error":"PING timed out"}\n`
+      )
+      await utimes(daemonPath, new Date(t3 + 200), new Date(t3 + 200))
+      await disconnectMod.pollClientDisconnectsOnce(raceDeps, t3 + 500, listSources)
+      // 2nd H2 session collapses 1.63s later while daemon.log has zero new writes
+      await writeFile(
+        raceH2Path,
+        [
+          JSON.stringify({
+            ts: t3 + 42,
+            pid: 1001,
+            home: '.cursor3',
+            event: 'session_error',
+            sawGoaway: false,
+            ageMs: 151_000
+          }),
+          JSON.stringify({
+            ts: t3 + 1_630,
+            pid: 1002,
+            home: '.cursor3',
+            event: 'socket_end',
+            openStreams: 1,
+            sawGoaway: false,
+            ageMs: 4_055_000
+          })
+        ].join('\n') + '\n'
+      )
+      await utimes(raceH2Path, new Date(t3 + 1_700), new Date(t3 + 1_700))
+      await disconnectMod.pollClientDisconnectsOnce(raceDeps, t3 + 10_500, listSources)
+      await disconnectMod.pollClientDisconnectsOnce(
+        raceDeps,
+        t3 + DISCONNECT_CROSS_GROUP_WINDOW_MS + 1_000,
+        listSources
+      )
+      assert.equal(raceWaves.length, 1)
+      assert.equal(raceWaves[0].corroboratedBy, 'h2-collapse')
+      assert.equal(raceLones.length, 0)
+
+      // Non-canonical dynamically spawned daemon path resolves cleanly without duplicating cachedSources
+      // (a duplicate unnormalized entry would have no saved ScanPosition and replay already-consumed lines from byte 0)
+      disconnectMod.clearClientDisconnectGroup(CURSOR_3_DEDICATED_GROUP_NAME)
+      const nonCanonical = `${fakeHome}/.cursor3/../.cursor3/.grok/agent-host-daemon/daemon.log`
+      await writeFile(
+        moltenPath,
+        `${new Date(t3 + 30_000).toISOString()} [engine] spawned agent-host-daemon pid=99 log=${nonCanonical}\n`
+      )
+      await utimes(moltenPath, new Date(t3 + 30_100), new Date(t3 + 30_100))
+      await disconnectMod.pollClientDisconnectsOnce(raceDeps, t3 + 31_000, listSources)
+      await disconnectMod.pollClientDisconnectsOnce(raceDeps, t3 + 32_000, listSources)
+      assert.equal(raceWaves.length, 1)
+      assert.equal(raceLones.length, 0)
     } finally {
       await rm(root, { recursive: true, force: true })
     }

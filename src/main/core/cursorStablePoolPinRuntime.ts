@@ -62,6 +62,7 @@ const resetGenerations = new Map<CursorDedicatedGroupName, number>()
 /** 按组独立防重入集合：一组等待 3 秒复测时绝不阻塞另两组。 */
 const activeGroupPolls = new Set<CursorDedicatedGroupName>()
 let rebalancing = false
+let rebalanceDirty = false
 
 function pickHealthyInitialSeat(
   group: CursorDedicatedGroupName,
@@ -121,107 +122,119 @@ function createGroupPin(group: CursorDedicatedGroupName): StablePoolPin {
   })
 }
 
+async function rebalanceSharedPinsOnce(): Promise<void> {
+  const ordered = CURSOR_DEDICATED_GROUP_NAMES.flatMap((group) => {
+    const snap = roundSnapshots.get(group)
+    if (!snap) {
+      return []
+    }
+    return [{ ...snap, sinceMs: getCursorActiveSinceMs(group, snap.fixed) }]
+  })
+  const nowMs = Date.now()
+  const evidence = getCursorEvidenceMap(nowMs)
+  const isAvoided = (node: string): boolean => {
+    const originalName = originalNodeNameOf(node)
+    return (
+      isCursorNodeQuarantined(node, nowMs) ||
+      (originalName !== undefined && isFrequentDeadEvidence(evidence.get(originalName)))
+    )
+  }
+  if (ordered.length === 0 || !hasPotentialUnoccupiedTarget(ordered, isAvoided, isUdpPoolNode)) {
+    return
+  }
+  const snapshotGens = new Map(
+    ordered.map((item) => [item.group, resetGenerations.get(item.group) ?? 0])
+  )
+  const deadCandidates = new Set<string>()
+  const liveCandidates = new Set<string>()
+
+  // 仅对拟迁入的健康候选按需单点实测存活，确保 select 模式下零背景探针也能准确疏散劣化席位与散开碰撞
+  if (!isSystemPowerReady()) {
+    return
+  }
+  for (;;) {
+    const moves = planCursorPoolPinDedup(
+      ordered,
+      (node) => !isAvoided(node) && !deadCandidates.has(node),
+      evidence,
+      { isAvoided, isUdp: isUdpPoolNode }
+    )
+    if (moves.length === 0) {
+      return
+    }
+    let probedDead = false
+    for (const move of moves) {
+      if (liveCandidates.has(move.to)) {
+        continue
+      }
+      const status = await probePoolNodeOnce(move.to)
+      if (status === 'unavailable') {
+        return
+      }
+      if (status === 'alive') {
+        liveCandidates.add(move.to)
+      } else {
+        deadCandidates.add(move.to)
+        probedDead = true
+      }
+    }
+    if (probedDead) {
+      continue
+    }
+    for (const move of moves) {
+      if (
+        activeGroupPolls.has(move.group) ||
+        (resetGenerations.get(move.group) ?? 0) !== snapshotGens.get(move.group)
+      ) {
+        continue
+      }
+      try {
+        const switched = await mihomoChangeProxy(move.group, move.to, {
+          source: 'stable-pool-pin'
+        })
+        if (!switched) {
+          continue
+        }
+        pins.get(move.group)?.adoptPin(move.to)
+        const current = roundSnapshots.get(move.group)
+        if (current) {
+          roundSnapshots.set(move.group, { ...current, fixed: move.to })
+        }
+        observeCursorActiveNode(move.group, move.to, Date.now())
+        const reasonText =
+          move.reason === 'degraded'
+            ? 'evacuate degraded node'
+            : move.reason === 'prefer-tcp'
+              ? 'prefer tcp over udp'
+              : 'avoid shared node'
+        await appendAppLog(
+          `[CursorStablePool]: [${move.group}] rebalanced ${displayName(move.from)} -> ${displayName(move.to)} (${reasonText})\n`
+        )
+      } catch {
+        // 控制器短暂失败时保留原状态，下轮继续协调
+      }
+    }
+    return
+  }
+}
+
 async function rebalanceSharedPins(): Promise<void> {
   if (rebalancing) {
+    rebalanceDirty = true
     return
   }
   rebalancing = true
   try {
-    const ordered = CURSOR_DEDICATED_GROUP_NAMES.flatMap((group) => {
-      const snap = roundSnapshots.get(group)
-      if (!snap) {
-        return []
-      }
-      return [{ ...snap, sinceMs: getCursorActiveSinceMs(group, snap.fixed) }]
-    })
-    const nowMs = Date.now()
-    const evidence = getCursorEvidenceMap(nowMs)
-    const isAvoided = (node: string): boolean => {
-      const originalName = originalNodeNameOf(node)
-      return (
-        isCursorNodeQuarantined(node, nowMs) ||
-        (originalName !== undefined && isFrequentDeadEvidence(evidence.get(originalName)))
-      )
-    }
-    if (ordered.length === 0 || !hasPotentialUnoccupiedTarget(ordered, isAvoided, isUdpPoolNode)) {
-      return
-    }
-    const snapshotGens = new Map(
-      ordered.map((item) => [item.group, resetGenerations.get(item.group) ?? 0])
-    )
-    const deadCandidates = new Set<string>()
-    const liveCandidates = new Set<string>()
-
-    // 仅对拟迁入的健康候选按需单点实测存活，确保 select 模式下零背景探针也能准确疏散劣化席位与散开碰撞
-    if (!isSystemPowerReady()) {
-      return
-    }
     for (;;) {
-      const moves = planCursorPoolPinDedup(
-        ordered,
-        (node) => !isAvoided(node) && !deadCandidates.has(node),
-        evidence,
-        { isAvoided, isUdp: isUdpPoolNode }
-      )
-      if (moves.length === 0) {
+      rebalanceDirty = false
+      await rebalanceSharedPinsOnce()
+      if (!rebalanceDirty || !isSystemPowerReady()) {
         return
       }
-      let probedDead = false
-      for (const move of moves) {
-        if (liveCandidates.has(move.to)) {
-          continue
-        }
-        const status = await probePoolNodeOnce(move.to)
-        if (status === 'unavailable') {
-          return
-        }
-        if (status === 'alive') {
-          liveCandidates.add(move.to)
-        } else {
-          deadCandidates.add(move.to)
-          probedDead = true
-        }
-      }
-      if (probedDead) {
-        continue
-      }
-      for (const move of moves) {
-        if (
-          activeGroupPolls.has(move.group) ||
-          (resetGenerations.get(move.group) ?? 0) !== snapshotGens.get(move.group)
-        ) {
-          continue
-        }
-        try {
-          const switched = await mihomoChangeProxy(move.group, move.to, {
-            source: 'stable-pool-pin'
-          })
-          if (!switched) {
-            continue
-          }
-          pins.get(move.group)?.adoptPin(move.to)
-          const current = roundSnapshots.get(move.group)
-          if (current) {
-            roundSnapshots.set(move.group, { ...current, fixed: move.to })
-          }
-          observeCursorActiveNode(move.group, move.to, Date.now())
-          const reasonText =
-            move.reason === 'degraded'
-              ? 'evacuate degraded node'
-              : move.reason === 'prefer-tcp'
-                ? 'prefer tcp over udp'
-                : 'avoid shared node'
-          await appendAppLog(
-            `[CursorStablePool]: [${move.group}] rebalanced ${displayName(move.from)} -> ${displayName(move.to)} (${reasonText})\n`
-          )
-        } catch {
-          // 控制器短暂失败时保留原状态，下轮继续协调
-        }
-      }
-      return
     }
   } finally {
     rebalancing = false
+    rebalanceDirty = false
   }
 }
 
@@ -245,7 +258,7 @@ registerCursorEvidenceRefreshListener?.(() => {
 
 registerUdpProxyNodeNamesListener?.(() => {
   if (isSystemPowerReady() && roundSnapshots.size > 0) {
-    void runAlign()
+    void rebalanceSharedPins()
   }
 })
 

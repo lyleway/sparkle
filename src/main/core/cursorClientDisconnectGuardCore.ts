@@ -81,6 +81,8 @@ export interface CursorClientDisconnectGuard {
   /** 喂入同节点实时隧道黑洞佐证（单独自绝不触发切换，仅在 ±15s 存在真实断连且无跨组波动时升级待决波次）。 */
   readonly ingestCorroboration: (signal: ClientDisconnectCorroboration, nowMs: number) => void
   readonly flush: (nowMs: number) => ClientDisconnectWaveVerdict[]
+  /** 列出仍在等待 15s 跨组静默期的挂起孤立单次断流（供运行时对延迟落盘的 `h2-close-diag` 复核多会话塌方）。 */
+  readonly listPendingLoneDiags: () => readonly LoneDisconnectDiagRequest[]
   /** 弹出已满 15s 跨组静默期且未升级波次的孤立单次断流诊断请求（每组 60s 限频）。 */
   readonly drainReadyLoneDiags: (nowMs: number) => LoneDisconnectDiagRequest[]
   /** 回调异步执行完成后回填结果：成功才锁 60s 冷却并清波次；未生效则短退避重试（有上限）。 */
@@ -470,6 +472,7 @@ export function createCursorClientDisconnectGuard(): CursorClientDisconnectGuard
     ingest,
     ingestCorroboration,
     flush,
+    listPendingLoneDiags: loneDiags.listPending,
     drainReadyLoneDiags,
     completeWave,
     nextFlushDelayMs,
