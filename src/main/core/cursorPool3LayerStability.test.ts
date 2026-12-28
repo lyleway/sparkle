@@ -118,31 +118,94 @@ describe('Layer 1: TCP strictly preferred over UDP in Cursor stable pool', () =>
     assert.equal(getUdpProxyNodeNamesSnapshot().size, 3)
   })
 
-  it('injectCursorStablePool stably partitions TCP ahead of UDP so primary slots stay TCP', () => {
-    const profile = {
-      proxies: [],
-      'proxy-groups': [
-        { name: CURSOR_DEDICATED_GROUP_NAME, type: 'select', proxies: ['DIRECT'] },
-        { name: CURSOR_LATEST_DEDICATED_GROUP_NAME, type: 'select', proxies: ['DIRECT'] },
-        { name: CURSOR_3_DEDICATED_GROUP_NAME, type: 'select', proxies: ['DIRECT'] }
-      ]
-    } as unknown as MihomoConfig
-    const members = [
-      { name: '🇮🇩 印度尼西亚 01', type: 'hysteria2', server: 'id.quic.example.com', port: 28016 },
-      { name: '新加坡-优化2-GPT', type: 'trojan', server: 'sg2.example.com', port: 443 },
-      { name: '日本JP-A', type: 'vless', server: 'jp.example.com', port: 443 },
-      { name: '韩国KR-TCP', type: 'ss', server: 'kr.example.com', port: 443 },
-      { name: '新加坡-优化3', type: 'anytls', server: 'sg3.example.com', port: 443 }
+  it('injectCursorStablePool stably partitions TCP ahead of UDP and keeps UDP strictly at the tail of every group', () => {
+    const makeProfile = () =>
+      ({
+        proxies: [],
+        'proxy-groups': [
+          { name: CURSOR_DEDICATED_GROUP_NAME, type: 'select', proxies: ['DIRECT'] },
+          { name: CURSOR_LATEST_DEDICATED_GROUP_NAME, type: 'select', proxies: ['DIRECT'] },
+          { name: CURSOR_3_DEDICATED_GROUP_NAME, type: 'select', proxies: ['DIRECT'] }
+        ]
+      }) as unknown as MihomoConfig
+
+    // 1) Normal 5 TCP + 1 UDP pool (exact production shape): UDP must sit at index [5] in ALL 3 groups (never rotated to [1])
+    const profile51 = makeProfile()
+    const members51 = [
+      { name: '🇵🇭 菲律宾 01', type: 'hysteria2', server: 'ph.quic.example.com', port: 28016 },
+      { name: '新加坡-优化2-GPT', type: 'vmess', server: 'sg2.example.com', port: 443 },
+      { name: '🇸🇬 新加坡 02', type: 'anytls', server: 'sg02.example.com', port: 443 },
+      { name: '日本JP-A', type: 'anytls', server: 'jp.example.com', port: 443 },
+      { name: '🇯🇵 日本 02', type: 'anytls', server: 'jp02.example.com', port: 443 },
+      { name: '日本-优化3', type: 'vmess', server: 'jp3.example.com', port: 443 }
     ]
-    const injected = injectCursorStablePool(profile, members)
-    assert.equal(injected[injected.length - 1], poolNodeNameOf('🇮🇩 印度尼西亚 01'))
-    const groups = profile['proxy-groups'] as Array<{ name: string; proxies: string[] }>
-    for (const g of groups) {
-      assert.notEqual(
-        g.proxies[0],
-        poolNodeNameOf('🇮🇩 印度尼西亚 01'),
-        `${g.name} primary seat must be TCP when >=3 TCP seats exist`
+    const injected51 = injectCursorStablePool(profile51, members51)
+    const udpPoolName = poolNodeNameOf('🇵🇭 菲律宾 01')
+    assert.equal(injected51[injected51.length - 1], udpPoolName)
+    const groups51 = profile51['proxy-groups'] as Array<{ name: string; proxies: string[] }>
+    assert.equal(new Set(groups51.map((g) => g.proxies[0])).size, 3)
+    for (const g of groups51) {
+      assert.equal(g.proxies.length, 6)
+      assert.equal(new Set(g.proxies).size, 6)
+      assert.equal(
+        g.proxies[5],
+        udpPoolName,
+        `${g.name} must keep UDP strictly at tail index [5], got ${JSON.stringify(g.proxies)}`
       )
+    }
+
+    // 2) 4 TCP + 2 UDP: all 4 TCP strictly precede both UDP nodes in every group, and the 2 UDP nodes stagger
+    const profile42 = makeProfile()
+    const members42 = [
+      { name: 'UDP-1', type: 'hysteria2', server: 'u1.example.com', port: 443 },
+      { name: 'TCP-1', type: 'trojan', server: 't1.example.com', port: 443 },
+      { name: 'TCP-2', type: 'vless', server: 't2.example.com', port: 443 },
+      { name: 'UDP-2', type: 'tuic', server: 'u2.example.com', port: 443 },
+      { name: 'TCP-3', type: 'ss', server: 't3.example.com', port: 443 },
+      { name: 'TCP-4', type: 'anytls', server: 't4.example.com', port: 443 }
+    ]
+    injectCursorStablePool(profile42, members42)
+    const udpSet42 = new Set([poolNodeNameOf('UDP-1'), poolNodeNameOf('UDP-2')])
+    for (const g of profile42['proxy-groups'] as Array<{ name: string; proxies: string[] }>) {
+      assert.equal(g.proxies.length, 6)
+      assert.ok(g.proxies.slice(0, 4).every((n) => !udpSet42.has(n)))
+      assert.ok(g.proxies.slice(4).every((n) => udpSet42.has(n)))
+    }
+
+    // 3) Degraded 2 TCP + 2 UDP (<3 TCP): distinct cold-start primaries (no collision) & non-primary TCPs still precede UDPs
+    const profile22 = makeProfile()
+    const members22 = [
+      { name: 'UDP-1', type: 'hysteria2', server: 'u1.example.com', port: 443 },
+      { name: 'TCP-1', type: 'vless', server: 't1.example.com', port: 443 },
+      { name: 'TCP-2', type: 'anytls', server: 't2.example.com', port: 443 },
+      { name: 'UDP-2', type: 'tuic', server: 'u2.example.com', port: 443 }
+    ]
+    injectCursorStablePool(profile22, members22)
+    const groups22 = profile22['proxy-groups'] as Array<{ name: string; proxies: string[] }>
+    assert.deepEqual(
+      groups22.map((g) => g.proxies[0]),
+      [poolNodeNameOf('TCP-1'), poolNodeNameOf('TCP-2'), poolNodeNameOf('UDP-1')]
+    )
+    assert.deepEqual(groups22[2].proxies, [
+      poolNodeNameOf('UDP-1'),
+      poolNodeNameOf('TCP-1'),
+      poolNodeNameOf('TCP-2'),
+      poolNodeNameOf('UDP-2')
+    ])
+
+    // 4) Pure UDP (0 TCP + 4 UDP): falls back cleanly with distinct staggered primaries and standbys
+    const profile04 = makeProfile()
+    const members04 = [
+      { name: 'UDP-1', type: 'hysteria2', server: 'u1.example.com', port: 443 },
+      { name: 'UDP-2', type: 'hysteria2', server: 'u2.example.com', port: 443 },
+      { name: 'UDP-3', type: 'tuic', server: 'u3.example.com', port: 443 },
+      { name: 'UDP-4', type: 'wireguard', server: 'u4.example.com', port: 443 }
+    ]
+    injectCursorStablePool(profile04, members04)
+    const groups04 = profile04['proxy-groups'] as Array<{ name: string; proxies: string[] }>
+    assert.equal(new Set(groups04.map((g) => g.proxies[0])).size, 3)
+    for (const g of groups04) {
+      assert.equal(new Set(g.proxies).size, 4)
     }
   })
 

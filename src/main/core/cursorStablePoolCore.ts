@@ -335,6 +335,43 @@ export function buildGroupFallbackOrder(
 }
 
 /**
+ * 在稳定分区的基础上按槽位生成单组顺序：
+ * - 常规（`tcpNames.length >= groupCount`）：仅对 TCP 成员做主用/热备错位轮转，所有 UDP 成员恒定追加至末尾，
+ *   杜绝热备轮转把 UDP 推到某组 `[1]` 抢占健康 TCP 前排热备位；
+ * - 极少数不足 `groupCount` 个 TCP 节点的订阅：前 `T` 组各占独立 TCP，余组占独立 UDP 防冷启动撞席，其余备选仍严格 TCP 在前、UDP 在后。
+ */
+function buildTcpFirstGroupOrder(
+  tcpNames: readonly string[],
+  udpNames: readonly string[],
+  slotIndex: number,
+  groupCount: number = CURSOR_DEDICATED_GROUP_NAMES.length
+): string[] {
+  if (udpNames.length === 0) {
+    return buildGroupFallbackOrder(tcpNames, slotIndex, groupCount)
+  }
+  if (tcpNames.length === 0) {
+    return buildGroupFallbackOrder(udpNames, slotIndex, groupCount)
+  }
+  if (tcpNames.length >= groupCount) {
+    return [
+      ...buildGroupFallbackOrder(tcpNames, slotIndex, groupCount),
+      ...rotateMembers(udpNames, slotIndex)
+    ]
+  }
+  const combined = [...tcpNames, ...udpNames]
+  const primary = combined[slotIndex % combined.length]
+  const remainingTcp = rotateMembers(
+    tcpNames.filter((name) => name !== primary),
+    slotIndex
+  )
+  const remainingUdp = rotateMembers(
+    udpNames.filter((name) => name !== primary),
+    slotIndex
+  )
+  return [primary, ...remainingTcp, ...remainingUdp]
+}
+
+/**
  * 把成员以带前缀的内联副本加进顶层 `proxies`（三组共用同一份内联节点，零重复定义），
  * 并将所有已注入的 Cursor 专用组原地收口为 1:1 专属热备错位优先的 `select` 池组（主 A→D→E→F / Latest B→E→F→D / Cursor3 C→F→D→E，
  * 移走易变自动组与 `DIRECT`——冷启动默认各自落首席天然无碰撞，切换全权由 Sparkle 单一守卫经证据排序执行）。
@@ -364,7 +401,7 @@ export function injectCursorStablePool(
     return []
   }
 
-  // 席位注入阶段稳定分区：非 UDP（TCP）节点恒排在主用与前排热备席，UDP/QUIC 节点后置兜底，避免冷启动把活跃 Cursor 组落到易黑洞的 HY2/UDP 席位
+  // 席位注入阶段稳定分区：非 UDP（TCP）节点恒排在主用与全部热备席，UDP/QUIC 节点恒定后置兜底，避免冷启动或热重载退席把活跃 Cursor 组落到易黑洞的 HY2/UDP 席位
   const tcpMembers: ProxyRecord[] = []
   const udpMembers: ProxyRecord[] = []
   for (const member of members) {
@@ -380,6 +417,8 @@ export function injectCursorStablePool(
     name: poolNodeNameOf(String(member.name))
   }))
   const nodeNames = nodes.map((node) => node.name)
+  const tcpNames = nodeNames.slice(0, tcpMembers.length)
+  const udpNames = nodeNames.slice(tcpMembers.length)
   profile.proxies = [
     ...((profile.proxies as ProxyRecord[] | undefined) ?? []),
     ...nodes
@@ -392,7 +431,7 @@ export function injectCursorStablePool(
     const mergedGroup: ProxyGroupConfig = {
       name,
       type: 'select',
-      proxies: [...buildGroupFallbackOrder(nodeNames, slotIndex), ...retainedLeaves]
+      proxies: [...buildTcpFirstGroupOrder(tcpNames, udpNames, slotIndex), ...retainedLeaves]
     }
     groups[groupIndex] = mergedGroup
   }
