@@ -41,6 +41,7 @@ import { collectUdpProxyNodeNames, isUdpTransportProxy } from './proxyTransportC
 import {
   getUdpProxyNodeNamesSnapshot,
   isUdpProxyNodeName,
+  registerUdpProxyNodeNamesListener,
   setUdpProxyNodeNames
 } from './proxyTransportHealthView'
 
@@ -87,10 +88,15 @@ function evidenceOf(tier: NodeEvidence['tier'], upperBound: number): NodeEvidenc
 
 describe('Layer 1: TCP strictly preferred over UDP in Cursor stable pool', () => {
   afterEach(() => {
+    registerUdpProxyNodeNamesListener(undefined)
     setUdpProxyNodeNames(undefined)
   })
 
   it('collects UDP/QUIC proxy names and exposes them via zero-dep proxyTransportHealthView', () => {
+    let notified = 0
+    registerUdpProxyNodeNamesListener(() => {
+      notified += 1
+    })
     const udp = collectUdpProxyNodeNames([
       { name: '日本JP-A', type: 'vless', server: 'jp.example.com' },
       { name: '🇮🇩 印度尼西亚 01', type: 'hysteria2', server: 'id.quic.example.com' },
@@ -102,6 +108,8 @@ describe('Layer 1: TCP strictly preferred over UDP in Cursor stable pool', () =>
     ])
     assert.deepEqual([...udp].sort(), ['🇮🇩 印度尼西亚 01', '美西-QUIC网络', '韩国KR-TUIC'].sort())
     setUdpProxyNodeNames(udp)
+    setUdpProxyNodeNames(new Set(udp))
+    assert.equal(notified, 1)
     assert.equal(isUdpProxyNodeName('🇮🇩 印度尼西亚 01'), true)
     assert.equal(isUdpProxyNodeName('新加坡-SS-UDP转发'), false)
     assert.equal(isUdpProxyNodeName(''), false)

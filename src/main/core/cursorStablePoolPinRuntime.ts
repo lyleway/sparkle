@@ -6,7 +6,7 @@
 //         cursorStablePoolRetireCore::isFrequentDeadEvidence (POS: 确凿劣化判定单一事实源) ·
 //         cursorProxyGroup::CURSOR_DEDICATED_GROUP_NAMES (POS: Sparkle 分组命名的唯一出处) ·
 //         mihomoApi::mihomoGroupDetail/mihomoChangeProxy (POS: mihomo 控制器访问层) ·
-//         proxyTransportHealthView::isUdpProxyNodeName (POS: 活跃订阅 UDP/QUIC 节点原名只读判定) ·
+//         proxyTransportHealthView::isUdpProxyNodeName/registerUdpProxyNodeNamesListener (POS: 活跃订阅 UDP/QUIC 节点原名只读判定与首加载唤醒) ·
 //         systemPowerGuard::isSystemPowerReady (POS: 全局电源与网络就绪守卫) ·
 //         utils/log::appendAppLog (POS: 应用日志)
 // [OUTPUT] LOST_PIN_REPROBE_DELAY_MS · PIN_ALIGN_INTERVAL_MS · startCursorStablePoolPin · notifyStablePoolUnfixed · pollStablePoolPinNow
@@ -38,7 +38,10 @@ import {
 import { createStablePoolPin, type StablePoolPin } from './cursorStablePoolPin'
 import { isFrequentDeadEvidence } from './cursorStablePoolRetireCore'
 import { mihomoChangeProxy, mihomoGroupDetail } from './mihomoApi'
-import { isUdpProxyNodeName } from './proxyTransportHealthView'
+import {
+  isUdpProxyNodeName,
+  registerUdpProxyNodeNamesListener
+} from './proxyTransportHealthView'
 import { isSystemPowerReady } from './systemPowerGuard'
 
 export { LOST_PIN_REPROBE_DELAY_MS }
@@ -236,6 +239,12 @@ registerCursorHealthSwitchListener((group, toNode) => {
 
 registerCursorEvidenceRefreshListener?.(() => {
   if (isSystemPowerReady()) {
+    void runAlign()
+  }
+})
+
+registerUdpProxyNodeNamesListener?.(() => {
+  if (isSystemPowerReady() && roundSnapshots.size > 0) {
     void runAlign()
   }
 })
