@@ -1,9 +1,12 @@
 // [INPUT] cursor-usage-monitor `/api/state` JSON snapshot · two mihomo `/connections` JSON snapshots sampled ~1s apart
-// [OUTPUT] ACTIVE_SESSION_BULK_DELTA_BYTES · RunningMonitorSession · MihomoConnectionRecord · MihomoConnectionsSnapshot · ActiveConnectionSample · ActiveSessionGateResult · findRunningMonitorSessions · findActiveStreamingConnections · evaluateActiveSessionGate
+// [OUTPUT] ACTIVE_SESSION_AI_MIN_DELTA_BYTES · ACTIVE_SESSION_BULK_DELTA_BYTES · RunningMonitorSession · MihomoConnectionRecord · MihomoConnectionsSnapshot · ActiveConnectionSample · ActiveSessionGateResult · findRunningMonitorSessions · findActiveStreamingConnections · evaluateActiveSessionGate
 // [POS] 升级/安装前「运行会话硬门禁」的纯决策层（零 IO、零时钟）：
 //       1) 精确捕获 Cursor running 会话（ownOutcome.kind === "running"）；
-//       2) 对比 1s 双采样字节增量，仅拦截字节仍在增长的 AI/IDE 活跃流或大流量传输（>=64 KB/s），
-//          放行空闲 HTTP/2 keepalive 与本机回环/后台探针连接，避免误报。
+//       2) 对比 1s 双采样字节增量，仅拦截字节增长达到流式底噪门槛（>=2 KB/s）的 AI/IDE 活跃流或大流量传输（>=64 KB/s），
+//          放行空闲 HTTP/2 / WebSocket keepalive 心跳、遥测（play.googleapis.com）与本机回环/后台探针连接，避免误报。
+
+/** AI/IDE 连接在双采样（~1s）内字节增量至少达到 2 KiB 才视为真实活跃流，过滤 28B–1.2KB 空闲 WebSocket/HTTP2 keepalive 心跳误报。 */
+export const ACTIVE_SESSION_AI_MIN_DELTA_BYTES = 2 * 1024
 
 /** 任意非回环连接在双采样（~1s）内字节增量达到 64 KB 即视为活跃传输，禁止静默停核打断。 */
 export const ACTIVE_SESSION_BULK_DELTA_BYTES = 64 * 1024
@@ -11,7 +14,8 @@ export const ACTIVE_SESSION_BULK_DELTA_BYTES = 64 * 1024
 const AI_HOST_PATTERN =
   /(?:cursor\.sh|cursorapi\.com|anthropic\.com|claude\.ai|openai\.com|chatgpt\.com|googleapis\.com|generativelanguage|githubcopilot\.com|copilot-proxy)/i
 const AI_PROCESS_PATTERN = /(?:^|\b)(?:cursor|agy|antigravity|claude|codex)(?:\b|$)/i
-const LOOPBACK_OR_NOISE_HOST = /^(?:127\.0\.0\.1|localhost|::1|\[::1\]|gstatic\.com|www\.gstatic\.com|myip\.ipip\.net)$/i
+const LOOPBACK_OR_NOISE_HOST =
+  /^(?:127\.0\.0\.1|localhost|::1|\[::1\]|gstatic\.com|www\.gstatic\.com|myip\.ipip\.net|play\.googleapis\.com)$/i
 const SPARKLE_PROBE_RULE = /^__sparkle.*__$/i
 
 export interface RunningMonitorSession {
@@ -119,13 +123,14 @@ export function findRunningMonitorSessions(stateJson: unknown): RunningMonitorSe
 }
 
 /**
- * 对比间隔 ~1s 的两次 mihomo `/connections` 快照，返回字节仍在增长的活跃 AI/IDE 流或大流量传输。
- * 空闲 HTTP/2 keepalive 连接（deltaBytes === 0）一律放行。
+ * 对比间隔 ~1s 的两次 mihomo `/connections` 快照，返回真实增长的活跃 AI/IDE 流（>=2 KB/s）或大流量传输（>=64 KB/s）。
+ * 空闲 HTTP/2 / WebSocket keepalive 心跳（<2 KB/s）、遥测与本机探针一律放行。
  */
 export function findActiveStreamingConnections(
   first: MihomoConnectionsSnapshot | undefined,
   second: MihomoConnectionsSnapshot | undefined,
-  bulkThresholdBytes: number = ACTIVE_SESSION_BULK_DELTA_BYTES
+  bulkThresholdBytes: number = ACTIVE_SESSION_BULK_DELTA_BYTES,
+  aiMinDeltaBytes: number = ACTIVE_SESSION_AI_MIN_DELTA_BYTES
 ): ActiveConnectionSample[] {
   const prevBytes = new Map<string, number>()
   for (const conn of first?.connections ?? []) {
@@ -149,9 +154,9 @@ export function findActiveStreamingConnections(
       continue
     }
     const process = displayProcess(conn)
-    if (host && AI_HOST_PATTERN.test(host)) {
+    if (deltaBytes >= aiMinDeltaBytes && host && AI_HOST_PATTERN.test(host)) {
       active.push({ id: conn.id, process: process || '-', host, deltaBytes, reason: 'ai-stream' })
-    } else if (process && AI_PROCESS_PATTERN.test(process)) {
+    } else if (deltaBytes >= aiMinDeltaBytes && process && AI_PROCESS_PATTERN.test(process)) {
       active.push({ id: conn.id, process, host: host || '-', deltaBytes, reason: 'ai-process' })
     } else if (deltaBytes >= bulkThresholdBytes) {
       active.push({ id: conn.id, process: process || '-', host: host || '-', deltaBytes, reason: 'bulk-transfer' })

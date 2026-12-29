@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict'
-import { spawn } from 'node:child_process'
+import { execFileSync, spawn } from 'node:child_process'
 import { createServer, type Server } from 'node:http'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, it } from 'node:test'
 import {
+  ACTIVE_SESSION_AI_MIN_DELTA_BYTES,
   ACTIVE_SESSION_BULK_DELTA_BYTES,
   evaluateActiveSessionGate,
   findActiveStreamingConnections,
@@ -62,7 +63,7 @@ describe('activeSessionGuardCore', () => {
     )
   })
 
-  it('ignores idle HTTP/2 keepalive and loopback/probe noise while flagging growing AI streams and bulk transfers', () => {
+  it('ignores idle HTTP/2 & WebSocket keepalive heartbeats, play.googleapis.com telemetry, and loopback/probe noise while flagging real AI streams (>=2KB/s) and bulk transfers', () => {
     const sample1 = {
       connections: [
         {
@@ -70,6 +71,24 @@ describe('activeSessionGuardCore', () => {
           upload: 5000,
           download: 9000,
           metadata: { host: 'api2.cursor.sh', process: 'Cursor Helper' }
+        },
+        {
+          id: 'ws-ping-codex',
+          upload: 1000,
+          download: 2000,
+          metadata: { host: 'ws.chatgpt.com', process: 'Codex (Aperitif)' }
+        },
+        {
+          id: 'h2-ping-cursor',
+          upload: 2000,
+          download: 4000,
+          metadata: { host: 'api2geo.cursor.sh', process: 'Cursor Helper (Plugin)' }
+        },
+        {
+          id: 'telemetry-play',
+          upload: 0,
+          download: 0,
+          metadata: { host: 'play.googleapis.com', process: 'agy' }
         },
         {
           id: 'live-ai',
@@ -101,15 +120,24 @@ describe('activeSessionGuardCore', () => {
     const sample2 = {
       connections: [
         { ...sample1.connections[0] },
-        { ...sample1.connections[1], download: 2512 },
-        { ...sample1.connections[2], download: 350 },
-        { ...sample1.connections[3], download: 5000 },
-        { ...sample1.connections[4], download: 1000 + ACTIVE_SESSION_BULK_DELTA_BYTES },
+        { ...sample1.connections[1], download: 2152 }, // +152B idle WS ping -> ignored
+        { ...sample1.connections[2], download: 4517 }, // +517B idle H2 heartbeat -> ignored
+        { ...sample1.connections[3], download: 13242 }, // play.googleapis.com metrics telemetry -> ignored
+        { ...sample1.connections[4], download: 2000 + ACTIVE_SESSION_AI_MIN_DELTA_BYTES + 512 },
+        { ...sample1.connections[5], download: 200 + ACTIVE_SESSION_AI_MIN_DELTA_BYTES },
+        { ...sample1.connections[6], download: 5000 },
+        { ...sample1.connections[7], download: 1000 + ACTIVE_SESSION_BULK_DELTA_BYTES },
         {
           id: 'new-ai',
-          upload: 300,
+          upload: ACTIVE_SESSION_AI_MIN_DELTA_BYTES + 300,
           download: 0,
           metadata: { host: 'api.anthropic.com', process: 'claude' }
+        },
+        {
+          id: 'tiny-new-ping',
+          upload: 58,
+          download: 0,
+          metadata: { host: 'api2.cursor.sh', process: 'Cursor Helper' }
         }
       ]
     }
@@ -129,6 +157,37 @@ describe('activeSessionGuardCore', () => {
       forced: true,
       reasons: []
     })
+  })
+
+  it('sparkle_use_system_rm bypasses Homebrew rm wrappers without interfering with sandbox rm stubs', () => {
+    const loginHomeLib = join(import.meta.dirname, 'lib', 'login-home.sh')
+    const tmp = mkdtempSync(join(tmpdir(), 'sparkle-rm-guard-test-'))
+    try {
+      const stubRm = join(tmp, 'rm')
+      writeFileSync(stubRm, '#!/bin/bash\necho "SANDBOX_STUB_RM:$*"\n')
+      chmodSync(stubRm, 0o755)
+      // 1) Custom sandbox PATH rm stub MUST remain untouched
+      const sandboxOut = execFileSync(
+        '/bin/bash',
+        ['-c', `PATH="${tmp}:/usr/bin:/bin"; source "${loginHomeLib}"; sparkle_use_system_rm; rm -f /nonexistent`],
+        { encoding: 'utf8' }
+      )
+      assert.match(sandboxOut, /SANDBOX_STUB_RM:-f \/nonexistent/)
+
+      // 2) Simulated /opt/homebrew/bin/rm wrapper via PATH (if present on host) resolves to /bin/rm function
+      const hostOut = execFileSync(
+        '/bin/bash',
+        [
+          '-c',
+          `source "${loginHomeLib}"; sparkle_use_system_rm; type -t rm; rm -f "${join(tmp, 'does-not-exist')}"`
+        ],
+        { encoding: 'utf8' }
+      )
+      const resolved = hostOut.trim()
+      assert.ok(resolved === 'function' || resolved === 'file', `unexpected rm type: ${resolved}`)
+    } finally {
+      rmSync(tmp, { recursive: true, force: true })
+    }
   })
 })
 
@@ -196,19 +255,25 @@ describe('active-session-guard.mts CLI & installer integration', () => {
     assert.equal(rBad.code, 1)
     assert.match(rBad.stderr, /unknown argument/)
 
-    // 4. Monitor offline + /connections growing AI stream -> exit 2; idle keepalive -> exit 0
+    // 4. Monitor offline + /connections growing AI stream (>=2KB/s) -> exit 2; tiny keepalive ping (128B) -> exit 0
     monitorRunning = false
-    let growing = true
+    let mode: 'stream' | 'keepalive' | 'idle' = 'stream'
     sockServer = createServer((_req, res) => {
       connTick += 1
       res.writeHead(200, { 'content-type': 'application/json' })
+      const download =
+        mode === 'stream'
+          ? connTick * ACTIVE_SESSION_AI_MIN_DELTA_BYTES
+          : mode === 'keepalive'
+            ? connTick * 128
+            : 1024
       res.end(
         JSON.stringify({
           connections: [
             {
               id: 'ai-1',
               upload: 100,
-              download: growing ? connTick * 1024 : 1024,
+              download,
               metadata: { host: 'api2.cursor.sh', process: 'Cursor Helper' }
             }
           ]
@@ -224,7 +289,12 @@ describe('active-session-guard.mts CLI & installer integration', () => {
     assert.equal(rStream.code, 2)
     assert.match(rStream.stderr, /ai-stream: Cursor Helper -> api2\.cursor\.sh/)
 
-    growing = false
+    mode = 'keepalive'
+    const rKeepalive = await runCli([], offlineEnv)
+    assert.equal(rKeepalive.code, 0)
+    assert.match(rKeepalive.stderr, /PASS/)
+
+    mode = 'idle'
     const rIdle = await runCli([], offlineEnv)
     assert.equal(rIdle.code, 0)
     assert.match(rIdle.stderr, /PASS/)

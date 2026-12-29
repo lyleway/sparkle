@@ -30,6 +30,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 # shellcheck source=lib/login-home.sh
 source "$ROOT/scripts/lib/login-home.sh"
 sparkle_pin_login_home
+sparkle_use_system_rm
 # shellcheck source=lib/install-transaction.sh
 source "$ROOT/scripts/lib/install-transaction.sh"
 # shellcheck source=lib/launchd-agent.sh

@@ -23,6 +23,12 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
+if [[ -f "$ROOT/scripts/lib/login-home.sh" ]]; then
+  # shellcheck source=lib/login-home.sh
+  source "$ROOT/scripts/lib/login-home.sh"
+  sparkle_use_system_rm
+fi
+
 log() { echo "[agent-sparkle-upgrade] $*" >&2; }
 fail() { log "FAIL: $*"; exit 1; }
 

@@ -9,6 +9,10 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
+# shellcheck source=lib/login-home.sh
+source "$ROOT/scripts/lib/login-home.sh"
+sparkle_use_system_rm
+
 fail() { echo "[upgrade-sparkle] FAIL: $*" >&2; exit 1; }
 log() { echo "[upgrade-sparkle] $*" >&2; }
 
@@ -208,8 +212,6 @@ fi
 log "Build OK ($BUILT_VER). Installing..."
 
 # Build keeps the caller's HOME (toolchain lookup); install gates must read the real user home.
-# shellcheck source=lib/login-home.sh
-source "$ROOT/scripts/lib/login-home.sh"
 sparkle_pin_login_home
 
 SPARKLE_LOG_DIR="$HOME/Library/Application Support/sparkle/logs"
