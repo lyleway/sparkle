@@ -277,7 +277,12 @@ async function retireFrequentDeadIncumbent(
     }
     excluded.add(step.node)
     probeState = admitMember(withoutTarget, step.node)
-    planned.push({ target, replacement: step.node, detail: step.detail })
+    planned.push({
+      target,
+      replacement: step.node,
+      detail: step.detail,
+      ...(step.usedUdpFallback ? { usedUdpFallback: true } : {})
+    })
   }
   if (planned.length === 0) {
     return state
@@ -289,9 +294,11 @@ async function retireFrequentDeadIncumbent(
   )
   for (const item of activeDeferred) {
     const label = item.target.reason === 'excess-udp' ? 'excess UDP' : 'degraded'
-    await ports.log(
-      `deferred retiring ${label} member ${item.target.name}: became active during replacement probe`
-    )
+    const reasonText =
+      item.deferReason === 'udp-cap'
+        ? `skipped to respect max UDP seats (${MAX_UDP_POOL_SEATS})`
+        : 'became active during replacement probe'
+    await ports.log(`deferred retiring ${label} member ${item.target.name}: ${reasonText}`)
   }
   if (confirmed.length === 0) {
     return state

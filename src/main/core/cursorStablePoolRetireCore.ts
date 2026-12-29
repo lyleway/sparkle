@@ -2,7 +2,7 @@
 //         cursorProxyGroup::CURSOR_DEDICATED_GROUP_NAMES (POS: Sparkle Cursor 专用组清单) ·
 //         cursorStablePoolCore::MAX_UDP_POOL_SEATS/applyResolvedDomains/countUdpPoolMembers/PoolCandidate/PoolCatalogEntry/PoolLiveness (POS: Cursor 稳定池纯逻辑与 UDP 席位上限) ·
 //         cursorStablePoolState::PoolState (POS: Cursor 稳定池状态)
-// [OUTPUT] INCUMBENT_EVICTION_RELOAD_COOLDOWN_MS · INCUMBENT_EMERGENCY_RELOAD_COOLDOWN_MS · INCUMBENT_HEALTHY_SEAT_FLOOR · DNS_PREFETCH_LIMIT · IncumbentRetireReason · FrequentDeadTarget · PlannedRetireReplacement · RetireConfirmContext · isFrequentDeadEvidence · countHealthyPoolMembers · countExcessUdpMembers · hasEligibleNonUdpReplacement · isEvictionReloadCoolingDown · canAttemptIncumbentRetire · pickFrequentDeadIncumbents · pickExcessUdpIncumbents · selectRetireTargets · splitConfirmedRetirePlans · applyConfirmedRetires · formatFrequentDeadDetail · filterHealthyReplacementCandidates · collectDnsPrefetchNames · applyResolvedDomainsToMap
+// [OUTPUT] INCUMBENT_EVICTION_RELOAD_COOLDOWN_MS · INCUMBENT_EMERGENCY_RELOAD_COOLDOWN_MS · INCUMBENT_HEALTHY_SEAT_FLOOR · DNS_PREFETCH_LIMIT · IncumbentRetireReason · RetireDeferReason · FrequentDeadTarget · PlannedRetireReplacement · DeferredRetireReplacement · RetireConfirmContext · isFrequentDeadEvidence · countHealthyPoolMembers · countExcessUdpMembers · hasEligibleNonUdpReplacement · isEvictionReloadCoolingDown · canAttemptIncumbentRetire · pickFrequentDeadIncumbents · pickExcessUdpIncumbents · selectRetireTargets · splitConfirmedRetirePlans · applyConfirmedRetires · formatFrequentDeadDetail · filterHealthyReplacementCandidates · collectDnsPrefetchNames · applyResolvedDomainsToMap
 // [POS] Cursor 稳定池在位劣化安全淘汰、超标 UDP 受控收敛与按需 DNS 预取的纯决策逻辑：
 //       1) 淘汰与禁入 100% 合一为单一事实源（`isFrequentDeadEvidence(ev) === (ev?.tier === 'bad')`）；
 //       2) 常规（健康席位 ≥ 4 即保底 3 主 + 1 热备且未超 UDP 上限）守 6h 冷却，健康席位 < 4 或存在超标 UDP（且订阅有可用非 UDP 替补）守 1h 紧急冷却；
@@ -244,10 +244,18 @@ export function pickExcessUdpIncumbents(
   return takeTargetsKeepingOneAlive(ranked, liveness, remainingAlive, limit, 'excess-udp')
 }
 
+export type RetireDeferReason = 'became-active' | 'udp-cap'
+
 export interface PlannedRetireReplacement {
   readonly target: FrequentDeadTarget
   readonly replacement: string
   readonly detail: string
+  /** 仅当 `admitNext` 耗尽全部健康非 UDP 候选后显式通过 Tier-3 软 UDP 兜底准入时为 true。 */
+  readonly usedUdpFallback?: boolean
+}
+
+export interface DeferredRetireReplacement extends PlannedRetireReplacement {
+  readonly deferReason: RetireDeferReason
 }
 
 export interface RetireConfirmContext {
@@ -261,15 +269,15 @@ export function splitConfirmedRetirePlans(
   context?: RetireConfirmContext
 ): {
   readonly confirmed: readonly PlannedRetireReplacement[]
-  readonly deferred: readonly PlannedRetireReplacement[]
+  readonly deferred: readonly DeferredRetireReplacement[]
 } {
   const activeSafe: PlannedRetireReplacement[] = []
-  const deferred: PlannedRetireReplacement[] = []
+  const deferred: DeferredRetireReplacement[] = []
   for (const item of planned) {
     if (recheckedProtected && !recheckedProtected.has(item.target.name)) {
       activeSafe.push(item)
     } else {
-      deferred.push(item)
+      deferred.push({ ...item, deferReason: 'became-active' })
     }
   }
   if (!context || activeSafe.length === 0) {
@@ -278,6 +286,10 @@ export function splitConfirmedRetirePlans(
   const isUdp = (name: string): boolean => context.candidateByName.get(name)?.transport === 'udp'
   const netUdpDelta = (item: PlannedRetireReplacement): number =>
     Number(isUdp(item.replacement)) - Number(isUdp(item.target.name))
+  // 若本轮有「清退 UDP 换入 TCP」计划因并发变活跃被跳过，不仅 UDP 配额未释放、其预占的健康 TCP 也已空出，禁止顺延突破 UDP 上限
+  const hadProtectedUdpReduction = deferred.some(
+    (item) => isUdp(item.target.name) && !isUdp(item.replacement)
+  )
   // 先处理净减 UDP 的替换，再处理 UDP 净增替换，确保并发跳过某 UDP 淘汰目标时不会令剩余 UDP 替补突破 MAX_UDP_POOL_SEATS
   const ordered = [...activeSafe].sort((a, b) => netUdpDelta(a) - netUdpDelta(b))
   let runningUdp = countUdpPoolMembers(
@@ -291,11 +303,15 @@ export function splitConfirmedRetirePlans(
     const targetUdp = isUdp(item.target.name)
     const replacementUdp = isUdp(item.replacement)
     const nextUdp = runningUdp - Number(targetUdp) + Number(replacementUdp)
+    const allowTier3Fallback =
+      item.target.reason === 'degraded' &&
+      item.usedUdpFallback === true &&
+      !hadProtectedUdpReduction
     if (
       (item.target.reason === 'excess-udp' && replacementUdp) ||
-      (replacementUdp && !targetUdp && nextUdp > MAX_UDP_POOL_SEATS)
+      (replacementUdp && !targetUdp && nextUdp > MAX_UDP_POOL_SEATS && !allowTier3Fallback)
     ) {
-      deferred.push(item)
+      deferred.push({ ...item, deferReason: 'udp-cap' })
       continue
     }
     runningUdp = nextUdp

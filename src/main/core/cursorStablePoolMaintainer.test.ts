@@ -1660,4 +1660,150 @@ describe('maintainCursorStablePool: real-IP domain deduplication, protocol-agnos
     const memberOnlyOutcome = await run(memberOnlyCircuit)
     assert.equal(memberOnlyOutcome.memory.fillRetryAtMs, 0)
   })
+
+  it('commits Tier-3 UDP fallback retirements when all healthy TCP candidates are exhausted, preserves Invariant 8 on concurrent UDP-reduction skip, reports exact defer reasons, and converges back to TCP once TCP recovers', async () => {
+    // 1) 复现 2026-12-29 线上死锁：池内 5 个空闲 bad TCP + 1 个在位健康 UDP（🇲🇽 墨西哥 01），池外唯一 TCP 探活失败，仅剩 5 个健康 UDP 替补
+    const badTcpEv: NodeEvidence = {
+      tier: 'bad',
+      attempts: 500,
+      failureRate: 0.05,
+      upperBound: 0.07,
+      evictions24h: 2,
+      evictions72h: 2,
+      clientDisconnects24h: 1,
+      clientDisconnects72h: 1
+    }
+    const entries = [
+      entry('新加坡-优化-GPT', 't1.example.com', 'vmess'),
+      entry('🇸🇬 新加坡 02', 't2.example.com', 'anytls'),
+      entry('日本JP-A', 't3.example.com', 'anytls'),
+      entry('🇲🇽 墨西哥 01', 'u1.example.com', 'hysteria2'),
+      entry('🇯🇵 日本 02', 't4.example.com', 'anytls'),
+      entry('日本-优化3', 't5.example.com', 'vmess'),
+      entry('🇦🇺 澳大利亚 01', 't6.example.com', 'trojan'),
+      entry('🇩🇪 德国 01', 'u2.example.com', 'hysteria2'),
+      entry('🇫🇷 法国 01', 'u3.example.com', 'hysteria2'),
+      entry('🇬🇧 英国 01', 'u4.example.com', 'hysteria2'),
+      entry('🇨🇦 加拿大 01', 'u5.example.com', 'hysteria2'),
+      entry('🇳🇱 荷兰 01', 'u6.example.com', 'hysteria2')
+    ]
+    const evidence = new Map<string, NodeEvidence>([
+      ['新加坡-优化-GPT', badTcpEv],
+      ['🇸🇬 新加坡 02', badTcpEv],
+      ['日本JP-A', badTcpEv],
+      ['🇯🇵 日本 02', badTcpEv],
+      ['日本-优化3', badTcpEv]
+    ])
+    const poolStart = markEvictionReload(
+      poolOf(['新加坡-优化-GPT', '🇸🇬 新加坡 02', '日本JP-A', '🇲🇽 墨西哥 01', '🇯🇵 日本 02', '日本-优化3']),
+      START
+    )
+    const world = worldOf({
+      catalog: catalogOf(...entries),
+      ranked: entries.map((e) => e.candidate.name),
+      stored: poolStart,
+      nowMs: START + INCUMBENT_EMERGENCY_RELOAD_COOLDOWN_MS + 1_000,
+      livenessProbe: livenessOf(Object.fromEntries(poolStart.members.map((m) => [m.name, true]))),
+      evidence,
+      protectedMembers: new Set(['🇲🇽 墨西哥 01']),
+      failing: new Set(['🇦🇺 澳大利亚 01'])
+    })
+
+    const out1 = await run(world)
+    assert.equal(out1.changed, true, 'must retire all 5 degraded TCP seats via Tier-3 UDP fallback instead of deadlocking')
+    assert.equal(world.applied.length, 1)
+    assert.equal(membersOf(world).length, 6)
+    assert.ok(membersOf(world).includes('🇲🇽 墨西哥 01'))
+    assert.equal(
+      membersOf(world).filter((n) => evidence.get(n)?.tier === 'bad').length,
+      0,
+      '0 bad seats remain after single emergency reload'
+    )
+    assert.equal(
+      world.logs.some((line) => line.includes('became active during replacement probe')),
+      false,
+      'must not log false became-active reason'
+    )
+
+    // 2) 1 小时后健康 TCP（🇦🇺 澳大利亚 01）恢复，excess-udp 紧急收敛自动将其换入并削减冗余 UDP 席位
+    world.failing.delete('🇦🇺 澳大利亚 01')
+    world.nowMs += INCUMBENT_EMERGENCY_RELOAD_COOLDOWN_MS + 1_000
+    world.livenessProbe = livenessOf(Object.fromEntries(membersOf(world).map((n) => [n, true])))
+    const out2 = await run(world)
+    assert.equal(out2.changed, true)
+    assert.ok(membersOf(world).includes('🇦🇺 澳大利亚 01'), 'excess-udp convergence must reclaim seat for recovered healthy TCP')
+
+    // 3) 混合并发守卫：若同轮「清退 UDP 换入 TCP」因并发变活跃被跳过，即使后续计划标了 usedUdpFallback 也必须拦截并标记 deferReason=udp-cap；excess-udp 永不接受 UDP 替补
+    const candMap = new Map(entries.map((e) => [e.candidate.name, e.candidate]))
+    const hybridState = poolOf(['🇲🇽 墨西哥 01', '新加坡-优化-GPT', '🇸🇬 新加坡 02', '日本JP-A', '🇯🇵 日本 02', '日本-优化3'])
+    const hybrid = splitConfirmedRetirePlans(
+      [
+        {
+          target: { name: '🇲🇽 墨西哥 01', reason: 'degraded', tier: 'bad', evictions24h: 2, evictions72h: 2, clientDisconnects24h: 0, clientDisconnects72h: 0 },
+          replacement: '🇦🇺 澳大利亚 01',
+          detail: 'tcp'
+        },
+        {
+          target: { name: '日本JP-A', reason: 'degraded', tier: 'bad', evictions24h: 2, evictions72h: 2, clientDisconnects24h: 0, clientDisconnects72h: 0 },
+          replacement: '🇩🇪 德国 01',
+          detail: 'udp-tier3',
+          usedUdpFallback: true
+        }
+      ],
+      new Set(['🇲🇽 墨西哥 01']),
+      { state: hybridState, candidateByName: candMap }
+    )
+    assert.deepEqual(hybrid.confirmed, [])
+    assert.equal(hybrid.deferred.length, 2)
+    assert.equal(hybrid.deferred.find((d) => d.target.name === '🇲🇽 墨西哥 01')?.deferReason, 'became-active')
+    assert.equal(hybrid.deferred.find((d) => d.target.name === '日本JP-A')?.deferReason, 'udp-cap')
+
+    // 4) excess-udp 严禁拿 UDP 顶替（即使误传 usedUdpFallback: true），且正确记录 udp-cap 原因
+    const excessReject = splitConfirmedRetirePlans(
+      [
+        {
+          target: { name: '🇲🇽 墨西哥 01', reason: 'excess-udp', tier: 'unknown', evictions24h: 0, evictions72h: 0, clientDisconnects24h: 0, clientDisconnects72h: 0 },
+          replacement: '🇩🇪 德国 01',
+          detail: 'udp',
+          usedUdpFallback: true
+        }
+      ],
+      new Set(),
+      { state: hybridState, candidateByName: candMap }
+    )
+    assert.deepEqual(excessReject.confirmed, [])
+    assert.equal(excessReject.deferred[0]?.deferReason, 'udp-cap')
+
+    // 5) 端到端验证：当 U1 在探活期间临时变活跃被跳过，retireFrequentDeadIncumbent 对顺延 UDP 计划准确打印 udp-cap 日志而非误报 became active
+    const e2eCatalog = catalogOf(
+      entry('U1', 'u1.example.com', 'hysteria2'),
+      entry('T1', 't1.example.com', 'trojan'),
+      entry('T2', 't2.example.com', 'trojan'),
+      entry('T3', 't3.example.com', 'trojan'),
+      entry('T4', 't4.example.com', 'trojan'),
+      entry('T5', 't5.example.com', 'trojan'),
+      entry('T6', 't6.example.com', 'trojan'),
+      entry('U2', 'u2.example.com', 'hysteria2')
+    )
+    let protectReadCount = 0
+    const e2eWorld = worldOf({
+      catalog: e2eCatalog,
+      ranked: ['T6', 'U2'],
+      stored: markEvictionReload(poolOf(['T1', 'T2', 'T3', 'T4', 'T5', 'U1']), START),
+      nowMs: START + INCUMBENT_EVICTION_RELOAD_COOLDOWN_MS + 1_000,
+      livenessProbe: livenessOf({ U1: true, T1: true, T2: true, T3: true, T4: true, T5: true }),
+      evidence: new Map<string, NodeEvidence>([
+        ['U1', badTcpEv],
+        ['T1', badTcpEv]
+      ]),
+      protectedMembers: () => {
+        protectReadCount += 1
+        return protectReadCount === 1 ? new Set<string>() : new Set<string>(['U1'])
+      }
+    })
+    const e2eOut = await run(e2eWorld)
+    assert.equal(e2eOut.changed, false)
+    assert.ok(e2eWorld.logs.some((l) => l.includes('U1: became active during replacement probe')))
+    assert.ok(e2eWorld.logs.some((l) => l.includes('T1: skipped to respect max UDP seats (1)')))
+  })
 })

@@ -26,7 +26,13 @@ const FILL_RETRY_COOLDOWN_MS = 2 * 60 * 60 * 1000
 const FILL_EMPTY_RETRY_COOLDOWN_MS = 10 * 60 * 1000
 
 export type AdmitStep =
-  | { readonly kind: 'admitted'; readonly node: string; readonly detail: string; readonly state: PoolState }
+  | {
+      readonly kind: 'admitted'
+      readonly node: string
+      readonly detail: string
+      readonly state: PoolState
+      readonly usedUdpFallback?: boolean
+    }
   | { readonly kind: 'exhausted' }
   | { readonly kind: 'empty' }
   | { readonly kind: 'circuit-blocked' }
@@ -135,7 +141,8 @@ async function runBatchedPass(
           kind: 'admitted',
           node: outcome.node,
           detail: outcome.detail,
-          state: admitMember(state, outcome.node)
+          state: admitMember(state, outcome.node),
+          ...(params.relaxUdp ? { usedUdpFallback: true } : {})
         },
         walked,
         consumed
