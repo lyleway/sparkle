@@ -1,8 +1,8 @@
 // [INPUT] 无外部模块依赖（纯数据结构与反序列化校验）
 // [OUTPUT] EVIDENCE_LEDGER_VERSION · NodeTally · DialBurstState · RouteHistoryEntry · RecentClientDisconnect · GroupLastRoute · ActivePoolPin · PendingConfirmedDead · PendingProbeEviction · ScanPosition · EvidenceLedger · emptyEvidenceLedger · parseEvidenceLedger
-// [POS] 节点稳定度台账的数据结构、空台账构造与落盘反序列化校验（v19：纯时间戳 `poolEvictions` 统一真实断连/故障损失口径，新增全系统代理传输层宕机与稳定池 3 轮连死踢出合并表 `outageEpisodes`，叠加滞留老连接 `bornAtMs` 防同事故双记、按组切叶历史 `routeHistory` 与纯探针零记账），供 cursorNodeEvidenceCore、cursorNodeEvidenceEviction、cursorNodeEvidenceDisconnect、cursorNodeEvidenceRoute 与 cursorNodeEvidenceScore 共用。
+// [POS] 节点稳定度台账的数据结构、空台账构造与落盘反序列化校验（v20：新增 `disconnect diag` 非单节点故障免责回滚并自动从近 21 天日志无损重算；保留纯时间戳 `poolEvictions` 统一真实断连/故障损失口径、全系统代理传输层宕机与稳定池 3 轮连死踢出合并表 `outageEpisodes`、滞留老连接 `bornAtMs` 防同事故双记、按组切叶历史 `routeHistory` 与纯探针零记账），供 cursorNodeEvidenceCore、cursorNodeEvidenceEviction、cursorNodeEvidenceDisconnect、cursorNodeEvidenceRoute 与 cursorNodeEvidenceScore 共用。
 
-export const EVIDENCE_LEDGER_VERSION = 19
+export const EVIDENCE_LEDGER_VERSION = 20
 
 export type NodeTally = [routed: number, failed: number, evictions: number]
 export type DialBurstState = [bucket: number, count: number]

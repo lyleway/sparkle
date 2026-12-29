@@ -760,4 +760,152 @@ describe('Cursor stable pool cross-module golden invariants', () => {
     assert.equal(suppressed.episodeTriggered, undefined)
     assert.equal(suppressed.hostCircuitOpened, undefined)
   })
+
+  it('Invariant 10: disconnect diag node=alive spares healthy TCP veterans, clean zero-loss TCP always beats untested UDP, and drifted 5-UDP pools converge back to 5 TCP + 1 UDP with 3/3 groups on distinct TCP', async () => {
+    // 1) 底线 2：实盘 2026-12-28 日本-优化3 被 +42.7s disconnect diag node=alive 实测免责，绝不冤判 bad
+    const ledger = emptyEvidenceLedger()
+    const win = openEventWindow(ledger, NOW)
+    const dayKey = new Date(NOW).toISOString().slice(0, 10)
+    const oldDayKey = new Date(NOW - 5 * DAY).toISOString().slice(0, 10)
+    // 近 3 天零故障，仅 5 天前有少量历史拨号失败（还原实盘 14 个零 72h 实损干净老牌 TCP 被误排成 Bucket 3 的真实场景）
+    ledger.days[oldDayKey] = {
+      '新加坡-优化3': [2440, 10, 0], // 0.41% 失败率（Bucket 3 干净 TCP）
+      '美国USLA-A': [930, 10, 0], // 1.06% 失败率（Bucket 3 干净 TCP）
+      '加拿大-优化2': [209, 3, 0], // 1.42% 失败率（Bucket 3 干净 TCP）
+      '韩国 02': [288, 7, 0], // 2.37% 失败率（Bucket 3 干净 TCP）
+      '坏Bucket3-高失败': [100, 12, 0] // 非 bad（>3 天前）但 10.7% 失败率 > 5%，绝不放行
+    }
+    ledger.days[dayKey] = {
+      '日本-优化3': [5800, 12, 0],
+      '坏Bucket3-有宕机': [2000, 0, 0] // 有 1 次 72h 宕机，绝不放行
+    }
+    ledger.outageEpisodes['坏Bucket3-有宕机'] = [NOW - 2 * 60 * 60_000]
+    const d1 = NOW - 6 * 60 * 60_000
+    const d2 = NOW - 2 * 60 * 60_000
+    for (const ev of [
+      { kind: 'route' as const, atMs: d1 - 60_000, group: CURSOR_DEDICATED_GROUP_NAME, leaf: poolNodeNameOf('日本-优化3') },
+      { kind: 'client-disconnect' as const, atMs: d1, group: CURSOR_DEDICATED_GROUP_NAME },
+      parseCursorAppLogLine(`${new Date(d1 + 42_709).toISOString()} [CursorStablePool]: [🎯 Cursor 主专用] disconnect diag on 日本-优化3: node=alive peer=none`)!,
+      { kind: 'route' as const, atMs: d2 - 60_000, group: CURSOR_DEDICATED_GROUP_NAME, leaf: poolNodeNameOf('日本-优化3') },
+      { kind: 'client-disconnect' as const, atMs: d2, group: CURSOR_DEDICATED_GROUP_NAME },
+      parseCursorAppLogLine(`${new Date(d2 + 18_000).toISOString()} [CursorStablePool]: [🎯 Cursor 主专用] disconnect diag on 日本-优化3: node=failed peer=failed`)!
+    ]) {
+      recordCursorLogEvent(ledger, ev, win)
+    }
+    const evidence = scoreNodeEvidence(ledger, NOW)
+    assert.notEqual(evidence.get('日本-优化3')?.tier, 'bad', 'exonerated 日本-优化3 must not be banned as bad')
+    assert.equal(evidence.get('日本-优化3')?.clientDisconnects24h, 0)
+    assert.equal(evidence.get('坏Bucket3-高失败')?.tier, 'unknown', 'old >5% node must be non-bad yet still rejected by fallback gate')
+    assert.equal(evidence.get('坏Bucket3-有宕机')?.tier, 'unknown', 'single-outage node must be non-bad yet still rejected by fallback gate')
+
+    // 2) 底线 3：当前 1 TCP + 5 UDP 漂移池（含 2 组正在 UDP 上）遇到 4 个干净 Bucket-3 TCP + 19 个未测 UDP 时，
+    //    先 1 轮把全部 3 个空闲超标 UDP 换成干净 TCP（绝不放行高失败或有宕机 Bucket 3），Pin 立即把 3/3 组无损迁回 TCP，
+    //    再 1 轮把最后 1 个超标 UDP 收敛至 5 TCP + 1 尾部 UDP
+    const catalog = catalogOf(
+      entry('美国LA-优化3-GPT', 't1.alpha.net', 'vmess'),
+      entry('新加坡-优化3', 't2.beta.net', 'vmess'),
+      entry('美国USLA-A', 't3.gamma.net', 'anytls'),
+      entry('加拿大-优化2', 't4.delta.net', 'vmess'),
+      entry('韩国 02', 't5.epsilon.net', 'anytls'),
+      entry('坏Bucket3-高失败', 'tbad1.zeta.net', 'vmess'),
+      entry('坏Bucket3-有宕机', 'tbad2.eta.net', 'vmess'),
+      entry('墨西哥 01', 'u1.theta.net', 'hysteria2'),
+      entry('新加坡 01', 'u2.iota.net', 'hysteria2'),
+      entry('新加坡SG-HY2', 'u3.kappa.net', 'hysteria2'),
+      entry('越南 01', 'u4.lambda.net', 'hysteria2'),
+      entry('美国 01', 'u5.mu.net', 'hysteria2'),
+      entry('未测UDP-6', 'u6.nu.net', 'hysteria2')
+    )
+    const byName = new Map(catalog.entries.map((item) => [item.candidate.name, item.candidate]))
+    const isUdpOrig = (name: string): boolean => byName.get(name)?.transport === 'udp'
+    const udpCountOf = (names: readonly string[]): number =>
+      countUdpPoolMembers(names.flatMap((n) => (byName.has(n) ? [byName.get(n)!] : [])))
+
+    const groupPins: Record<string, string> = {
+      [CURSOR_DEDICATED_GROUP_NAME]: poolNodeNameOf('墨西哥 01'),
+      [CURSOR_LATEST_DEDICATED_GROUP_NAME]: poolNodeNameOf('美国LA-优化3-GPT'),
+      [CURSOR_3_DEDICATED_GROUP_NAME]: poolNodeNameOf('新加坡SG-HY2')
+    }
+    const world = worldOf({
+      catalog,
+      ranked: [
+        '未测UDP-6',
+        '坏Bucket3-有宕机',
+        '新加坡-优化3',
+        '美国USLA-A',
+        '加拿大-优化2',
+        '韩国 02',
+        '坏Bucket3-高失败'
+      ],
+      stored: markEvictionReload(
+        poolOf(['美国LA-优化3-GPT', '新加坡 01', '新加坡SG-HY2', '墨西哥 01', '越南 01', '美国 01']),
+        START
+      ),
+      nowMs: START + INCUMBENT_EMERGENCY_RELOAD_COOLDOWN_MS + 1_000,
+      livenessProbe: livenessOf({
+        '美国LA-优化3-GPT': true,
+        '新加坡 01': true,
+        '新加坡SG-HY2': true,
+        '墨西哥 01': true,
+        '越南 01': true,
+        '美国 01': true
+      }),
+      evidence,
+      protectedMembers: () => {
+        const set = new Set<string>()
+        for (const pin of Object.values(groupPins)) {
+          const orig = originalNodeNameOf(pin)
+          if (orig) set.add(orig)
+        }
+        return set
+      }
+    })
+
+    // Tick 1：清退 3 个未占用超标 UDP → 换入 3 个干净 TCP → 池变为 4 TCP + 2 UDP
+    const tick1 = await run(world)
+    assert.equal(tick1.changed, true)
+    assert.equal(udpCountOf(membersOf(world)), 2)
+    assert.equal(membersOf(world).includes('坏Bucket3-高失败'), false)
+    assert.equal(membersOf(world).includes('坏Bucket3-有宕机'), false)
+
+    // 重载后 Pin 立即把停留在 UDP 上的 2 个组无损迁入刚入池的空闲 TCP → 3/3 组全在互异 TCP 上
+    const snaps: GroupPinSnapshot[] = CURSOR_DEDICATED_GROUP_NAMES.map((group) => ({
+      group,
+      fixed: groupPins[group],
+      all: membersOf(world).map(poolNodeNameOf)
+    }))
+    const moves = planCursorPoolPinDedup(snaps, () => true, evidence, {
+      isUdp: (poolNode) => isUdpOrig(originalNodeNameOf(poolNode) ?? poolNode)
+    })
+    assert.equal(moves.length, 2, 'both UDP-seated groups must immediately migrate onto unoccupied TCP')
+    for (const m of moves) {
+      assert.equal(m.reason, 'prefer-tcp')
+      groupPins[m.group] = m.to
+    }
+    assert.equal(new Set(Object.values(groupPins)).size, 3)
+    for (const pin of Object.values(groupPins)) {
+      assert.equal(isUdpOrig(originalNodeNameOf(pin) ?? pin), false, `${pin} must be TCP`)
+    }
+
+    // Tick 2（1h 后）：两个 UDP 均已释放保护 → 收敛最后 1 个超标 UDP → 最终稳态 5 TCP + 1 尾部 UDP
+    world.nowMs += INCUMBENT_EMERGENCY_RELOAD_COOLDOWN_MS + 1_000
+    world.livenessProbe = livenessOf(Object.fromEntries(membersOf(world).map((n) => [n, true])))
+    const tick2 = await run(world)
+    assert.equal(tick2.changed, true)
+    assert.equal(udpCountOf(membersOf(world)), MAX_UDP_POOL_SEATS)
+    assert.equal(membersOf(world).length, 6)
+    const injectedProfile = {
+      proxies: [],
+      'proxy-groups': CURSOR_DEDICATED_GROUP_NAMES.map((name) => ({ name, type: 'select', proxies: ['DIRECT'] }))
+    } as unknown as MihomoConfig
+    injectCursorStablePool(
+      injectedProfile,
+      membersOf(world).map((name) => catalog.entries.find((e) => e.candidate.name === name)!.record)
+    )
+    const finalGroups = injectedProfile['proxy-groups'] as Array<{ name: string; proxies: string[] }>
+    for (const g of finalGroups) {
+      assert.equal(isUdpOrig(originalNodeNameOf(g.proxies[5]) ?? ''), true, `${g.name} must keep the single UDP strictly at tail [5]`)
+      assert.ok(g.proxies.slice(0, 5).every((n) => !isUdpOrig(originalNodeNameOf(n) ?? '')))
+    }
+  })
 })

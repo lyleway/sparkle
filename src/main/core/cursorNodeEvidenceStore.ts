@@ -78,7 +78,8 @@ const EVENT_KIND_ORDER: Readonly<Record<CursorLogEvent['kind'], number>> = {
   'client-disconnect': 3,
   'pool-pin': 4,
   'pool-eviction': 5,
-  'pool-dead-eviction': 5
+  'pool-dead-eviction': 5,
+  'pool-disconnect-diag': 5
 }
 
 /** 首次访问时从磁盘载入，之后以内存为准。 */

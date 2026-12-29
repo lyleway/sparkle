@@ -2,11 +2,11 @@
 //         cursorProxyGroup::CURSOR_DEDICATED_GROUP_NAMES (POS: Sparkle Cursor 专用组清单) ·
 //         cursorStablePoolCore::MAX_UDP_POOL_SEATS/applyResolvedDomains/countUdpPoolMembers/PoolCandidate/PoolCatalogEntry/PoolLiveness (POS: Cursor 稳定池纯逻辑与 UDP 席位上限) ·
 //         cursorStablePoolState::PoolState (POS: Cursor 稳定池状态)
-// [OUTPUT] INCUMBENT_EVICTION_RELOAD_COOLDOWN_MS · INCUMBENT_EMERGENCY_RELOAD_COOLDOWN_MS · INCUMBENT_HEALTHY_SEAT_FLOOR · DNS_PREFETCH_LIMIT · IncumbentRetireReason · RetireDeferReason · FrequentDeadTarget · PlannedRetireReplacement · DeferredRetireReplacement · RetireConfirmContext · isFrequentDeadEvidence · countHealthyPoolMembers · countExcessUdpMembers · hasEligibleNonUdpReplacement · isEvictionReloadCoolingDown · canAttemptIncumbentRetire · pickFrequentDeadIncumbents · pickExcessUdpIncumbents · selectRetireTargets · splitConfirmedRetirePlans · applyConfirmedRetires · formatFrequentDeadDetail · filterHealthyReplacementCandidates · collectDnsPrefetchNames · applyResolvedDomainsToMap
+// [OUTPUT] INCUMBENT_EVICTION_RELOAD_COOLDOWN_MS · INCUMBENT_EMERGENCY_RELOAD_COOLDOWN_MS · INCUMBENT_HEALTHY_SEAT_FLOOR · DNS_PREFETCH_LIMIT · MAX_TCP_FALLBACK_FAILURE_RATE · IncumbentRetireReason · RetireDeferReason · FrequentDeadTarget · PlannedRetireReplacement · DeferredRetireReplacement · RetireConfirmContext · isFrequentDeadEvidence · isCleanFallbackTcpEvidence · countHealthyPoolMembers · countExcessUdpMembers · hasEligibleNonUdpReplacement · isEvictionReloadCoolingDown · canAttemptIncumbentRetire · pickFrequentDeadIncumbents · pickExcessUdpIncumbents · selectRetireTargets · splitConfirmedRetirePlans · applyConfirmedRetires · formatFrequentDeadDetail · filterHealthyReplacementCandidates · filterCleanFallbackTcpCandidates · collectDnsPrefetchNames · applyResolvedDomainsToMap
 // [POS] Cursor 稳定池在位劣化安全淘汰、超标 UDP 受控收敛与按需 DNS 预取的纯决策逻辑：
 //       1) 淘汰与禁入 100% 合一为单一事实源（`isFrequentDeadEvidence(ev) === (ev?.tier === 'bad')`）；
 //       2) 常规（健康席位 ≥ 4 即保底 3 主 + 1 热备且未超 UDP 上限）守 6h 冷却，健康席位 < 4 或存在超标 UDP（且订阅有可用非 UDP 替补）守 1h 紧急冷却；
-//       3) 冷却一到，单次重载整批清退全部未受在位选路保护的 `bad` 席位与超标 UDP 席位（至少保底 1 个存活成员，提交前二次复核选路与 UDP 上限单调性），仅允许 Bucket 0/1/2 优质或未测候选作为替补防拿烂换烂。
+//       3) 冷却一到，单次重载整批清退全部未受在位选路保护的 `bad` 席位与超标 UDP 席位（至少保底 1 个存活成员，提交前二次复核选路与 UDP 上限单调性），替补严格遵循「Bucket 0/1/2 TCP → 72h 零实损零宕机非 bad 且失败率 ≤ 5% 的老牌 TCP → 至多 1 席 Bucket 0/1/2 UDP → 全订阅无可用 TCP 才应急 UDP」，杜绝未测 UDP 挤掉零断连健康 TCP，同时对含 72h 实损/宕机或高失败率 Bucket 3 节点继续严格拒收防拿烂换烂。
 
 import { isHealthyReplacementEvidence, type NodeEvidence } from './cursorNodeEvidenceCore'
 import { CURSOR_DEDICATED_GROUP_NAMES } from './cursorProxyGroup'
@@ -38,6 +38,9 @@ export const INCUMBENT_HEALTHY_SEAT_FLOOR = CURSOR_DEDICATED_GROUP_NAMES.length 
 /** 单轮按需解析真实 IP 故障域时预取的排名前 N 候选上限（控制 DNS 并发规模）。 */
 export const DNS_PREFETCH_LIMIT = 24
 
+/** 当 Bucket 0/1/2 TCP 耗尽时，允许作为 TCP 兜底替补（严格优先于 UDP）的近 72h 零实损零宕机非 `bad` TCP 长期失败率上限（5%）。 */
+export const MAX_TCP_FALLBACK_FAILURE_RATE = 0.05
+
 export type IncumbentRetireReason = 'degraded' | 'excess-udp'
 
 export interface FrequentDeadTarget {
@@ -55,6 +58,14 @@ export function isFrequentDeadEvidence(ev: NodeEvidence | undefined): boolean {
   return ev?.tier === 'bad'
 }
 
+/** 近 72h 零实损、零宕机波段、非 `bad` 且长期失败率 ≤ 5% 的干净老牌 TCP 兜底候选（Bucket 0/1/2 TCP 耗尽时优先于任意 UDP）。 */
+export function isCleanFallbackTcpEvidence(ev: NodeEvidence | undefined): boolean {
+  if (!ev) return true
+  if (ev.tier === 'bad') return false
+  const losses72h = (ev.evictions72h ?? 0) + (ev.clientDisconnects72h ?? 0)
+  return losses72h === 0 && (ev.outages72h ?? 0) === 0 && ev.failureRate <= MAX_TCP_FALLBACK_FAILURE_RATE
+}
+
 /** 统计当前稳定池中未达到确凿劣化门槛的健康席位数（与实时防撞/自愈复用同一 `isFrequentDeadEvidence` 口径）。 */
 export function countHealthyPoolMembers(
   state: PoolState,
@@ -68,17 +79,15 @@ export function countExcessUdpMembers(
   state: PoolState,
   candidateByName?: ReadonlyMap<string, PoolCandidate>
 ): number {
-  if (!candidateByName) {
-    return 0
-  }
-  const members = state.members.flatMap((member) => {
-    const candidate = candidateByName.get(member.name)
-    return candidate ? [candidate] : []
+  if (!candidateByName) return 0
+  const members = state.members.flatMap((m) => {
+    const c = candidateByName.get(m.name)
+    return c ? [c] : []
   })
   return Math.max(0, countUdpPoolMembers(members) - MAX_UDP_POOL_SEATS)
 }
 
-/** 判断订阅池外是否存在未在冷却中且属于 Bucket 0/1/2 的非 UDP 替补候选（纯 UDP 订阅直接跳过超标 UDP 收敛，零探测零噪音）。 */
+/** 判断订阅池外是否存在未在冷却中且属于 Bucket 0/1/2 或近 72h 零实损零宕机干净兜底的非 UDP 替补候选（纯 UDP 订阅直接跳过超标 UDP 收敛，零探测零噪音）。 */
 export function hasEligibleNonUdpReplacement(
   state: PoolState,
   evidence: ReadonlyMap<string, NodeEvidence>,
@@ -89,11 +98,12 @@ export function hasEligibleNonUdpReplacement(
   }
   const memberNames = new Set(state.members.map((member) => member.name))
   for (const candidate of candidateByName.values()) {
+    const ev = evidence.get(candidate.name)
     if (
       candidate.transport !== 'udp' &&
       !memberNames.has(candidate.name) &&
       !(candidate.name in state.retiredAtMs) &&
-      isHealthyReplacementEvidence(evidence.get(candidate.name))
+      (isHealthyReplacementEvidence(ev) || isCleanFallbackTcpEvidence(ev))
     ) {
       return true
     }
@@ -416,12 +426,24 @@ export function selectRetireTargets(
   return [...degraded, ...excessTargets]
 }
 
-/** 在位安全淘汰仅允许换入 Bucket 0/1/2 的优质或未测候选，杜绝拿另一个 Bucket 3 劣化节点顶替。 */
+/** 在位安全淘汰优先换入 Bucket 0/1/2 的优质或未测候选。 */
 export function filterHealthyReplacementCandidates(
   ranked: readonly PoolCandidate[],
   evidence: ReadonlyMap<string, NodeEvidence>
 ): PoolCandidate[] {
   return ranked.filter((candidate) => isHealthyReplacementEvidence(evidence.get(candidate.name)))
+}
+
+/** 筛出未进入 Bucket 0/1/2、但近 72h 零实损零宕机且长期失败率 ≤ 5% 的干净非 UDP（TCP）兜底候选（严格排在任意 UDP 之前）。 */
+export function filterCleanFallbackTcpCandidates(
+  ranked: readonly PoolCandidate[],
+  evidence: ReadonlyMap<string, NodeEvidence>
+): PoolCandidate[] {
+  return ranked.filter((candidate) => {
+    if (candidate.transport === 'udp') return false
+    const ev = evidence.get(candidate.name)
+    return !isHealthyReplacementEvidence(ev) && isCleanFallbackTcpEvidence(ev)
+  })
 }
 
 /** 收集本轮需要解析真实公网 IP 的节点名（当前池成员 + 排名前 N 候选；UDP 已达上限时优先预解析非 UDP 候选避免配额被 UDP 占满）。 */

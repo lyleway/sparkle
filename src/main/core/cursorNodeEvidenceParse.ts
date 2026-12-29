@@ -2,8 +2,8 @@
 //         cursorRuleInjection::isCursorTrafficHost (POS: Cursor 域名判定唯一出处) ·
 //         proxyTransportOutageCore::extractProxyDialErrorNode/parseProxyTransportDialError/ProxyEndpointIndex/ProxyTransportDialObservation (POS: 全系统代理端点精准归因与传输层建连失败解析) ·
 //         tcpDialFailureCore::isLocalNetworkFailure/isLocalIpv4NetworkDown/isNonNodeDialFailure (POS: 本机断网、IPv4 断网与非节点失败判定唯一出处)
-// [OUTPUT] RouteEvent · FailureEvent · TransportDialFailureEvent · StartupEvent · LocalNetworkDownEvent · ClientDisconnectEvent · ClientTurnStartEvent · ClientLogParseOptions · MoltenLogParseOptions · PoolPinEvent · PoolEvictionEvent · PoolDeadEvictionEvent · CursorLogEvent · parseCursorLogLine · parseCursorClientTurnStartLine · parseCursorClientLogLine · parseCursorMoltenLogLine · extractMoltenDaemonLogPaths · parseCursorAppLogLine
-// [POS] 节点稳定度台账的日志解析入口：解析 mihomo 核心日志（Cursor 路由/端点优先归因的拨号失败/全系统代理传输层失败/本机 IPv4 断网/内核启动）与 Sparkle `app-*.log` 稳定池钉住/强换/3 轮探活死亡踢出记录，
+// [OUTPUT] RouteEvent · FailureEvent · TransportDialFailureEvent · StartupEvent · LocalNetworkDownEvent · ClientDisconnectEvent · ClientTurnStartEvent · ClientLogParseOptions · MoltenLogParseOptions · PoolPinEvent · PoolEvictionEvent · PoolDeadEvictionEvent · PoolDisconnectDiagEvent · CursorLogEvent · parseCursorLogLine · parseCursorClientTurnStartLine · parseCursorClientLogLine · parseCursorMoltenLogLine · extractMoltenDaemonLogPaths · parseCursorAppLogLine
+// [POS] 节点稳定度台账的日志解析入口：解析 mihomo 核心日志（Cursor 路由/端点优先归因的拨号失败/全系统代理传输层失败/本机 IPv4 断网/内核启动）与 Sparkle `app-*.log` 稳定池钉住/强换/3 轮探活死亡踢出/孤立断连实测诊断记录，
 //       并统一转出 `cursorClientLogParse` 的 Cursor 客户端与 Molten 引擎断连/起始时刻解析函数。纯函数，不碰 IO。
 
 import {
@@ -108,6 +108,16 @@ export interface PoolDeadEvictionEvent {
   readonly nodes: readonly string[]
 }
 
+/** 稳定池孤立单次断连的 1-shot 双探针实测诊断结果：当 `nodeAlive=true` 或 `peerAlive=false` 时证明非单节点故障，离线台账据此免责回滚。 */
+export interface PoolDisconnectDiagEvent {
+  readonly kind: 'pool-disconnect-diag'
+  readonly atMs: number
+  readonly node: string
+  readonly group?: string
+  readonly nodeAlive: boolean
+  readonly peerAlive?: boolean
+}
+
 export type CursorLogEvent =
   | RouteEvent
   | FailureEvent
@@ -118,6 +128,7 @@ export type CursorLogEvent =
   | PoolPinEvent
   | PoolEvictionEvent
   | PoolDeadEvictionEvent
+  | PoolDisconnectDiagEvent
 
 const LOG_TIME_PREFIX = /^time="([^"]+)" /
 /** 内核启动 / 配置初始加载标记：启动后 60 秒宽限窗内的拨号失败属于重启或装包冲击，不记到节点头上。 */
@@ -221,12 +232,13 @@ const REBALANCED_PIN =
   /^rebalanced (.+?) -> (.+) \((?:avoid shared node|evacuate degraded node|prefer tcp over udp)\)$/
 const JITTER_SWITCH_PIN = /^switched (.+?) -> (.+) \(cross-group jitter; short quarantine\)$/
 const DEAD_STRIKE_EVICTION = /^evicted (.+) \(judged dead for \d+ consecutive rounds\)$/
+const DISCONNECT_DIAG = /^disconnect diag on (.+?): node=(alive|failed) peer=(alive|failed|none)$/
 const PLAIN_PIN = /^pinned (.+)$/
 
-/** 解析 Sparkle `app-*.log` 中的稳定池钉住起算、强制换出与 3 轮连死踢出事件（兼容单组旧行与 `[<group>]` 多组行），纯只读重放不额外写盘。 */
+/** 解析 Sparkle `app-*.log` 中的稳定池钉住起算、强制换出、3 轮连死踢出与孤立断连诊断事件（兼容单组旧行与 `[<group>]` 多组行），纯只读重放不额外写盘。 */
 export function parseCursorAppLogLine(
   line: string
-): PoolPinEvent | PoolEvictionEvent | PoolDeadEvictionEvent | undefined {
+): PoolPinEvent | PoolEvictionEvent | PoolDeadEvictionEvent | PoolDisconnectDiagEvent | undefined {
   if (!line.includes('[CursorStablePool]: ')) {
     return undefined
   }
@@ -318,6 +330,22 @@ export function parseCursorAppLogLine(
       .map((item) => item.trim())
       .filter((item) => item.length > 0)
     return nodes.length > 0 ? { kind: 'pool-dead-eviction', atMs, nodes } : undefined
+  }
+  const diag = DISCONNECT_DIAG.exec(body)
+  if (diag) {
+    const node = diag[1].trim()
+    if (!node) {
+      return undefined
+    }
+    const peerRaw = diag[3]
+    return {
+      kind: 'pool-disconnect-diag',
+      atMs,
+      node,
+      ...groupField,
+      nodeAlive: diag[2] === 'alive',
+      ...(peerRaw === 'none' ? {} : { peerAlive: peerRaw === 'alive' })
+    }
   }
   const plainPin = PLAIN_PIN.exec(body)?.[1]?.trim()
   return plainPin ? { kind: 'pool-pin', atMs, node: plainPin, ...groupField } : undefined

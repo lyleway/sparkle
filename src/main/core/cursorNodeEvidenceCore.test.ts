@@ -9,10 +9,15 @@ import {
   CONNECTION_BIRTH_SWITCH_MARGIN_MS,
   CORRELATED_DISCONNECT_WINDOW_MS,
   DIAL_BURST_CAP_PER_WINDOW,
+  DISCONNECT_DIAG_EXONERATE_WINDOW_MS,
   emptyEvidenceLedger,
+  EVICTION_CORROBORATION_WINDOW_MS,
   EVICTION_FAILURE_WEIGHT,
+  EVICTION_RETENTION_MS,
+  GOOD_MAX_FAILURE_RATE,
   hasActiveBurstBan,
   isHealthyReplacementEvidence,
+  isOutageDegradedEvidence,
   isSolidEvidence,
   LOCAL_NETWORK_GRACE_MS,
   LOSS_WINDOW_24H_MS,
@@ -28,11 +33,12 @@ import {
   SAME_NODE_REPIN_FALSE_EVICTION_MS,
   scoreNodeEvidence,
   SINGLE_FAILURE_BUCKET2_MAX_RATE,
+  SOLID_MAX_LOSSES_72H,
   type EventWindow,
   type EvidenceLedger,
   type NodeEvidence
 } from './cursorNodeEvidenceCore'
-import type { CursorLogEvent } from './cursorNodeEvidenceParse'
+import { parseCursorAppLogLine, type CursorLogEvent } from './cursorNodeEvidenceParse'
 import {
   getGroupLastSwitchAtMs,
   isImmediatePreviousRouteLeaf,
@@ -884,6 +890,12 @@ describe('rankByEvidence', () => {
 describe('parseEvidenceLedger', () => {
   it('accepts what the ledger itself produces', () => {
     assert.equal(CORRELATED_DISCONNECT_WINDOW_MS, 60_000)
+    assert.equal(DISCONNECT_DIAG_EXONERATE_WINDOW_MS, 60_000)
+    assert.equal(EVICTION_CORROBORATION_WINDOW_MS, 60_000)
+    assert.equal(EVICTION_RETENTION_MS, 3 * DAY)
+    assert.equal(GOOD_MAX_FAILURE_RATE, 0.005)
+    assert.equal(SOLID_MAX_LOSSES_72H, 1)
+    assert.equal(isOutageDegradedEvidence(undefined), false)
     assert.equal(EVICTION_FAILURE_WEIGHT, 10)
     assert.equal(MIN_EVICTION_EVENTS_FOR_BAD, 2)
     assert.equal(POST_SWITCH_SETTLE_GRACE_MS, 60_000)
@@ -917,7 +929,8 @@ describe('parseEvidenceLedger', () => {
       { ...valid, version: 15 },
       { ...valid, version: 17 },
       { ...valid, version: 18 },
-      { ...valid, version: 20 },
+      { ...valid, version: 19 },
+      { ...valid, version: 21 },
       { ...valid, outageEpisodes: 'bad' },
       { ...valid, outageEpisodes: { A: 'bad' } },
       { ...valid, outageEpisodes: { A: [-1] } },
@@ -1868,5 +1881,68 @@ describe('v19 outage episodes, 24h minimum burst-ban hold, and endpoint-first at
     })
     assert.deepEqual(ledger.outageEpisodes['🇯🇵 日本 02'], [NOON + 10_000])
     assert.deepEqual(ledger.outageEpisodes['🇺🇸 美国 02'], [NOON + 10_000])
+  })
+
+  it('exonerates isolated client disconnects on disconnect diag node=alive or peer=failed within 60s while preserving confirmed node=failed peer=alive and poolEvictions', () => {
+    const aliveDiag = parseCursorAppLogLine(
+      '2026-12-28T10:07:49.065Z [CursorStablePool]: [🎯 Cursor 主专用] disconnect diag on 日本-优化3: node=alive peer=none'
+    )
+    assert.deepEqual(aliveDiag, {
+      kind: 'pool-disconnect-diag',
+      atMs: Date.parse('2026-12-28T10:07:49.065Z'),
+      node: '日本-优化3',
+      group: GROUP,
+      nodeAlive: true
+    })
+    const bothFailedDiag = parseCursorAppLogLine(
+      '2026-12-28T10:20:20.000Z [CursorStablePool]: [🎯 Cursor 主专用] disconnect diag on 日本-优化3: node=failed peer=failed'
+    )
+    assert.equal(bothFailedDiag?.kind, 'pool-disconnect-diag')
+    if (bothFailedDiag?.kind === 'pool-disconnect-diag') {
+      assert.equal(bothFailedDiag.nodeAlive, false)
+      assert.equal(bothFailedDiag.peerAlive, false)
+    }
+    const confirmedBadDiag = parseCursorAppLogLine(
+      '2026-12-28T10:40:20.000Z [CursorStablePool]: [🎯 Cursor 主专用] disconnect diag on 坏节点A: node=failed peer=alive'
+    )
+    assert.equal(confirmedBadDiag?.kind, 'pool-disconnect-diag')
+    if (confirmedBadDiag?.kind === 'pool-disconnect-diag') {
+      assert.equal(confirmedBadDiag.nodeAlive, false)
+      assert.equal(confirmedBadDiag.peerAlive, true)
+    }
+
+    const t1 = Date.parse('2026-12-28T10:07:06.356Z')
+    const t2 = Date.parse('2026-12-28T10:20:00.000Z')
+    const t3 = Date.parse('2026-12-28T10:40:00.000Z')
+    const t4 = Date.parse('2026-12-28T11:00:00.000Z')
+    const ledger = ledgerOf(
+      // 1) 日本-优化3 两次孤立断连分别被 +42.7s node=alive 与 +20s peer=failed 免责 → clientDisconnects 清零、tally[1] 归零、绝不判 bad
+      route(t1 - 60_000, '日本-优化3'),
+      { kind: 'client-disconnect', atMs: t1, group: GROUP },
+      aliveDiag!,
+      route(t2 - 60_000, '日本-优化3'),
+      { kind: 'client-disconnect', atMs: t2, group: GROUP },
+      bothFailedDiag!,
+      // 2) 坏节点A（已过 60s 切叶站稳期）被实测 node=failed peer=alive → 不免责，断连与失败计数完整保留；且超过 60s 的 node=alive 绝不跨免责早期事故
+      route(t3 - 90_000, '坏节点A'),
+      { kind: 'client-disconnect', atMs: t3, group: GROUP },
+      confirmedBadDiag!,
+      { kind: 'pool-disconnect-diag', atMs: t3 + 65_000, node: '坏节点A', group: GROUP, nodeAlive: true },
+      // 3) 已有 poolEvictions（真实故障强切）绝不被同刻 node=alive 抹掉
+      route(t4 - 10_000, '坏节点A'),
+      { kind: 'pool-eviction', atMs: t4, node: '坏节点A', group: GROUP, degraded: true },
+      { kind: 'pool-disconnect-diag', atMs: t4 + 10_000, node: '坏节点A', group: GROUP, nodeAlive: true }
+    )
+
+    assert.equal(ledger.clientDisconnects['日本-优化3'], undefined)
+    assert.equal(ledger.days['2026-12-28']?.['日本-优化3']?.[1], 0)
+    assert.deepEqual(ledger.clientDisconnects['坏节点A'], [t3])
+    assert.equal(ledger.days['2026-12-28']?.['坏节点A']?.[1], 1)
+    assert.deepEqual(ledger.poolEvictions['坏节点A'], [t4])
+
+    const scores = scoreNodeEvidence(ledger, t4 + 60_000)
+    assert.notEqual(scores.get('日本-优化3')?.tier, 'bad')
+    assert.equal(scores.get('日本-优化3')?.clientDisconnects24h, 0)
+    assert.equal(scores.get('坏节点A')?.tier, 'bad')
   })
 })
