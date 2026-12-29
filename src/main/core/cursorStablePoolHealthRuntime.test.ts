@@ -1316,4 +1316,169 @@ describe('cursorStablePoolHealthRuntime', () => {
     await flushAsync()
     assert.equal(world.refreshCalls, 2)
   })
+
+  it('schedules a 2s (not 65s) follow-up when a second diag exoneration arrives during an active 2s window, and covers both-failed/no-peer/unavailable/outages24h paths', async () => {
+    mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1_700_400_000_000 })
+    const settledAt = Date.now() - CURSOR_HEALTH_SETTLE_MS - 5_000
+    runtime.observeCursorActiveNode(CURSOR_DEDICATED_GROUP_NAME, JP, settledAt)
+    runtime.observeCursorActiveNode(CURSOR_3_DEDICATED_GROUP_NAME, US, settledAt)
+
+    // Two rapid 2s exonerations (500ms apart, NO 65s failover pending):
+    // 1st is node=alive, 2nd is both-failed (node=failed, peer=failed -> also exonerates!)
+    world.delays.set(JP, 30)
+    await world.disconnectDeps?.onLoneDisconnect?.({
+      group: CURSOR_DEDICATED_GROUP_NAME,
+      node: JP,
+      atMs: Date.now() - 16_000
+    })
+    mock.timers.tick(500)
+    world.delays.set(US, new Error('timeout'))
+    world.delays.set(SG_BAD, new Error('timeout'))
+    world.delays.set(KR, new Error('timeout'))
+    await world.disconnectDeps?.onLoneDisconnect?.({
+      group: CURSOR_3_DEDICATED_GROUP_NAME,
+      node: US,
+      atMs: Date.now() - 16_000
+    })
+    assert.match(world.logs.join('\n'), /disconnect diag on 美国 02: node=failed peer=failed/)
+    assert.deepEqual(world.switched, [])
+
+    // At +1500ms (t=2000ms), first 2s refresh fires
+    mock.timers.tick(1_500)
+    await flushAsync()
+    assert.equal(world.refreshCalls, 1)
+
+    // Follow-up MUST fire within 2s (NOT 65s)!
+    mock.timers.tick(2_000)
+    await flushAsync()
+    assert.equal(world.refreshCalls, 2, 'second rapid exoneration must follow up in 2s, not 65s')
+
+    // Also cover node=failed peer=none (detail.now mismatch -> no eligible peer), unavailable probe, busy/mismatch skip, and outages24h snapshot field
+    world.logs = []
+    world.groups[CURSOR_3_DEDICATED_GROUP_NAME].now = KR
+    await world.disconnectDeps?.onLoneDisconnect?.({
+      group: CURSOR_3_DEDICATED_GROUP_NAME,
+      node: US,
+      atMs: Date.now() - 16_000
+    })
+    assert.match(world.logs.join('\n'), /disconnect diag on 美国 02: node=failed peer=none/)
+
+    // Node mismatch with tracker activeNode -> silent early skip
+    world.logs = []
+    await world.disconnectDeps?.onLoneDisconnect?.({
+      group: CURSOR_3_DEDICATED_GROUP_NAME,
+      node: KR,
+      atMs: Date.now() - 16_000
+    })
+    assert.deepEqual(world.logs, [])
+
+    // Node unavailable (delay probe slot wait timeout) -> silent skip, zero diag log
+    world.logs = []
+    world.delays.set(JP, new Error('delay probe slot wait timeout'))
+    await world.disconnectDeps?.onLoneDisconnect?.({
+      group: CURSOR_DEDICATED_GROUP_NAME,
+      node: JP,
+      atMs: Date.now() - 16_000
+    })
+    assert.deepEqual(world.logs, [])
+
+    // Peer unavailable -> silent skip, zero diag log
+    world.delays.set(JP, new Error('timeout'))
+    world.delays.set(KR, new Error('delay probe slot wait timeout'))
+    world.delays.set(US, new Error('delay probe slot wait timeout'))
+    world.delays.set(SG_BAD, new Error('delay probe slot wait timeout'))
+    world.groups[CURSOR_DEDICATED_GROUP_NAME].now = JP
+    await world.disconnectDeps?.onLoneDisconnect?.({
+      group: CURSOR_DEDICATED_GROUP_NAME,
+      node: JP,
+      atMs: Date.now() - 16_000
+    })
+    assert.deepEqual(world.logs, [])
+
+    // Snapshot with outages24h > 0, proven without optional 24h loss fields, and an idle group (sinceMs === 0)
+    world.evidence.set('日本 02', {
+      tier: 'unknown',
+      attempts: 100,
+      failureRate: 0.02,
+      upperBound: 0.05,
+      evictions24h: 0,
+      clientDisconnects24h: 0,
+      outages24h: 1
+    })
+    world.evidence.set('美国 02', {
+      tier: 'proven',
+      attempts: 500,
+      failureRate: 0,
+      upperBound: 0.001
+    })
+    const status = runtime.getCursorPoolStatus(Date.now())
+    assert.equal(status.groups[CURSOR_DEDICATED_GROUP_NAME]?.outages24h, 1)
+    assert.equal(status.groups[CURSOR_3_DEDICATED_GROUP_NAME]?.tier, 'proven')
+    assert.equal(status.groups[CURSOR_3_DEDICATED_GROUP_NAME]?.evictions24h, undefined)
+    assert.equal(status.groups[CURSOR_LATEST_DEDICATED_GROUP_NAME]?.activeNode, '')
+  })
+
+  it('aborts runLoneDisconnectDiagProbe silently whenever shouldContinue turns false mid-probe or pickBestPeer throws', async () => {
+    const { runLoneDisconnectDiagProbe } = await import('./cursorStablePoolHealthProbe')
+    const logs: string[] = []
+    let failovers = 0
+    let exonerations = 0
+    const base = {
+      poolNode: JP,
+      displayName: '日本 02',
+      log: async (m: string) => {
+        logs.push(m)
+      },
+      onConfirmedNodeFailure: async () => {
+        failovers += 1
+      },
+      onExonerated: () => {
+        exonerations += 1
+      }
+    }
+
+    assert.equal(
+      await runLoneDisconnectDiagProbe({
+        ...base,
+        shouldContinue: () => false,
+        pickBestPeer: async () => KR,
+        probeOnce: async () => 'alive'
+      }),
+      'skipped'
+    )
+
+    let checks = 0
+    assert.equal(
+      await runLoneDisconnectDiagProbe({
+        ...base,
+        shouldContinue: () => {
+          checks += 1
+          return checks <= 2
+        },
+        pickBestPeer: async () => {
+          throw new Error('controller gone')
+        },
+        probeOnce: async () => 'failed'
+      }),
+      'skipped'
+    )
+
+    let checks2 = 0
+    assert.equal(
+      await runLoneDisconnectDiagProbe({
+        ...base,
+        shouldContinue: () => {
+          checks2 += 1
+          return checks2 <= 3
+        },
+        pickBestPeer: async () => KR,
+        probeOnce: async (n) => (n === JP ? 'failed' : 'alive')
+      }),
+      'skipped'
+    )
+
+    assert.deepEqual(logs, [])
+    assert.equal(failovers, 0)
+    assert.equal(exonerations, 0)
+  })
 })

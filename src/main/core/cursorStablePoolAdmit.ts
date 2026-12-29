@@ -38,6 +38,8 @@ export interface AdmitOptions {
   readonly logAdmission?: boolean
   /** 默认 true（仅当全订阅无剩余可用非 UDP 候选时才允许软放宽 UDP）；超标 UDP 收敛场景置 false，严禁拿 UDP 顶替 UDP。 */
   readonly allowUdpFallback?: boolean
+  /** 空池且非熔断候选耗尽时是否允许在本调用内回退至 5 分钟短路熔断物理入口（默认 true；四档外层编排在健康档置 false，待全部健康档耗尽后再做熔断兜底）。 */
+  readonly allowCircuitOpenFallback?: boolean
 }
 
 export interface AdmissionContext {
@@ -203,11 +205,15 @@ const isNonUdp = (candidate: PoolCandidate): boolean => candidate.transport !== 
 function buildDeferredCandidates(
   context: AdmissionContext,
   deferred: ReadonlyMap<string, number>,
+  allowedNames: ReadonlySet<string>,
   filter?: (candidate: PoolCandidate) => boolean
 ): PoolCandidate[] {
   return [...deferred.entries()]
     .sort((a, b) => a[1] - b[1])
     .flatMap(([name]) => {
+      if (!allowedNames.has(name)) {
+        return []
+      }
       const candidate = context.candidateOf(name)
       return candidate && (!filter || filter(candidate)) ? [candidate] : []
     })
@@ -224,6 +230,8 @@ async function admitNextWithExcluded(
   options: { readonly logAdmission: boolean; readonly allowUdpFallback: boolean }
 ): Promise<AdmitStep> {
   const { logAdmission, allowUdpFallback } = options
+  const rankedNames = new Set(ranked.map((candidate) => candidate.name))
+  const memberNameSet = new Set(members.map((member) => member.name))
   let walked = false
 
   const strictFast = await runDomainTiers(
@@ -250,6 +258,7 @@ async function admitNextWithExcluded(
   const strictDeferredRanked = buildDeferredCandidates(
     context,
     deferred,
+    rankedNames,
     udpCapped ? isNonUdp : undefined
   )
   if (strictDeferredRanked.length > 0) {
@@ -276,7 +285,17 @@ async function admitNextWithExcluded(
 
   // 软 UDP 兜底硬门禁：仅当 UDP 确已触顶、调用方允许回退，且全目录所有非 UDP 候选已真实耗尽（含已延后慢速非 UDP）时才放宽。
   const allTriedNonUdp = new Set([...baseExcluded, ...rejected, ...deferred.keys()])
-  const hasDeferredNonUdp = buildDeferredCandidates(context, deferred, isNonUdp).length > 0
+  const hasDeferredNonUdp =
+    buildDeferredCandidates(
+      context,
+      deferred,
+      rankedNames,
+      (candidate) =>
+        isNonUdp(candidate) &&
+        !baseExcluded.has(candidate.name) &&
+        !rejected.has(candidate.name) &&
+        !memberNameSet.has(candidate.name)
+    ).length > 0
   if (
     !udpCapped ||
     !allowUdpFallback ||
@@ -306,7 +325,7 @@ async function admitNextWithExcluded(
     return udpFast.step
   }
 
-  const udpDeferredRanked = buildDeferredCandidates(context, deferred)
+  const udpDeferredRanked = buildDeferredCandidates(context, deferred, rankedNames)
   if (udpDeferredRanked.length > 0) {
     const udpDeferred = await runDomainTiers(
       context,
@@ -350,6 +369,7 @@ export async function admitNext(
 ): Promise<AdmitStep> {
   const logAdmission = options.logAdmission ?? true
   const allowUdpFallback = options.allowUdpFallback ?? true
+  const allowCircuitOpenFallback = options.allowCircuitOpenFallback ?? true
   const members = context.memberCandidates(state)
   const memberNames = new Set(state.members.map((member) => member.name))
   const baseExcluded = new Set([...Object.keys(state.retiredAtMs), ...extraExcluded])
@@ -383,9 +403,14 @@ export async function admitNext(
     primary.kind === 'admitted' ||
     primary.kind === 'blocked' ||
     !hasCircuitOpen ||
-    state.members.length > 0
+    state.members.length > 0 ||
+    !allowCircuitOpenFallback
   ) {
-    if (primary.kind === 'empty' && hasCircuitOpen && state.members.length > 0) {
+    if (
+      primary.kind === 'empty' &&
+      hasCircuitOpen &&
+      (state.members.length > 0 || !allowCircuitOpenFallback)
+    ) {
       return { kind: 'circuit-blocked' }
     }
     return primary

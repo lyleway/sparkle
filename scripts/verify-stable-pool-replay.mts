@@ -1,5 +1,7 @@
 #!/usr/bin/env tsx
-// [INPUT] src/main/core/cursorNodeEvidenceCore::emptyEvidenceLedger/openEventWindow/recordCursorLogEvent/scoreNodeEvidence/isHealthyReplacementEvidence (POS: 稳定度台账纯逻辑) ·
+// [INPUT] src/main/core/cursorClientLogDiscovery::discoverCursorClientLogs (POS: Cursor 客户端热日志枚举) ·
+//         src/main/core/cursorH2CloseDiag::readCursorH2CloseDiag (POS: 可选 HTTP/2 关流诊断协议层佐证) ·
+//         src/main/core/cursorNodeEvidenceCore::emptyEvidenceLedger/isHealthyReplacementEvidence/isSolidEvidence/openEventWindow/rankByEvidence/recordCursorLogEvent/scoreNodeEvidence (POS: 稳定度台账纯逻辑) ·
 //         src/main/core/cursorNodeEvidenceParse::parseCursorAppLogLine/parseCursorLogLine (POS: 日志行纯解析) ·
 //         src/main/core/cursorProxyGroup::CURSOR_DEDICATED_GROUP_NAMES (POS: Cursor 专用组清单) ·
 //         src/main/core/cursorStablePoolCollisionCore::planCursorPoolPinDedup (POS: 三组防撞与 UDP→TCP 无损迁移) ·
@@ -7,10 +9,12 @@
 //         src/main/core/cursorStablePoolMaintainer::maintainCursorStablePool/INITIAL_POOL_MEMORY (POS: 稳定池维护编排) ·
 //         src/main/core/cursorStablePoolPolicy::partitionCandidatesByTier/hasEligibleNonUdpReplacement (POS: 稳定池唯一四档策略真源) ·
 //         src/main/core/cursorStablePoolRetireCore::INCUMBENT_EMERGENCY_RELOAD_COOLDOWN_MS (POS: 紧急冷却常量) ·
-//         src/main/core/cursorStablePoolState::PoolState (POS: 稳定池状态)
+//         src/main/core/cursorStablePoolState::PoolState (POS: 稳定池状态) ·
+//         src/main/core/subscriptionQuotaCore::filterHealthySubscriptionEntries/resolveSubscriptionOwners (POS: 订阅余量与到期过滤)
 // [OUTPUT] 退出码 0 = 预演全量不变量通过；退出码 1 = 检测到不变量违规；退出码 2 = 本地无 Sparkle 日志或目录不可用
-// [POS] 装包前纯只读生产日志预演门禁（零写盘、零网络探测）：用本机近 21 天真实核心/应用日志 + 当前订阅 + 当前稳定池状态，
-//       在内存中端到端预演「v20 台账冷重建 → 四档分层 → 冷建池 → 现网漂移池收敛 + 三组落点分布」，装包前 3 秒确认无二阶回归。
+// [POS] 装包前纯只读生产日志预演门禁（零写盘、零网络探测，1:1 对齐真实运行时口径）：
+//       读取当前 `profile.yaml` 活跃订阅并执行订阅配额过滤、同步扫入 `core-*.log` + `app-*.log` + `Cursor*` 客户端日志与 `sparkle-fast-delays.json` 延迟样本，
+//       在内存中端到端预演「v20 台账冷重建 → 真实延迟+口碑排序 → 四档分层 → 冷建池 → 现网漂移池收敛 + 三组落点分布」，装包前 3 秒确认无二阶回归。
 
 import fs from 'node:fs'
 import { createRequire } from 'node:module'
@@ -25,10 +29,18 @@ import type { PoolCatalog, PoolPorts } from '../src/main/core/cursorStablePoolMa
 import type { PoolState } from '../src/main/core/cursorStablePoolState'
 
 const requireSource = createRequire(import.meta.url)
+const { discoverCursorClientLogs } = requireSource(
+  '../src/main/core/cursorClientLogDiscovery'
+) as typeof import('../src/main/core/cursorClientLogDiscovery')
+const { readCursorH2CloseDiag } = requireSource(
+  '../src/main/core/cursorH2CloseDiag'
+) as typeof import('../src/main/core/cursorH2CloseDiag')
 const {
   emptyEvidenceLedger,
   isHealthyReplacementEvidence,
+  isSolidEvidence,
   openEventWindow,
+  rankByEvidence,
   recordCursorLogEvent,
   scoreNodeEvidence
 } = requireSource('../src/main/core/cursorNodeEvidenceCore') as typeof import('../src/main/core/cursorNodeEvidenceCore')
@@ -59,6 +71,11 @@ const { hasEligibleNonUdpReplacement, partitionCandidatesByTier } = requireSourc
 const { INCUMBENT_EMERGENCY_RELOAD_COOLDOWN_MS } = requireSource(
   '../src/main/core/cursorStablePoolRetireCore'
 ) as typeof import('../src/main/core/cursorStablePoolRetireCore')
+const { filterHealthySubscriptionEntries, resolveSubscriptionOwners } = requireSource(
+  '../src/main/core/subscriptionQuotaCore'
+) as typeof import('../src/main/core/subscriptionQuotaCore')
+
+const CLIENT_LOG_MAX_AGE_MS = 21 * 24 * 60 * 60_000
 
 const KIND_ORDER: Readonly<Record<CursorLogEvent['kind'], number>> = {
   startup: 0,
@@ -71,6 +88,11 @@ const KIND_ORDER: Readonly<Record<CursorLogEvent['kind'], number>> = {
   'pool-eviction': 5,
   'pool-dead-eviction': 5,
   'pool-disconnect-diag': 5
+}
+
+interface ReplayProfileDoc {
+  readonly current?: string
+  readonly items?: readonly ProfileItem[]
 }
 
 function parseCliArgs(argv: readonly string[]): { appDir: string; nowMs: number } {
@@ -89,11 +111,31 @@ function parseCliArgs(argv: readonly string[]): { appDir: string; nowMs: number 
   return { appDir, nowMs }
 }
 
-function replayLogs(logDir: string, nowMs: number): {
+function extractRawProxies(filePath: string): Record<string, unknown>[] {
+  if (!fs.existsSync(filePath)) return []
+  try {
+    const doc = parse(fs.readFileSync(filePath, 'utf8')) as { proxies?: unknown[] } | null
+    if (!Array.isArray(doc?.proxies)) return []
+    return doc.proxies.filter((p): p is Record<string, unknown> => {
+      const name = (p as { name?: unknown } | null)?.name
+      return typeof name === 'string' && name.length > 0 && !name.startsWith('稳定池·')
+    })
+  } catch {
+    return []
+  }
+}
+
+async function replayLogs(
+  appDir: string,
+  logDir: string,
+  nowMs: number
+): Promise<{
   readonly evidence: ReadonlyMap<string, NodeEvidence>
   readonly totalEvents: number
   readonly diagEvents: number
-} {
+  readonly clientFiles: number
+  readonly clientDisconnects: number
+}> {
   const events: CursorLogEvent[] = []
   for (const name of fs.readdirSync(logDir).sort()) {
     const full = path.join(logDir, name)
@@ -109,6 +151,31 @@ function replayLogs(logDir: string, nowMs: number): {
       }
     }
   }
+  const h2Diag = await readCursorH2CloseDiag().catch(() => undefined)
+  const discovered = await discoverCursorClientLogs(
+    path.dirname(appDir),
+    nowMs,
+    CLIENT_LOG_MAX_AGE_MS,
+    new Map(),
+    () => h2Diag,
+    new Map(),
+    undefined,
+    os.homedir()
+  ).catch(() => [])
+  let clientDisconnects = 0
+  for (const file of discovered) {
+    try {
+      for (const line of fs.readFileSync(file.filePath, 'utf8').split('\n')) {
+        const ev = file.parse(line)
+        if (ev) {
+          events.push(ev)
+          clientDisconnects += 1
+        }
+      }
+    } catch {
+      // 忽略并发轮转的客户端日志文件
+    }
+  }
   events.sort((a, b) => a.atMs - b.atMs || KIND_ORDER[a.kind] - KIND_ORDER[b.kind])
   const ledger = emptyEvidenceLedger()
   const win = openEventWindow(ledger, nowMs)
@@ -118,33 +185,113 @@ function replayLogs(logDir: string, nowMs: number): {
   return {
     evidence: scoreNodeEvidence(ledger, nowMs),
     totalEvents: events.length,
-    diagEvents: events.filter((e) => e.kind === 'pool-disconnect-diag').length
+    diagEvents: events.filter((e) => e.kind === 'pool-disconnect-diag').length,
+    clientFiles: discovered.length,
+    clientDisconnects
   }
 }
 
-function loadSubscriptionEntries(appDir: string): PoolCatalogEntry[] {
-  const rawProxies: unknown[] = []
-  for (const dir of [path.join(appDir, 'profiles'), path.join(appDir, 'work/proxies')]) {
-    if (!fs.existsSync(dir)) continue
-    for (const file of fs.readdirSync(dir).sort()) {
-      if (!file.endsWith('.yaml') && !file.endsWith('.yml')) continue
-      let doc: { proxies?: unknown[] } | null
-      try {
-        doc = parse(fs.readFileSync(path.join(dir, file), 'utf8')) as { proxies?: unknown[] } | null
-      } catch {
-        continue
-      }
-      if (Array.isArray(doc?.proxies)) {
-        for (const p of doc.proxies) {
-          if (typeof (p as { name?: unknown } | null)?.name === 'string') {
-            const name = (p as { name: string }).name
-            if (!name.startsWith('稳定池·')) rawProxies.push(p)
-          }
+async function loadActiveSubscriptionCatalog(
+  appDir: string,
+  nowMs: number
+): Promise<{
+  readonly profileId: string
+  readonly profileName: string
+  readonly entries: readonly PoolCatalogEntry[]
+  readonly excludedNames: readonly string[]
+}> {
+  const profileMetaPath = path.join(appDir, 'profile.yaml')
+  const profilesDir = path.join(appDir, 'profiles')
+  if (fs.existsSync(profileMetaPath)) {
+    const meta = parse(fs.readFileSync(profileMetaPath, 'utf8')) as ReplayProfileDoc | null
+    const currentId = meta?.current
+    const items = meta?.items ?? []
+    const currentItem = items.find((item) => item.id === currentId)
+    if (currentId && currentId !== 'default') {
+      const rawProxies = extractRawProxies(path.join(profilesDir, `${currentId}.yaml`))
+      if (rawProxies.length > 0) {
+        const allEntries = selectPoolCatalog(rawProxies)
+        const owners = await resolveSubscriptionOwners(
+          currentItem,
+          items,
+          allEntries.map((e) => e.candidate.name),
+          async (sourceId) =>
+            extractRawProxies(path.join(profilesDir, `${sourceId}.yaml`)).map((p) => String(p.name))
+        )
+        const { kept, excludedSources } = filterHealthySubscriptionEntries(
+          allEntries,
+          (e) => e.candidate.name,
+          owners,
+          nowMs
+        )
+        return {
+          profileId: currentId,
+          profileName: currentItem?.name ?? currentId,
+          entries: kept,
+          excludedNames: excludedSources.map((s) => s.name)
         }
       }
     }
   }
-  return selectPoolCatalog(rawProxies)
+  // 最小夹具目录无 profile.yaml 时回退扫描 profiles/*.yaml
+  const fallbackRaw: Record<string, unknown>[] = []
+  if (fs.existsSync(profilesDir)) {
+    for (const file of fs.readdirSync(profilesDir).sort()) {
+      if (file.endsWith('.yaml') || file.endsWith('.yml')) {
+        fallbackRaw.push(...extractRawProxies(path.join(profilesDir, file)))
+      }
+    }
+  }
+  return {
+    profileId: 'replay',
+    profileName: 'fallback-profiles',
+    entries: selectPoolCatalog(fallbackRaw),
+    excludedNames: []
+  }
+}
+
+function loadFastDelaySamples(appDir: string): ReadonlyMap<string, number> {
+  const filePath = path.join(appDir, 'sparkle-fast-delays.json')
+  if (!fs.existsSync(filePath)) return new Map()
+  try {
+    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8')) as {
+      samples?: Record<string, unknown>
+    }
+    const map = new Map<string, number>()
+    for (const [name, value] of Object.entries(parsed.samples ?? {})) {
+      if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
+        map.set(name, value)
+      }
+    }
+    return map
+  } catch {
+    return new Map()
+  }
+}
+
+function rankReplayCandidates(
+  entries: readonly PoolCatalogEntry[],
+  evidence: ReadonlyMap<string, NodeEvidence>,
+  delays: ReadonlyMap<string, number>
+): readonly string[] {
+  const hasDelaySamples = entries.some((entry) => Number.isFinite(delays.get(entry.candidate.name)))
+  const base = entries
+    .map((entry, index) => ({
+      name: entry.candidate.name,
+      index,
+      delay: delays.get(entry.candidate.name) ?? Number.POSITIVE_INFINITY
+    }))
+    .filter((item) => {
+      if (!hasDelaySamples) return true
+      const ev = evidence.get(item.name)
+      return (
+        Number.isFinite(item.delay) ||
+        (ev !== undefined && (ev.tier === 'proven' || isSolidEvidence(ev)))
+      )
+    })
+    .sort((a, b) => (a.delay !== b.delay ? a.delay - b.delay : a.index - b.index))
+    .map((item) => item.name)
+  return rankByEvidence(base, evidence)
 }
 
 async function simulateMaintenance(
@@ -230,29 +377,37 @@ async function main(): Promise<void> {
     console.error(`[verify:pool-replay] SKIP: log dir missing (${logDir})`)
     process.exit(2)
   }
-  const { evidence, totalEvents, diagEvents } = replayLogs(logDir, nowMs)
-  const entries = loadSubscriptionEntries(appDir)
+  const { evidence, totalEvents, diagEvents, clientFiles, clientDisconnects } = await replayLogs(
+    appDir,
+    logDir,
+    nowMs
+  )
+  const { profileId, profileName, entries, excludedNames } = await loadActiveSubscriptionCatalog(
+    appDir,
+    nowMs
+  )
   if (entries.length === 0) {
-    console.error('[verify:pool-replay] SKIP: no subscription proxies found')
+    console.error('[verify:pool-replay] SKIP: no active subscription proxies found')
     process.exit(2)
   }
   const byName = new Map(entries.map((e) => [e.candidate.name, e.candidate]))
-  const tiers = partitionCandidatesByTier(
-    entries.map((e) => e.candidate),
-    evidence
-  )
+  const delays = loadFastDelaySamples(appDir)
+  const rankedNames = rankReplayCandidates(entries, evidence, delays)
+  const rankedCandidates = rankedNames.flatMap((n) => (byName.has(n) ? [byName.get(n)!] : []))
+  const tiers = partitionCandidatesByTier(rankedCandidates, evidence)
   const liveState = fs.existsSync(poolPath)
     ? (JSON.parse(fs.readFileSync(poolPath, 'utf8')) as PoolState)
     : undefined
-  const profileId = liveState?.profileId ?? 'replay'
-  const catalog: PoolCatalog = { profileId, entries }
-  const rankedNames = entries.map((e) => e.candidate.name)
+  const catalog: PoolCatalog = { profileId: liveState?.profileId ?? profileId, entries }
 
   console.log(
-    `[verify:pool-replay] replayed ${totalEvents} events (${diagEvents} disconnect diag), ${evidence.size} scored nodes`
+    `[verify:pool-replay] profile=${profileId} (${profileName}), kept=${entries.length}, excludedQuota=[${excludedNames.join(', ')}], delays=${delays.size}`
   )
   console.log(
-    `[verify:pool-replay] tiers: primaryTcp=${tiers.primaryTcp.length}, fallbackTcp=${tiers.fallbackTcp.length}, primaryUdp=${tiers.primaryUdp.length}, degradedTcp=${tiers.degradedTcp.length}, degradedUdp=${tiers.degradedUdp.length}`
+    `[verify:pool-replay] replayed ${totalEvents} events (${diagEvents} disconnect diag, ${clientFiles} client logs / ${clientDisconnects} client-disc), ${evidence.size} scored nodes`
+  )
+  console.log(
+    `[verify:pool-replay] eligible=${rankedCandidates.length} tiers: primaryTcp=${tiers.primaryTcp.length}, fallbackTcp=${tiers.fallbackTcp.length}, primaryUdp=${tiers.primaryUdp.length}, degradedTcp=${tiers.degradedTcp.length}, degradedUdp=${tiers.degradedUdp.length}`
   )
 
   const coldFinal = await simulateMaintenance(catalog, rankedNames, evidence, undefined, nowMs)
@@ -276,7 +431,9 @@ async function main(): Promise<void> {
     const liveStartUdp = countUdpPoolMembers(
       liveState.members.flatMap((m) => (byName.has(m.name) ? [byName.get(m.name)!] : []))
     )
-    const eligible = hasEligibleNonUdpReplacement(liveState, evidence, byName)
+    const eligible = hasEligibleNonUdpReplacement(liveState, evidence, byName, {
+      eligibleNames: new Set(rankedNames)
+    })
     const startAfterCooldown = Math.max(
       nowMs,
       (liveState.lastEvictionReloadAtMs ?? 0) + INCUMBENT_EMERGENCY_RELOAD_COOLDOWN_MS + 1_000

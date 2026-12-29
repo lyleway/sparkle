@@ -32,8 +32,12 @@ export const DIAG_EXONERATION_REFRESH_DELAY_MS = 2_000
 
 let postFailoverRefreshTimer: NodeJS.Timeout | undefined
 let postFailoverRefreshDueAtMs = 0
-let postFailoverRefreshDirty = false
+let pendingFollowUpDelayMs: number | undefined
 let evidenceRefreshListener: (() => void) | undefined
+
+function mergeFollowUpDelay(current: number | undefined, next: number): number {
+  return current === undefined ? next : Math.min(current, next)
+}
 
 /** 注册台账补刷完成监听，供 Pin 运行时在切后 65s 补刷落盘后立即无损疏散新晋劣化席位。 */
 export function registerCursorEvidenceRefreshListener(
@@ -80,19 +84,20 @@ export function cancelPostFailoverEvidenceRefresh(): void {
     postFailoverRefreshTimer = undefined
   }
   postFailoverRefreshDueAtMs = 0
-  postFailoverRefreshDirty = false
+  pendingFollowUpDelayMs = undefined
 }
 
 function scheduleEvidenceRefreshIn(delayMs: number): void {
   const targetAtMs = Date.now() + delayMs
   if (postFailoverRefreshTimer) {
-    // 若已有更晚的定时器（如 65s failover 补刷）而新到达更急的 2s 免责补刷，提前至 2s 并记 dirty 保留后续 65s 复刷
+    // 若已有更晚的定时器（如 65s failover 补刷）而新到达更急的 2s 免责补刷，提前至 2s 并保留被挤占的剩余窗口作为后续复刷
     if (targetAtMs < postFailoverRefreshDueAtMs) {
+      const remainingLaterMs = Math.max(delayMs, postFailoverRefreshDueAtMs - targetAtMs)
       clearTimeout(postFailoverRefreshTimer)
       postFailoverRefreshTimer = undefined
-      postFailoverRefreshDirty = true
+      pendingFollowUpDelayMs = mergeFollowUpDelay(pendingFollowUpDelayMs, remainingLaterMs)
     } else {
-      postFailoverRefreshDirty = true
+      pendingFollowUpDelayMs = mergeFollowUpDelay(pendingFollowUpDelayMs, delayMs)
       return
     }
   }
@@ -100,17 +105,21 @@ function scheduleEvidenceRefreshIn(delayMs: number): void {
   postFailoverRefreshTimer = setTimeout(() => {
     postFailoverRefreshTimer = undefined
     postFailoverRefreshDueAtMs = 0
-    const needsFollowUp = postFailoverRefreshDirty
-    postFailoverRefreshDirty = false
+    const followUpDelay = pendingFollowUpDelayMs
+    pendingFollowUpDelayMs = undefined
     void refreshCursorNodeEvidence(Date.now())
       .then(() => {
         evidenceRefreshListener?.()
       })
       .catch(() => undefined)
       .finally(() => {
-        if (needsFollowUp || postFailoverRefreshDirty) {
-          postFailoverRefreshDirty = false
-          schedulePostFailoverEvidenceRefresh()
+        const nextDelay =
+          followUpDelay !== undefined
+            ? mergeFollowUpDelay(pendingFollowUpDelayMs, followUpDelay)
+            : pendingFollowUpDelayMs
+        pendingFollowUpDelayMs = undefined
+        if (nextDelay !== undefined) {
+          scheduleEvidenceRefreshIn(nextDelay)
         }
       })
   }, delayMs)

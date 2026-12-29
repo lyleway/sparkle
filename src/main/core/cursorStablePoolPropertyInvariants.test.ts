@@ -142,8 +142,17 @@ function buildRandomCatalog(rand: Random): SyntheticWorldSpec {
     addNode('PTCP-fallback', 'pt0.solo.net', 'anytls')
   }
   if (rand.chance(0.25) && entries.length > 2) {
-    const host = String(rand.pick(entries).record.server)
-    openCircuitHosts.add(host)
+    if (rand.chance(0.5)) {
+      // 对抗模式：整批 Tier-1 primaryTcp 入口同时 5m 短路熔断，验证空池仍先选健康 Tier 2/3 而绝不抢跑熔断入口
+      for (const e of entries) {
+        if (e.candidate.name.startsWith('PTCP-')) {
+          openCircuitHosts.add(String(e.record.server))
+        }
+      }
+    } else {
+      const host = String(rand.pick(entries).record.server)
+      openCircuitHosts.add(host)
+    }
   }
 
   // 刻意把 UDP 与劣化 Bucket 3 混排在前列，逼真还原实盘「未测 UDP 在 Bucket 2 排在老牌 TCP 前面」的最坏输入序
@@ -198,7 +207,7 @@ describe('Cursor stable pool 200-seed randomized property invariants', () => {
         assert.notEqual(spec.evidence.get(m)?.tier, 'bad', `admitted bad node ${m}`)
       }
 
-      // 铁律 2：只要存在任意通过探活且未熔断的干净 TCP 或干净 UDP，绝不把劣化 Bucket 3 放进池内
+      // 铁律 2：只要存在任意通过探活且未熔断的干净 TCP 或干净 UDP，绝不把劣化 Bucket 3 放进池内；且空池存在未熔断健康候选时，第 1 席绝不抢跑熔断入口
       const anyCleanPassing = spec.entries.some((e) => {
         const name = e.candidate.name
         const ev = spec.evidence.get(name)
@@ -211,6 +220,12 @@ describe('Cursor stable pool 200-seed randomized property invariants', () => {
       if (anyCleanPassing) {
         for (const m of finalMembers) {
           assert.equal(isDegradedBucket3(m), false, `degraded Bucket-3 ${m} leaked when clean node existed`)
+          const srv = String(spec.entries.find((e) => e.candidate.name === m)?.record.server ?? '')
+          assert.equal(
+            spec.openCircuitHosts.has(srv),
+            false,
+            `circuit-open host ${m} (${srv}) leaked when healthy non-circuit candidate existed`
+          )
         }
       }
 

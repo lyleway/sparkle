@@ -69,6 +69,7 @@ export async function admitSeatByTier(
   const logAdmission = options.logAdmission ?? true
   const allowUdp = options.allowUdp ?? true
   const allowUdpFallback = options.allowUdpFallback ?? true
+  const allowDegradedOnEmpty = Boolean(options.allowDegradedOnEmpty && state.members.length === 0)
   let walked = false
   let sawCircuitBlocked = false
   const absorb = (step: AdmitStep | undefined): AdmitStep | undefined => {
@@ -78,27 +79,31 @@ export async function admitSeatByTier(
     if (step.kind === 'circuit-blocked') sawCircuitBlocked = true
     return undefined
   }
+  const cleanTcpAll = [...tiers.primaryTcp, ...tiers.fallbackTcp]
   const done1 = absorb(
     await runTieredStep(context, state, tiers.primaryTcp, extraExcluded, rejected, deferred, {
       logAdmission,
-      allowUdpFallback: false
+      allowUdpFallback: false,
+      allowCircuitOpenFallback: false
     })
   )
   if (done1) return done1
   const done2 = absorb(
     await runTieredStep(context, state, tiers.fallbackTcp, extraExcluded, rejected, deferred, {
       logAdmission,
-      allowUdpFallback: false
+      allowUdpFallback: false,
+      allowCircuitOpenFallback: false
     })
   )
   if (done2) return done2
 
   const members = context.memberCandidates(state)
-  const cleanTcpAll = [...tiers.primaryTcp, ...tiers.fallbackTcp]
+  const memberNames = new Set(state.members.map((member) => member.name))
   const cleanTcpNames = new Set(cleanTcpAll.map((c) => c.name))
   const circuitOpenCleanTcp = context.isHostCircuitOpen
     ? cleanTcpAll.filter((c) => context.isHostCircuitOpen!(c.name)).map((c) => c.name)
     : []
+  const circuitOpenCleanTcpSet = new Set(circuitOpenCleanTcp)
   const triedCleanTcp = new Set([
     ...Object.keys(state.retiredAtMs),
     ...extraExcluded,
@@ -106,7 +111,15 @@ export async function admitSeatByTier(
     ...deferred.keys(),
     ...circuitOpenCleanTcp
   ])
-  const hasDeferredCleanTcp = [...deferred.keys()].some((name) => cleanTcpNames.has(name))
+  const hasDeferredCleanTcp = [...deferred.keys()].some(
+    (name) =>
+      cleanTcpNames.has(name) &&
+      !memberNames.has(name) &&
+      !extraExcluded.has(name) &&
+      !(name in state.retiredAtMs) &&
+      !rejected.has(name) &&
+      !circuitOpenCleanTcpSet.has(name)
+  )
   if (hasDeferredCleanTcp || hasRemainingCleanTcpCandidates(tiers, members, triedCleanTcp)) {
     return { kind: walked ? 'exhausted' : 'empty' }
   }
@@ -120,17 +133,22 @@ export async function admitSeatByTier(
         extraExcluded,
         rejected,
         deferred,
-        { logAdmission, allowUdpFallback: allowUdpFallback && !sawCircuitBlocked }
+        {
+          logAdmission,
+          allowUdpFallback: allowUdpFallback && !sawCircuitBlocked,
+          allowCircuitOpenFallback: false
+        }
       )
     )
     if (done3) return done3
   }
 
-  if (options.allowDegradedOnEmpty && state.members.length === 0) {
+  if (allowDegradedOnEmpty) {
     const done4a = absorb(
       await runTieredStep(context, state, tiers.degradedTcp, extraExcluded, rejected, deferred, {
         logAdmission,
-        allowUdpFallback: false
+        allowUdpFallback: false,
+        allowCircuitOpenFallback: false
       })
     )
     if (done4a) return done4a
@@ -143,10 +161,34 @@ export async function admitSeatByTier(
           extraExcluded,
           rejected,
           deferred,
-          { logAdmission, allowUdpFallback }
+          { logAdmission, allowUdpFallback, allowCircuitOpenFallback: false }
         )
       )
       if (done4b) return done4b
+    }
+  }
+
+  // 空池防饿死最终兜底：仅当全部健康非熔断档位（Tiers 1–4）均无解时，才按严格同序回退尝试 5m 熔断入口候选
+  if (state.members.length === 0 && context.isHostCircuitOpen) {
+    const fallbackLists: readonly (readonly PoolCandidate[])[] = [
+      tiers.primaryTcp,
+      tiers.fallbackTcp,
+      ...(allowUdp ? [tiers.primaryUdp] : []),
+      ...(allowDegradedOnEmpty ? [tiers.degradedTcp] : []),
+      ...(allowDegradedOnEmpty && allowUdp ? [tiers.degradedUdp] : [])
+    ]
+    for (const list of fallbackLists) {
+      if (!list.some((c) => context.isHostCircuitOpen!(c.name) && !rejected.has(c.name))) {
+        continue
+      }
+      const doneCircuit = absorb(
+        await runTieredStep(context, state, list, extraExcluded, rejected, deferred, {
+          logAdmission,
+          allowUdpFallback,
+          allowCircuitOpenFallback: true
+        })
+      )
+      if (doneCircuit) return doneCircuit
     }
   }
 
