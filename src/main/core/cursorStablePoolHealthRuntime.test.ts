@@ -1280,4 +1280,40 @@ describe('cursorStablePoolHealthRuntime', () => {
       /degraded switch 美国 02 -> 新加坡 I3 \(client-disconnects\+diag-probe, count=1\)/
     )
   })
+
+  it('triggers fast 2s debounced ledger refresh on disconnect diag exoneration and preempts a pending 65s failover refresh while preserving follow-up', async () => {
+    mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1_700_300_000_000 })
+    runtime.observeCursorActiveNode(CURSOR_DEDICATED_GROUP_NAME, JP, Date.now() - 120_000)
+    runtime.observeCursorActiveNode(CURSOR_3_DEDICATED_GROUP_NAME, US, Date.now() - 120_000)
+
+    // First schedule a 65s post-failover refresh via failover on 主专用
+    world.delays.set(KR, 45)
+    assert.equal(
+      await runtime.failoverCursorGroup(CURSOR_DEDICATED_GROUP_NAME, JP, {
+        kind: 'dial-burst',
+        count: 2
+      }),
+      true
+    )
+    assert.equal(world.refreshCalls, 0)
+
+    // 5s later, Cursor 3 lone disconnect diag proves node=alive -> preempts to 2s refresh so healthy TCP is exonerated immediately
+    mock.timers.tick(5_000)
+    world.delays.set(US, 35)
+    await world.disconnectDeps?.onLoneDisconnect?.({
+      group: CURSOR_3_DEDICATED_GROUP_NAME,
+      node: US,
+      atMs: Date.now() - 16_000
+    })
+    assert.equal(world.refreshCalls, 0)
+
+    mock.timers.tick(2_000)
+    await flushAsync()
+    assert.equal(world.refreshCalls, 1, 'diag exoneration must refresh ledger within 2s instead of waiting 30m or 65s')
+
+    // Follow-up 65s failover refresh is still preserved after the 2s exoneration refresh completes
+    mock.timers.tick(runtime.EVICTION_REFRESH_DELAY_MS)
+    await flushAsync()
+    assert.equal(world.refreshCalls, 2)
+  })
 })

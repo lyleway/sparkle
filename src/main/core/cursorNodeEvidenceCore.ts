@@ -354,6 +354,9 @@ export function recordCursorLogEvent(
         if (tally && tally[1] > 0) {
           tally[1] -= 1
         }
+        if (ledger.lastNodeFailureAtMs[leaf] === ts) {
+          delete ledger.lastNodeFailureAtMs[leaf]
+        }
       }
     }
     return

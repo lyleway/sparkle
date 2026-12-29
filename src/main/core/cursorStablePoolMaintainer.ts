@@ -1,15 +1,17 @@
 // [INPUT] cursorNodeEvidenceCore::NodeEvidence (POS: 节点稳定度台账的评分与排序纯逻辑) ·
-//         cursorStablePoolAdmit::AdmissionContext/admitNext/fillSeats (POS: 三档渐进准入与 UDP 软回退门禁) ·
+//         cursorStablePoolAdmit::AdmissionContext (POS: 单列表分批准入与熔断探测上下文) ·
 //         cursorStablePoolCore::CURSOR_STABLE_POOL_SIZE/MAX_UDP_POOL_SEATS/PoolCandidate/PoolCatalogEntry/PoolLiveness/PoolWalkOutcome (POS: Cursor 稳定池的纯逻辑) ·
-//         cursorStablePoolRetireCore (POS: 在位劣化安全淘汰、超标 UDP 受控收敛与按需 DNS 预取纯决策) ·
-//         cursorStablePoolState (POS: Cursor 稳定池的持久状态与纯转移)
+//         cursorStablePoolPolicy::collectDnsPrefetchNames/hasEligibleNonUdpReplacement/partitionCandidatesByTier (POS: Cursor 稳定池全局唯一的候选分层与 TCP 优先策略真源) ·
+//         cursorStablePoolRetireCore (POS: 在位劣化安全淘汰与超标 UDP 受控收敛纯决策) ·
+//         cursorStablePoolState (POS: Cursor 稳定池的持久状态与纯转移) ·
+//         cursorStablePoolTieredAdmit::admitSeatByTier/fillSeats (POS: 全局唯一四档单调准入与空席补位编排)
 // [OUTPUT] INCUMBENT_EVICTION_RELOAD_COOLDOWN_MS · INCUMBENT_EMERGENCY_RELOAD_COOLDOWN_MS · INCUMBENT_HEALTHY_SEAT_FLOOR · PoolCatalog · PoolLivenessProbe · PoolPorts · PoolRuntimeMemory · MaintenanceOutcome · INITIAL_POOL_MEMORY · maintainCursorStablePool
-// [POS] Cursor 稳定池的维护编排：刷新稳定度台账 → 对账订阅与成员 → 记存活 → 三档渐进补位至 6 席（真实 IP 去重 + 严守 UDP/QUIC 1 席上限，仅在全订阅非 UDP 确实耗尽时软回退）→
-//       带三道安全闸门（目标节点未在任一 Cursor 组在位选路双复核 + 常规 6h / 健康不足 4 席或存在超标 UDP 时 1h 冷却整批替换 + 先验 Bucket 0/1/2 优质/未测替补并复核 UDP 上限单调性）的在位劣化淘汰与超标 UDP 受控收敛；成员集合变化时落盘并让内核采用新配置。
+// [POS] Cursor 稳定池的维护编排：刷新稳定度台账 → 对账订阅与成员 → 记存活 → 经全局唯一四档单调策略（`cursorStablePoolPolicy` + `cursorStablePoolTieredAdmit`）补位至 6 席（TCP 严先于 UDP、真实 IP 去重、非空池拒收劣化 Bucket 3）→
+//       带三道安全闸门（在位选路双复核 + 常规 6h / 健康不足 4 席或存在可收敛超标 UDP 时 1h 冷却整批替换 + 复用同一四档单调准入入口 `admitSeatByTier` 并复核并发 UDP 单调性）的在位劣化淘汰与超标 UDP 受控收敛；成员集合变化时落盘并让内核采用新配置。
 // 探测、订阅读取、DNS 解析、控制器与时钟全部由端口注入，本模块不碰 IO，行为可以脱离 mihomo 直接测试。
 
 import type { NodeEvidence } from './cursorNodeEvidenceCore'
-import { admitNext, fillSeats, type AdmissionContext, type AdmitStep } from './cursorStablePoolAdmit'
+import type { AdmissionContext } from './cursorStablePoolAdmit'
 import {
   CURSOR_STABLE_POOL_SIZE,
   MAX_UDP_POOL_SEATS,
@@ -19,14 +21,16 @@ import {
   type PoolWalkOutcome
 } from './cursorStablePoolCore'
 import {
+  collectDnsPrefetchNames,
+  hasEligibleNonUdpReplacement,
+  partitionCandidatesByTier
+} from './cursorStablePoolPolicy'
+import {
   applyConfirmedRetires,
   applyResolvedDomainsToMap,
   canAttemptIncumbentRetire,
-  collectDnsPrefetchNames,
   countExcessUdpMembers,
   countHealthyPoolMembers,
-  filterCleanFallbackTcpCandidates,
-  filterHealthyReplacementCandidates,
   formatFrequentDeadDetail,
   INCUMBENT_HEALTHY_SEAT_FLOOR,
   selectRetireTargets,
@@ -45,6 +49,7 @@ import {
   removeMembers,
   type PoolState
 } from './cursorStablePoolState'
+import { admitSeatByTier, fillSeats } from './cursorStablePoolTieredAdmit'
 
 export {
   INCUMBENT_EMERGENCY_RELOAD_COOLDOWN_MS,
@@ -164,7 +169,7 @@ async function ensureRankedWithDomains(
     return entry ? [entry.candidate] : []
   })
   if (context.ports.resolveDomains) {
-    const targetNames = collectDnsPrefetchNames(state, baseRanked, memberCandidates(context, state))
+    const targetNames = collectDnsPrefetchNames(state, baseRanked)
     const servers = [...targetNames].flatMap((name) => {
       const server = context.byName.get(name)?.record.server
       return typeof server === 'string' && server.trim().length > 0 ? [server] : []
@@ -186,6 +191,7 @@ function admissionContextOf(context: RunContext): AdmissionContext {
   return {
     profileId: context.catalog.profileId,
     now: () => context.ports.now(),
+    ...(context.evidence ? { evidence: context.evidence } : {}),
     memberCandidates: (state) => memberCandidates(context, state),
     candidateOf: (name) => candidateOf(context, name),
     ...(checkCircuit
@@ -228,60 +234,7 @@ async function readProtectedSet(ports: PoolPorts): Promise<ReadonlySet<string> |
     : new Set<string>()
 }
 
-interface RetireReplacementTiers {
-  readonly primaryTcp: readonly PoolCandidate[]
-  readonly fallbackTcp: readonly PoolCandidate[]
-  readonly primaryUdp: readonly PoolCandidate[]
-}
-
-/**
- * 单席替换严格四档单调准入：
- * 1) Bucket 0/1/2 干净 TCP；
- * 2) 近 72h 零实损零宕机非 bad 且失败率 ≤ 5% 的干净老牌 TCP（严防未测 UDP 挤掉低延迟健康 TCP）；
- * 3) 仅非 `excess-udp` 场景才尝试 Bucket 0/1/2 UDP（传全量已试 TCP 列表给 `admitNext` 守住单席预算门禁：未超 1 席走常规兜底，真耗尽全部干净 TCP 才走 Tier-3 应急）。
- */
-async function admitRetireReplacement(
-  admitCtx: AdmissionContext,
-  withoutTarget: PoolState,
-  tiers: RetireReplacementTiers,
-  excluded: ReadonlySet<string>,
-  rejected: Set<string>,
-  deferred: Map<string, number>,
-  allowUdpFallback: boolean
-): Promise<AdmitStep> {
-  if (tiers.primaryTcp.length > 0) {
-    const step = await admitNext(admitCtx, withoutTarget, tiers.primaryTcp, excluded, rejected, deferred, {
-      logAdmission: false,
-      allowUdpFallback: false
-    })
-    if (step.kind === 'admitted' || step.kind === 'blocked') {
-      return step
-    }
-  }
-  if (tiers.fallbackTcp.length > 0) {
-    const step = await admitNext(admitCtx, withoutTarget, tiers.fallbackTcp, excluded, rejected, deferred, {
-      logAdmission: false,
-      allowUdpFallback: false
-    })
-    if (step.kind === 'admitted' || step.kind === 'blocked') {
-      return step
-    }
-  }
-  if (!allowUdpFallback || tiers.primaryUdp.length === 0) {
-    return { kind: 'exhausted' }
-  }
-  return admitNext(
-    admitCtx,
-    withoutTarget,
-    [...tiers.primaryTcp, ...tiers.fallbackTcp, ...tiers.primaryUdp],
-    excluded,
-    rejected,
-    deferred,
-    { logAdmission: false, allowUdpFallback: true }
-  )
-}
-
-/** 在位劣化安全淘汰与超标 UDP 受控收敛：常规 6h 冷却、健康不足 4 席或存在超标 UDP 时 1h 冷却，冷却一到整批替换全部未占用坏席位与超标 UDP。 */
+/** 在位劣化安全淘汰与超标 UDP 受控收敛：常规 6h 冷却、健康不足 4 席或存在可收敛超标 UDP 时 1h 冷却，冷却一到复用全局唯一四档策略整批替换。 */
 async function retireFrequentDeadIncumbent(
   context: RunContext,
   state: PoolState,
@@ -291,29 +244,46 @@ async function retireFrequentDeadIncumbent(
   const evidence = context.evidence ?? new Map<string, NodeEvidence>()
   const nowMs = ports.now()
   const candidateMap = buildCandidateMap(context)
+  const admitCtx = admissionContextOf(context)
   const excessUdp = countExcessUdpMembers(state, candidateMap)
+  const staticEligibleOpts = admitCtx.isHostCircuitOpen
+    ? { isHostCircuitOpen: admitCtx.isHostCircuitOpen }
+    : undefined
   if (
     !liveness ||
     (evidence.size === 0 && excessUdp === 0) ||
-    !canAttemptIncumbentRetire(state, evidence, nowMs, candidateMap)
+    !canAttemptIncumbentRetire(state, evidence, nowMs, candidateMap, staticEligibleOpts)
   ) {
     return state
   }
   const protectedMembers = await readProtectedSet(ports)
-  const targets = protectedMembers
-    ? selectRetireTargets(state, liveness, evidence, protectedMembers, nowMs, candidateMap)
+  const rawTargets = protectedMembers
+    ? selectRetireTargets(
+        state,
+        liveness,
+        evidence,
+        protectedMembers,
+        nowMs,
+        candidateMap,
+        staticEligibleOpts
+      )
     : []
+  if (rawTargets.length === 0) {
+    return state
+  }
+  const allRanked = await ensureRankedWithDomains(context, removeMembers(state, [rawTargets[0].name]))
+  const rankedEligibleOpts = {
+    eligibleNames: new Set(allRanked.map((candidate) => candidate.name)),
+    ...(admitCtx.isHostCircuitOpen ? { isHostCircuitOpen: admitCtx.isHostCircuitOpen } : {})
+  }
+  const hasLiveNonUdp = hasEligibleNonUdpReplacement(state, evidence, candidateMap, rankedEligibleOpts)
+  const targets = hasLiveNonUdp
+    ? rawTargets
+    : rawTargets.filter((target) => target.reason !== 'excess-udp')
   if (targets.length === 0) {
     return state
   }
-  const allRanked = await ensureRankedWithDomains(context, removeMembers(state, [targets[0].name]))
-  const primaryRanked = filterHealthyReplacementCandidates(allRanked, evidence)
-  const tiers: RetireReplacementTiers = {
-    primaryTcp: primaryRanked.filter((candidate) => candidate.transport !== 'udp'),
-    fallbackTcp: filterCleanFallbackTcpCandidates(allRanked, evidence),
-    primaryUdp: primaryRanked.filter((candidate) => candidate.transport === 'udp')
-  }
-  const admitCtx = admissionContextOf(context)
+  const tiers = partitionCandidatesByTier(allRanked, evidence)
   const rejected = new Set<string>()
   const deferred = new Map<string, number>()
   const excluded = new Set(targets.map((item) => item.name))
@@ -321,15 +291,12 @@ async function retireFrequentDeadIncumbent(
   let probeState = state
   for (const target of targets) {
     const withoutTarget = removeMembers(probeState, [target.name])
-    const step = await admitRetireReplacement(
-      admitCtx,
-      withoutTarget,
-      tiers,
-      excluded,
-      rejected,
-      deferred,
-      target.reason !== 'excess-udp'
-    )
+    const step = await admitSeatByTier(admitCtx, withoutTarget, tiers, excluded, rejected, deferred, {
+      logAdmission: false,
+      allowUdp: target.reason !== 'excess-udp',
+      allowUdpFallback: target.reason !== 'excess-udp',
+      allowDegradedOnEmpty: false
+    })
     if (step.kind !== 'admitted') {
       const label = target.reason === 'excess-udp' ? 'excess UDP' : 'degraded'
       await ports.log(

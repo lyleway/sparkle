@@ -890,7 +890,7 @@ describe('rankByEvidence', () => {
 describe('parseEvidenceLedger', () => {
   it('accepts what the ledger itself produces', () => {
     assert.equal(CORRELATED_DISCONNECT_WINDOW_MS, 60_000)
-    assert.equal(DISCONNECT_DIAG_EXONERATE_WINDOW_MS, 60_000)
+    assert.equal(DISCONNECT_DIAG_EXONERATE_WINDOW_MS, 90_000)
     assert.equal(EVICTION_CORROBORATION_WINDOW_MS, 60_000)
     assert.equal(EVICTION_RETENTION_MS, 3 * DAY)
     assert.equal(GOOD_MAX_FAILURE_RATE, 0.005)
@@ -1923,19 +1923,28 @@ describe('v19 outage episodes, 24h minimum burst-ban hold, and endpoint-first at
       route(t2 - 60_000, '日本-优化3'),
       { kind: 'client-disconnect', atMs: t2, group: GROUP },
       bothFailedDiag!,
-      // 2) 坏节点A（已过 60s 切叶站稳期）被实测 node=failed peer=alive → 不免责，断连与失败计数完整保留；且超过 60s 的 node=alive 绝不跨免责早期事故
+      // 2) 坏节点A（已过 60s 切叶站稳期）被实测 node=failed peer=alive → 不免责，断连与失败计数完整保留；且超过 90s 的 node=alive 绝不跨免责早期事故
       route(t3 - 90_000, '坏节点A'),
       { kind: 'client-disconnect', atMs: t3, group: GROUP },
       confirmedBadDiag!,
-      { kind: 'pool-disconnect-diag', atMs: t3 + 65_000, node: '坏节点A', group: GROUP, nodeAlive: true },
+      { kind: 'pool-disconnect-diag', atMs: t3 + 95_000, node: '坏节点A', group: GROUP, nodeAlive: true },
       // 3) 已有 poolEvictions（真实故障强切）绝不被同刻 node=alive 抹掉
       route(t4 - 10_000, '坏节点A'),
       { kind: 'pool-eviction', atMs: t4, node: '坏节点A', group: GROUP, degraded: true },
-      { kind: 'pool-disconnect-diag', atMs: t4 + 10_000, node: '坏节点A', group: GROUP, nodeAlive: true }
+      { kind: 'pool-disconnect-diag', atMs: t4 + 10_000, node: '坏节点A', group: GROUP, nodeAlive: true },
+      // 4) 慢探针排队至 +75s（<= 90s）仍能免责，且同步清零 lastNodeFailureAtMs，防止随后 60s 内纯探针强换被误升格为 10x 实损
+      route(t4 + 5 * 60_000 - 90_000, '慢探针节点'),
+      { kind: 'client-disconnect', atMs: t4 + 5 * 60_000, group: GROUP },
+      { kind: 'pool-disconnect-diag', atMs: t4 + 5 * 60_000 + 75_000, node: '慢探针节点', group: GROUP, nodeAlive: true },
+      { kind: 'pool-eviction', atMs: t4 + 5 * 60_000 + 80_000, node: '慢探针节点', group: GROUP }
     )
 
     assert.equal(ledger.clientDisconnects['日本-优化3'], undefined)
     assert.equal(ledger.days['2026-12-28']?.['日本-优化3']?.[1], 0)
+    assert.equal(ledger.lastNodeFailureAtMs['日本-优化3'], undefined)
+    assert.equal(ledger.clientDisconnects['慢探针节点'], undefined)
+    assert.equal(ledger.lastNodeFailureAtMs['慢探针节点'], undefined)
+    assert.equal(ledger.poolEvictions['慢探针节点'], undefined)
     assert.deepEqual(ledger.clientDisconnects['坏节点A'], [t3])
     assert.equal(ledger.days['2026-12-28']?.['坏节点A']?.[1], 1)
     assert.deepEqual(ledger.poolEvictions['坏节点A'], [t4])

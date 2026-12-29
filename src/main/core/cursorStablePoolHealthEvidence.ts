@@ -4,9 +4,9 @@
 //         cursorStablePoolCore::originalNodeNameOf (POS: Cursor 稳定池原名剥离) ·
 //         cursorStablePoolHealthCore::CursorPoolHealthTracker (POS: Cursor 稳定池单组状态追踪器) ·
 //         cursorStablePoolRetireCore::isFrequentDeadEvidence (POS: 节点稳定度确凿劣化判定单一事实源)
-// [OUTPUT] EVICTION_REFRESH_DELAY_MS · warmCursorEvidenceCache · getCursorEvidenceMap · getCachedGroupLastSwitchAtMs · isCursorNodeEvidenceDegraded · collectDegradedOriginalNames · registerCursorEvidenceRefreshListener · cancelPostFailoverEvidenceRefresh · schedulePostFailoverEvidenceRefresh · buildCursorPoolStatus
-// [POS] Cursor 稳定池运行时的离线台账只读视图、启动缓存预热与切换后去抖补刷辅助（稳态零写盘零定时器）：
-//       与 `cursorStablePoolHealthRuntime` 协作，把启动 JSON 预热、切换后 65 秒证据补刷唤醒疏散与代理页零磁盘读快照从主切换执行器中解耦。
+// [OUTPUT] EVICTION_REFRESH_DELAY_MS · DIAG_EXONERATION_REFRESH_DELAY_MS · warmCursorEvidenceCache · getCursorEvidenceMap · getCachedGroupLastSwitchAtMs · isCursorNodeEvidenceDegraded · collectDegradedOriginalNames · registerCursorEvidenceRefreshListener · cancelPostFailoverEvidenceRefresh · schedulePostFailoverEvidenceRefresh · scheduleDiagExonerationEvidenceRefresh · buildCursorPoolStatus
+// [POS] Cursor 稳定池运行时的离线台账只读视图、启动缓存预热与切换/免责后去抖补刷辅助（稳态零写盘零定时器）：
+//       与 `cursorStablePoolHealthRuntime` 协作，把启动 JSON 预热、切换后 65 秒证据补刷、孤立断流免责后 2 秒即时补刷与代理页零磁盘读快照从主切换执行器中解耦。
 
 import { EVICTION_CORROBORATION_WINDOW_MS, type NodeEvidence } from './cursorNodeEvidenceCore'
 import {
@@ -27,7 +27,11 @@ import { isFrequentDeadEvidence } from './cursorStablePoolRetireCore'
 /** failover 后跨过 60 秒后验佐证窗再增量补刷一次台账（+5 秒日志落盘余量），把实损感知盲窗从 30 分钟压到 65 秒。 */
 export const EVICTION_REFRESH_DELAY_MS = EVICTION_CORROBORATION_WINDOW_MS + 5_000
 
+/** `disconnect diag` 产出免责结论（`node=alive` / `peer=failed`）后 2 秒防抖补刷台账，将误判 `bad` 悬空盲窗从 30 分钟压到秒级。 */
+export const DIAG_EXONERATION_REFRESH_DELAY_MS = 2_000
+
 let postFailoverRefreshTimer: NodeJS.Timeout | undefined
+let postFailoverRefreshDueAtMs = 0
 let postFailoverRefreshDirty = false
 let evidenceRefreshListener: (() => void) | undefined
 
@@ -69,23 +73,33 @@ export function collectDegradedOriginalNames(
   return degraded
 }
 
-/** 取消尚未触发的 failover 后证据补刷定时器（供测试收尾清理）。 */
+/** 取消尚未触发的 failover / 免责证据补刷定时器（供测试收尾清理）。 */
 export function cancelPostFailoverEvidenceRefresh(): void {
   if (postFailoverRefreshTimer) {
     clearTimeout(postFailoverRefreshTimer)
     postFailoverRefreshTimer = undefined
   }
+  postFailoverRefreshDueAtMs = 0
   postFailoverRefreshDirty = false
 }
 
-export function schedulePostFailoverEvidenceRefresh(): void {
+function scheduleEvidenceRefreshIn(delayMs: number): void {
+  const targetAtMs = Date.now() + delayMs
   if (postFailoverRefreshTimer) {
-    // 窗口期内再次切换时标记 dirty，确保当前补刷结束后再补一轮覆盖新切换的 60 秒观察窗
-    postFailoverRefreshDirty = true
-    return
+    // 若已有更晚的定时器（如 65s failover 补刷）而新到达更急的 2s 免责补刷，提前至 2s 并记 dirty 保留后续 65s 复刷
+    if (targetAtMs < postFailoverRefreshDueAtMs) {
+      clearTimeout(postFailoverRefreshTimer)
+      postFailoverRefreshTimer = undefined
+      postFailoverRefreshDirty = true
+    } else {
+      postFailoverRefreshDirty = true
+      return
+    }
   }
+  postFailoverRefreshDueAtMs = targetAtMs
   postFailoverRefreshTimer = setTimeout(() => {
     postFailoverRefreshTimer = undefined
+    postFailoverRefreshDueAtMs = 0
     const needsFollowUp = postFailoverRefreshDirty
     postFailoverRefreshDirty = false
     void refreshCursorNodeEvidence(Date.now())
@@ -99,8 +113,17 @@ export function schedulePostFailoverEvidenceRefresh(): void {
           schedulePostFailoverEvidenceRefresh()
         }
       })
-  }, EVICTION_REFRESH_DELAY_MS)
+  }, delayMs)
   postFailoverRefreshTimer.unref()
+}
+
+export function schedulePostFailoverEvidenceRefresh(): void {
+  scheduleEvidenceRefreshIn(EVICTION_REFRESH_DELAY_MS)
+}
+
+/** 孤立断流双探测实测免责后 2 秒防抖补刷内存台账，避免健康老牌 TCP 误背 `bad` 标签等待 30 分钟。 */
+export function scheduleDiagExonerationEvidenceRefresh(): void {
+  scheduleEvidenceRefreshIn(DIAG_EXONERATION_REFRESH_DELAY_MS)
 }
 
 /** 代理页 IPC 零磁盘读快照组装：直接读取主进程内存中各 Cursor 专用组的连续运行时长、缓存台账实绩与各节点近 72h 真实损失记录。 */

@@ -4,7 +4,7 @@
 //         cursorProxyGroup::CURSOR_DEDICATED_GROUP_NAMES (POS: Sparkle 分组命名唯一出处) ·
 //         cursorRuleInjection::isCursorTrafficHost (POS: Cursor 域名判定唯一出处) ·
 //         cursorStablePoolCore::originalNodeNameOf (POS: Cursor 稳定池纯逻辑) ·
-//         cursorStablePoolHealthEvidence::EVICTION_REFRESH_DELAY_MS/warmCursorEvidenceCache/getCachedGroupLastSwitchAtMs/getCursorEvidenceMap/isCursorNodeEvidenceDegraded/collectDegradedOriginalNames/registerCursorEvidenceRefreshListener/cancelPostFailoverEvidenceRefresh/schedulePostFailoverEvidenceRefresh/buildCursorPoolStatus (POS: 稳定池离线台账只读视图、启动预热与去抖补刷) ·
+//         cursorStablePoolHealthEvidence::EVICTION_REFRESH_DELAY_MS/warmCursorEvidenceCache/getCachedGroupLastSwitchAtMs/getCursorEvidenceMap/isCursorNodeEvidenceDegraded/collectDegradedOriginalNames/registerCursorEvidenceRefreshListener/cancelPostFailoverEvidenceRefresh/schedulePostFailoverEvidenceRefresh/scheduleDiagExonerationEvidenceRefresh/buildCursorPoolStatus (POS: 稳定池离线台账只读视图、启动预热与去抖补刷) ·
 //         cursorStablePoolHealthProbe::LOST_PIN_REPROBE_DELAY_MS/PoolNodeProbeStatus/sleepUnref/probePoolNodeOnce/probePoolNodeTwoRounds/probeLoneDisconnectForGroup/collectSiblingOccupiedNodes (POS: Cursor 稳定池单点、两轮复测与孤立断流双探测诊断原语) ·
 //         mihomoProxyDelayCore::isMihomoApiResourceNotFoundError (POS: 节点延迟探测错误判定) ·
 //         proxyTransportHealthView::isUdpProxyNodeName (POS: 活跃订阅 UDP/QUIC 节点原名只读判定) ·
@@ -55,6 +55,7 @@ import {
   getCursorEvidenceMap,
   isCursorNodeEvidenceDegraded,
   registerCursorEvidenceRefreshListener,
+  scheduleDiagExonerationEvidenceRefresh,
   schedulePostFailoverEvidenceRefresh,
   warmCursorEvidenceCache
 } from './cursorStablePoolHealthEvidence'
@@ -477,7 +478,8 @@ export function startCursorStablePoolHealthGuard(): void {
             count: 1,
             corroboratedBy: 'diag-probe'
           })
-        }
+        },
+        onExonerated: scheduleDiagExonerationEvidenceRefresh
       })
   })
 }

@@ -717,7 +717,7 @@ describe('Layer 3: Lone uncorroborated disconnect 1-shot dual-probe diagnostics'
     assert.equal(guard.drainReadyLoneDiags(t2 + DISCONNECT_CROSS_GROUP_WINDOW_MS).length, 1)
   })
 
-  it('runLoneDisconnectDiagProbe follows strict anti-false-blame truth table', async () => {
+  it('runLoneDisconnectDiagProbe follows strict anti-false-blame truth table and invokes onExonerated only on alive/both-failed', async () => {
     const runCase = async (
       nodeStatus: HealthProbe.PoolNodeProbeStatus,
       peerStatus: HealthProbe.PoolNodeProbeStatus | undefined,
@@ -725,6 +725,7 @@ describe('Layer 3: Lone uncorroborated disconnect 1-shot dual-probe diagnostics'
     ) => {
       const logs: string[] = []
       let failovers = 0
+      let exonerations = 0
       const outcome = await probeMod.runLoneDisconnectDiagProbe({
         poolNode: poolNodeNameOf('越南VN-A'),
         displayName: '越南VN-A',
@@ -736,45 +737,54 @@ describe('Layer 3: Lone uncorroborated disconnect 1-shot dual-probe diagnostics'
         onConfirmedNodeFailure: async () => {
           failovers += 1
         },
+        onExonerated: () => {
+          exonerations += 1
+        },
         probeOnce: async (n) => (n === poolNodeNameOf('越南VN-A') ? nodeStatus : (peerStatus ?? 'failed'))
       })
-      return { outcome, logs, failovers }
+      return { outcome, logs, failovers, exonerations }
     }
 
-    // 1) node=alive -> log node=alive peer=none, zero failover
+    // 1) node=alive -> log node=alive peer=none, zero failover, trigger exoneration refresh
     const c1 = await runCase('alive', undefined)
     assert.equal(c1.outcome, 'node-alive')
     assert.deepEqual(c1.logs, ['disconnect diag on 越南VN-A: node=alive peer=none'])
     assert.equal(c1.failovers, 0)
+    assert.equal(c1.exonerations, 1)
 
-    // 2) node=failed, peer=alive -> log node=failed peer=alive, trigger failover
+    // 2) node=failed, peer=alive -> log node=failed peer=alive, trigger failover, never exonerate
     const c2 = await runCase('failed', 'alive')
     assert.equal(c2.outcome, 'node-failed-peer-alive')
     assert.deepEqual(c2.logs, ['disconnect diag on 越南VN-A: node=failed peer=alive'])
     assert.equal(c2.failovers, 1)
+    assert.equal(c2.exonerations, 0)
 
-    // 3) node=failed, peer=failed -> log node=failed peer=failed, zero failover
+    // 3) node=failed, peer=failed -> log node=failed peer=failed, zero failover, trigger exoneration refresh
     const c3 = await runCase('failed', 'failed')
     assert.equal(c3.outcome, 'both-failed')
     assert.deepEqual(c3.logs, ['disconnect diag on 越南VN-A: node=failed peer=failed'])
     assert.equal(c3.failovers, 0)
+    assert.equal(c3.exonerations, 1)
 
-    // 4) node=unavailable -> skip silently, zero log, zero failover
+    // 4) node=unavailable -> skip silently, zero log, zero failover, zero exoneration
     const c4 = await runCase('unavailable', undefined)
     assert.equal(c4.outcome, 'skipped')
     assert.deepEqual(c4.logs, [])
     assert.equal(c4.failovers, 0)
+    assert.equal(c4.exonerations, 0)
 
-    // 5) node=failed, peer=unavailable -> skip silently, zero log, zero failover
+    // 5) node=failed, peer=unavailable -> skip silently
     const c5 = await runCase('failed', 'unavailable')
     assert.equal(c5.outcome, 'skipped')
     assert.deepEqual(c5.logs, [])
     assert.equal(c5.failovers, 0)
+    assert.equal(c5.exonerations, 0)
 
-    // 6) node=failed, no peer -> log peer=none, zero failover
+    // 6) node=failed, no peer -> log peer=none, zero failover, zero exoneration
     const c6 = await runCase('failed', undefined, null)
     assert.equal(c6.outcome, 'no-peer')
     assert.deepEqual(c6.logs, ['disconnect diag on 越南VN-A: node=failed peer=none'])
     assert.equal(c6.failovers, 0)
+    assert.equal(c6.exonerations, 0)
   })
 })

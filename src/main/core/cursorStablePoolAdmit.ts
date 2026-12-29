@@ -1,17 +1,17 @@
-// [INPUT] cursorStablePoolCore::CURSOR_POOL_MAX_ADMISSION_DELAY_MS/CURSOR_POOL_MAX_CANDIDATES/CURSOR_POOL_MAX_NON_UDP_PROBES_PER_SEAT/CURSOR_STABLE_POOL_SIZE/MAX_UDP_POOL_SEATS/countUdpPoolMembers/hasRemainingNonUdpCandidates/planPoolAdmissions/PoolCandidate/PoolWalkOutcome (POS: Cursor 稳定池候选规划与 UDP/TCP 上限不变量) ·
-//         cursorStablePoolState::admitMember/PoolState (POS: 稳定池状态转移) ·
-//         proxyTransportOutageCore::HOST_CIRCUIT_OPEN_MS (POS: 物理入口短路熔断避让时长)
-// [OUTPUT] AdmitStep · AdmitOptions · AdmissionContext · admitNext · fillSeats
-// [POS] Cursor 稳定池三档渐进准入编排（纯依赖注入、零 IO）：
-//       1) 严守 UDP/QUIC 上限：先按批试不同 IP 域非 UDP，再试同域非 UDP（单席上限 CURSOR_POOL_MAX_NON_UDP_PROBES_PER_SEAT = 16，防前 8 个 TCP 失效就放弃后续 TCP）；
+// [INPUT] cursorNodeEvidenceCore::NodeEvidence (POS: 节点稳定度台账证据类型) ·
+//         cursorStablePoolCore::CURSOR_POOL_MAX_ADMISSION_DELAY_MS/CURSOR_POOL_MAX_CANDIDATES/CURSOR_POOL_MAX_NON_UDP_PROBES_PER_SEAT/MAX_UDP_POOL_SEATS/countUdpPoolMembers/hasRemainingNonUdpCandidates/planPoolAdmissions/PoolCandidate/PoolWalkOutcome (POS: Cursor 稳定池候选规划与 UDP/TCP 上限不变量) ·
+//         cursorStablePoolState::admitMember/PoolState (POS: 稳定池状态转移)
+// [OUTPUT] AdmitStep · AdmitOptions · AdmissionContext · admitNext
+// [POS] Cursor 稳定池单列表分批准入与熔断探测编排（纯依赖注入、零 IO，供 `cursorStablePoolTieredAdmit` 四档策略调用）：
+//       1) 严守 UDP/QUIC 上限：先按批试不同 IP 域候选，再试同域候选（单席预算 CURSOR_POOL_MAX_NON_UDP_PROBES_PER_SEAT = 16）；
 //       2) 慢速非 UDP 兜底：在放宽 UDP 上限之前，先启用已延后的慢速非 UDP 候选；
-//       3) 软 UDP 兜底门禁：仅在 allowUdpFallback=true 且全目录已无任何剩余未测/已延后非 UDP 候选时，才允许放宽 MAX_UDP_POOL_SEATS 防止纯 UDP/少 TCP 订阅留空席。
+//       3) 软 UDP 兜底门禁：仅在 allowUdpFallback=true 且列表内已无任何剩余未测/已延后非 UDP 候选时才放宽 MAX_UDP_POOL_SEATS 并标记 `usedUdpFallback: true`。
 
+import type { NodeEvidence } from './cursorNodeEvidenceCore'
 import {
   CURSOR_POOL_MAX_ADMISSION_DELAY_MS,
   CURSOR_POOL_MAX_CANDIDATES,
   CURSOR_POOL_MAX_NON_UDP_PROBES_PER_SEAT,
-  CURSOR_STABLE_POOL_SIZE,
   MAX_UDP_POOL_SEATS,
   countUdpPoolMembers,
   hasRemainingNonUdpCandidates,
@@ -20,10 +20,6 @@ import {
   type PoolWalkOutcome
 } from './cursorStablePoolCore'
 import { admitMember, type PoolState } from './cursorStablePoolState'
-import { HOST_CIRCUIT_OPEN_MS } from './proxyTransportOutageCore'
-
-const FILL_RETRY_COOLDOWN_MS = 2 * 60 * 60 * 1000
-const FILL_EMPTY_RETRY_COOLDOWN_MS = 10 * 60 * 1000
 
 export type AdmitStep =
   | {
@@ -47,6 +43,7 @@ export interface AdmitOptions {
 export interface AdmissionContext {
   readonly profileId: string
   readonly now: () => number
+  readonly evidence?: ReadonlyMap<string, NodeEvidence>
   readonly memberCandidates: (state: PoolState) => PoolCandidate[]
   readonly candidateOf: (name: string) => PoolCandidate | undefined
   /** 可选：判断候选所属物理入口是否处于 5 分钟双端口短路熔断期（非空池严格避让，空池兜底允许回退防饿死）。 */
@@ -407,43 +404,4 @@ export async function admitNext(
     return primary
   }
   return fallback
-}
-
-/** 按稳定度与延迟序把空缺席位补齐至 {@link CURSOR_STABLE_POOL_SIZE}。 */
-export async function fillSeats(
-  context: AdmissionContext,
-  initial: PoolState,
-  fillRetryAtMs: number
-): Promise<{ readonly state: PoolState; readonly fillRetryAtMs: number }> {
-  if (initial.members.length >= CURSOR_STABLE_POOL_SIZE || context.now() < fillRetryAtMs) {
-    return { state: initial, fillRetryAtMs }
-  }
-  const ranked = await context.ensureRankedWithDomains(initial)
-  const rejected = new Set<string>()
-  const deferred = new Map<string, number>()
-  const emptyExtra = new Set<string>()
-  let state = initial
-  while (state.members.length < CURSOR_STABLE_POOL_SIZE) {
-    const step = await admitNext(context, state, ranked, emptyExtra, rejected, deferred)
-    if (step.kind === 'admitted') {
-      state = step.state
-      continue
-    }
-    if (step.kind === 'exhausted') {
-      const cooldownMs =
-        state.members.length === 0 ? FILL_EMPTY_RETRY_COOLDOWN_MS : FILL_RETRY_COOLDOWN_MS
-      await context.log(
-        `no candidate qualified, filling paused for ${cooldownMs / 60_000}m (${state.members.length}/${CURSOR_STABLE_POOL_SIZE} seats)`
-      )
-      return { state, fillRetryAtMs: context.now() + cooldownMs }
-    }
-    if (step.kind === 'circuit-blocked') {
-      await context.log(
-        `remaining candidates on open host circuits, filling paused for ${HOST_CIRCUIT_OPEN_MS / 60_000}m (${state.members.length}/${CURSOR_STABLE_POOL_SIZE} seats)`
-      )
-      return { state, fillRetryAtMs: context.now() + HOST_CIRCUIT_OPEN_MS }
-    }
-    return { state, fillRetryAtMs: 0 }
-  }
-  return { state, fillRetryAtMs: 0 }
 }

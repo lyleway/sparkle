@@ -101,6 +101,8 @@ export interface LoneDisconnectDiagDeps {
   readonly pickBestPeer: () => Promise<string | undefined>
   readonly log: (message: string) => Promise<void>
   readonly onConfirmedNodeFailure: () => Promise<void>
+  /** 实测 `node=alive` 或 `peer=failed` 免责并落盘后回调，供运行时秒级补刷台账消除 30m 误判盲窗。 */
+  readonly onExonerated?: () => void
   readonly probeOnce?: (poolNode: string) => Promise<PoolNodeProbeStatus>
 }
 
@@ -123,6 +125,7 @@ export async function runLoneDisconnectDiagProbe(
   }
   if (nodeStatus === 'alive') {
     await deps.log(`disconnect diag on ${deps.displayName}: node=alive peer=none`)
+    deps.onExonerated?.()
     return 'node-alive'
   }
   const peer = await deps.pickBestPeer().catch(() => undefined)
@@ -143,6 +146,7 @@ export async function runLoneDisconnectDiagProbe(
     return 'node-failed-peer-alive'
   }
   await deps.log(`disconnect diag on ${deps.displayName}: node=failed peer=failed`)
+  deps.onExonerated?.()
   return 'both-failed'
 }
 
@@ -161,6 +165,7 @@ export interface GroupLoneDisconnectDiagDeps {
   ) => string[]
   readonly log: (message: string) => Promise<void>
   readonly onConfirmedNodeFailure: () => Promise<void>
+  readonly onExonerated?: () => void
 }
 
 export async function probeLoneDisconnectForGroup(
@@ -187,7 +192,8 @@ export async function probeLoneDisconnectForGroup(
         : undefined
     },
     log: deps.log,
-    onConfirmedNodeFailure: deps.onConfirmedNodeFailure
+    onConfirmedNodeFailure: deps.onConfirmedNodeFailure,
+    ...(deps.onExonerated ? { onExonerated: deps.onExonerated } : {})
   })
 }
 

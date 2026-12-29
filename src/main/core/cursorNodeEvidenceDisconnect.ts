@@ -2,7 +2,7 @@
 //         cursorNodeEvidenceSchema::EvidenceLedger/RecentClientDisconnect (POS: 节点稳定度台账的数据结构)
 // [OUTPUT] CORRELATED_DISCONNECT_WINDOW_MS · ISOLATED_DISCONNECT_DEDUPE_MS · DISCONNECT_DIAG_EXONERATE_WINDOW_MS · isPreEvictionLingeringDisconnect · noteCorrelatedClientDisconnect · recordIsolatedClientDisconnect · exonerateClientDisconnects · removeNearbyClientDisconnects · pruneClientDisconnects
 // [POS] 节点稳定度台账的真实客户端孤立断连追踪纯逻辑：负责 ±60 秒跨节点群体波动双向免责（后到断连同步回溯撤销先到节点记录）、
-//       孤立断连实测诊断（`disconnect diag` 判 `node=alive` 或 `peer=failed`）60 秒窗回溯免责、
+//       孤立断连实测诊断（`disconnect diag` 判 `node=alive` 或 `peer=failed`）90 秒窗单条最近匹配回溯免责、
 //       与稳定池真实故障强切（poolEvictions）5 分钟联合去重及强切前滞留老连接（bornAtMs <= evAtMs + 5s）防同事故双记，以及 72 小时保留窗与 2 分钟滑动关联窗裁剪。
 
 import { CONNECTION_BIRTH_SWITCH_MARGIN_MS } from './cursorNodeEvidenceRoute'
@@ -14,8 +14,8 @@ export const CORRELATED_DISCONNECT_WINDOW_MS = 60_000
 /** 同节点孤立断连之间及与稳定池强换之间的联合去重窗口（5 分钟），避免多标签并发或同次故障双重记账。 */
 export const ISOLATED_DISCONNECT_DEDUPE_MS = 5 * 60_000
 
-/** 孤立断连诊断（`disconnect diag`）回溯免责窗口（60 秒，与每组 60s 诊断冷却严格对齐，覆盖最坏轮询+静默+双探针延迟且绝不跨免责后续独立事故）。 */
-export const DISCONNECT_DIAG_EXONERATE_WINDOW_MS = 60_000
+/** 孤立断连诊断（`disconnect diag`）回溯免责窗口（90 秒，覆盖最坏轮询 + 静默 + 双槽排队 + 双探针延迟；每次仅撤销最近 1 条匹配断连，绝不跨免责多次独立事故）。 */
+export const DISCONNECT_DIAG_EXONERATE_WINDOW_MS = 90_000
 const DISCONNECT_DIAG_BEFORE_TOLERANCE_MS = 5_000
 
 function pruneRecentWindow(
@@ -122,7 +122,7 @@ export function recordIsolatedClientDisconnect(
   return true
 }
 
-/** 当 `disconnect diag` 实测证明节点存活或同行节点同挂（共享链路波动）时，回溯撤销窗口内已落账的孤立断连并返回被撤销时间戳（供回减天级失败计数）。 */
+/** 当 `disconnect diag` 实测证明节点存活或同行节点同挂（共享链路波动）时，回溯撤销窗口内最近 1 条已落账的孤立断连并返回被撤销时间戳（供回减天级失败计数与清理残留 `lastNodeFailureAtMs`）。 */
 export function exonerateClientDisconnects(
   clientDisconnects: Record<string, number[]>,
   node: string,
@@ -133,24 +133,27 @@ export function exonerateClientDisconnects(
   if (!list || list.length === 0) {
     return []
   }
-  const removed: number[] = []
-  const kept: number[] = []
-  for (const ts of list) {
+  let bestIndex = -1
+  let bestTs = Number.NEGATIVE_INFINITY
+  for (let i = 0; i < list.length; i += 1) {
+    const ts = list[i]
     const delta = diagAtMs - ts
-    if (delta >= -DISCONNECT_DIAG_BEFORE_TOLERANCE_MS && delta <= windowMs) {
-      removed.push(ts)
-    } else {
-      kept.push(ts)
+    if (delta >= -DISCONNECT_DIAG_BEFORE_TOLERANCE_MS && delta <= windowMs && ts >= bestTs) {
+      bestTs = ts
+      bestIndex = i
     }
   }
-  if (removed.length > 0) {
-    if (kept.length > 0) {
-      clientDisconnects[node] = kept
-    } else {
-      delete clientDisconnects[node]
-    }
+  if (bestIndex === -1) {
+    return []
   }
-  return removed
+  const removed = list[bestIndex]
+  const kept = list.filter((_, idx) => idx !== bestIndex)
+  if (kept.length > 0) {
+    clientDisconnects[node] = kept
+  } else {
+    delete clientDisconnects[node]
+  }
+  return [removed]
 }
 
 /** 当同节点随后记入强换或触发群体波动免责时，移除窗口内已落账的孤立断连时间戳。 */

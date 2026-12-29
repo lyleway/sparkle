@@ -35,6 +35,7 @@
     "verify:liveness": "tsx scripts/verify-dedicated-liveness.mts",
     "verify:pool-pin": "tsx scripts/verify-stable-pool-pin.mts",
     "verify:pool-top4": "tsx scripts/verify-stable-pool-top4.mts",
+    "verify:pool-replay": "tsx scripts/verify-stable-pool-replay.mts",
     "verify:kernel": "pnpm run verify:dns-follow-policy && pnpm run verify:failover && pnpm run verify:liveness && pnpm run verify:pool-pin && pnpm run verify:pool-top4",
     "verify:agy-health": "tsx scripts/agyHealthCli.mts",
     "verify:anytls-reuse": "tsx scripts/verify-anytls-reuse-option.mts",
