@@ -1,14 +1,21 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import {
+  BAD_EXTREME_FAILURE_RATE,
+  BAD_EXTREME_RATE_MIN_ATTEMPTS,
+  BAD_HIGH_RISK_LOWER_BOUND,
+  BAD_SMALL_SAMPLE_MIN_ATTEMPTS,
   emptyEvidenceLedger,
   isHealthyReplacementEvidence,
   isSolidEvidence,
   openEventWindow,
   parseEvidenceLedger,
+  pruneEvidenceLedger,
   rankByEvidence,
   recordCursorLogEvent,
-  scoreNodeEvidence
+  scoreNodeEvidence,
+  VERIFIED_ZERO_LOSS_MAX_UPPER_BOUND,
+  VERIFIED_ZERO_LOSS_MIN_ATTEMPTS
 } from './cursorNodeEvidenceCore'
 import { parseCursorLogLine } from './cursorNodeEvidenceParse'
 import { EVIDENCE_LEDGER_VERSION } from './cursorNodeEvidenceSchema'
@@ -327,6 +334,79 @@ describe('proxyProbeQualityCore', () => {
     assert.equal(merged.get('德国-优化')?.timeoutRate, 0.4)
     assert.equal(merged.get('新入池死节点')?.alive, false)
     assert.equal(merged.get('韩国KR-HY2')?.poorForAdmission, false)
+
+    // Combining two individually-clean 1/3 timeout views (samples=6, timeouts=2, rate=33%) MUST re-evaluate poorForAdmission=true
+    const partialPrimary = new Map([
+      [
+        '双视图叠加节点',
+        evaluateProbeHistoryQuality(
+          [
+            {
+              alive: true,
+              history: [
+                { time: '2026-12-30T06:00:00Z', delay: 0 },
+                { time: '2026-12-30T06:05:00Z', delay: 100 },
+                { time: '2026-12-30T06:10:00Z', delay: 110 }
+              ]
+            }
+          ],
+          NOW
+        )
+      ]
+    ])
+    const partialSecondary = new Map([
+      [
+        '双视图叠加节点',
+        evaluateProbeHistoryQuality(
+          [
+            {
+              alive: true,
+              history: [
+                { time: '2026-12-30T07:00:00Z', delay: 0 },
+                { time: '2026-12-30T07:05:00Z', delay: 105 },
+                { time: '2026-12-30T07:10:00Z', delay: 115 }
+              ]
+            }
+          ],
+          NOW
+        )
+      ]
+    ])
+    assert.equal(partialPrimary.get('双视图叠加节点')?.poorForAdmission, false)
+    assert.equal(partialSecondary.get('双视图叠加节点')?.poorForAdmission, false)
+    const combined = mergeProbeQualityMaps(partialPrimary, partialSecondary).get('双视图叠加节点')!
+    assert.equal(combined.samples, 6)
+    assert.equal(combined.timeouts, 2)
+    assert.equal(combined.poorForAdmission, true, 'merged totals hitting >=2 timeouts must trigger poorForAdmission')
+
+    // Distinct Cursor/gstatic URLs failing at the exact same timestamp MUST NOT collapse into 1 timeout
+    const sameTsCrossUrl = evaluateProbeHistoryQuality(
+      [
+        {
+          alive: true,
+          extra: {
+            'https://api2.cursor.sh': {
+              alive: true,
+              history: [
+                { time: '2026-12-30T06:00:00Z', delay: 0 },
+                { time: '2026-12-30T07:00:00Z', delay: 100 }
+              ]
+            },
+            'https://www.gstatic.com/generate_204': {
+              alive: true,
+              history: [
+                { time: '2026-12-30T06:00:00Z', delay: 0 },
+                { time: '2026-12-30T07:00:00Z', delay: 90 }
+              ]
+            }
+          }
+        }
+      ],
+      NOW
+    )
+    assert.equal(sameTsCrossUrl.samples, 4)
+    assert.equal(sameTsCrossUrl.timeouts, 2)
+    assert.equal(sameTsCrossUrl.poorForAdmission, true)
   })
 })
 
@@ -398,6 +478,20 @@ describe('cursorNodeEvidence v21: headTimeouts, fast-bad rules, and verified zer
     assert.equal(ev?.headTimeouts72h, 4)
     assert.equal(isSolidEvidence(ev), false)
     assert.equal(isHealthyReplacementEvidence(ev), false)
+
+    // pruneEvidenceLedger drops expired >72h headTimeouts (partial keep + full-key delete)
+    const DAY_MS = 24 * 60 * 60_000
+    ledger.headTimeouts['部分过期'] = [NOW - 4 * DAY_MS, NOW - 1 * DAY_MS]
+    ledger.headTimeouts['全部过期'] = [NOW - 5 * DAY_MS]
+    pruneEvidenceLedger(ledger, NOW)
+    assert.equal(ledger.headTimeouts['部分过期']?.length, 1)
+    assert.equal(ledger.headTimeouts['全部过期'], undefined)
+    assert.equal(BAD_HIGH_RISK_LOWER_BOUND, 0.03)
+    assert.equal(BAD_SMALL_SAMPLE_MIN_ATTEMPTS, 3)
+    assert.equal(BAD_EXTREME_RATE_MIN_ATTEMPTS, 10)
+    assert.equal(BAD_EXTREME_FAILURE_RATE, 0.15)
+    assert.equal(VERIFIED_ZERO_LOSS_MIN_ATTEMPTS, 200)
+    assert.equal(VERIFIED_ZERO_LOSS_MAX_UPPER_BOUND, 0.01)
   })
 
   it('spares single-incident novices (1 dial + 1 corroborated eviction) while fast-banning multi-event high-risk, all-fail, and extreme-rate bad nodes', () => {

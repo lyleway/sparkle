@@ -1,7 +1,7 @@
 #!/usr/bin/env tsx
 // [INPUT] src/main/core/cursorClientLogDiscovery::discoverCursorClientLogs (POS: Cursor 客户端热日志枚举) ·
 //         src/main/core/cursorH2CloseDiag::readCursorH2CloseDiag (POS: 可选 HTTP/2 关流诊断协议层佐证) ·
-//         src/main/core/cursorNodeEvidenceCore::CoreCoverageSpan/emptyEvidenceLedger/isHealthyReplacementEvidence/isSolidEvidence/openEventWindow/rankByEvidence/recordCursorLogEvent/scoreNodeEvidence (POS: 稳定度台账纯逻辑) ·
+//         src/main/core/cursorNodeEvidenceCore::CoreCoverageSpan/emptyEvidenceLedger/isHealthyReplacementEvidence/isSolidEvidence/openEventWindow/pruneEvidenceLedger/rankByEvidence/recordCursorLogEvent/scoreNodeEvidence (POS: 稳定度台账纯逻辑) ·
 //         src/main/core/cursorNodeEvidenceParse::parseCursorAppLogLine/parseCursorLogLine (POS: 日志行纯解析) ·
 //         src/main/core/cursorProxyGroup::CURSOR_DEDICATED_GROUP_NAMES (POS: Cursor 专用组清单) ·
 //         src/main/core/cursorStablePoolCollisionCore::planCursorPoolPinDedup (POS: 三组防撞与劣化席位无损疏散) ·
@@ -38,6 +38,7 @@ const {
   isHealthyReplacementEvidence,
   isSolidEvidence,
   openEventWindow,
+  pruneEvidenceLedger,
   rankByEvidence,
   recordCursorLogEvent,
   scoreNodeEvidence
@@ -184,6 +185,7 @@ async function replayLogs(
   const win = openEventWindow(ledger, nowMs, coreSpans)
   const outageTracker = createProxyTransportOutageTracker()
   for (const ev of events) recordCursorLogEvent(ledger, ev, win, outageTracker)
+  pruneEvidenceLedger(ledger, nowMs)
   return {
     evidence: scoreNodeEvidence(ledger, nowMs),
     totalEvents: events.length,

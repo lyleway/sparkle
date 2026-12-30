@@ -95,7 +95,7 @@ function collectScopedHistory(
   let anyChannelLatestFailed = false
   let allChannelsAlive = true
 
-  for (const records of byChannel.values()) {
+  for (const [channelKey, records] of byChannel) {
     let channelFresh = 0
     let channelStale = 0
     let hasExplicitTrue = false
@@ -137,7 +137,7 @@ function collectScopedHistory(
           latestUntimedDelay = item.delay
         }
         if (timeText) {
-          const key = `${timeText}|${item.delay}`
+          const key = `${channelKey}|${timeText}|${item.delay}`
           if (seenKeyed.has(key)) continue
           seenKeyed.add(key)
         }
@@ -186,6 +186,25 @@ function collectScopedHistory(
   }
 }
 
+function isPoorForAdmission(stats: {
+  readonly samples: number
+  readonly timeouts: number
+  readonly timeoutRate: number
+  readonly severeSpikes: number
+  readonly latestFailed: boolean
+  readonly alive: boolean
+}): boolean {
+  return (
+    !stats.alive ||
+    stats.latestFailed ||
+    (stats.samples > 0 &&
+      (stats.timeouts >= PROBE_QUALITY_MAX_TIMEOUT_COUNT ||
+        (stats.samples >= PROBE_QUALITY_MIN_RATE_SAMPLES &&
+          stats.timeoutRate >= PROBE_QUALITY_MAX_TIMEOUT_RATE) ||
+        stats.severeSpikes >= 1))
+  )
+}
+
 /** 聚合同一节点来自多个探测源（主 provider / sparkle-fast / 池副本）在 Cursor 相关目标地址上近 6 小时的去重历史样本并给出准入质量结论。 */
 export function evaluateProbeHistoryQuality(
   sources: readonly ProbeSource[],
@@ -194,15 +213,14 @@ export function evaluateProbeHistoryQuality(
 ): ProbeQualitySummary {
   const stats = collectScopedHistory(sources, nowMs, probeUrls)
   const timeoutRate = stats.samples > 0 ? stats.timeouts / stats.samples : 0
-  const hasSamples = stats.samples > 0
-  const poorForAdmission =
-    !stats.alive ||
-    stats.latestFailed ||
-    (hasSamples &&
-      (stats.timeouts >= PROBE_QUALITY_MAX_TIMEOUT_COUNT ||
-        (stats.samples >= PROBE_QUALITY_MIN_RATE_SAMPLES &&
-          timeoutRate >= PROBE_QUALITY_MAX_TIMEOUT_RATE) ||
-        stats.severeSpikes >= 1))
+  const poorForAdmission = isPoorForAdmission({
+    samples: stats.samples,
+    timeouts: stats.timeouts,
+    timeoutRate,
+    severeSpikes: stats.severeSpikes,
+    latestFailed: stats.latestFailed,
+    alive: stats.alive
+  })
   return {
     samples: stats.samples,
     timeouts: stats.timeouts,
@@ -269,15 +287,32 @@ export function mergeProbeQualityMaps(
       merged.set(name, sec)
       continue
     }
+    const samples = cur.samples + sec.samples
+    const timeouts = cur.timeouts + sec.timeouts
+    const mergedRate = samples > 0 ? timeouts / samples : 0
+    const timeoutRate = Math.max(cur.timeoutRate, sec.timeoutRate, mergedRate)
+    const latestFailed = cur.latestFailed || sec.latestFailed
+    const alive = cur.alive && sec.alive
+    const severeSpikes = cur.severeSpikes + sec.severeSpikes
     merged.set(name, {
-      samples: cur.samples + sec.samples,
-      timeouts: cur.timeouts + sec.timeouts,
-      timeoutRate: Math.max(cur.timeoutRate, sec.timeoutRate),
+      samples,
+      timeouts,
+      timeoutRate,
       maxDelayMs: Math.max(cur.maxDelayMs, sec.maxDelayMs),
-      latestFailed: cur.latestFailed || sec.latestFailed,
-      alive: cur.alive && sec.alive,
-      severeSpikes: cur.severeSpikes + sec.severeSpikes,
-      poorForAdmission: cur.poorForAdmission || sec.poorForAdmission
+      latestFailed,
+      alive,
+      severeSpikes,
+      poorForAdmission:
+        cur.poorForAdmission ||
+        sec.poorForAdmission ||
+        isPoorForAdmission({
+          samples,
+          timeouts,
+          timeoutRate: mergedRate,
+          severeSpikes,
+          latestFailed,
+          alive
+        })
     })
   }
   return merged

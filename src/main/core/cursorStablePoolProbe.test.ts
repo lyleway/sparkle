@@ -12,7 +12,9 @@ const world = {
   remembered: [] as string[],
   logs: [] as string[],
   providers: {} as Record<string, { proxies?: Array<Record<string, unknown>> }>,
-  proxies: {} as Record<string, Record<string, unknown>>
+  proxies: {} as Record<string, Record<string, unknown>>,
+  providersError: undefined as Error | undefined,
+  proxiesError: undefined as Error | undefined
 }
 
 describe('cursorStablePoolProbe', () => {
@@ -21,8 +23,14 @@ describe('cursorStablePoolProbe', () => {
   before(() => {
     mock.module('./mihomoApi', {
       exports: {
-        mihomoProxyProviders: async () => ({ providers: world.providers }),
-        mihomoProxies: async () => ({ proxies: world.proxies })
+        mihomoProxyProviders: async () => {
+          if (world.providersError) throw world.providersError
+          return { providers: world.providers }
+        },
+        mihomoProxies: async () => {
+          if (world.proxiesError) throw world.proxiesError
+          return { proxies: world.proxies }
+        }
       }
     })
     mock.module('../utils/log', {
@@ -60,6 +68,8 @@ describe('cursorStablePoolProbe', () => {
     world.logs = []
     world.providers = {}
     world.proxies = {}
+    world.providersError = undefined
+    world.proxiesError = undefined
   })
 
   it('remembers healthy throughput nodes and logs low-speed or zero-data failures', async () => {
@@ -241,5 +251,11 @@ describe('cursorStablePoolProbe', () => {
     assert.equal(merged.get('德国-优化')?.poorForAdmission, true)
     assert.equal(merged.get('韩国KR-HY2')?.poorForAdmission, false)
     assert.equal(merged.get('韩国KR-HY2')?.timeouts, 0)
+
+    // Controller failures degrade gracefully to empty map without throwing
+    world.providersError = new Error('controller offline')
+    world.proxiesError = new Error('controller offline')
+    const degraded = await probe.loadLivePoolProbeQuality('p1', nowMs)
+    assert.equal(degraded.size, 0)
   })
 })
