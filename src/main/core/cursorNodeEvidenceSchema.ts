@@ -1,6 +1,6 @@
 // [INPUT] 无外部模块依赖（纯数据结构与反序列化校验）
 // [OUTPUT] EVIDENCE_LEDGER_VERSION · NodeTally · DialBurstState · RouteHistoryEntry · RecentClientDisconnect · GroupLastRoute · ActivePoolPin · PendingConfirmedDead · PendingProbeEviction · ScanPosition · EvidenceLedger · emptyEvidenceLedger · parseEvidenceLedger
-// [POS] 节点稳定度台账的数据结构、空台账构造与落盘反序列化校验（v21：新增内核体检超时记录 `headTimeouts` 与高危差节点速判并自动从近 21 天日志无损重算；保留 `disconnect diag` 免责回滚、纯时间戳 `poolEvictions`、全系统代理传输层宕机合并表 `outageEpisodes`、滞留老连接 `bornAtMs` 防双记与按组切叶历史 `routeHistory`），供 cursorNodeEvidenceCore、cursorNodeEvidenceEviction、cursorNodeEvidenceDisconnect、cursorNodeEvidenceRoute 与 cursorNodeEvidenceScore 共用。
+// [POS] 节点稳定度台账的数据结构、空台账构造与落盘反序列化校验（v21：包含日级三元组、纯时间戳 `poolEvictions`、单节点孤立断连 `clientDisconnects`、全系统传输宕机合并表 `outageEpisodes`、内核体检超时 `headTimeouts`、按组切叶历史 `routeHistory` 与后验观察窗状态），供 cursorNodeEvidenceCore、cursorNodeEvidenceEviction、cursorNodeEvidenceDisconnect、cursorNodeEvidenceRoute 与 cursorNodeEvidenceScore 共用。
 
 export const EVIDENCE_LEDGER_VERSION = 21
 

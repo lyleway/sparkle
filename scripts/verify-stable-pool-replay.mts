@@ -16,7 +16,7 @@
 // [OUTPUT] 退出码 0 = 预演全量不变量通过；退出码 1 = 检测到不变量违规；退出码 2 = 本地无 Sparkle 日志或目录不可用
 // [POS] 装包前纯只读生产日志预演门禁（零写盘、零网络探测，1:1 对齐真实运行时口径）：
 //       读取当前 `profile.yaml` 活跃订阅构造 `buildProxyEndpointIndex` 端点反查索引并执行订阅配额过滤、同步扫入 `core-*.log`（附覆盖区间 `CoreCoverageSpan` 与 `createProxyTransportOutageTracker` 传输层宕机聚类）+ `app-*.log` + `Cursor*` 客户端日志与 `sparkle-fast-delays.json` 延迟样本，
-//       在内存中端到端预演「v21 台账冷重建 → 真实延迟+口碑排序 → 纯质量优先三档分层 → 冷建池 → 现网劣化池收敛 + 三组落点分布」，装包前 3 秒确认无二阶回归。
+//       在内存中端到端预演「v21 台账冷重建与 `pruneEvidenceLedger` 21 天裁剪 → 真实延迟+口碑排序 → 纯质量优先三档分层 → 冷建池 → 现网劣化池收敛 + 三组落点分布」，装包前 3 秒确认无二阶回归。
 
 import fs from 'node:fs'
 import { createRequire } from 'node:module'

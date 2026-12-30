@@ -2,7 +2,7 @@
 //         mihomoApi::mihomoProxies/mihomoProxyProviders (POS: mihomo 控制器只读查询) ·
 //         mihomoProxyDelayCore::isMihomoApiResourceNotFoundError (POS: 节点延迟探测错误判定) ·
 //         nodeThroughputMemory::rememberHealthyThroughputNode (POS: 跨组健康吞吐缓存) ·
-//         proxyProbeQualityCore::collectPoolInlineProbeQuality/collectProviderProbeQuality/mergeProbeQualityMaps/ProbeQualitySummary (POS: 节点实时探活历史质量判定) ·
+//         proxyProbeQualityCore::collectPoolInlineProbeQuality/collectProviderProbeQuality/mergeProbeQualityMaps/ProbeQualitySummary (POS: 节点准入前按目标 URL 隔离的实时探活历史质量评估纯逻辑) ·
 //         service/serviceErrors::ServiceAPIError/isServiceConnectionError (POS: service API 连接/拒绝错误分类) ·
 //         sparkleFastProviderCore::FAST_NODE_PROVIDER_ID (POS: sparkle-fast provider ID) ·
 //         sparkleNodeQualityCore::ADMISSION_KBPS/ThroughputReading (POS: 节点质量闸门纯决策层) ·
@@ -11,7 +11,7 @@
 //         utils/errorMessage::describeError (POS: 错误文案提取) ·
 //         utils/log::appendAppLog (POS: 应用日志)
 // [OUTPUT] probeCursorCandidate · probeCursorThroughput · probeCursorThroughputWithLog · classifyCursorProbeError · probeLoadedPoolLiveness · loadLivePoolProbeQuality
-// [POS] Cursor 稳定池探测辅助：封装独立带宽实测（不读写自动选择沉底）、mihomo 单点延迟探测错误分类（区分节点失败与设施不可用），以及 `select` 模式下维护轮按需并发直测已载入池席位存活。
+// [POS] Cursor 稳定池探测辅助：封装独立带宽实测（不读写自动选择沉底）、mihomo 单点延迟探测错误分类（区分节点失败与设施不可用）、`select` 模式下维护轮按需并发直测已载入池席位存活，以及 `loadLivePoolProbeQuality` 按需聚合主订阅/`sparkle-fast` 与池内联副本近 6 小时准入探活质量。
 
 import { isServiceConnectionError, ServiceAPIError } from '../service/serviceErrors'
 import { describeError } from '../utils/errorMessage'

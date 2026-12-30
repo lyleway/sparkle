@@ -1,7 +1,7 @@
 // [INPUT] cursorNodeEvidenceCore::NodeEvidence (POS: 节点稳定度台账证据类型) ·
 //         cursorStablePoolCore::CURSOR_POOL_MAX_ADMISSION_DELAY_MS/CURSOR_POOL_MAX_CANDIDATES/CURSOR_POOL_MAX_PROBES_PER_SEAT/planPoolAdmissions/PoolCandidate/PoolWalkOutcome (POS: Cursor 稳定池候选规划与故障域去重不变量) ·
 //         cursorStablePoolState::admitMember/PoolState (POS: 稳定池状态转移) ·
-//         proxyProbeQualityCore::ProbeQualitySummary (POS: 节点实时探活历史质量判定)
+//         proxyProbeQualityCore::ProbeQualitySummary (POS: 节点准入前按目标 URL 隔离的实时探活历史质量评估纯逻辑)
 // [OUTPUT] AdmitStep · AdmitOptions · AdmissionContext · admitNext
 // [POS] Cursor 稳定池单列表分批准入与熔断探测编排（纯依赖注入、零 IO，供 `cursorStablePoolTieredAdmit` 质量分层策略调用）：
 //       1) 快速轮（不同真实 IP 域 → 同域，延迟 ≤ 800ms，单席预算 `CURSOR_POOL_MAX_PROBES_PER_SEAT` = 16）；

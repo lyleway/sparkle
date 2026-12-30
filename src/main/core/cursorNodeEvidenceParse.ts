@@ -3,7 +3,7 @@
 //         proxyTransportOutageCore::extractProxyDialErrorNode/parseProxyTransportDialError/ProxyEndpointIndex/ProxyTransportDialObservation (POS: 全系统代理端点精准归因与传输层建连失败解析) ·
 //         tcpDialFailureCore::isLocalNetworkFailure/isLocalIpv4NetworkDown/isNonNodeDialFailure (POS: 本机断网、IPv4 断网与非节点失败判定唯一出处)
 // [OUTPUT] RouteEvent · FailureEvent · TransportDialFailureEvent · HeadTimeoutEvent · StartupEvent · LocalNetworkDownEvent · ClientDisconnectEvent · ClientTurnStartEvent · ClientLogParseOptions · MoltenLogParseOptions · PoolPinEvent · PoolEvictionEvent · PoolDeadEvictionEvent · PoolDisconnectDiagEvent · CursorLogEvent · parseCursorLogLine · parseCursorClientTurnStartLine · parseCursorClientLogLine · parseCursorMoltenLogLine · extractMoltenDaemonLogPaths · parseCursorAppLogLine
-// [POS] 节点稳定度台账的日志解析入口：解析 mihomo 核心日志（Cursor 路由/端点优先归因的拨号失败/全系统代理传输层失败/本机 IPv4 断网/内核启动）与 Sparkle `app-*.log` 稳定池钉住/强换/3 轮探活死亡踢出/孤立断连实测诊断记录，
+// [POS] 节点稳定度台账的日志解析入口：解析 mihomo 核心日志（Cursor 路由/端点优先归因的拨号失败/全系统代理传输层失败/`https://www.gstatic.com/generate_204` 与 `https://api2.cursor.sh` 二次响应体检超时/本机 IPv4 断网/内核启动）与 Sparkle `app-*.log` 稳定池钉住/强换/3 轮探活死亡踢出/孤立断连实测诊断记录，
 //       并统一转出 `cursorClientLogParse` 的 Cursor 客户端与 Molten 引擎断连/起始时刻解析函数。纯函数，不碰 IO。
 
 import {

@@ -2,9 +2,9 @@
 //         cursorStablePoolCore::originalNodeNameOf (POS: Cursor 稳定池内联副本原名剥离) ·
 //         proxyProbeHistoryCore::ProbeRecord/ProbeSource/resolveProbeRecord (POS: 按目标 URL 隔离取数口径)
 // [OUTPUT] CURSOR_PROBE_QUALITY_URLS · PROBE_QUALITY_WINDOW_MS · PROBE_QUALITY_MAX_TIMEOUT_COUNT · PROBE_QUALITY_MAX_TIMEOUT_RATE · PROBE_QUALITY_MIN_RATE_SAMPLES · PROBE_QUALITY_SEVERE_SPIKE_MS · ProbeQualitySummary · evaluateProbeHistoryQuality · collectProviderProbeQuality · collectPoolInlineProbeQuality · mergeProbeQualityMaps
-// [POS] 节点准入前实时探活历史质量评估纯逻辑（零 IO、零时钟、仅用于准入筛选，绝不干预已在位节点）：
-//       复用 `proxyProbeHistoryCore::resolveProbeRecord` 严格按 Cursor 相关目标地址（`api2.cursor.sh` 与 `gstatic.com/generate_204`）提取近 6 小时去重探测历史，
-//       彻底隔离 Gemini / Grok / ChatGPT / X 等无关站点锁区或挑战失败对 Cursor 准入的污染，同时随 6 小时窗口自动失效陈旧 `alive: false` 防过夜永久死锁，输出准入硬拦截结论 `poorForAdmission`。
+// [POS] 节点准入前按目标 URL 隔离的实时探活历史质量评估纯逻辑（零 IO、零时钟、仅用于准入筛选，绝不干预已在位节点）：
+//       复用 `proxyProbeHistoryCore::resolveProbeRecord` 仅按 `CURSOR_PROBE_QUALITY_URLS`（`https://api2.cursor.sh` 与 `https://www.gstatic.com/generate_204`）提取近 6 小时按频道去重的探测历史，
+//       彻底隔离 Gemini / Grok / ChatGPT / X 等无关站点锁区污染，随 6 小时窗口自动失效陈旧 `alive: false` 防过夜死锁，并在 `mergeProbeQualityMaps` 按合并总量复算准入硬拦截结论 `poorForAdmission`。
 
 import { CURSOR_DELAY_TEST_URL, DEFAULT_GENERAL_DELAY_TEST_URL } from './cursorProxyGroup'
 import { originalNodeNameOf } from './cursorStablePoolCore'

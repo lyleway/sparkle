@@ -1,9 +1,8 @@
 // [INPUT] cursorNodeEvidenceSchema::EvidenceLedger (POS: 节点稳定度台账的数据结构)
 // [OUTPUT] EvidenceTier · NodeEvidence · BAD_RECENT_DAYS · PROVEN_EVICTION_COOLDOWN_DAYS · EVICTION_FAILURE_WEIGHT · MIN_EVICTION_EVENTS_FOR_BAD · BAD_HIGH_RISK_LOWER_BOUND · BAD_SMALL_SAMPLE_MIN_ATTEMPTS · BAD_EXTREME_RATE_MIN_ATTEMPTS · BAD_EXTREME_FAILURE_RATE · MAX_HEALTHY_HEAD_TIMEOUTS_72H · VERIFIED_ZERO_LOSS_MIN_ATTEMPTS · VERIFIED_ZERO_LOSS_MAX_UPPER_BOUND · LOSS_WINDOW_24H_MS · BAD_LOSS_THRESHOLD_24H · BAD_LOSS_THRESHOLD_72H · BAD_OUTAGE_THRESHOLD_24H · BAD_OUTAGE_THRESHOLD_72H · SOLID_MAX_LOSSES_72H · EVICTION_RETENTION_MS · GOOD_MAX_FAILURE_RATE · SINGLE_FAILURE_BUCKET2_MAX_RATE · hasActiveBurstBan · isOutageDegradedEvidence · scoreNodeEvidence · isSolidEvidence · isHealthyReplacementEvidence · rankByEvidence · sortByEvidence
-// [POS] 节点稳定度台账的双尺度评分与排序纯逻辑：
-//       1) 长期口碑：把经真实业务故障佐证的强换按等效失败权重并入半衰期 7 天加权 95% Wilson 区间连续排序（有分母、无悬崖、消除暴露偏差，准稳健档附带近 72h 真实损失 ≤ 1 次且零宕机波段）；
-//       2) 统一熔断与足额冷静期：业务实损（真实故障强切 + 孤立真实断连）与全系统代理宕机波段（传输层大面积崩溃 + 稳定池 3 轮探活连死踢出）各自独立判级绝不跨维相加——
-//          任一维度在 24h 内发生 ≥ 2 次（且自触发那次事故起足额冷静满 24h，消除滑动窗提前假释悬崖）或 72h 内累计 ≥ 3 次一律硬判 `bad`；单次宕机波段即降出 Bucket 0/1 进 Bucket 3，把席位优先让给零宕机干净节点。不碰 IO 与时钟。
+// [POS] 节点稳定度台账的双尺度评分与排序纯逻辑（零 IO、零时钟）：
+//       1) 长期口碑与高危速判：真实故障强切按 10x 权重并入半衰期 7 天 95% Wilson 区间连续排序（`proven` / 准稳健档均允许 72h 体检超时 ≤ 3，实战 ≥ 200 次零实损且上界 ≤ 1% 劳模晋升准稳健档；高危强切［≥2 次独立拨号 + 1 次强切且下界 ≥ 3%］、0 成功全败［≥3 次］与同维 ≥2 次独立事件的极端失败率［≥15%］硬判 `bad`，单次偶发事故绝不误杀）；
+//       2) 双维独立熔断与足额冷静期：业务实损与全系统传输宕机波段各自独立判级绝不跨维相加，任一维度 24h ≥ 2 次（带 24h 最低冷静锁）或 72h ≥ 3 次硬判 `bad`，单次宕机波段或 72h 体检超时 > 3 即降入 Bucket 3 禁入健康档。
 
 import type { EvidenceLedger } from './cursorNodeEvidenceSchema'
 

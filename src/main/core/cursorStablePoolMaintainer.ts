@@ -5,10 +5,10 @@
 //         cursorStablePoolRetireCore (POS: 在位劣化安全淘汰纯决策) ·
 //         cursorStablePoolState (POS: Cursor 稳定池的持久状态与纯转移) ·
 //         cursorStablePoolTieredAdmit::admitSeatByTier/fillSeats (POS: 全局唯一纯质量优先准入与空席补位编排) ·
-//         proxyProbeQualityCore::ProbeQualitySummary (POS: 节点实时探活历史质量判定)
+//         proxyProbeQualityCore::ProbeQualitySummary (POS: 节点准入前按目标 URL 隔离的实时探活历史质量评估纯逻辑)
 // [OUTPUT] INCUMBENT_EVICTION_RELOAD_COOLDOWN_MS · INCUMBENT_EMERGENCY_RELOAD_COOLDOWN_MS · INCUMBENT_HEALTHY_SEAT_FLOOR · PoolCatalog · PoolLivenessProbe · PoolPorts · PoolRuntimeMemory · MaintenanceOutcome · INITIAL_POOL_MEMORY · maintainCursorStablePool
-// [POS] Cursor 稳定池的维护编排（协议无关、质量唯一准绳）：刷新稳定度台账与实时探活质量 → 对账订阅与成员 → 记存活 →
-//       经全局唯一质量优先分层策略（`cursorStablePoolPolicy` + `cursorStablePoolTieredAdmit`）补位至 6 席（垃圾节点禁入、真实 IP 去重、非空池拒收劣化候选）→
+// [POS] Cursor 稳定池的维护编排（协议无关、质量唯一准绳）：刷新稳定度台账 → 对账订阅与成员 → 记存活 →
+//       仅在空席补位或替换 `bad` 席位时按需懒加载近 6 小时准入探活质量（稳态满席 0 额外查询），经全局唯一质量优先分层策略（`cursorStablePoolPolicy` + `cursorStablePoolTieredAdmit`）补位至 6 席（垃圾节点禁入、真实 IP 去重、非空池拒收劣化候选）→
 //       带三道安全闸门（在位选路双复核 + 常规 6h / 健康不足 4 席时 1h 冷却整批替换 + 复用同一准入入口 `admitSeatByTier`）的在位劣化安全淘汰；成员集合变化时落盘并让内核采用新配置。
 // 探测、订阅读取、DNS 解析、控制器与时钟全部由端口注入，本模块不碰 IO，行为可以脱离 mihomo 直接测试。
 

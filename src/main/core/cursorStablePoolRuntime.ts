@@ -19,7 +19,7 @@
 //         mihomoProbeCoordinator::withMihomoDelayProbeSlot (POS: 全局 delay 并发槽) ·
 //         runtimeConfigSync::regenerateAndSyncProfile (POS: 运行时配置对齐接线) · utils/dirs::profilesDir · utils/yaml::parseYaml · utils/log::appendAppLog
 // [OUTPUT] RankCandidateDeps · classifyCursorProbeError · probeCursorThroughput · loadFastDelays · rankPoolCandidates · readProtectedCursorPoolMembers · runCursorStablePoolMaintenance · startCursorStablePoolLoop
-// [POS] Cursor 稳定池维护的运行时接线：把订阅、真实 IP 故障域 DNS 解析、活跃连接保护、台账刷新、实时内核探活历史质量评估、主 provider 三次直测 api2.cursor.sh + 独立下载吞吐底线、控制器与配置对齐装配成维护编排的端口；
+// [POS] Cursor 稳定池维护的运行时接线：把订阅、真实 IP 故障域 DNS 解析、活跃连接保护、台账刷新（完成后立即触发 `pollStablePoolPinNow` 无损疏散新晋 `bad` 席位）、按需懒加载准入前实时探活历史质量（稳态满席零查询）、主 provider 三次直测 `https://api2.cursor.sh` + 独立下载吞吐底线、控制器与配置对齐装配成维护编排的端口；
 // 排序严格以真实质量与稳定度台账优先、延迟次之，严禁按地区或协议偏置，配合真实 IP 去重防单点团灭；常规 30 分钟一轮，冷启动缺实测样本 15 秒补查、成员首次判死 5 分钟复核淘汰；`cursorBidiOptimize` 关闭时池既不注入也不维护。
 
 import { readFile } from 'fs/promises'
@@ -211,7 +211,7 @@ function hasPositiveStabilityEvidence(ev: NodeEvidence | undefined): boolean {
 
 /**
  * 候选排序：严禁按地区选优，先按实测延迟升序（无样本的稳健节点附在末尾），再交由台账按 Wilson 上界四档重排：
- * proven（上界 ≤ 0.2%）→ 准稳健（上界 ≤ 0.5%）→ 未测或样本不足的零失败节点（按延迟升序）→ 已有失败且上界 > 0.5%；bad 直接剔除。
+ * proven（上界 ≤ 0.2%）→ 准稳健（上界 ≤ 0.5% 且 72h 实损 ≤ 1，或 ≥200 次零实损且上界 ≤ 1%）→ 未测或样本不足的零失败/单次偶发节点（按延迟升序）→ 已有多次失败或宕机/高频体检超时；bad 直接剔除。
  */
 export async function rankPoolCandidates(
   catalog: PoolCatalog,

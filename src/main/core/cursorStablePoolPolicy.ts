@@ -1,7 +1,7 @@
 // [INPUT] cursorNodeEvidenceCore::MAX_HEALTHY_HEAD_TIMEOUTS_72H/NodeEvidence/isHealthyReplacementEvidence (POS: 节点稳定度台账评分与健康替补门槛) ·
 //         cursorStablePoolCore::PoolCandidate (POS: Cursor 稳定池候选建模) ·
 //         cursorStablePoolState::PoolState (POS: Cursor 稳定池的持久状态与纯转移) ·
-//         proxyProbeQualityCore::ProbeQualitySummary (POS: 节点实时探活历史质量判定)
+//         proxyProbeQualityCore::ProbeQualitySummary (POS: 节点准入前按目标 URL 隔离的实时探活历史质量评估纯逻辑)
 // [OUTPUT] MAX_CLEAN_FALLBACK_FAILURE_RATE · DNS_PREFETCH_LIMIT · CandidateTierPartition · isCleanFallbackEvidence · partitionCandidatesByTier · collectDnsPrefetchNames
 // [POS] Cursor 稳定池全局唯一的纯质量优先候选分层策略真源（SSOT，零 IO、零时钟、协议无关）：
 //       被空席补位（`cursorStablePoolTieredAdmit::fillSeats`）、在位劣化淘汰（`cursorStablePoolMaintainer`）与按需 DNS 预解析共同消费，
