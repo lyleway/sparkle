@@ -117,7 +117,7 @@ export function classifyCursorProbeError(error: unknown): 'failed' | 'unavailabl
 }
 
 /**
- * `select` 模式下内核不对空闲热备席做后台体检：每轮维护（默认 30 分钟）对已载入的 5 个池席位按需限并发直测一次（≤2 并发，贴合全局探测槽上限），
+ * `select` 模式下内核不对空闲热备席做后台体检：每轮维护（默认 30 分钟）对已载入的 6 个池席位按需限并发直测一次（≤2 并发，贴合全局探测槽上限），
  * 准确观测在位与热备席存活；设施/并发槽不可用（`classifyCursorProbeError === 'unavailable'`）绝不记为节点死亡，全部不可用时返回 `undefined`（映射为 `unreachable`）。
  */
 /** 单点准入直测 `api2.cursor.sh`：跨休眠/断网或设施不可用一律返 unavailable，绝不误拒健康候选。 */

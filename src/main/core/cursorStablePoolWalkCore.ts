@@ -1,6 +1,6 @@
 // [INPUT] 无本地依赖
 // [OUTPUT] CURSOR_POOL_ADMISSION_PROBES · CURSOR_POOL_MAX_ADMISSION_DELAY_MS · CURSOR_POOL_MIN_THROUGHPUT_KBPS · CURSOR_POOL_MAX_UNMEASURED_FAILURES · CursorProbeOutcome · CursorThroughputOutcome · DeferredSlowCandidate · PoolWalkOptions · PoolWalkOutcome · walkCursorPoolCandidates
-// [POS] Cursor 稳定池候选准入遍历的纯逻辑：按序对候选执行双次 `api2.cursor.sh` 直连探测、稳态延迟红线校验与有效下载吞吐底线校验，
+// [POS] Cursor 稳定池候选准入遍历的纯逻辑：按序对候选执行三次 `api2.cursor.sh` 直连探测、稳态延迟红线校验与有效下载吞吐底线校验，
 //       超延迟红线归入 `deferred` 免吞吐探测，设施不可用时中止不归咎节点；由 `cursorStablePoolCore` 统一对外导出。
 
 /** 入池前对 api2.cursor.sh 连续直测成功的次数：3 次全过才准入，压低间歇性 20% 丢包抖动节点碰运气蒙混过关的概率。 */
@@ -38,7 +38,7 @@ export interface DeferredSlowCandidate {
 export interface PoolWalkOptions {
   readonly attempts?: number
   readonly minKbps?: number
-  /** 未传则不限延迟（供兜底轮放宽用）；传入时按双次直测最小值校验，超标延后不测吞吐。 */
+  /** 未传则不限延迟（供兜底轮放宽用）；传入时按三次直测最小值校验，超标延后不测吞吐。 */
   readonly maxDelayMs?: number
   readonly onSlowDeferred?: (node: string, delays: readonly number[]) => Promise<void> | void
 }

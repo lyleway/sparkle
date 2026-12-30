@@ -1560,4 +1560,53 @@ describe('maintainCursorStablePool: real-IP domain deduplication, protocol-agnos
     assert.deepEqual(membersOf(blockedWorld), [])
     assert.equal(blockedOut.memory.fillRetryAtMs, 0)
   })
+
+  it('prefetches DNS for targets[0] during incumbent retirement so a deferred target retains resolved IP /24 protection', async () => {
+    const badEv: NodeEvidence = {
+      tier: 'bad',
+      failureRate: 0.2,
+      upperBound: 0.3,
+      attempts: 100,
+      evictions24h: 2,
+      evictions72h: 2
+    }
+    const world = worldOf({
+      catalog: catalogOf(
+        entry('BAD-0', 'bad0.edge.net'),
+        entry('BAD-1', 'bad1.edge.net'),
+        entry('OK-2', 'ok2.edge.net'),
+        entry('OK-3', 'ok3.edge.net'),
+        entry('OK-4', 'ok4.edge.net'),
+        entry('OK-5', 'ok5.edge.net'),
+        entry('CAND-COLLIDE-BAD0', 'same-ip-as-bad0.edge.net'),
+        entry('CAND-FRESH', 'fresh.edge.net')
+      ),
+      stored: poolOf(['BAD-0', 'BAD-1', 'OK-2', 'OK-3', 'OK-4', 'OK-5']),
+      livenessProbe: livenessOf({
+        'BAD-0': true,
+        'BAD-1': true,
+        'OK-2': true,
+        'OK-3': true,
+        'OK-4': true,
+        'OK-5': true
+      }),
+      ranked: ['CAND-COLLIDE-BAD0', 'CAND-FRESH'],
+      evidence: new Map([
+        ['BAD-0', badEv],
+        ['BAD-1', badEv]
+      ]),
+      resolvedDomains: new Map([
+        ['bad0.edge.net', ['198.51.100.10']],
+        ['same-ip-as-bad0.edge.net', ['198.51.100.20']],
+        ['bad1.edge.net', ['203.0.113.10']],
+        ['fresh.edge.net', ['192.0.2.50']]
+      ])
+    })
+    await run(world)
+    assert.equal(
+      world.resolveDomainCalls.flat().includes('bad0.edge.net'),
+      true,
+      'targets[0] server must be included in DNS prefetch during retirement'
+    )
+  })
 })

@@ -12,10 +12,12 @@ import {
 } from './cursorNodeEvidenceCore'
 import { parseCursorLogLine } from './cursorNodeEvidenceParse'
 import { EVIDENCE_LEDGER_VERSION } from './cursorNodeEvidenceSchema'
+import { CURSOR_DELAY_TEST_URL, DEFAULT_GENERAL_DELAY_TEST_URL } from './cursorProxyGroup'
 import { poolNodeNameOf } from './cursorStablePoolCore'
 import {
   collectPoolInlineProbeQuality,
   collectProviderProbeQuality,
+  CURSOR_PROBE_QUALITY_URLS,
   evaluateProbeHistoryQuality,
   mergeProbeQualityMaps,
   PROBE_QUALITY_SEVERE_SPIKE_MS,
@@ -26,23 +28,146 @@ const NOW = Date.parse('2026-12-30T08:00:00.000Z')
 const DAY_KEY = '2026-12-30'
 
 describe('proxyProbeQualityCore', () => {
-  it('deduplicates identical (time, delay) entries mirrored across history and extra[url]', () => {
+  it('isolates Cursor/gstatic URLs from unrelated Gemini/Grok/ChatGPT blocks and polluted top-level history', () => {
+    assert.deepEqual(CURSOR_PROBE_QUALITY_URLS, [
+      CURSOR_DELAY_TEST_URL,
+      DEFAULT_GENERAL_DELAY_TEST_URL
+    ])
     const t1 = '2026-12-30T07:00:00Z'
     const t2 = '2026-12-30T07:05:00Z'
-    const summary = evaluateProbeHistoryQuality(
+    const t3 = '2026-12-30T07:10:00Z'
+    const t4 = '2026-12-30T07:11:00Z'
+    // Real mihomo payload shape: Gemini timeouts flip top-level alive=false and append 0ms to top-level history,
+    // while Cursor and gstatic extra records remain 100% healthy.
+    const cleanDespiteGeminiBlock = evaluateProbeHistoryQuality(
+      [
+        {
+          alive: false,
+          history: [
+            { time: t1, delay: 95 },
+            { time: t2, delay: 110 },
+            { time: t3, delay: 0 },
+            { time: t4, delay: 0 }
+          ],
+          extra: {
+            'http://www.gstatic.com/generate_204': {
+              alive: true,
+              history: [{ time: t1, delay: 95 }]
+            },
+            'https://api2.cursor.sh': {
+              alive: true,
+              history: [{ time: t2, delay: 110 }]
+            },
+            'https://gemini.google.com': {
+              alive: false,
+              history: [
+                { time: t3, delay: 0 },
+                { time: t4, delay: 0 }
+              ]
+            },
+            'https://grok.com': {
+              alive: false,
+              history: [{ time: t4, delay: 0 }]
+            }
+          }
+        }
+      ],
+      NOW
+    )
+    assert.equal(cleanDespiteGeminiBlock.samples, 2)
+    assert.equal(cleanDespiteGeminiBlock.timeouts, 0)
+    assert.equal(cleanDespiteGeminiBlock.alive, true)
+    assert.equal(cleanDespiteGeminiBlock.latestFailed, false)
+    assert.equal(cleanDespiteGeminiBlock.poorForAdmission, false)
+
+    // Source with ONLY unrelated URLs in extra has zero Cursor/gstatic samples -> never falsely banned
+    const onlyUnrelated = evaluateProbeHistoryQuality(
+      [
+        {
+          alive: false,
+          history: [{ time: t3, delay: 0 }],
+          extra: {
+            'https://gemini.google.com': { alive: false, history: [{ time: t3, delay: 0 }] },
+            'https://chatgpt.com': { alive: false, history: [{ time: t4, delay: 0 }] }
+          }
+        }
+      ],
+      NOW
+    )
+    assert.equal(onlyUnrelated.samples, 0)
+    assert.equal(onlyUnrelated.alive, true)
+    assert.equal(onlyUnrelated.poorForAdmission, false)
+  })
+
+  it('prevents gstatic success from masking api2.cursor.sh failure, expires stale >6h alive=false to prevent deadlock, and merges same URL across providers', () => {
+    // 1) Recent api2.cursor.sh failure MUST NOT be masked by a newer passing gstatic probe
+    const cursorDeadGstaticAlive = evaluateProbeHistoryQuality(
       [
         {
           alive: true,
-          history: [
-            { time: t1, delay: 0 },
-            { time: t2, delay: 120 }
-          ],
+          extra: {
+            'https://api2.cursor.sh': {
+              alive: false,
+              history: [{ time: '2026-12-30T07:50:00Z', delay: 0 }]
+            },
+            'https://www.gstatic.com/generate_204': {
+              alive: true,
+              history: [{ time: '2026-12-30T07:55:00Z', delay: 80 }]
+            }
+          }
+        }
+      ],
+      NOW
+    )
+    assert.equal(cursorDeadGstaticAlive.alive, false)
+    assert.equal(cursorDeadGstaticAlive.latestFailed, true)
+    assert.equal(cursorDeadGstaticAlive.poorForAdmission, true)
+
+    // 2) Overnight stale api2.cursor.sh alive=false (>6h old) MUST expire cleanly so node is not permanently deadlocked
+    const staleCursorAliveExpired = evaluateProbeHistoryQuality(
+      [
+        {
+          alive: true,
+          extra: {
+            'https://api2.cursor.sh': {
+              alive: false,
+              history: [{ time: '2026-12-29T22:00:00Z', delay: 0 }] // 10h ago (> 6h)
+            },
+            'https://www.gstatic.com/generate_204': {
+              alive: true,
+              history: [{ time: '2026-12-30T07:50:00Z', delay: 90 }]
+            }
+          }
+        }
+      ],
+      NOW
+    )
+    assert.equal(staleCursorAliveExpired.samples, 1)
+    assert.equal(staleCursorAliveExpired.timeouts, 0)
+    assert.equal(staleCursorAliveExpired.alive, true)
+    assert.equal(staleCursorAliveExpired.latestFailed, false)
+    assert.equal(staleCursorAliveExpired.poorForAdmission, false)
+
+    // 3) Same URL across two providers merges by timestamp (newer sparkle-fast pass clears latestFailed while counting timeout in 6h)
+    const crossProviderRecovered = evaluateProbeHistoryQuality(
+      [
+        {
+          alive: false,
+          extra: {
+            'http://www.gstatic.com/generate_204': {
+              alive: false,
+              history: [{ time: '2026-12-30T06:00:00Z', delay: 0 }]
+            }
+          }
+        },
+        {
+          alive: true,
           extra: {
             'https://www.gstatic.com/generate_204': {
               alive: true,
               history: [
-                { time: t1, delay: 0 },
-                { time: t2, delay: 120 }
+                { time: '2026-12-30T06:00:00Z', delay: 0 }, // identical (time, delay) deduped
+                { time: '2026-12-30T07:55:00Z', delay: 85 }
               ]
             }
           }
@@ -50,11 +175,11 @@ describe('proxyProbeQualityCore', () => {
       ],
       NOW
     )
-    assert.equal(summary.samples, 2)
-    assert.equal(summary.timeouts, 1)
-    assert.equal(summary.timeoutRate, 0.5)
-    assert.equal(summary.latestFailed, false)
-    assert.equal(summary.poorForAdmission, false, 'single timeout with <5 samples must not false-ban')
+    assert.equal(crossProviderRecovered.samples, 2)
+    assert.equal(crossProviderRecovered.timeouts, 1)
+    assert.equal(crossProviderRecovered.alive, true)
+    assert.equal(crossProviderRecovered.latestFailed, false)
+    assert.equal(crossProviderRecovered.poorForAdmission, false)
   })
 
   it('flags admission rejections on >=2 timeouts, >=10% rate (>=5 samples), >=3000ms spike, latest failure, or alive=false and prunes >6h stale samples', () => {
@@ -125,7 +250,7 @@ describe('proxyProbeQualityCore', () => {
     assert.equal(recoveredAfterOvernight.severeSpikes, 0)
     assert.equal(recoveredAfterOvernight.poorForAdmission, false)
 
-    // 5) Latest probe failed or explicit alive=false (even if history is stale/untimed) -> poorForAdmission
+    // 5) Latest probe failed or explicit alive=false (untimed) -> poorForAdmission; all-stale unscoped alive=false expires cleanly
     const latestFail = evaluateProbeHistoryQuality([
       {
         alive: false,
@@ -141,6 +266,14 @@ describe('proxyProbeQualityCore', () => {
     assert.equal(latestFail.latestFailed, true)
     assert.equal(latestFail.alive, false)
     assert.equal(latestFail.poorForAdmission, true)
+
+    const allStaleUnscoped = evaluateProbeHistoryQuality(
+      [{ alive: false, history: [{ time: '2026-12-29T22:00:00Z', delay: 0 }] }],
+      NOW
+    )
+    assert.equal(allStaleUnscoped.samples, 0)
+    assert.equal(allStaleUnscoped.alive, true)
+    assert.equal(allStaleUnscoped.poorForAdmission, false)
   })
 
   it('collects provider & inline pool histories within 6h window and conservatively merges both maps without dilution', () => {
@@ -198,7 +331,7 @@ describe('proxyProbeQualityCore', () => {
 })
 
 describe('cursorNodeEvidence v21: headTimeouts, fast-bad rules, and verified zero-loss veteran promotion', () => {
-  it('parses and records core-*.log head-timeout events with 5m dedupe, context-canceled ignore, grace suppression, and schema v21 round-trip', () => {
+  it('parses only gstatic/api2.cursor.sh head-timeout events with 5m dedupe, context-canceled ignore, grace suppression, and schema v21 round-trip', () => {
     assert.equal(EVIDENCE_LEDGER_VERSION, 21)
     const parsed = parseCursorLogLine(
       'time="2026-12-30T07:10:00.000000+08:00" level=error msg="台湾-优化2-GPT failed to get the second response from http://www.gstatic.com/generate_204: Head \\"http://www.gstatic.com/generate_204\\": context deadline exceeded"'
@@ -208,6 +341,10 @@ describe('cursorNodeEvidence v21: headTimeouts, fast-bad rules, and verified zer
       atMs: Date.parse('2026-12-30T07:10:00.000000+08:00'),
       node: '台湾-优化2-GPT'
     })
+    const parsedCursorUrl = parseCursorLogLine(
+      'time="2026-12-30T07:10:30.000000+08:00" level=error msg="台湾-优化2-GPT failed to get the second response from https://api2.cursor.sh: context deadline exceeded"'
+    )
+    assert.equal(parsedCursorUrl?.kind, 'head-timeout')
     assert.equal(
       parseCursorLogLine(
         'time="2026-12-30T07:11:00.000000+08:00" level=error msg="台湾-优化2-GPT failed to get the second response from http://www.gstatic.com/generate_204: Head \\"http://www.gstatic.com/generate_204\\": context canceled"'
@@ -215,6 +352,15 @@ describe('cursorNodeEvidence v21: headTimeouts, fast-bad rules, and verified zer
       undefined,
       'shutdown/reload context canceled must not count as node head-timeout'
     )
+    for (const unrelatedUrl of ['https://gemini.google.com', 'https://grok.com', 'https://chatgpt.com', 'https://x.com']) {
+      assert.equal(
+        parseCursorLogLine(
+          `time="2026-12-30T07:12:00.000000+08:00" level=error msg="日本-优化 failed to get the second response from ${unrelatedUrl}: context deadline exceeded"`
+        ),
+        undefined,
+        `unrelated probe URL ${unrelatedUrl} must not pollute Cursor headTimeouts72h`
+      )
+    }
     const parsedPoolCopy = parseCursorLogLine(
       `time="2026-12-30T07:20:00.000000+08:00" level=error msg="${poolNodeNameOf('台湾-优化2-GPT')} failed to get the second response from http://www.gstatic.com/generate_204: context deadline exceeded"`
     )
@@ -254,20 +400,29 @@ describe('cursorNodeEvidence v21: headTimeouts, fast-bad rules, and verified zer
     assert.equal(isHealthyReplacementEvidence(ev), false)
   })
 
-  it('fast-bans high-risk evicted nodes, small-sample all-fail nodes, and extreme-rate nodes while preserving proven/solid veterans with <=3 sporadic gstatic head-timeouts', () => {
+  it('spares single-incident novices (1 dial + 1 corroborated eviction) while fast-banning multi-event high-risk, all-fail, and extreme-rate bad nodes', () => {
     const ledger = emptyEvidenceLedger()
     ledger.days[DAY_KEY] = {
-      '德国-优化': [70, 1, 1], // 12.8% rate + 1 real eviction -> highRiskEvicted bad
+      '新手单次事故': [50, 1, 1], // 1 single incident (1 dial + its own 1 eviction): MUST NOT one-shot ban as bad!
+      '新手单次事故中样本': [170, 1, 1], // 1 single incident at 170 routes: MUST NOT one-shot ban as bad!
+      '德国-优化': [70, 2, 1], // 2 independent dial windows + 1 eviction, lower >= 3% -> highRiskEvicted bad
       '全败新节点': [0, 5, 0], // 0/5 all-fail -> smallSampleAllFailed bad
-      '极差节点': [20, 5, 0], // 20% rate, 25 att -> extremeFailureRate bad
+      '极差节点': [20, 5, 0], // 20% rate, 5 dial fails -> extremeFailureRate bad
       '金牌老将': [9500, 2, 0], // 9502 att, ub ~0.07%, 2 sporadic gstatic headTO <= 3 -> stays proven!
       '日本-优化': [2594, 8, 0], // 2602 att, 0.30% fr, ub 0.59% <= 1%, 0 loss, 2 sporadic headTO <= 3 -> solid!
       '零损老将': [528, 0, 0], // 528 att, 0 loss, ub ~0.72% <= 1% -> Bucket 1 solid veteran!
       '微损偶发': [528, 1, 0] // 1 dial fail -> stays Bucket 2 (not bad, not promoted)
     }
+    ledger.poolEvictions['新手单次事故'] = [NOW - 10 * 60_000]
+    ledger.poolEvictions['新手单次事故中样本'] = [NOW - 10 * 60_000]
+    ledger.poolEvictions['德国-优化'] = [NOW - 10 * 60_000]
     ledger.headTimeouts['金牌老将'] = [NOW - 20 * 60_000, NOW - 10 * 60_000]
     ledger.headTimeouts['日本-优化'] = [NOW - 20 * 60_000, NOW - 10 * 60_000]
     const scores = scoreNodeEvidence(ledger, NOW)
+
+    assert.equal(scores.get('新手单次事故')?.tier, 'unknown', 'single incident (1 dial + 1 eviction) must never one-shot ban a novice')
+    assert.equal(isHealthyReplacementEvidence(scores.get('新手单次事故')), false, 'still demoted to Bucket 3 out of healthy admission')
+    assert.equal(scores.get('新手单次事故中样本')?.tier, 'unknown')
     assert.equal(scores.get('德国-优化')?.tier, 'bad')
     assert.equal(scores.get('全败新节点')?.tier, 'bad')
     assert.equal(scores.get('极差节点')?.tier, 'bad')

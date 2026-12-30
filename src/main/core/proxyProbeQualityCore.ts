@@ -1,14 +1,22 @@
-// [INPUT] cursorStablePoolCore::originalNodeNameOf (POS: Cursor 稳定池内联副本原名剥离) ·
-//         proxyProbeHistoryCore::ProbeSource (POS: 节点探测历史输入类型)
-// [OUTPUT] PROBE_QUALITY_WINDOW_MS · PROBE_QUALITY_MAX_TIMEOUT_COUNT · PROBE_QUALITY_MAX_TIMEOUT_RATE · PROBE_QUALITY_MIN_RATE_SAMPLES · PROBE_QUALITY_SEVERE_SPIKE_MS · ProbeQualitySummary · evaluateProbeHistoryQuality · collectProviderProbeQuality · collectPoolInlineProbeQuality · mergeProbeQualityMaps
+// [INPUT] cursorProxyGroup::CURSOR_DELAY_TEST_URL/DEFAULT_GENERAL_DELAY_TEST_URL (POS: Cursor 与通用连通性探测地址常量) ·
+//         cursorStablePoolCore::originalNodeNameOf (POS: Cursor 稳定池内联副本原名剥离) ·
+//         proxyProbeHistoryCore::ProbeRecord/ProbeSource/resolveProbeRecord (POS: 按目标 URL 隔离取数口径)
+// [OUTPUT] CURSOR_PROBE_QUALITY_URLS · PROBE_QUALITY_WINDOW_MS · PROBE_QUALITY_MAX_TIMEOUT_COUNT · PROBE_QUALITY_MAX_TIMEOUT_RATE · PROBE_QUALITY_MIN_RATE_SAMPLES · PROBE_QUALITY_SEVERE_SPIKE_MS · ProbeQualitySummary · evaluateProbeHistoryQuality · collectProviderProbeQuality · collectPoolInlineProbeQuality · mergeProbeQualityMaps
 // [POS] 节点准入前实时探活历史质量评估纯逻辑（零 IO、零时钟、仅用于准入筛选，绝不干预已在位节点）：
-//       从 mihomo provider（主订阅 + sparkle-fast）及顶层池副本 `/proxies` 近 6 小时探测历史中，
-//       去重统计 `(time, delay)` 真实超时次数、超时率、最新探活状态与高尾尖峰延迟，输出准入硬拦截结论 `poorForAdmission` 杜绝垃圾/抖动节点入池。
+//       复用 `proxyProbeHistoryCore::resolveProbeRecord` 严格按 Cursor 相关目标地址（`api2.cursor.sh` 与 `gstatic.com/generate_204`）提取近 6 小时去重探测历史，
+//       彻底隔离 Gemini / Grok / ChatGPT / X 等无关站点锁区或挑战失败对 Cursor 准入的污染，同时随 6 小时窗口自动失效陈旧 `alive: false` 防过夜永久死锁，输出准入硬拦截结论 `poorForAdmission`。
 
+import { CURSOR_DELAY_TEST_URL, DEFAULT_GENERAL_DELAY_TEST_URL } from './cursorProxyGroup'
 import { originalNodeNameOf } from './cursorStablePoolCore'
-import type { ProbeSource } from './proxyProbeHistoryCore'
+import { resolveProbeRecord, type ProbeRecord, type ProbeSource } from './proxyProbeHistoryCore'
 
-/** 准入探活历史有效统计窗（6 小时）：自动忽略早于 6 小时的陈旧或过夜休眠残留样本，避免旧超时永久污染已恢复节点。 */
+/** 准入探活质量唯一采信的目标地址集合：仅看 Cursor 直连可达性与通用 204 连通性，彻底隔离 Gemini/Grok/X/ChatGPT 锁区。 */
+export const CURSOR_PROBE_QUALITY_URLS = [
+  CURSOR_DELAY_TEST_URL,
+  DEFAULT_GENERAL_DELAY_TEST_URL
+] as const
+
+/** 准入探活历史有效统计窗（6 小时）：自动忽略早于 6 小时的陈旧样本及其陈旧 `alive: false`，避免过夜断网永久锁死已恢复节点。 */
 export const PROBE_QUALITY_WINDOW_MS = 6 * 60 * 60 * 1000
 /** 准入前：近期探活历史中累计超时达到此次数即视为高频抖动/不稳定节点，禁入健康候选池。 */
 export const PROBE_QUALITY_MAX_TIMEOUT_COUNT = 2
@@ -35,9 +43,44 @@ interface ProviderProxyEntry extends ProbeSource {
   readonly name?: string
 }
 
-function collectDedupedHistory(
+const UNSCOPED_CHANNEL_KEY = '__default__'
+
+function hasScopedExtra(source: ProbeSource): boolean {
+  return source.extra !== undefined && Object.keys(source.extra).length > 0
+}
+
+function groupChannelRecords(
   sources: readonly ProbeSource[],
-  nowMs?: number
+  probeUrls: readonly string[]
+): Map<string, ProbeRecord[]> {
+  const byChannel = new Map<string, ProbeRecord[]>()
+  const push = (key: string, record: ProbeRecord): void => {
+    const list = byChannel.get(key)
+    if (list) list.push(record)
+    else byChannel.set(key, [record])
+  }
+  for (const source of sources) {
+    if (hasScopedExtra(source)) {
+      for (const url of probeUrls) {
+        const record = resolveProbeRecord(source, url)
+        if (record.alive !== undefined || record.history.length > 0) {
+          push(url, record)
+        }
+      }
+    } else {
+      push(UNSCOPED_CHANNEL_KEY, {
+        alive: source.alive,
+        history: source.history ?? []
+      })
+    }
+  }
+  return byChannel
+}
+
+function collectScopedHistory(
+  sources: readonly ProbeSource[],
+  nowMs: number | undefined,
+  probeUrls: readonly string[]
 ): {
   readonly samples: number
   readonly timeouts: number
@@ -46,58 +89,80 @@ function collectDedupedHistory(
   readonly latestFailed: boolean
   readonly alive: boolean
 } {
+  const byChannel = groupChannelRecords(sources, probeUrls)
   const seenKeyed = new Set<string>()
   const entries: Array<{ readonly delay: number; readonly timeMs: number }> = []
-  let hasExplicitAliveTrue = false
-  let hasExplicitAliveFalse = false
-  let latestTimedDelay: number | undefined
-  let latestTimeMs = Number.NEGATIVE_INFINITY
-  let latestUntimedDelay: number | undefined
+  let anyChannelLatestFailed = false
+  let allChannelsAlive = true
 
-  const visitHistory = (list: readonly ControllerProxiesHistory[] | undefined): void => {
-    if (!list || list.length === 0) return
-    for (const item of list) {
-      if (typeof item.delay !== 'number' || !Number.isFinite(item.delay) || item.delay < 0) {
-        continue
-      }
-      const timeText = typeof item.time === 'string' ? item.time.trim() : ''
-      const timeMs = timeText ? Date.parse(timeText) : Number.NaN
-      if (
-        nowMs !== undefined &&
-        Number.isFinite(timeMs) &&
-        nowMs - timeMs > PROBE_QUALITY_WINDOW_MS
-      ) {
-        continue
-      }
-      if (timeText) {
-        const key = `${timeText}|${item.delay}`
-        if (seenKeyed.has(key)) continue
-        seenKeyed.add(key)
-      }
-      entries.push({ delay: item.delay, timeMs })
-      if (Number.isFinite(timeMs)) {
-        if (timeMs >= latestTimeMs) {
-          latestTimeMs = timeMs
-          latestTimedDelay = item.delay
+  for (const records of byChannel.values()) {
+    let channelFresh = 0
+    let channelStale = 0
+    let hasExplicitTrue = false
+    let hasExplicitFalse = false
+    let latestTimeMs = Number.NEGATIVE_INFINITY
+    let latestTimedDelay: number | undefined
+    let latestUntimedDelay: number | undefined
+
+    for (const record of records) {
+      let recFresh = 0
+      let recStale = 0
+      for (const item of record.history) {
+        if (typeof item.delay !== 'number' || !Number.isFinite(item.delay) || item.delay < 0) {
+          continue
         }
-      } else {
-        latestUntimedDelay = item.delay
+        const timeText = typeof item.time === 'string' ? item.time.trim() : ''
+        const timeMs = timeText ? Date.parse(timeText) : Number.NaN
+        if (
+          nowMs !== undefined &&
+          Number.isFinite(timeMs) &&
+          nowMs - timeMs > PROBE_QUALITY_WINDOW_MS
+        ) {
+          recStale += 1
+          continue
+        }
+        recFresh += 1
+        if (Number.isFinite(timeMs)) {
+          if (
+            timeMs > latestTimeMs ||
+            (timeMs === latestTimeMs &&
+              (item.delay <= 0 ||
+                ((latestTimedDelay ?? Number.POSITIVE_INFINITY) > 0 &&
+                  item.delay < (latestTimedDelay ?? Number.POSITIVE_INFINITY))))
+          ) {
+            latestTimeMs = timeMs
+            latestTimedDelay = item.delay
+          }
+        } else {
+          latestUntimedDelay = item.delay
+        }
+        if (timeText) {
+          const key = `${timeText}|${item.delay}`
+          if (seenKeyed.has(key)) continue
+          seenKeyed.add(key)
+        }
+        entries.push({ delay: item.delay, timeMs })
+      }
+      channelFresh += recFresh
+      channelStale += recStale
+      // 某记录的历史样本全部早于 6 小时时，其未带时间戳的 alive 标记已过期，绝不据此永久锁死节点
+      if (recFresh > 0 || recStale === 0) {
+        if (record.alive === true) hasExplicitTrue = true
+        if (record.alive === false) hasExplicitFalse = true
       }
     }
-  }
 
-  for (const source of sources) {
-    if (source.alive === true) hasExplicitAliveTrue = true
-    if (source.alive === false) hasExplicitAliveFalse = true
-    visitHistory(source.history)
-    if (source.extra) {
-      for (const extraRecord of Object.values(source.extra)) {
-        if (!extraRecord) continue
-        if (extraRecord.alive === true) hasExplicitAliveTrue = true
-        if (extraRecord.alive === false) hasExplicitAliveFalse = true
-        visitHistory(extraRecord.history)
-      }
+    if (channelFresh === 0 && channelStale > 0) {
+      continue
     }
+    const latestDelay = latestTimedDelay ?? latestUntimedDelay
+    const channelLatestFailed = latestDelay !== undefined && latestDelay <= 0
+    const channelAlive =
+      latestDelay !== undefined
+        ? !channelLatestFailed
+        : !(hasExplicitFalse && !hasExplicitTrue)
+    if (channelLatestFailed) anyChannelLatestFailed = true
+    if (!channelAlive) allChannelsAlive = false
   }
 
   let timeouts = 0
@@ -111,25 +176,23 @@ function collectDedupedHistory(
       if (item.delay >= PROBE_QUALITY_SEVERE_SPIKE_MS) severeSpikes += 1
     }
   }
-  const latestDelay = latestTimedDelay ?? latestUntimedDelay
-  const latestFailed = latestDelay !== undefined && latestDelay <= 0
-  const alive = hasExplicitAliveFalse && !hasExplicitAliveTrue ? false : !latestFailed
   return {
     samples: entries.length,
     timeouts,
     maxDelayMs,
     severeSpikes,
-    latestFailed,
-    alive
+    latestFailed: anyChannelLatestFailed,
+    alive: allChannelsAlive
   }
 }
 
-/** 聚合同一节点来自多个探测源（主 provider / sparkle-fast / 池副本）近 6 小时的去重历史样本并给出准入质量结论。 */
+/** 聚合同一节点来自多个探测源（主 provider / sparkle-fast / 池副本）在 Cursor 相关目标地址上近 6 小时的去重历史样本并给出准入质量结论。 */
 export function evaluateProbeHistoryQuality(
   sources: readonly ProbeSource[],
-  nowMs?: number
+  nowMs?: number,
+  probeUrls: readonly string[] = CURSOR_PROBE_QUALITY_URLS
 ): ProbeQualitySummary {
-  const stats = collectDedupedHistory(sources, nowMs)
+  const stats = collectScopedHistory(sources, nowMs, probeUrls)
   const timeoutRate = stats.samples > 0 ? stats.timeouts / stats.samples : 0
   const hasSamples = stats.samples > 0
   const poorForAdmission =
@@ -152,11 +215,12 @@ export function evaluateProbeHistoryQuality(
   }
 }
 
-/** 从 mihomo `/providers/proxies` 快照按节点原名聚合多个 provider 近 6 小时的实时探测历史质量。 */
+/** 从 mihomo `/providers/proxies` 快照按节点原名聚合多个 provider 在 Cursor 相关目标地址上近 6 小时的实时探测历史质量。 */
 export function collectProviderProbeQuality(
   providers: Readonly<Record<string, { readonly proxies?: readonly ProviderProxyEntry[] } | undefined>>,
   providerIds: readonly string[],
-  nowMs?: number
+  nowMs?: number,
+  probeUrls: readonly string[] = CURSOR_PROBE_QUALITY_URLS
 ): Map<string, ProbeQualitySummary> {
   const grouped = new Map<string, ProbeSource[]>()
   for (const id of providerIds) {
@@ -170,7 +234,7 @@ export function collectProviderProbeQuality(
   }
   const result = new Map<string, ProbeQualitySummary>()
   for (const [name, sources] of grouped) {
-    result.set(name, evaluateProbeHistoryQuality(sources, nowMs))
+    result.set(name, evaluateProbeHistoryQuality(sources, nowMs, probeUrls))
   }
   return result
 }
@@ -178,13 +242,14 @@ export function collectProviderProbeQuality(
 /** 从 mihomo `/proxies` 顶层快照提取 `稳定池·<原名>` 内联副本近 6 小时的探活历史质量（映射回订阅原名）。 */
 export function collectPoolInlineProbeQuality(
   proxies: Readonly<Record<string, ProbeSource | undefined>>,
-  nowMs?: number
+  nowMs?: number,
+  probeUrls: readonly string[] = CURSOR_PROBE_QUALITY_URLS
 ): Map<string, ProbeQualitySummary> {
   const result = new Map<string, ProbeQualitySummary>()
   for (const [name, proxy] of Object.entries(proxies)) {
     const original = originalNodeNameOf(name)
     if (!original || !proxy) continue
-    const summary = evaluateProbeHistoryQuality([proxy], nowMs)
+    const summary = evaluateProbeHistoryQuality([proxy], nowMs, probeUrls)
     if (summary.samples > 0 || !summary.alive) {
       result.set(original, summary)
     }

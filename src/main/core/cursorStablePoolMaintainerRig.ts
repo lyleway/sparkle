@@ -67,6 +67,7 @@ export interface World {
   probeQuality?: ReadonlyMap<string, ProbeQualitySummary>
   probeQualityLoads: number
   resolvedDomains?: ReadonlyMap<string, readonly string[]>
+  resolveDomainCalls: string[][]
   openCircuitHosts?: ReadonlySet<string>
   protectedMembers?: ReadonlySet<string> | undefined | (() => ReadonlySet<string> | undefined)
   walkCalls: string[][]
@@ -90,6 +91,7 @@ export const worldOf = (overrides: Partial<World> = {}): World => ({
   probeQuality: undefined,
   probeQualityLoads: 0,
   resolvedDomains: undefined,
+  resolveDomainCalls: [],
   openCircuitHosts: undefined,
   protectedMembers: new Set(),
   walkCalls: [],
@@ -114,7 +116,12 @@ const portsOf = (world: World): PoolPorts => ({
       }
     : undefined,
   rankCandidates: async () => world.ranked,
-  resolveDomains: world.resolvedDomains ? async () => world.resolvedDomains! : undefined,
+  resolveDomains: world.resolvedDomains
+    ? async (servers) => {
+        world.resolveDomainCalls.push([...servers])
+        return world.resolvedDomains!
+      }
+    : undefined,
   isHostCircuitOpen: world.openCircuitHosts
     ? (server) => world.openCircuitHosts!.has(server)
     : undefined,

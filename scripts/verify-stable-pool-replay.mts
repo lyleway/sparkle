@@ -1,7 +1,7 @@
 #!/usr/bin/env tsx
 // [INPUT] src/main/core/cursorClientLogDiscovery::discoverCursorClientLogs (POS: Cursor 客户端热日志枚举) ·
 //         src/main/core/cursorH2CloseDiag::readCursorH2CloseDiag (POS: 可选 HTTP/2 关流诊断协议层佐证) ·
-//         src/main/core/cursorNodeEvidenceCore::emptyEvidenceLedger/isHealthyReplacementEvidence/isSolidEvidence/openEventWindow/rankByEvidence/recordCursorLogEvent/scoreNodeEvidence (POS: 稳定度台账纯逻辑) ·
+//         src/main/core/cursorNodeEvidenceCore::CoreCoverageSpan/emptyEvidenceLedger/isHealthyReplacementEvidence/isSolidEvidence/openEventWindow/rankByEvidence/recordCursorLogEvent/scoreNodeEvidence (POS: 稳定度台账纯逻辑) ·
 //         src/main/core/cursorNodeEvidenceParse::parseCursorAppLogLine/parseCursorLogLine (POS: 日志行纯解析) ·
 //         src/main/core/cursorProxyGroup::CURSOR_DEDICATED_GROUP_NAMES (POS: Cursor 专用组清单) ·
 //         src/main/core/cursorStablePoolCollisionCore::planCursorPoolPinDedup (POS: 三组防撞与劣化席位无损疏散) ·
@@ -10,10 +10,12 @@
 //         src/main/core/cursorStablePoolPolicy::isCleanFallbackEvidence/partitionCandidatesByTier (POS: 稳定池唯一纯质量优先分层真源) ·
 //         src/main/core/cursorStablePoolRetireCore::INCUMBENT_EVICTION_RELOAD_COOLDOWN_MS/isFrequentDeadEvidence (POS: 在位劣化淘汰与常规冷却) ·
 //         src/main/core/cursorStablePoolState::PoolState (POS: 稳定池状态) ·
+//         src/main/core/proxyTransportEndpointCore::buildProxyEndpointIndex (POS: 代理端点反查索引) ·
+//         src/main/core/proxyTransportOutageCore::createProxyTransportOutageTracker (POS: 全系统传输层宕机波段聚类) ·
 //         src/main/core/subscriptionQuotaCore::filterHealthySubscriptionEntries/resolveSubscriptionOwners (POS: 订阅余量与到期过滤)
 // [OUTPUT] 退出码 0 = 预演全量不变量通过；退出码 1 = 检测到不变量违规；退出码 2 = 本地无 Sparkle 日志或目录不可用
 // [POS] 装包前纯只读生产日志预演门禁（零写盘、零网络探测，1:1 对齐真实运行时口径）：
-//       读取当前 `profile.yaml` 活跃订阅并执行订阅配额过滤、同步扫入 `core-*.log` + `app-*.log` + `Cursor*` 客户端日志与 `sparkle-fast-delays.json` 延迟样本，
+//       读取当前 `profile.yaml` 活跃订阅构造 `buildProxyEndpointIndex` 端点反查索引并执行订阅配额过滤、同步扫入 `core-*.log`（附覆盖区间 `CoreCoverageSpan` 与 `createProxyTransportOutageTracker` 传输层宕机聚类）+ `app-*.log` + `Cursor*` 客户端日志与 `sparkle-fast-delays.json` 延迟样本，
 //       在内存中端到端预演「v21 台账冷重建 → 真实延迟+口碑排序 → 纯质量优先三档分层 → 冷建池 → 现网劣化池收敛 + 三组落点分布」，装包前 3 秒确认无二阶回归。
 
 import fs from 'node:fs'
@@ -21,20 +23,16 @@ import { createRequire } from 'node:module'
 import os from 'node:os'
 import path from 'node:path'
 import { parse } from 'yaml'
-import type { NodeEvidence } from '../src/main/core/cursorNodeEvidenceCore'
+import type { CoreCoverageSpan, NodeEvidence } from '../src/main/core/cursorNodeEvidenceCore'
 import type { CursorLogEvent } from '../src/main/core/cursorNodeEvidenceParse'
 import type { GroupPinSnapshot } from '../src/main/core/cursorStablePoolCollisionCore'
 import type { PoolCatalogEntry } from '../src/main/core/cursorStablePoolCore'
 import type { PoolCatalog, PoolPorts } from '../src/main/core/cursorStablePoolMaintainer'
 import type { PoolState } from '../src/main/core/cursorStablePoolState'
 
-const requireSource = createRequire(import.meta.url)
-const { discoverCursorClientLogs } = requireSource(
-  '../src/main/core/cursorClientLogDiscovery'
-) as typeof import('../src/main/core/cursorClientLogDiscovery')
-const { readCursorH2CloseDiag } = requireSource(
-  '../src/main/core/cursorH2CloseDiag'
-) as typeof import('../src/main/core/cursorH2CloseDiag')
+const req = createRequire(import.meta.url)
+const { discoverCursorClientLogs } = req('../src/main/core/cursorClientLogDiscovery') as typeof import('../src/main/core/cursorClientLogDiscovery')
+const { readCursorH2CloseDiag } = req('../src/main/core/cursorH2CloseDiag') as typeof import('../src/main/core/cursorH2CloseDiag')
 const {
   emptyEvidenceLedger,
   isHealthyReplacementEvidence,
@@ -43,38 +41,25 @@ const {
   rankByEvidence,
   recordCursorLogEvent,
   scoreNodeEvidence
-} = requireSource('../src/main/core/cursorNodeEvidenceCore') as typeof import('../src/main/core/cursorNodeEvidenceCore')
-const { parseCursorAppLogLine, parseCursorLogLine } = requireSource(
-  '../src/main/core/cursorNodeEvidenceParse'
-) as typeof import('../src/main/core/cursorNodeEvidenceParse')
-const { CURSOR_DEDICATED_GROUP_NAMES } = requireSource(
-  '../src/main/core/cursorProxyGroup'
-) as typeof import('../src/main/core/cursorProxyGroup')
-const { planCursorPoolPinDedup } = requireSource(
-  '../src/main/core/cursorStablePoolCollisionCore'
-) as typeof import('../src/main/core/cursorStablePoolCollisionCore')
+} = req('../src/main/core/cursorNodeEvidenceCore') as typeof import('../src/main/core/cursorNodeEvidenceCore')
+const { parseCursorAppLogLine, parseCursorLogLine } = req('../src/main/core/cursorNodeEvidenceParse') as typeof import('../src/main/core/cursorNodeEvidenceParse')
+const { CURSOR_DEDICATED_GROUP_NAMES } = req('../src/main/core/cursorProxyGroup') as typeof import('../src/main/core/cursorProxyGroup')
+const { planCursorPoolPinDedup } = req('../src/main/core/cursorStablePoolCollisionCore') as typeof import('../src/main/core/cursorStablePoolCollisionCore')
 const {
   CURSOR_STABLE_POOL_SIZE,
   injectCursorStablePool,
   originalNodeNameOf,
   poolNodeNameOf,
   selectPoolCatalog
-} = requireSource('../src/main/core/cursorStablePoolCore') as typeof import('../src/main/core/cursorStablePoolCore')
-const { INITIAL_POOL_MEMORY, maintainCursorStablePool } = requireSource(
-  '../src/main/core/cursorStablePoolMaintainer'
-) as typeof import('../src/main/core/cursorStablePoolMaintainer')
-const { isCleanFallbackEvidence, partitionCandidatesByTier } = requireSource(
-  '../src/main/core/cursorStablePoolPolicy'
-) as typeof import('../src/main/core/cursorStablePoolPolicy')
-const { INCUMBENT_EVICTION_RELOAD_COOLDOWN_MS, isFrequentDeadEvidence } = requireSource(
-  '../src/main/core/cursorStablePoolRetireCore'
-) as typeof import('../src/main/core/cursorStablePoolRetireCore')
-const { filterHealthySubscriptionEntries, resolveSubscriptionOwners } = requireSource(
-  '../src/main/core/subscriptionQuotaCore'
-) as typeof import('../src/main/core/subscriptionQuotaCore')
+} = req('../src/main/core/cursorStablePoolCore') as typeof import('../src/main/core/cursorStablePoolCore')
+const { INITIAL_POOL_MEMORY, maintainCursorStablePool } = req('../src/main/core/cursorStablePoolMaintainer') as typeof import('../src/main/core/cursorStablePoolMaintainer')
+const { isCleanFallbackEvidence, partitionCandidatesByTier } = req('../src/main/core/cursorStablePoolPolicy') as typeof import('../src/main/core/cursorStablePoolPolicy')
+const { INCUMBENT_EVICTION_RELOAD_COOLDOWN_MS, isFrequentDeadEvidence } = req('../src/main/core/cursorStablePoolRetireCore') as typeof import('../src/main/core/cursorStablePoolRetireCore')
+const { buildProxyEndpointIndex } = req('../src/main/core/proxyTransportEndpointCore') as typeof import('../src/main/core/proxyTransportEndpointCore')
+const { createProxyTransportOutageTracker } = req('../src/main/core/proxyTransportOutageCore') as typeof import('../src/main/core/proxyTransportOutageCore')
+const { filterHealthySubscriptionEntries, resolveSubscriptionOwners } = req('../src/main/core/subscriptionQuotaCore') as typeof import('../src/main/core/subscriptionQuotaCore')
 
 const CLIENT_LOG_MAX_AGE_MS = 21 * 24 * 60 * 60_000
-
 const KIND_ORDER: Readonly<Record<CursorLogEvent['kind'], number>> = {
   startup: 0,
   'local-network-down': 0,
@@ -99,12 +84,10 @@ function parseCliArgs(argv: readonly string[]): { appDir: string; nowMs: number 
   let nowMs = Date.now()
   for (let i = 0; i < argv.length; i += 1) {
     if (argv[i] === '--app-dir' && argv[i + 1]) {
-      appDir = argv[i + 1]
-      i += 1
+      appDir = argv[++i]
     } else if (argv[i] === '--now-ms' && argv[i + 1]) {
-      const parsed = Number(argv[i + 1])
+      const parsed = Number(argv[++i])
       if (Number.isFinite(parsed) && parsed > 0) nowMs = parsed
-      i += 1
     }
   }
   return { appDir, nowMs }
@@ -124,26 +107,46 @@ function extractRawProxies(filePath: string): Record<string, unknown>[] {
   }
 }
 
+function extractCoreLineMs(line: string): number | undefined {
+  if (!line.startsWith('time="')) return undefined
+  const end = line.indexOf('"', 6)
+  if (end <= 6) return undefined
+  const atMs = Date.parse(line.slice(6, end))
+  return Number.isFinite(atMs) ? atMs : undefined
+}
+
 async function replayLogs(
   appDir: string,
   logDir: string,
-  nowMs: number
+  nowMs: number,
+  rawProxies: readonly Record<string, unknown>[]
 ): Promise<{
   readonly evidence: ReadonlyMap<string, NodeEvidence>
   readonly totalEvents: number
   readonly diagEvents: number
   readonly headTimeoutEvents: number
+  readonly transportEvents: number
   readonly clientFiles: number
   readonly clientDisconnects: number
 }> {
+  const endpointIndex = rawProxies.length > 0 ? buildProxyEndpointIndex(rawProxies) : undefined
   const events: CursorLogEvent[] = []
+  const coreSpans: CoreCoverageSpan[] = []
   for (const name of fs.readdirSync(logDir).sort()) {
     const full = path.join(logDir, name)
     if (name.startsWith('core-') && name.endsWith('.log')) {
+      let minMs = Number.POSITIVE_INFINITY
+      let maxMs = Number.NEGATIVE_INFINITY
       for (const line of fs.readFileSync(full, 'utf8').split('\n')) {
-        const ev = parseCursorLogLine(line)
+        const lineMs = extractCoreLineMs(line)
+        if (lineMs !== undefined) {
+          if (lineMs < minMs) minMs = lineMs
+          if (lineMs > maxMs) maxMs = lineMs
+        }
+        const ev = parseCursorLogLine(line, endpointIndex)
         if (ev) events.push(ev)
       }
+      if (Number.isFinite(minMs) && Number.isFinite(maxMs)) coreSpans.push([minMs, maxMs])
     } else if (name.startsWith('app-') && name.endsWith('.log')) {
       for (const line of fs.readFileSync(full, 'utf8').split('\n')) {
         const ev = parseCursorAppLogLine(line)
@@ -178,15 +181,15 @@ async function replayLogs(
   }
   events.sort((a, b) => a.atMs - b.atMs || KIND_ORDER[a.kind] - KIND_ORDER[b.kind])
   const ledger = emptyEvidenceLedger()
-  const win = openEventWindow(ledger, nowMs)
-  for (const ev of events) {
-    recordCursorLogEvent(ledger, ev, win)
-  }
+  const win = openEventWindow(ledger, nowMs, coreSpans)
+  const outageTracker = createProxyTransportOutageTracker()
+  for (const ev of events) recordCursorLogEvent(ledger, ev, win, outageTracker)
   return {
     evidence: scoreNodeEvidence(ledger, nowMs),
     totalEvents: events.length,
     diagEvents: events.filter((e) => e.kind === 'pool-disconnect-diag').length,
     headTimeoutEvents: events.filter((e) => e.kind === 'head-timeout').length,
+    transportEvents: events.filter((e) => e.kind === 'transport-dial-failure').length,
     clientFiles: discovered.length,
     clientDisconnects
   }
@@ -198,6 +201,7 @@ async function loadActiveSubscriptionCatalog(
 ): Promise<{
   readonly profileId: string
   readonly profileName: string
+  readonly rawProxies: readonly Record<string, unknown>[]
   readonly entries: readonly PoolCatalogEntry[]
   readonly excludedNames: readonly string[]
 }> {
@@ -228,13 +232,13 @@ async function loadActiveSubscriptionCatalog(
         return {
           profileId: currentId,
           profileName: currentItem?.name ?? currentId,
+          rawProxies,
           entries: kept,
           excludedNames: excludedSources.map((s) => s.name)
         }
       }
     }
   }
-  // 最小夹具目录无 profile.yaml 时回退扫描 profiles/*.yaml
   const fallbackRaw: Record<string, unknown>[] = []
   if (fs.existsSync(profilesDir)) {
     for (const file of fs.readdirSync(profilesDir).sort()) {
@@ -246,6 +250,7 @@ async function loadActiveSubscriptionCatalog(
   return {
     profileId: 'replay',
     profileName: 'fallback-profiles',
+    rawProxies: fallbackRaw,
     entries: selectPoolCatalog(fallbackRaw),
     excludedNames: []
   }
@@ -260,9 +265,7 @@ function loadFastDelaySamples(appDir: string): ReadonlyMap<string, number> {
     }
     const map = new Map<string, number>()
     for (const [name, value] of Object.entries(parsed.samples ?? {})) {
-      if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
-        map.set(name, value)
-      }
+      if (typeof value === 'number' && Number.isFinite(value) && value > 0) map.set(name, value)
     }
     return map
   } catch {
@@ -310,9 +313,7 @@ async function simulateMaintenance(
     const all = cur.members.map((m) => poolNodeNameOf(m.name))
     CURSOR_DEDICATED_GROUP_NAMES.forEach((group, idx) => {
       const existing = groupPins.get(group)
-      if (!existing || !all.includes(existing)) {
-        groupPins.set(group, all[idx % all.length] ?? '')
-      }
+      if (!existing || !all.includes(existing)) groupPins.set(group, all[idx % all.length] ?? '')
     })
     const snaps: GroupPinSnapshot[] = CURSOR_DEDICATED_GROUP_NAMES.map((group) => ({
       group,
@@ -321,8 +322,9 @@ async function simulateMaintenance(
     }))
     const isAvoided = (p: string): boolean =>
       isFrequentDeadEvidence(evidence.get(originalNodeNameOf(p) ?? ''))
-    const moves = planCursorPoolPinDedup(snaps, (p) => !isAvoided(p), evidence, { isAvoided })
-    for (const m of moves) groupPins.set(m.group, m.to)
+    for (const m of planCursorPoolPinDedup(snaps, (p) => !isAvoided(p), evidence, { isAvoided })) {
+      groupPins.set(m.group, m.to)
+    }
   }
   if (state && state.members.length > 0) syncPins(state)
 
@@ -333,16 +335,9 @@ async function simulateMaintenance(
       loadEvidence: async () => evidence,
       rankCandidates: async () => rankedNames,
       readProtectedMembers: async () =>
-        new Set(
-          [...groupPins.values()].flatMap((p) => {
-            const orig = originalNodeNameOf(p)
-            return orig ? [orig] : []
-          })
-        ),
+        new Set([...groupPins.values()].flatMap((p) => { const o = originalNodeNameOf(p); return o ? [o] : [] })),
       loadState: async () => state,
-      saveState: async (next) => {
-        state = next
-      },
+      saveState: async (next) => { state = next },
       readLiveness: async () =>
         state && state.members.length > 0
           ? {
@@ -376,16 +371,14 @@ async function main(): Promise<void> {
     console.error(`[verify:pool-replay] SKIP: log dir missing (${logDir})`)
     process.exit(2)
   }
-  const { evidence, totalEvents, diagEvents, headTimeoutEvents, clientFiles, clientDisconnects } =
-    await replayLogs(appDir, logDir, nowMs)
-  const { profileId, profileName, entries, excludedNames } = await loadActiveSubscriptionCatalog(
-    appDir,
-    nowMs
-  )
+  const { profileId, profileName, rawProxies, entries, excludedNames } =
+    await loadActiveSubscriptionCatalog(appDir, nowMs)
   if (entries.length === 0) {
     console.error('[verify:pool-replay] SKIP: no active subscription proxies found')
     process.exit(2)
   }
+  const replay = await replayLogs(appDir, logDir, nowMs, rawProxies)
+  const { evidence } = replay
   const byName = new Map(entries.map((e) => [e.candidate.name, e.candidate]))
   const delays = loadFastDelaySamples(appDir)
   const rankedNames = rankReplayCandidates(entries, evidence, delays)
@@ -397,21 +390,15 @@ async function main(): Promise<void> {
   const catalog: PoolCatalog = { profileId: liveState?.profileId ?? profileId, entries }
   const badCount = entries.filter((e) => evidence.get(e.candidate.name)?.tier === 'bad').length
 
+  console.log(`[verify:pool-replay] profile=${profileId} (${profileName}), kept=${entries.length}, excludedQuota=[${excludedNames.join(', ')}], delays=${delays.size}`)
   console.log(
-    `[verify:pool-replay] profile=${profileId} (${profileName}), kept=${entries.length}, excludedQuota=[${excludedNames.join(', ')}], delays=${delays.size}`
+    `[verify:pool-replay] replayed ${replay.totalEvents} events (${replay.diagEvents} disconnect diag, ${replay.headTimeoutEvents} head-timeout, ${replay.transportEvents} transport-dial, ${replay.clientFiles} client logs / ${replay.clientDisconnects} client-disc), ${evidence.size} scored nodes (${badCount} bad)`
   )
-  console.log(
-    `[verify:pool-replay] replayed ${totalEvents} events (${diagEvents} disconnect diag, ${headTimeoutEvents} head-timeout, ${clientFiles} client logs / ${clientDisconnects} client-disc), ${evidence.size} scored nodes (${badCount} bad)`
-  )
-  console.log(
-    `[verify:pool-replay] eligible=${rankedCandidates.length} quality tiers: primary=${tiers.primary.length}, fallback=${tiers.fallback.length}, degraded=${tiers.degraded.length}`
-  )
+  console.log(`[verify:pool-replay] eligible=${rankedCandidates.length} quality tiers: primary=${tiers.primary.length}, fallback=${tiers.fallback.length}, degraded=${tiers.degraded.length}`)
 
   const coldFinal = await simulateMaintenance(catalog, rankedNames, evidence, undefined, nowMs)
   const coldNames = coldFinal?.members.map((m) => m.name) ?? []
-  console.log(
-    `[verify:pool-replay] cold build (${coldNames.length}/${CURSOR_STABLE_POOL_SIZE}): [${coldNames.join(', ')}]`
-  )
+  console.log(`[verify:pool-replay] cold build (${coldNames.length}/${CURSOR_STABLE_POOL_SIZE}): [${coldNames.join(', ')}]`)
 
   let failed = false
   const cleanTotal = tiers.primary.length + tiers.fallback.length
@@ -438,22 +425,12 @@ async function main(): Promise<void> {
       nowMs,
       (liveState.lastEvictionReloadAtMs ?? 0) + INCUMBENT_EVICTION_RELOAD_COOLDOWN_MS + 1_000
     )
-    const converged = await simulateMaintenance(
-      catalog,
-      rankedNames,
-      evidence,
-      liveState,
-      startAfterCooldown
-    )
+    const converged = await simulateMaintenance(catalog, rankedNames, evidence, liveState, startAfterCooldown)
     const convNames = converged?.members.map((m) => m.name) ?? []
     const convDegraded = convNames.filter((name) => isFrequentDeadEvidence(evidence.get(name)))
-    console.log(
-      `[verify:pool-replay] live pool (${liveState.members.length} seats, degraded=[${liveDegraded.join(', ')}]) -> converged (${convNames.length} seats, degraded=[${convDegraded.join(', ')}]): [${convNames.join(', ')}]`
-    )
+    console.log(`[verify:pool-replay] live pool (${liveState.members.length} seats, degraded=[${liveDegraded.join(', ')}]) -> converged (${convNames.length} seats, degraded=[${convDegraded.join(', ')}]): [${convNames.join(', ')}]`)
     if (cleanTotal >= CURSOR_STABLE_POOL_SIZE && convDegraded.length > 0) {
-      console.error(
-        `[verify:pool-replay] FAIL: converged pool still contains degraded incumbents: [${convDegraded.join(', ')}]`
-      )
+      console.error(`[verify:pool-replay] FAIL: converged pool still contains degraded incumbents: [${convDegraded.join(', ')}]`)
       failed = true
     }
     const profile = {
@@ -470,14 +447,11 @@ async function main(): Promise<void> {
     const groups = profile['proxy-groups'] as Array<{ name: string; proxies: string[] }>
     const topNodes = new Set<string>()
     for (const g of groups) {
-      const top = g.proxies[0]
-      const orig = originalNodeNameOf(top) ?? top
+      const orig = originalNodeNameOf(g.proxies[0]) ?? g.proxies[0]
       const tr = byName.get(orig)?.transport ?? 'tcp'
       const ev = evidence.get(orig)
       topNodes.add(orig)
-      console.log(
-        `[verify:pool-replay]   ${g.name} top=${orig} (${tr}) tier=${ev?.tier ?? 'unknown'} healthy=${!isFrequentDeadEvidence(ev)}`
-      )
+      console.log(`[verify:pool-replay]   ${g.name} top=${orig} (${tr}) tier=${ev?.tier ?? 'unknown'} healthy=${!isFrequentDeadEvidence(ev)}`)
       if (cleanTotal >= CURSOR_STABLE_POOL_SIZE && isFrequentDeadEvidence(ev)) {
         console.error(`[verify:pool-replay] FAIL: ${g.name} top seat ${orig} is degraded`)
         failed = true
@@ -489,9 +463,7 @@ async function main(): Promise<void> {
     }
   }
 
-  if (failed) {
-    process.exit(1)
-  }
+  if (failed) process.exit(1)
   console.log('[verify:pool-replay] PASS: all Cursor stable pool invariants verified on real local data')
 }
 

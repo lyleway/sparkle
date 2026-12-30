@@ -736,7 +736,8 @@ describe('Cursor stable pool cross-module golden invariants', () => {
     ledger.days[dayKey] = {
       '日本-优化3': [5800, 12, 0],
       '日本-优化': [2594, 8, 0], // 2602 路由、0 实损、2 次 gstatic 体检超时 <= 3 -> 保持 solid!
-      '德国-优化': [70, 1, 1], // 12.8% 等效失败率 + 真实强切 -> v21 高危速判 bad!
+      '德国-优化': [70, 2, 1], // 2 次独立拨号失败 + 1 次真实强切且高危下界 ≥ 3% -> v21 高危速判 bad!
+      '新手单次事故': [70, 1, 1], // 仅 1 次拨号失败 + 同次佐证强切 -> 绝不一击误判 bad!
       '美国LA-优化3-GPT': [3700, 2, 2], // 24h 两次真实强切 -> bad!
       '单次事故老将': [3000, 1, 1], // 1 次强切 + 1 次宕机波段 -> 两维独立绝不跨维相加误杀!
       '坏Bucket3-有宕机': [2000, 0, 0]
@@ -763,7 +764,8 @@ describe('Cursor stable pool cross-module golden invariants', () => {
     assert.equal(evidence.get('日本-优化3')?.clientDisconnects24h, 0)
     assert.equal(isSolidEvidence(evidence.get('日本-优化')), true, '2602-route 0-loss veteran with 2 headTO must stay solid')
     assert.equal(isFrequentDeadEvidence(evidence.get('单次事故老将')), false, 'single incident (ev=1 + out=1) must never cross-combine into retire')
-    assert.equal(evidence.get('德国-优化')?.tier, 'bad', 'high-risk evicted 德国-优化 must be fast-banned as bad')
+    assert.equal(evidence.get('德国-优化')?.tier, 'bad', 'high-risk evicted 德国-优化 with >=2 independent dial fails must be fast-banned as bad')
+    assert.equal(evidence.get('新手单次事故')?.tier, 'unknown', 'single incident (1 dial + 1 eviction) must never one-shot ban a novice')
     assert.equal(evidence.get('美国LA-优化3-GPT')?.tier, 'bad', '24h>=2 evicted 美国LA-优化3-GPT must be bad')
 
     // 准入前垃圾探活拦截 vs 在位零业务故障不被探活误切（严守核心原则）

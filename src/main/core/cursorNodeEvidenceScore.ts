@@ -210,18 +210,18 @@ function classify(
 ): EvidenceTier {
   // 业务实损与传输层宕机波段各自独立触发阈值，绝不跨维相加防同事故双记；
   // 任一维度命中 24h 频发冷静期、72h ≥ 3 次、常规 95% 置信度确认劣于 0.5%，
-  // 或出现真实强切+高危下界 ≥ 3%、小样本全败（≥3 次零成功）、极端高失败率（≥15%）一律硬判 bad。
+  // 或出现真实强切+≥2 次独立拨号失败且下界 ≥ 3%、小样本全败（≥3 次零成功）、同维≥2 次独立事件且极端高失败率（≥15%）一律硬判 bad。
   const totalFailureEvents = rawDialEvents + rawEvictionEvents
   const meetsBadEventCount =
     rawEvictionEvents >= MIN_EVICTION_EVENTS_FOR_BAD || rawDialEvents >= MIN_FAILURES_FOR_BAD
   const highRiskEvicted =
-    rawEvictionEvents >= 1 && totalFailureEvents >= 2 && lower >= BAD_HIGH_RISK_LOWER_BOUND
+    rawEvictionEvents >= 1 && rawDialEvents >= 2 && lower >= BAD_HIGH_RISK_LOWER_BOUND
   const smallSampleAllFailed =
     ok === 0 && attempts >= BAD_SMALL_SAMPLE_MIN_ATTEMPTS && totalFailureEvents >= 1
   const extremeFailureRate =
     attempts >= BAD_EXTREME_RATE_MIN_ATTEMPTS &&
     failureRate >= BAD_EXTREME_FAILURE_RATE &&
-    totalFailureEvents >= 2
+    (rawDialEvents >= 2 || rawEvictionEvents >= 2)
   if (
     businessBurstBanned ||
     losses72h >= BAD_LOSS_THRESHOLD_72H ||

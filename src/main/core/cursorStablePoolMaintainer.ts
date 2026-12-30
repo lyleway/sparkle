@@ -266,7 +266,7 @@ async function retireFrequentDeadIncumbent(
     return state
   }
   const [allRanked, probeQuality] = await Promise.all([
-    ensureRankedWithDomains(context, removeMembers(state, [targets[0].name])),
+    ensureRankedWithDomains(context, state),
     ensureProbeQuality(context)
   ])
   const tiers = partitionCandidatesByTier(allRanked, evidence, probeQuality)

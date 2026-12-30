@@ -140,7 +140,7 @@ export type CursorLogEvent =
 
 const LOG_TIME_PREFIX = /^time="([^"]+)" /
 const HEAD_TIMEOUT_LINE =
-  /^time="([^"]+)" level=error msg="(.+?) failed to get the second response from /
+  /^time="([^"]+)" level=error msg="(.+?) failed to get the second response from https?:\/\/(?:www\.gstatic\.com\/generate_204|api2\.cursor\.sh)\b/
 /** 内核启动 / 配置初始加载标记：启动后 60 秒宽限窗内的拨号失败属于重启或装包冲击，不记到节点头上。 */
 const STARTUP_LINE =
   /^time="([^"]+)" level=info msg="(?:Start initial compatible provider |RESTful API listening at:)/
