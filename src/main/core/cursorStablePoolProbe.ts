@@ -189,19 +189,20 @@ export async function probeLoadedPoolLiveness(
   return unavailableErrors === loaded.size ? undefined : { loaded, observed }
 }
 
-/** 聚合主订阅 provider、`sparkle-fast` 与顶层池副本 `/proxies` 的实时探测历史质量（失败时返回空映射，永不抛出）。 */
+/** 聚合主订阅 provider、`sparkle-fast` 与顶层池副本 `/proxies` 近 6 小时的实时探测历史质量（仅用于准入筛选，失败时返回空映射，永不抛出）。 */
 export async function loadLivePoolProbeQuality(
-  profileId: string
+  profileId: string,
+  nowMs: number = Date.now()
 ): Promise<ReadonlyMap<string, ProbeQualitySummary>> {
   const [providersRes, proxiesRes] = await Promise.all([
     mihomoProxyProviders().catch(() => undefined),
     mihomoProxies().catch(() => undefined)
   ])
   const providerQuality = providersRes
-    ? collectProviderProbeQuality(providersRes.providers, [profileId, FAST_NODE_PROVIDER_ID])
+    ? collectProviderProbeQuality(providersRes.providers, [profileId, FAST_NODE_PROVIDER_ID], nowMs)
     : new Map<string, ProbeQualitySummary>()
   const poolQuality = proxiesRes
-    ? collectPoolInlineProbeQuality(proxiesRes.proxies)
+    ? collectPoolInlineProbeQuality(proxiesRes.proxies, nowMs)
     : new Map<string, ProbeQualitySummary>()
   return mergeProbeQualityMaps(providerQuality, poolQuality)
 }

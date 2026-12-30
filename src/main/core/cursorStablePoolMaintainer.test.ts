@@ -1277,10 +1277,10 @@ describe('maintainCursorStablePool: real-IP domain deduplication, protocol-agnos
     assert.ok(budgetOutcome.memory.fillRetryAtMs > START)
   })
 
-  it('retires probe-degraded and compound-degraded incumbents in 1 reload, bans poor-probe candidates from admission, and records 2h retiredAtMs anti-flap cooldown', async () => {
+  it('enforces admission-only probe quality gate (lazy-loaded with 0 calls in steady state), never retires healthy incumbents on probe noise, and retires bad seats with TOCTOU guard', async () => {
     const aliveAll = (names: readonly string[]) =>
       livenessOf(Object.fromEntries(names.map((name) => [name, true])))
-    const poorIncumbentProbe = {
+    const poorAdmissionProbe = {
       samples: 5,
       timeouts: 2,
       timeoutRate: 0.4,
@@ -1288,85 +1288,83 @@ describe('maintainCursorStablePool: real-IP domain deduplication, protocol-agnos
       latestFailed: false,
       alive: true,
       severeSpikes: 0,
-      poorForAdmission: true,
-      poorForIncumbent: true
-    }
-    const poorAdmissionProbe = {
-      samples: 10,
-      timeouts: 1,
-      timeoutRate: 0.1,
-      maxDelayMs: 320,
-      latestFailed: false,
-      alive: true,
-      severeSpikes: 0,
-      poorForAdmission: true,
-      poorForIncumbent: false
+      poorForAdmission: true
     }
     const catalog = catalogOf(
       entry('韩国KR-HY2', 'u1.example.com', 'hysteria2'),
       entry('德国-优化', 'de.example.com', 'vmess'),
-      entry('探活劣化席', 'flaky.example.com', 'anytls'),
-      entry('复合劣化席', 'comp.example.com', 'vmess'),
+      entry('零损在位席', 'inc.example.com', 'anytls'),
+      entry('单次事故席', 'solo.example.com', 'vmess'),
       entry('新加坡 V2', 'sgv2.example.com', 'trojan'),
       entry('日本 V1', 'jpv1.example.com', 'trojan'),
       entry('垃圾探活替补', 'trash.example.com', 'trojan'),
       entry('日本JP-HY2', 'u2.example.com', 'hysteria2'),
-      entry('印度-优化', 'in.example.com', 'vmess'),
-      entry('新加坡SG-HY2', 'u3.example.com', 'hysteria2')
+      entry('印度-优化', 'in.example.com', 'vmess')
     )
-    const world = worldOf({
+
+    // 1) 稳态 6/6 全健康池（即使某在位席有 poorForAdmission 探活历史、或仅有单次事故）：0 淘汰、0 重载、且零调用 loadProbeQuality
+    const steadyWorld = worldOf({
       catalog,
-      ranked: ['垃圾探活替补', '日本JP-HY2', '印度-优化', '新加坡SG-HY2'],
+      ranked: ['垃圾探活替补', '日本JP-HY2'],
+      stored: poolOf(['韩国KR-HY2', '零损在位席', '单次事故席', '新加坡 V2', '日本 V1', '印度-优化']),
+      livenessProbe: aliveAll(['韩国KR-HY2', '零损在位席', '单次事故席', '新加坡 V2', '日本 V1', '印度-优化']),
+      evidence: new Map([
+        ['韩国KR-HY2', { tier: 'proven', failureRate: 0.0003, upperBound: 0.001, attempts: 9000 }],
+        ['单次事故席', { tier: 'unknown', failureRate: 0.01, upperBound: 0.03, attempts: 500, evictions72h: 1, outages72h: 1 }]
+      ]),
+      probeQuality: new Map([
+        ['零损在位席', poorAdmissionProbe],
+        ['垃圾探活替补', poorAdmissionProbe]
+      ]),
+      protectedMembers: new Set()
+    })
+    assert.equal((await run(steadyWorld)).changed, false)
+    assert.deepEqual(steadyWorld.applied, [])
+    assert.equal(steadyWorld.probeQualityLoads, 0, 'steady-state healthy pool must never waste controller IO loading probe quality')
+
+    // 2) 真实业务 bad 席位淘汰时，按需加载一次探活质量并严格拦截 垃圾探活替补，换入健康 日本JP-HY2，且记 2h retiredAtMs
+    const retireWorld = worldOf({
+      catalog,
+      ranked: ['垃圾探活替补', '日本JP-HY2'],
       stored: markEvictionReload(
-        poolOf(['韩国KR-HY2', '德国-优化', '探活劣化席', '复合劣化席', '新加坡 V2', '日本 V1']),
+        poolOf(['韩国KR-HY2', '德国-优化', '零损在位席', '单次事故席', '新加坡 V2', '日本 V1']),
         START
       ),
-      nowMs: START + INCUMBENT_EMERGENCY_RELOAD_COOLDOWN_MS,
-      livenessProbe: aliveAll(['韩国KR-HY2', '德国-优化', '探活劣化席', '复合劣化席', '新加坡 V2', '日本 V1']),
+      nowMs: START + INCUMBENT_EVICTION_RELOAD_COOLDOWN_MS,
+      livenessProbe: aliveAll(['韩国KR-HY2', '德国-优化', '零损在位席', '单次事故席', '新加坡 V2', '日本 V1']),
       evidence: new Map([
         ['韩国KR-HY2', { tier: 'proven', failureRate: 0.0003, upperBound: 0.001, attempts: 9000 }],
         ['德国-优化', { tier: 'bad', failureRate: 0.128, upperBound: 0.22, attempts: 78, evictions72h: 1 }],
-        ['复合劣化席', { tier: 'unknown', failureRate: 0.03, upperBound: 0.05, attempts: 400, evictions72h: 1, headTimeouts72h: 5 }]
+        ['单次事故席', { tier: 'unknown', failureRate: 0.01, upperBound: 0.03, attempts: 500, evictions72h: 1, outages72h: 1 }]
       ]),
       probeQuality: new Map([
-        ['探活劣化席', poorIncumbentProbe],
+        ['零损在位席', poorAdmissionProbe],
         ['垃圾探活替补', poorAdmissionProbe]
       ]),
       protectedMembers: new Set(['韩国KR-HY2'])
     })
 
-    const out = await run(world)
+    const out = await run(retireWorld)
     assert.equal(out.changed, true)
-    assert.equal(world.applied.length, 1, 'retires all 3 degraded incumbents in a single reload')
-    assert.deepEqual(membersOf(world), [
+    assert.equal(retireWorld.applied.length, 1)
+    assert.equal(retireWorld.probeQualityLoads, 1)
+    assert.deepEqual(membersOf(retireWorld), [
       '韩国KR-HY2',
       '日本JP-HY2',
-      '印度-优化',
-      '新加坡SG-HY2',
+      '零损在位席',
+      '单次事故席',
       '新加坡 V2',
       '日本 V1'
     ])
-    assert.equal(membersOf(world).includes('垃圾探活替补'), false)
-    assert.ok('德国-优化' in (world.stored?.retiredAtMs ?? {}))
-    assert.ok('探活劣化席' in (world.stored?.retiredAtMs ?? {}))
-    assert.ok('复合劣化席' in (world.stored?.retiredAtMs ?? {}))
-    assert.equal(
-      world.logs.some((l) => l.includes('probeTO=2/5')),
-      true,
-      'logs probe timeout details for probe-degraded incumbent retirement'
-    )
-    assert.equal(
-      world.logs.some((l) => l.includes('headTO72h=5')),
-      true,
-      'logs headTimeout details for compound-degraded incumbent retirement'
-    )
+    assert.equal(membersOf(retireWorld).includes('垃圾探活替补'), false)
+    assert.ok('德国-优化' in (retireWorld.stored?.retiredAtMs ?? {}))
 
-    // TOCTOU 复核：探测替补期间劣化席位变为活跃 → 放弃淘汰、零重载
+    // 3) TOCTOU 复核：探测替补期间 bad 席位变为活跃 → 放弃淘汰、零重载
     let checks = 0
     const toctouWorld = worldOf({
       catalog: catalogOf(
         entry('A', 'a.example.com', 'trojan'),
-        entry('BAD-FLAKY', 'bf.example.com', 'trojan'),
+        entry('BAD-REAL', 'bf.example.com', 'trojan'),
         entry('B', 'b.example.com', 'trojan'),
         entry('C', 'c.example.com', 'trojan'),
         entry('D', 'd.example.com', 'trojan'),
@@ -1374,19 +1372,20 @@ describe('maintainCursorStablePool: real-IP domain deduplication, protocol-agnos
         entry('GOOD-NEW', 'gn.example.com', 'anytls')
       ),
       ranked: ['GOOD-NEW'],
-      stored: poolOf(['A', 'BAD-FLAKY', 'B', 'C', 'D', 'E']),
-      livenessProbe: aliveAll(['A', 'BAD-FLAKY', 'B', 'C', 'D', 'E']),
-      evidence: new Map(),
-      probeQuality: new Map([['BAD-FLAKY', poorIncumbentProbe]]),
+      stored: poolOf(['A', 'BAD-REAL', 'B', 'C', 'D', 'E']),
+      livenessProbe: aliveAll(['A', 'BAD-REAL', 'B', 'C', 'D', 'E']),
+      evidence: new Map([
+        ['BAD-REAL', { tier: 'bad', failureRate: 0.15, upperBound: 0.25, attempts: 80, evictions24h: 2, evictions72h: 2 }]
+      ]),
       protectedMembers: () => {
         checks += 1
-        return checks === 1 ? new Set() : new Set(['BAD-FLAKY'])
+        return checks === 1 ? new Set() : new Set(['BAD-REAL'])
       }
     })
     assert.equal((await run(toctouWorld)).changed, false)
     assert.equal(checks, 2)
     assert.equal(
-      toctouWorld.logs.some((line) => line.includes('deferred retiring degraded member BAD-FLAKY: became active')),
+      toctouWorld.logs.some((line) => line.includes('deferred retiring degraded member BAD-REAL: became active')),
       true
     )
   })

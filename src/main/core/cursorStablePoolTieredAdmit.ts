@@ -113,12 +113,11 @@ export async function fillSeats(
   if (initial.members.length >= CURSOR_STABLE_POOL_SIZE || context.now() < fillRetryAtMs) {
     return { state: initial, fillRetryAtMs }
   }
-  const ranked = await context.ensureRankedWithDomains(initial)
-  const tiers = partitionCandidatesByTier(
-    ranked,
-    context.evidence ?? new Map(),
-    context.probeQuality
-  )
+  const [ranked, probeQuality] = await Promise.all([
+    context.ensureRankedWithDomains(initial),
+    context.ensureProbeQuality ? context.ensureProbeQuality() : Promise.resolve(context.probeQuality)
+  ])
+  const tiers = partitionCandidatesByTier(ranked, context.evidence ?? new Map(), probeQuality)
   const rejected = new Set<string>()
   const deferred = new Map<string, number>()
   const emptyExtra = new Set<string>()

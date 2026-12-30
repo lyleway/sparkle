@@ -238,7 +238,7 @@ function classify(
   return !hasRecentEviction7d &&
     losses72h === 0 &&
     outages72h === 0 &&
-    headTimeouts72h === 0 &&
+    headTimeouts72h <= MAX_HEALTHY_HEAD_TIMEOUTS_72H &&
     upper <= PROVEN_MAX_FAILURE_RATE
     ? 'proven'
     : 'unknown'
@@ -379,9 +379,14 @@ interface RankedEntry {
   readonly upperBound: number
 }
 
-/** 是否属于准稳健档（Bucket 1）：非 `bad`、零宕机波段、近 72h 体检超时 ≤ 1，且满足常规上界 ≤ 0.5%（实损 ≤ 1）或 ≥ 200 次实战零实损且上界 ≤ 1%。 */
+/** 是否属于准稳健档（Bucket 1）：非 `bad`、零宕机波段、近 72h 体检超时 ≤ 3，且满足常规上界 ≤ 0.5%（实损 ≤ 1）或 ≥ 200 次实战零实损且上界 ≤ 1%。 */
 export function isSolidEvidence(ev: NodeEvidence | undefined): boolean {
-  if (!ev || ev.tier === 'bad' || (ev.outages72h ?? 0) > 0 || (ev.headTimeouts72h ?? 0) > 1) {
+  if (
+    !ev ||
+    ev.tier === 'bad' ||
+    (ev.outages72h ?? 0) > 0 ||
+    (ev.headTimeouts72h ?? 0) > MAX_HEALTHY_HEAD_TIMEOUTS_72H
+  ) {
     return false
   }
   const losses72h = (ev.evictions72h ?? 0) + (ev.clientDisconnects72h ?? 0)

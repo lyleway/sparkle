@@ -76,16 +76,10 @@ const POOR_ADMISSION_PROBE: ProbeQualitySummary = evaluateProbeHistoryQuality([
   }
 ])
 
-const POOR_INCUMBENT_PROBE: ProbeQualitySummary = evaluateProbeHistoryQuality([
+const POOR_SPIKE_PROBE: ProbeQualitySummary = evaluateProbeHistoryQuality([
   {
     alive: true,
-    history: [
-      { time: '2026-12-29T00:00:00Z', delay: 0 },
-      { time: '2026-12-29T00:05:00Z', delay: 0 },
-      { time: '2026-12-29T00:10:00Z', delay: 120 },
-      { time: '2026-12-29T00:15:00Z', delay: 130 },
-      { time: '2026-12-29T00:20:00Z', delay: 140 }
-    ]
+    history: [{ time: '2026-12-29T00:00:00Z', delay: 3400 }]
   }
 ])
 
@@ -170,7 +164,7 @@ function buildRandomCatalog(rand: Random): SyntheticWorldSpec {
       `fl${i}.fl${i % 4}.net`,
       i % 2 === 0 ? 'vmess' : 'hysteria2',
       undefined,
-      i % 2 === 0 ? POOR_ADMISSION_PROBE : POOR_INCUMBENT_PROBE
+      i % 2 === 0 ? POOR_ADMISSION_PROBE : POOR_SPIKE_PROBE
     )
   }
   for (let i = 0; i < nBad; i += 1) {
@@ -252,7 +246,7 @@ describe('Cursor stable pool 200-seed randomized property invariants', () => {
         for (const m of finalMembers) {
           assert.equal(isCleanHealthy(m), true, `degraded or poor-probe ${m} leaked when clean node existed`)
           assert.equal(
-            isFrequentDeadEvidence(spec.evidence.get(m), spec.probeQuality.get(m)),
+            isFrequentDeadEvidence(spec.evidence.get(m)),
             false,
             `retire-eligible node ${m} must never be admitted when clean node existed`
           )
@@ -307,7 +301,7 @@ describe('Cursor stable pool 200-seed randomized property invariants', () => {
     })
   })
 
-  it('Property 2 (200 seeds): pools with bad/probe-degraded/compound-degraded incumbents never evict active protected seats and converge monotonically to 0 degraded incumbents + 3/3 distinct healthy groups with 0 oscillation', async () => {
+  it('Property 2 (200 seeds): pools with real-business bad incumbents never evict active protected seats or zero-loss probe-noisy incumbents, reject poor-probe replacements, and converge monotonically to 0 bad incumbents + 3/3 distinct healthy groups with 0 oscillation', async () => {
     await forSeedsAsync(200, async (rand) => {
       const cleanEntries = Array.from({ length: rand.int(6, 9) }, (_, i) =>
         entry(`GOOD-${i}`, `g${i}.dom${i}.net`, i % 2 === 0 ? 'hysteria2' : 'anytls')
@@ -319,42 +313,24 @@ describe('Cursor stable pool 200-seed randomized property invariants', () => {
       const allEntries = [...cleanEntries, ...badEntries, garbageCandidate]
       const evidence = new Map<string, NodeEvidence>()
       const probeQuality = new Map<string, ProbeQualitySummary>([
-        ['GARBAGE-PROBE', POOR_ADMISSION_PROBE]
+        ['GARBAGE-PROBE', POOR_ADMISSION_PROBE],
+        // 即使健康在位席 GOOD-0 在旁路探活上抖动，零真实业务损失也绝不得被切走或淘汰！
+        ['GOOD-0', POOR_SPIKE_PROBE]
       ])
 
-      // 混合三种在位劣化类型：bad、探活滑坡 poorForIncumbent、近 72h 实损+高体检超时复合劣化
+      // 混合真实业务 bad 场景（24h>=2 强切、高危强切、独立传输宕机、极端失败率）
       for (let i = 0; i < badEntries.length; i += 1) {
         const name = badEntries[i].candidate.name
-        if (i === 0) {
-          evidence.set(name, {
-            tier: 'bad',
-            failureRate: 0.05,
-            upperBound: 0.08,
-            attempts: 400,
-            evictions24h: 2,
-            evictions72h: 2
-          })
-        } else if (i === 1) {
-          probeQuality.set(name, POOR_INCUMBENT_PROBE)
-        } else if (i === 2) {
-          evidence.set(name, {
-            tier: 'unknown',
-            failureRate: 0.01,
-            upperBound: 0.02,
-            attempts: 500,
-            evictions72h: 1,
-            headTimeouts72h: 6
-          })
-        } else {
-          evidence.set(name, {
-            tier: 'unknown',
-            failureRate: 0.01,
-            upperBound: 0.03,
-            attempts: 500,
-            clientDisconnects72h: 1,
-            outages72h: 1
-          })
-        }
+        evidence.set(name, {
+          tier: 'bad',
+          failureRate: i === 1 ? 0.14 : i === 3 ? 0.22 : 0.05,
+          upperBound: 0.25,
+          attempts: i === 1 ? 80 : 400,
+          evictions24h: i === 0 ? 2 : i === 1 ? 1 : 0,
+          evictions72h: i === 0 ? 2 : i === 1 ? 1 : 0,
+          outages24h: i === 2 ? 2 : 0,
+          outages72h: i === 2 ? 2 : 0
+        })
       }
 
       const initBadCount = rand.int(1, 4)
@@ -402,16 +378,13 @@ describe('Cursor stable pool 200-seed randomized property invariants', () => {
           all
         }))
         const moves = planCursorPoolPinDedup(snaps, () => true, evidence, {
-          isAvoided: (p) => {
-            const orig = originalNodeNameOf(p) ?? ''
-            return isFrequentDeadEvidence(evidence.get(orig), probeQuality.get(orig))
-          }
+          isAvoided: (p) => isFrequentDeadEvidence(evidence.get(originalNodeNameOf(p) ?? ''))
         })
         for (const m of moves) groupPins[m.group] = m.to
         return moves.length
       }
 
-      // Tick 1：绝不淘汰活跃受保护席位、绝不准入 GARBAGE-PROBE
+      // Tick 1：绝不淘汰活跃受保护席位、绝不淘汰零业务实损的 GOOD-0、绝不准入 GARBAGE-PROBE
       const protectedAtCommit = new Set(
         Object.values(groupPins).flatMap((p) => {
           const orig = originalNodeNameOf(p)
@@ -424,9 +397,10 @@ describe('Cursor stable pool 200-seed randomized property invariants', () => {
       for (const p of protectedAtCommit) {
         assert.ok(after1.includes(p), `protected member ${p} was evicted!`)
       }
+      assert.ok(after1.includes('GOOD-0'), 'healthy incumbent GOOD-0 must never be evicted by probe noise')
       assert.equal(after1.includes('GARBAGE-PROBE'), false, 'poor-probe garbage leaked during convergence')
 
-      // Pin 疏散 + Tick 2/3 收敛至 0 劣化席位、3/3 互异健康组、0 震荡
+      // Pin 疏散 + Tick 2/3 收敛至 0 bad 席位、3/3 互异健康组、0 震荡
       syncPins()
       world.protectedMembers = () =>
         new Set<string>(
@@ -444,9 +418,10 @@ describe('Cursor stable pool 200-seed randomized property invariants', () => {
 
       const finalPool = membersOf(world)
       assert.equal(finalPool.length, CURSOR_STABLE_POOL_SIZE)
+      assert.ok(finalPool.includes('GOOD-0'), 'GOOD-0 must stay intact through full convergence')
       for (const m of finalPool) {
         assert.equal(
-          isFrequentDeadEvidence(evidence.get(m), probeQuality.get(m)),
+          isFrequentDeadEvidence(evidence.get(m)),
           false,
           `degraded incumbent ${m} remained after convergence`
         )
@@ -455,7 +430,7 @@ describe('Cursor stable pool 200-seed randomized property invariants', () => {
       for (const pin of Object.values(groupPins)) {
         const orig = originalNodeNameOf(pin) ?? ''
         assert.equal(
-          isFrequentDeadEvidence(evidence.get(orig), probeQuality.get(orig)),
+          isFrequentDeadEvidence(evidence.get(orig)),
           false,
           `group remained on degraded ${pin}`
         )

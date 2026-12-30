@@ -10,7 +10,6 @@ import {
 import type { NodeEvidence } from './cursorNodeEvidenceCore'
 import { originalNodeNameOf, poolNodeNameOf } from './cursorStablePoolCore'
 import type * as PinRuntime from './cursorStablePoolPinRuntime'
-import { evaluateProbeHistoryQuality, type ProbeQualitySummary } from './proxyProbeQualityCore'
 import { resetSystemPowerGuardForTests, setSystemPowerGuardForTests } from './systemPowerGuard'
 import { createSystemPowerGuard } from './systemPowerGuardCore'
 
@@ -33,7 +32,6 @@ const world = {
   quarantined: new Set<string>(),
   degraded: new Set<string>(),
   evidence: new Map<string, NodeEvidence>(),
-  probeQuality: new Map<string, ProbeQualitySummary>(),
   warmCalls: 0,
   healthSwitchListener: undefined as ((group: string, toNode: string) => void) | undefined,
   evidenceRefreshListener: undefined as (() => void) | undefined,
@@ -60,7 +58,6 @@ function resetWorld(): void {
   world.quarantined = new Set()
   world.degraded = new Set()
   world.evidence = new Map()
-  world.probeQuality = new Map()
   world.warmCalls = 0
   world.activeSince = new Map()
   world.detailError = undefined
@@ -101,7 +98,6 @@ function installMocks(): void {
         }
         return merged
       },
-      getCachedPoolProbeQuality: (): ReadonlyMap<string, ProbeQualitySummary> => world.probeQuality,
       warmCursorEvidenceCache: async (): Promise<void> => {
         world.warmCalls += 1
       },
@@ -359,36 +355,27 @@ describe('cursorStablePoolPinRuntime (select single-arbitrator)', () => {
     assert.ok([B, D].includes(world.groups[CURSOR_3_DEDICATED_GROUP_NAME].now))
   })
 
-  it('losslessly evacuates an active seat immediately when its cached real-time probe quality degrades to poorForIncumbent', async () => {
+  it('never moves healthy active seats with single-incident or unknown evidence in steady state (strictly tied to real-business bad)', async () => {
     world.groups[CURSOR_DEDICATED_GROUP_NAME].now = A
     world.groups[CURSOR_LATEST_DEDICATED_GROUP_NAME].now = B
     world.groups[CURSOR_3_DEDICATED_GROUP_NAME].now = D
-    world.activeSince.set(CURSOR_DEDICATED_GROUP_NAME, { node: A, sinceMs: 1_000 })
-    world.activeSince.set(CURSOR_LATEST_DEDICATED_GROUP_NAME, { node: B, sinceMs: 2_000 })
-    world.activeSince.set(CURSOR_3_DEDICATED_GROUP_NAME, { node: D, sinceMs: 3_000 })
-    world.probeQuality.set(
-      '新加坡 02',
-      evaluateProbeHistoryQuality([
-        {
-          alive: true,
-          history: [
-            { time: '2026-12-30T00:00:00Z', delay: 0 },
-            { time: '2026-12-30T00:05:00Z', delay: 0 },
-            { time: '2026-12-30T00:10:00Z', delay: 120 },
-            { time: '2026-12-30T00:15:00Z', delay: 130 },
-            { time: '2026-12-30T00:20:00Z', delay: 140 }
-          ]
-        }
-      ])
-    )
+    world.evidence.set('新加坡 02', {
+      tier: 'unknown',
+      failureRate: 0.01,
+      upperBound: 0.03,
+      attempts: 500,
+      evictions72h: 1,
+      outages72h: 1,
+      headTimeouts72h: 9
+    })
 
     await runtime.pollStablePoolPinNow()
     await flush()
 
     assert.equal(world.groups[CURSOR_DEDICATED_GROUP_NAME].now, A)
     assert.equal(world.groups[CURSOR_LATEST_DEDICATED_GROUP_NAME].now, B)
-    assert.equal(world.groups[CURSOR_3_DEDICATED_GROUP_NAME].now, C)
-    assert.match(world.logs.join('\n'), /rebalanced 新加坡 02 -> 新加坡 01 \(evacuate degraded node\)/)
+    assert.equal(world.groups[CURSOR_3_DEDICATED_GROUP_NAME].now, D)
+    assert.deepEqual(world.calls, [])
   })
 
   it('covers initial-seat fallbacks, rebalance write failure, health switch listener, and start idempotency', async () => {

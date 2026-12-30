@@ -243,7 +243,7 @@ describe('cursorStablePoolPolicy & cursorStablePoolTieredAdmit pure quality-firs
     assert.equal(seat2.node, 'P1-CLEAN')
   })
 
-  it('partitions candidates strictly by quality + probe history with zero protocol bias and maintains Retire ⊆ RejectFromAdmission', () => {
+  it('partitions candidates strictly by quality + admission probe history with zero protocol bias and maintains Retire === bad ⊆ RejectFromAdmission', () => {
     assert.equal(isCleanFallbackEvidence(undefined), true)
     const poorProbe: ProbeQualitySummary = evaluateProbeHistoryQuality([
       {
@@ -258,13 +258,11 @@ describe('cursorStablePoolPolicy & cursorStablePoolTieredAdmit pure quality-firs
     const spikeProbe: ProbeQualitySummary = evaluateProbeHistoryQuality([
       {
         alive: true,
-        history: [{ time: '2026-12-29T00:00:00Z', delay: 4200 }]
+        history: [{ time: '2026-12-29T00:00:00Z', delay: 3200 }]
       }
     ])
     assert.equal(poorProbe.poorForAdmission, true)
-    assert.equal(poorProbe.poorForIncumbent, true)
     assert.equal(spikeProbe.poorForAdmission, true)
-    assert.equal(spikeProbe.poorForIncumbent, true)
     assert.equal(isCleanFallbackEvidence(undefined, poorProbe), false)
 
     const evs = new Map<string, NodeEvidence>([
@@ -294,12 +292,13 @@ describe('cursorStablePoolPolicy & cursorStablePoolTieredAdmit pure quality-firs
     // Clean-probe degraded precedes poor-probe degraded in Tier 3 empty-pool fallback
     assert.deepEqual(parts.degraded.map((c) => c.name), ['HIGH-HEADTO', 'SINGLE-LOSS-OUTAGE', 'FLAKY-PROBE-PROVEN'])
 
-    // Zero-oscillation theorem: any node satisfying isFrequentDeadEvidence MUST NEVER land in primary or fallback!
-    const primaryOrFallback = new Set([...parts.primary, ...parts.fallback].map((c) => c.name))
-    for (const name of ['BAD-NODE', 'FLAKY-PROBE-PROVEN', 'SINGLE-LOSS-OUTAGE']) {
-      assert.equal(isFrequentDeadEvidence(evs.get(name), probeMap.get(name)), true)
-      assert.equal(primaryOrFallback.has(name), false, `${name} must never be eligible for healthy admission`)
-    }
+    // Strict SSOT: isFrequentDeadEvidence === (tier === 'bad'); single incident (ev=1 + out=1) is NOT retired,
+    // and any bad node is unconditionally excluded from ALL admission tiers (zero oscillation)
+    assert.equal(isFrequentDeadEvidence(evs.get('BAD-NODE')), true)
+    assert.equal(isFrequentDeadEvidence(evs.get('SINGLE-LOSS-OUTAGE')), false)
+    assert.equal(isFrequentDeadEvidence(evs.get('HIGH-HEADTO')), false)
+    const allAdmissible = new Set([...parts.primary, ...parts.fallback, ...parts.degraded].map((c) => c.name))
+    assert.equal(allAdmissible.has('BAD-NODE'), false)
 
     // DNS prefetch strictly follows top-N quality ranking regardless of protocol
     const ranked = Array.from({ length: 30 }, (_, i) =>
@@ -313,7 +312,7 @@ describe('cursorStablePoolPolicy & cursorStablePoolTieredAdmit pure quality-firs
     assert.equal(prefetch.has(`N-${DNS_PREFETCH_LIMIT}`), false)
   })
 
-  it('covers retireCore defensive edge branches: <2 members, maxTargets=0, fail-safe undefined protected set, rich log formatting', () => {
+  it('covers retireCore defensive edge branches: <2 members, maxTargets=0, fail-safe undefined protected set, log formatting', () => {
     const tcp1 = cand('TCP-1', 'tcp', 't1.net')
     const state = stateOf(['N1', 'N2'])
 
@@ -332,22 +331,18 @@ describe('cursorStablePoolPolicy & cursorStablePoolTieredAdmit pure quality-firs
       target: {
         name: 'N2',
         reason: 'degraded' as const,
-        tier: 'unknown' as const,
-        evictions24h: 0,
-        evictions72h: 1,
+        tier: 'bad' as const,
+        evictions24h: 2,
+        evictions72h: 2,
         clientDisconnects24h: 0,
-        clientDisconnects72h: 0,
-        headTimeouts72h: 8,
-        probeTimeouts: 4,
-        probeSamples: 10,
-        probeMaxDelayMs: 4200
+        clientDisconnects72h: 1
       },
       replacement: 'N3',
       detail: 'ok'
     }
     assert.equal(
       formatFrequentDeadDetail(plan.target),
-      'tier=unknown, ev24h=0, ev72h=1, disc24h=0, disc72h=0, headTO72h=8, probeTO=4/10, maxDelay=4200ms'
+      'tier=bad, ev24h=2, ev72h=2, disc24h=0, disc72h=1'
     )
 
     // undefined recheckedProtected -> fail-safe defer all as became-active

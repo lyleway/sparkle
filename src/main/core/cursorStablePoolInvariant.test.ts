@@ -724,7 +724,7 @@ describe('Cursor stable pool cross-module golden invariants', () => {
     assert.equal(suppressed.hostCircuitOpened, undefined)
   })
 
-  it('Invariant 10: disconnect diag node=alive spares healthy veterans, probe-degraded & fast-bad incumbents evacuate via Pin and retire in 1 reload with 0 oscillation', async () => {
+  it('Invariant 10: disconnect diag node=alive and <=3 gstatic headTO spare healthy veterans, pure probe history never evicts zero-loss incumbents, while real-business bad seats evacuate & retire and garbage candidates stay banned', async () => {
     const ledger = emptyEvidenceLedger()
     const win = openEventWindow(ledger, NOW)
     const dayKey = new Date(NOW).toISOString().slice(0, 10)
@@ -735,9 +735,16 @@ describe('Cursor stable pool cross-module golden invariants', () => {
     }
     ledger.days[dayKey] = {
       '日本-优化3': [5800, 12, 0],
+      '日本-优化': [2594, 8, 0], // 2602 路由、0 实损、2 次 gstatic 体检超时 <= 3 -> 保持 solid!
       '德国-优化': [70, 1, 1], // 12.8% 等效失败率 + 真实强切 -> v21 高危速判 bad!
+      '美国LA-优化3-GPT': [3700, 2, 2], // 24h 两次真实强切 -> bad!
+      '单次事故老将': [3000, 1, 1], // 1 次强切 + 1 次宕机波段 -> 两维独立绝不跨维相加误杀!
       '坏Bucket3-有宕机': [2000, 0, 0]
     }
+    ledger.poolEvictions['美国LA-优化3-GPT'] = [NOW - 8 * 60 * 60_000, NOW - 2 * 60 * 60_000]
+    ledger.poolEvictions['单次事故老将'] = [NOW - 3 * 60 * 60_000]
+    ledger.outageEpisodes['单次事故老将'] = [NOW - 3 * 60 * 60_000]
+    ledger.headTimeouts['日本-优化'] = [NOW - 20 * 60_000, NOW - 10 * 60_000]
     ledger.outageEpisodes['坏Bucket3-有宕机'] = [NOW - 2 * 60 * 60_000]
     const d1 = NOW - 6 * 60 * 60_000
     const d2 = NOW - 2 * 60 * 60_000
@@ -754,12 +761,13 @@ describe('Cursor stable pool cross-module golden invariants', () => {
     const evidence = scoreNodeEvidence(ledger, NOW)
     assert.notEqual(evidence.get('日本-优化3')?.tier, 'bad', 'exonerated 日本-优化3 must not be banned as bad')
     assert.equal(evidence.get('日本-优化3')?.clientDisconnects24h, 0)
+    assert.equal(isSolidEvidence(evidence.get('日本-优化')), true, '2602-route 0-loss veteran with 2 headTO must stay solid')
+    assert.equal(isFrequentDeadEvidence(evidence.get('单次事故老将')), false, 'single incident (ev=1 + out=1) must never cross-combine into retire')
     assert.equal(evidence.get('德国-优化')?.tier, 'bad', 'high-risk evicted 德国-优化 must be fast-banned as bad')
-    assert.equal(evidence.get('坏Bucket3-高失败')?.tier, 'unknown')
-    assert.equal(evidence.get('坏Bucket3-有宕机')?.tier, 'unknown')
+    assert.equal(evidence.get('美国LA-优化3-GPT')?.tier, 'bad', '24h>=2 evicted 美国LA-优化3-GPT must be bad')
 
-    // 在位席位 探活滑坡节点（40% 池探活超时）触发 Pin 立即无损疏散 + Maintainer 单次重载清退，绝不回流
-    const poorIncumbentProbe = evaluateProbeHistoryQuality([
+    // 准入前垃圾探活拦截 vs 在位零业务故障不被探活误切（严守核心原则）
+    const poorProbe = evaluateProbeHistoryQuality([
       {
         alive: true,
         history: [
@@ -771,39 +779,43 @@ describe('Cursor stable pool cross-module golden invariants', () => {
         ]
       }
     ])
-    const probeQuality = new Map<string, ProbeQualitySummary>([['探活滑坡节点', poorIncumbentProbe]])
+    const probeQuality = new Map<string, ProbeQualitySummary>([
+      ['日本-优化', poorProbe], // 在位零业务故障：即使探活抖动也绝不被切走或淘汰！
+      ['垃圾探活替补', poorProbe] // 池外候选：准入前严格禁入！
+    ])
 
     const catalog = catalogOf(
       entry('德国-优化', 'de.alpha.net', 'vmess'),
-      entry('探活滑坡节点', 'flaky.beta.net', 'anytls'),
+      entry('美国LA-优化3-GPT', 'us3.beta.net', 'vmess'),
       entry('新加坡-优化3', 'sg3.gamma.net', 'vmess'),
       entry('韩国KR-HY2', 'kr.delta.net', 'hysteria2'),
-      entry('日本-优化3', 'jp3.epsilon.net', 'vmess'),
-      entry('印度-优化', 'in.zeta.net', 'vmess'),
-      entry('日本JP-HY2', 'jphy2.eta.net', 'hysteria2'),
-      entry('新加坡SG-HY2', 'sghy2.theta.net', 'hysteria2'),
-      entry('坏Bucket3-高失败', 'bad1.iota.net', 'vmess'),
-      entry('坏Bucket3-有宕机', 'bad2.kappa.net', 'vmess')
+      entry('日本-优化', 'jp.epsilon.net', 'vmess'),
+      entry('单次事故老将', 'solo.zeta.net', 'vmess'),
+      entry('垃圾探活替补', 'trash.eta.net', 'trojan'),
+      entry('日本JP-HY2', 'jphy2.theta.net', 'hysteria2'),
+      entry('新加坡SG-HY2', 'sghy2.iota.net', 'hysteria2'),
+      entry('坏Bucket3-高失败', 'bad1.kappa.net', 'vmess'),
+      entry('坏Bucket3-有宕机', 'bad2.lambda.net', 'vmess')
     )
     const groupPins: Record<string, string> = {
       [CURSOR_DEDICATED_GROUP_NAME]: poolNodeNameOf('德国-优化'),
-      [CURSOR_LATEST_DEDICATED_GROUP_NAME]: poolNodeNameOf('探活滑坡节点'),
-      [CURSOR_3_DEDICATED_GROUP_NAME]: poolNodeNameOf('韩国KR-HY2')
+      [CURSOR_LATEST_DEDICATED_GROUP_NAME]: poolNodeNameOf('美国LA-优化3-GPT'),
+      [CURSOR_3_DEDICATED_GROUP_NAME]: poolNodeNameOf('日本-优化')
     }
     const world = worldOf({
       catalog,
-      ranked: ['坏Bucket3-有宕机', '坏Bucket3-高失败', '日本JP-HY2', '新加坡SG-HY2'],
+      ranked: ['垃圾探活替补', '坏Bucket3-有宕机', '坏Bucket3-高失败', '日本JP-HY2', '新加坡SG-HY2'],
       stored: markEvictionReload(
-        poolOf(['德国-优化', '探活滑坡节点', '韩国KR-HY2', '日本-优化3', '印度-优化', '新加坡-优化3']),
+        poolOf(['德国-优化', '美国LA-优化3-GPT', '日本-优化', '韩国KR-HY2', '单次事故老将', '新加坡-优化3']),
         START
       ),
       nowMs: START + INCUMBENT_EVICTION_RELOAD_COOLDOWN_MS + 1_000,
       livenessProbe: livenessOf({
         '德国-优化': true,
-        '探活滑坡节点': true,
+        '美国LA-优化3-GPT': true,
+        '日本-优化': true,
         '韩国KR-HY2': true,
-        '日本-优化3': true,
-        '印度-优化': true,
+        '单次事故老将': true,
         '新加坡-优化3': true
       }),
       evidence,
@@ -817,29 +829,30 @@ describe('Cursor stable pool cross-module golden invariants', () => {
         )
     })
 
-    // Pin 立即把驻留在 德国-优化（bad）和 探活滑坡节点（poorForIncumbent）的组无损迁入空闲健康席位
+    // Pin 仅疏散真实业务 bad 席位（德国-优化、美国LA-优化3-GPT），绝不碰零业务故障的 日本-优化！
     const snaps: GroupPinSnapshot[] = CURSOR_DEDICATED_GROUP_NAMES.map((group) => ({
       group,
       fixed: groupPins[group],
       all: membersOf(world).map(poolNodeNameOf)
     }))
     const moves = planCursorPoolPinDedup(snaps, () => true, evidence, {
-      isAvoided: (p) => {
-        const orig = originalNodeNameOf(p) ?? ''
-        return isFrequentDeadEvidence(evidence.get(orig), probeQuality.get(orig))
-      }
+      isAvoided: (p) => isFrequentDeadEvidence(evidence.get(originalNodeNameOf(p) ?? ''))
     })
     assert.equal(moves.length, 2)
+    assert.equal(groupPins[CURSOR_3_DEDICATED_GROUP_NAME], poolNodeNameOf('日本-优化'))
     for (const m of moves) {
       assert.equal(m.reason, 'degraded')
       groupPins[m.group] = m.to
     }
 
-    // Maintainer 一次重载同时踢掉 德国-优化 与 探活滑坡节点，跳过 坏Bucket3-* 换入 日本JP-HY2 与 新加坡SG-HY2
+    // Maintainer 一次重载踢掉 2 个真实 bad 席位，保留 日本-优化 与 单次事故老将，跳过 垃圾探活替补 与 坏Bucket3-*
     const tick = await run(world)
     assert.equal(tick.changed, true)
     assert.equal(membersOf(world).includes('德国-优化'), false)
-    assert.equal(membersOf(world).includes('探活滑坡节点'), false)
+    assert.equal(membersOf(world).includes('美国LA-优化3-GPT'), false)
+    assert.equal(membersOf(world).includes('日本-优化'), true, 'zero-loss active seat must never be retired by probe noise')
+    assert.equal(membersOf(world).includes('单次事故老将'), true, 'single-incident veteran must stay intact')
+    assert.equal(membersOf(world).includes('垃圾探活替补'), false, 'poorForAdmission garbage must stay banned')
     assert.equal(membersOf(world).includes('坏Bucket3-高失败'), false)
     assert.equal(membersOf(world).includes('坏Bucket3-有宕机'), false)
     assert.equal(membersOf(world).includes('日本JP-HY2'), true)

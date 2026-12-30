@@ -5,7 +5,6 @@
 //         proxyTransportHealthBus::isProxyTransportHostCircuitOpen/refreshProxyTransportEndpointIndex (POS: 代理传输健康实时总线与物理入口短路熔断) ·
 //         cursorStablePoolProbe::classifyCursorProbeError/loadLivePoolProbeQuality/probeCursorCandidate/probeCursorThroughput/probeCursorThroughputWithLog/probeLoadedPoolLiveness (POS: 准入直测与带宽实测、维护轮存活与实时探活质量聚合) ·
 //         cursorProxyGroup::CURSOR_DEDICATED_GROUP_NAME/CURSOR_DELAY_TEST_URL (POS: Sparkle 分组名与目标地址常量) ·
-//         cursorStablePoolHealthEvidence::setCachedPoolProbeQuality (POS: 实时探活质量内存快照同步) ·
 //         cursorStablePoolPinRuntime::pollStablePoolPinNow (POS: Cursor 稳定池粘性固定接线) ·
 //         cursorStablePoolStore::loadCursorStablePoolState/saveCursorStablePoolState (POS: 稳定池状态的落盘) ·
 //         cursorNodeEvidenceStore::refreshCursorNodeEvidence · cursorNodeEvidenceCore::isSolidEvidence/rankByEvidence/NodeEvidence (POS: 节点稳定度台账) ·
@@ -50,7 +49,6 @@ import {
   type PoolPorts,
   type PoolRuntimeMemory
 } from './cursorStablePoolMaintainer'
-import { setCachedPoolProbeQuality } from './cursorStablePoolHealthEvidence'
 import { pollStablePoolPinNow } from './cursorStablePoolPinRuntime'
 import {
   classifyCursorProbeError,
@@ -324,14 +322,13 @@ function createPorts(): PoolPorts {
   return {
     now: Date.now,
     loadCatalog,
-    loadEvidence: async () => refreshCursorNodeEvidence(),
-    loadProbeQuality: async (profileId) => {
-      const quality = await loadLivePoolProbeQuality(profileId)
-      setCachedPoolProbeQuality(quality)
-      // 刷新台账与实时探活质量后立刻触发一次无损对齐，确保新晋 bad 或探活滑坡席位在进入淘汰保护检查前先无损疏散，破除在位死锁
+    loadEvidence: async () => {
+      const evidence = await refreshCursorNodeEvidence()
+      // 台账刷新后立刻触发一次无损对齐，确保新晋 bad 席位在进入淘汰保护检查前先无损疏散，破除 Pin<->Retire 死锁
       await pollStablePoolPinNow().catch(() => undefined)
-      return quality
+      return evidence
     },
+    loadProbeQuality: (profileId) => loadLivePoolProbeQuality(profileId),
     rankCandidates: (catalog, evidence, options) =>
       rankPoolCandidates(catalog, runtimeRankDeps, evidence, {
         waitForDelays:

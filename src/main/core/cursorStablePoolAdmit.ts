@@ -43,6 +43,8 @@ export interface AdmissionContext {
   readonly now: () => number
   readonly evidence?: ReadonlyMap<string, NodeEvidence>
   readonly probeQuality?: ReadonlyMap<string, ProbeQualitySummary>
+  /** 可选：仅在真正需要准入补位或替换时按需加载一次实时探活质量（稳态满席 0 额外查询）。 */
+  readonly ensureProbeQuality?: () => Promise<ReadonlyMap<string, ProbeQualitySummary> | undefined>
   readonly memberCandidates: (state: PoolState) => PoolCandidate[]
   readonly candidateOf: (name: string) => PoolCandidate | undefined
   /** 可选：判断候选所属物理入口是否处于 5 分钟双端口短路熔断期（非空池严格避让，空池全部健康档耗尽后允许回退防饿死）。 */

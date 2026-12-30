@@ -203,19 +203,24 @@ describe('cursorStablePoolProbe', () => {
     }
   })
 
-  it('loads and merges live provider and inline pool probe histories via loadLivePoolProbeQuality', async () => {
+  it('loads and merges live provider and inline pool probe histories within 6h window via loadLivePoolProbeQuality', async () => {
+    const nowMs = Date.parse('2026-12-30T08:00:00.000Z')
     world.providers = {
       p1: {
         proxies: [
           {
             name: '德国-优化',
             alive: true,
-            history: [{ time: '2026-12-30T01:00:00Z', delay: 180 }]
+            history: [{ time: '2026-12-30T05:00:00Z', delay: 180 }]
           },
           {
             name: '韩国KR-HY2',
             alive: true,
-            history: [{ time: '2026-12-30T01:00:00Z', delay: 65 }]
+            history: [
+              { time: '2026-12-29T23:00:00Z', delay: 0 }, // >6h stale overnight timeout
+              { time: '2026-12-29T23:05:00Z', delay: 0 }, // >6h stale overnight timeout
+              { time: '2026-12-30T07:00:00Z', delay: 65 }
+            ]
           }
         ]
       }
@@ -224,16 +229,17 @@ describe('cursorStablePoolProbe', () => {
       '稳定池·德国-优化': {
         alive: true,
         history: [
-          { time: '2026-12-30T02:00:00Z', delay: 0 },
-          { time: '2026-12-30T02:05:00Z', delay: 0 },
-          { time: '2026-12-30T02:10:00Z', delay: 200 },
-          { time: '2026-12-30T02:15:00Z', delay: 210 },
-          { time: '2026-12-30T02:20:00Z', delay: 220 }
+          { time: '2026-12-30T06:00:00Z', delay: 0 },
+          { time: '2026-12-30T06:05:00Z', delay: 0 },
+          { time: '2026-12-30T06:10:00Z', delay: 200 },
+          { time: '2026-12-30T06:15:00Z', delay: 210 },
+          { time: '2026-12-30T06:20:00Z', delay: 220 }
         ]
       }
     }
-    const merged = await probe.loadLivePoolProbeQuality('p1')
-    assert.equal(merged.get('德国-优化')?.poorForIncumbent, true)
+    const merged = await probe.loadLivePoolProbeQuality('p1', nowMs)
+    assert.equal(merged.get('德国-优化')?.poorForAdmission, true)
     assert.equal(merged.get('韩国KR-HY2')?.poorForAdmission, false)
+    assert.equal(merged.get('韩国KR-HY2')?.timeouts, 0)
   })
 })

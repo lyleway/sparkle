@@ -18,8 +18,8 @@ import {
   collectProviderProbeQuality,
   evaluateProbeHistoryQuality,
   mergeProbeQualityMaps,
-  PROBE_QUALITY_INCUMBENT_SEVERE_SPIKE_MS,
-  PROBE_QUALITY_SEVERE_SPIKE_MS
+  PROBE_QUALITY_SEVERE_SPIKE_MS,
+  PROBE_QUALITY_WINDOW_MS
 } from './proxyProbeQualityCore'
 
 const NOW = Date.parse('2026-12-30T08:00:00.000Z')
@@ -29,81 +29,103 @@ describe('proxyProbeQualityCore', () => {
   it('deduplicates identical (time, delay) entries mirrored across history and extra[url]', () => {
     const t1 = '2026-12-30T07:00:00Z'
     const t2 = '2026-12-30T07:05:00Z'
-    const summary = evaluateProbeHistoryQuality([
-      {
-        alive: true,
-        history: [
-          { time: t1, delay: 0 },
-          { time: t2, delay: 120 }
-        ],
-        extra: {
-          'https://www.gstatic.com/generate_204': {
-            alive: true,
-            history: [
-              { time: t1, delay: 0 },
-              { time: t2, delay: 120 }
-            ]
+    const summary = evaluateProbeHistoryQuality(
+      [
+        {
+          alive: true,
+          history: [
+            { time: t1, delay: 0 },
+            { time: t2, delay: 120 }
+          ],
+          extra: {
+            'https://www.gstatic.com/generate_204': {
+              alive: true,
+              history: [
+                { time: t1, delay: 0 },
+                { time: t2, delay: 120 }
+              ]
+            }
           }
         }
-      }
-    ])
+      ],
+      NOW
+    )
     assert.equal(summary.samples, 2)
     assert.equal(summary.timeouts, 1)
     assert.equal(summary.timeoutRate, 0.5)
     assert.equal(summary.latestFailed, false)
     assert.equal(summary.poorForAdmission, false, 'single timeout with <5 samples must not false-ban')
-    assert.equal(summary.poorForIncumbent, false)
   })
 
-  it('flags admission rejections on >=2 timeouts, >=10% rate (>=5 samples), >=3000ms spike, latest failure, or alive=false', () => {
-    // 1) >=2 timeouts -> poorForAdmission; if rate >=20% also poorForIncumbent
-    const twoTimeoutsLowRate = evaluateProbeHistoryQuality([
-      {
-        alive: true,
-        history: [
-          { time: '2026-12-30T01:00:00Z', delay: 0 },
-          { time: '2026-12-30T01:05:00Z', delay: 0 },
-          ...Array.from({ length: 18 }, (_, i) => ({
-            time: `2026-12-30T02:${String(i).padStart(2, '0')}:00Z`,
-            delay: 140
-          }))
-        ]
-      }
-    ])
-    assert.equal(twoTimeoutsLowRate.timeouts, 2)
-    assert.equal(twoTimeoutsLowRate.poorForAdmission, true)
-    assert.equal(twoTimeoutsLowRate.poorForIncumbent, false)
+  it('flags admission rejections on >=2 timeouts, >=10% rate (>=5 samples), >=3000ms spike, latest failure, or alive=false and prunes >6h stale samples', () => {
+    // 1) >=2 recent timeouts -> poorForAdmission
+    const twoTimeouts = evaluateProbeHistoryQuality(
+      [
+        {
+          alive: true,
+          history: [
+            { time: '2026-12-30T05:00:00Z', delay: 0 },
+            { time: '2026-12-30T05:05:00Z', delay: 0 },
+            ...Array.from({ length: 18 }, (_, i) => ({
+              time: `2026-12-30T06:${String(i).padStart(2, '0')}:00Z`,
+              delay: 140
+            }))
+          ]
+        }
+      ],
+      NOW
+    )
+    assert.equal(twoTimeouts.timeouts, 2)
+    assert.equal(twoTimeouts.poorForAdmission, true)
 
-    // 2) 1/10 timeout (10% rate at >=5 samples) -> poorForAdmission, not poorForIncumbent
-    const tenPctRate = evaluateProbeHistoryQuality([
-      {
-        alive: true,
-        history: [
-          { time: '2026-12-30T01:00:00Z', delay: 0 },
-          ...Array.from({ length: 9 }, (_, i) => ({
-            time: `2026-12-30T01:${String(i + 1).padStart(2, '0')}:00Z`,
-            delay: 160
-          }))
-        ]
-      }
-    ])
+    // 2) 1/10 recent timeout (10% rate at >=5 samples) -> poorForAdmission
+    const tenPctRate = evaluateProbeHistoryQuality(
+      [
+        {
+          alive: true,
+          history: [
+            { time: '2026-12-30T06:00:00Z', delay: 0 },
+            ...Array.from({ length: 9 }, (_, i) => ({
+              time: `2026-12-30T06:${String(i + 1).padStart(2, '0')}:00Z`,
+              delay: 160
+            }))
+          ]
+        }
+      ],
+      NOW
+    )
     assert.equal(tenPctRate.poorForAdmission, true)
-    assert.equal(tenPctRate.poorForIncumbent, false)
 
-    // 3) 3200ms spike (>=3000ms, <4000ms) -> poorForAdmission only; 4100ms spike -> both!
-    const spike3200 = evaluateProbeHistoryQuality([
-      { alive: true, history: [{ time: '2026-12-30T01:00:00Z', delay: PROBE_QUALITY_SEVERE_SPIKE_MS + 200 }] }
-    ])
+    // 3) >=3000ms recent spike -> poorForAdmission
+    const spike3200 = evaluateProbeHistoryQuality(
+      [{ alive: true, history: [{ time: '2026-12-30T07:00:00Z', delay: PROBE_QUALITY_SEVERE_SPIKE_MS + 200 }] }],
+      NOW
+    )
     assert.equal(spike3200.poorForAdmission, true)
-    assert.equal(spike3200.poorForIncumbent, false)
 
-    const spike4100 = evaluateProbeHistoryQuality([
-      { alive: true, history: [{ time: '2026-12-30T01:00:00Z', delay: PROBE_QUALITY_INCUMBENT_SEVERE_SPIKE_MS + 100 }] }
-    ])
-    assert.equal(spike4100.poorForAdmission, true)
-    assert.equal(spike4100.poorForIncumbent, true)
+    // 4) Stale timeouts older than PROBE_QUALITY_WINDOW_MS (6h) are ignored once recovered
+    assert.equal(PROBE_QUALITY_WINDOW_MS, 6 * 60 * 60 * 1000)
+    const recoveredAfterOvernight = evaluateProbeHistoryQuality(
+      [
+        {
+          alive: true,
+          history: [
+            { time: '2026-12-29T23:00:00Z', delay: 0 }, // 9h ago (stale)
+            { time: '2026-12-29T23:10:00Z', delay: 0 }, // 8h50m ago (stale)
+            { time: '2026-12-29T23:20:00Z', delay: 4500 }, // 8h40m ago (stale)
+            { time: '2026-12-30T07:00:00Z', delay: 110 }, // 1h ago (fresh)
+            { time: '2026-12-30T07:30:00Z', delay: 105 } // 30m ago (fresh)
+          ]
+        }
+      ],
+      NOW
+    )
+    assert.equal(recoveredAfterOvernight.samples, 2)
+    assert.equal(recoveredAfterOvernight.timeouts, 0)
+    assert.equal(recoveredAfterOvernight.severeSpikes, 0)
+    assert.equal(recoveredAfterOvernight.poorForAdmission, false)
 
-    // 4) Latest probe failed or explicit alive=false with untimed/invalid entries safely ignored
+    // 5) Latest probe failed or explicit alive=false (even if history is stale/untimed) -> poorForAdmission
     const latestFail = evaluateProbeHistoryQuality([
       {
         alive: false,
@@ -121,51 +143,54 @@ describe('proxyProbeQualityCore', () => {
     assert.equal(latestFail.poorForAdmission, true)
   })
 
-  it('collects provider & inline pool histories and conservatively merges both maps without dilution', () => {
+  it('collects provider & inline pool histories within 6h window and conservatively merges both maps without dilution', () => {
     const provMap = collectProviderProbeQuality(
       {
         p1: {
           proxies: [
-            { name: '德国-优化', alive: true, history: [{ time: '2026-12-30T01:00:00Z', delay: 180 }] },
-            { name: '韩国KR-HY2', alive: true, history: [{ time: '2026-12-30T01:00:00Z', delay: 75 }] },
+            { name: '德国-优化', alive: true, history: [{ time: '2026-12-30T05:00:00Z', delay: 180 }] },
+            { name: '韩国KR-HY2', alive: true, history: [{ time: '2026-12-30T05:00:00Z', delay: 75 }] },
             { alive: true, history: [] }
           ]
         },
         'sparkle-fast': {
           proxies: [
-            { name: '德国-优化', alive: true, history: [{ time: '2026-12-30T01:05:00Z', delay: 190 }] }
+            { name: '德国-优化', alive: true, history: [{ time: '2026-12-30T05:05:00Z', delay: 190 }] }
           ]
         }
       },
-      ['p1', 'sparkle-fast', 'missing-provider']
+      ['p1', 'sparkle-fast', 'missing-provider'],
+      NOW
     )
     assert.equal(provMap.get('德国-优化')?.samples, 2)
-    assert.equal(provMap.get('德国-优化')?.poorForIncumbent, false)
+    assert.equal(provMap.get('德国-优化')?.poorForAdmission, false)
     assert.equal(provMap.get('韩国KR-HY2')?.poorForAdmission, false)
 
-    const inlineMap = collectPoolInlineProbeQuality({
-      [poolNodeNameOf('德国-优化')]: {
-        alive: true,
-        history: [
-          { time: '2026-12-30T02:00:00Z', delay: 0 },
-          { time: '2026-12-30T02:05:00Z', delay: 0 },
-          { time: '2026-12-30T02:10:00Z', delay: 220 },
-          { time: '2026-12-30T02:15:00Z', delay: 230 },
-          { time: '2026-12-30T02:20:00Z', delay: 240 }
-        ]
+    const inlineMap = collectPoolInlineProbeQuality(
+      {
+        [poolNodeNameOf('德国-优化')]: {
+          alive: true,
+          history: [
+            { time: '2026-12-30T06:00:00Z', delay: 0 },
+            { time: '2026-12-30T06:05:00Z', delay: 0 },
+            { time: '2026-12-30T06:10:00Z', delay: 220 },
+            { time: '2026-12-30T06:15:00Z', delay: 230 },
+            { time: '2026-12-30T06:20:00Z', delay: 240 }
+          ]
+        },
+        [poolNodeNameOf('新入池死节点')]: { alive: false, history: [] },
+        [poolNodeNameOf('空历史活节点')]: { alive: true, history: [] },
+        普通非池节点: { alive: false, history: [{ time: '2026-12-30T06:00:00Z', delay: 0 }] }
       },
-      [poolNodeNameOf('新入池死节点')]: { alive: false, history: [] },
-      [poolNodeNameOf('空历史活节点')]: { alive: true, history: [] },
-      普通非池节点: { alive: false, history: [{ time: '2026-12-30T02:00:00Z', delay: 0 }] }
-    })
-    assert.equal(inlineMap.get('德国-优化')?.poorForIncumbent, true)
+      NOW
+    )
+    assert.equal(inlineMap.get('德国-优化')?.poorForAdmission, true)
     assert.equal(inlineMap.get('新入池死节点')?.poorForAdmission, true)
     assert.equal(inlineMap.has('空历史活节点'), false)
     assert.equal(inlineMap.has('普通非池节点'), false)
 
     const merged = mergeProbeQualityMaps(provMap, inlineMap)
-    assert.equal(merged.get('德国-优化')?.poorForIncumbent, true, 'pool inline 40% timeout must not be diluted by healthy provider history')
-    assert.equal(merged.get('德国-优化')?.poorForAdmission, true)
+    assert.equal(merged.get('德国-优化')?.poorForAdmission, true, 'pool inline 40% timeout must not be diluted by healthy provider history')
     assert.equal(merged.get('德国-优化')?.timeoutRate, 0.4)
     assert.equal(merged.get('新入池死节点')?.alive, false)
     assert.equal(merged.get('韩国KR-HY2')?.poorForAdmission, false)
@@ -229,28 +254,34 @@ describe('cursorNodeEvidence v21: headTimeouts, fast-bad rules, and verified zer
     assert.equal(isHealthyReplacementEvidence(ev), false)
   })
 
-  it('fast-bans high-risk evicted nodes, small-sample all-fail nodes, and extreme-rate nodes while promoting verified zero-loss veterans ahead of untested nodes', () => {
+  it('fast-bans high-risk evicted nodes, small-sample all-fail nodes, and extreme-rate nodes while preserving proven/solid veterans with <=3 sporadic gstatic head-timeouts', () => {
     const ledger = emptyEvidenceLedger()
     ledger.days[DAY_KEY] = {
       '德国-优化': [70, 1, 1], // 12.8% rate + 1 real eviction -> highRiskEvicted bad
       '全败新节点': [0, 5, 0], // 0/5 all-fail -> smallSampleAllFailed bad
       '极差节点': [20, 5, 0], // 20% rate, 25 att -> extremeFailureRate bad
+      '金牌老将': [9500, 2, 0], // 9502 att, ub ~0.07%, 2 sporadic gstatic headTO <= 3 -> stays proven!
+      '日本-优化': [2594, 8, 0], // 2602 att, 0.30% fr, ub 0.59% <= 1%, 0 loss, 2 sporadic headTO <= 3 -> solid!
       '零损老将': [528, 0, 0], // 528 att, 0 loss, ub ~0.72% <= 1% -> Bucket 1 solid veteran!
       '微损偶发': [528, 1, 0] // 1 dial fail -> stays Bucket 2 (not bad, not promoted)
     }
+    ledger.headTimeouts['金牌老将'] = [NOW - 20 * 60_000, NOW - 10 * 60_000]
+    ledger.headTimeouts['日本-优化'] = [NOW - 20 * 60_000, NOW - 10 * 60_000]
     const scores = scoreNodeEvidence(ledger, NOW)
     assert.equal(scores.get('德国-优化')?.tier, 'bad')
     assert.equal(scores.get('全败新节点')?.tier, 'bad')
     assert.equal(scores.get('极差节点')?.tier, 'bad')
+    assert.equal(scores.get('金牌老将')?.tier, 'proven', '<=3 sporadic gstatic headTO must not strip proven')
+    assert.equal(isSolidEvidence(scores.get('日本-优化')), true, '2602-route 0-loss veteran with 2 headTO <= 3 must stay solid')
     assert.equal(scores.get('零损老将')?.tier, 'unknown')
     assert.equal(isSolidEvidence(scores.get('零损老将')), true)
     assert.equal(scores.get('微损偶发')?.tier, 'unknown')
 
-    // Verified zero-loss veteran (Bucket 1) strictly outranks untested node (Bucket 2), and all 3 fast-bad nodes are excluded
+    // Verified zero-loss veterans strictly outrank untested node (Bucket 2), and all 3 fast-bad nodes are excluded
     const ranked = rankByEvidence(
-      ['德国-优化', '全败新节点', '极差节点', '未测节点', '零损老将'],
+      ['德国-优化', '全败新节点', '极差节点', '未测节点', '零损老将', '日本-优化', '金牌老将'],
       scores
     )
-    assert.deepEqual(ranked, ['零损老将', '未测节点'])
+    assert.deepEqual(ranked, ['金牌老将', '日本-优化', '零损老将', '未测节点'])
   })
 })

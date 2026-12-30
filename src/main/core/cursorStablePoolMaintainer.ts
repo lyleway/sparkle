@@ -69,7 +69,7 @@ export interface PoolPorts {
   loadCatalog: () => Promise<PoolCatalog | undefined>
   /** 可选：每轮维护刷新一次稳定度台账（供排序与在位劣化淘汰共用，避免同轮重复扫盘）。 */
   loadEvidence?: () => Promise<ReadonlyMap<string, NodeEvidence>>
-  /** 可选：每轮维护读取一次内核 provider + 池副本的近期探活历史质量（垃圾节点禁入与在位滑坡踢出共用）。 */
+  /** 可选：仅在需要准入补位或替换坏席位时按需读取一次内核探活历史质量（垃圾节点禁入专用，绝不干预健康在位席位）。 */
   loadProbeQuality?: (profileId: string) => Promise<ReadonlyMap<string, ProbeQualitySummary>>
   rankCandidates: (
     catalog: PoolCatalog,
@@ -115,7 +115,8 @@ interface RunContext {
   readonly catalog: PoolCatalog
   readonly byName: ReadonlyMap<string, PoolCatalogEntry>
   readonly evidence: ReadonlyMap<string, NodeEvidence> | undefined
-  readonly probeQuality: ReadonlyMap<string, ProbeQualitySummary> | undefined
+  probeQualityLoaded: boolean
+  probeQuality: ReadonlyMap<string, ProbeQualitySummary> | undefined
   readonly resolvedCandidates: Map<string, PoolCandidate>
   rankedCache: readonly PoolCandidate[] | undefined
 }
@@ -178,13 +179,26 @@ async function ensureRankedWithDomains(
   return context.rankedCache
 }
 
+async function ensureProbeQuality(
+  context: RunContext
+): Promise<ReadonlyMap<string, ProbeQualitySummary> | undefined> {
+  if (context.probeQualityLoaded) {
+    return context.probeQuality
+  }
+  context.probeQualityLoaded = true
+  context.probeQuality = context.ports.loadProbeQuality
+    ? await context.ports.loadProbeQuality(context.catalog.profileId).catch(() => undefined)
+    : undefined
+  return context.probeQuality
+}
+
 function admissionContextOf(context: RunContext): AdmissionContext {
   const checkCircuit = context.ports.isHostCircuitOpen
   return {
     profileId: context.catalog.profileId,
     now: () => context.ports.now(),
     ...(context.evidence ? { evidence: context.evidence } : {}),
-    ...(context.probeQuality ? { probeQuality: context.probeQuality } : {}),
+    ensureProbeQuality: () => ensureProbeQuality(context),
     memberCandidates: (state) => memberCandidates(context, state),
     candidateOf: (name) => candidateOf(context, name),
     ...(checkCircuit
@@ -234,24 +248,27 @@ async function retireFrequentDeadIncumbent(
   liveness: PoolLiveness | undefined
 ): Promise<PoolState> {
   const { ports } = context
-  const evidence = context.evidence ?? new Map<string, NodeEvidence>()
-  const probeQuality = context.probeQuality
+  const evidence = context.evidence
   const nowMs = ports.now()
   if (
     !liveness ||
-    (evidence.size === 0 && (!probeQuality || probeQuality.size === 0)) ||
-    !canAttemptIncumbentRetire(state, evidence, nowMs, probeQuality)
+    !evidence ||
+    evidence.size === 0 ||
+    !canAttemptIncumbentRetire(state, evidence, nowMs)
   ) {
     return state
   }
   const protectedMembers = await readProtectedSet(ports)
   const targets = protectedMembers
-    ? selectRetireTargets(state, liveness, evidence, protectedMembers, nowMs, probeQuality)
+    ? selectRetireTargets(state, liveness, evidence, protectedMembers, nowMs)
     : []
   if (targets.length === 0) {
     return state
   }
-  const allRanked = await ensureRankedWithDomains(context, removeMembers(state, [targets[0].name]))
+  const [allRanked, probeQuality] = await Promise.all([
+    ensureRankedWithDomains(context, removeMembers(state, [targets[0].name])),
+    ensureProbeQuality(context)
+  ])
   const tiers = partitionCandidatesByTier(allRanked, evidence, probeQuality)
   const admitCtx = admissionContextOf(context)
   const rejected = new Set<string>()
@@ -330,9 +347,6 @@ export async function maintainCursorStablePool(
   const evidence = ports.loadEvidence
     ? await ports.loadEvidence().catch(() => undefined)
     : undefined
-  const probeQuality = ports.loadProbeQuality
-    ? await ports.loadProbeQuality(catalog.profileId).catch(() => undefined)
-    : undefined
 
   const stored = await ports.loadState()
   const initial =
@@ -344,7 +358,8 @@ export async function maintainCursorStablePool(
     catalog,
     byName: new Map(catalog.entries.map((entry) => [entry.candidate.name, entry])),
     evidence,
-    probeQuality,
+    probeQualityLoaded: false,
+    probeQuality: undefined,
     resolvedCandidates: new Map(),
     rankedCache: undefined
   }
@@ -357,9 +372,8 @@ export async function maintainCursorStablePool(
   const filled = await fillSeats(admissionContextOf(context), state, memory.fillRetryAtMs)
   state = filled.state
   const hasHealthyShortfall = (current: PoolState): boolean =>
-    (evidence !== undefined || probeQuality !== undefined) &&
-    countHealthyPoolMembers(current, evidence ?? new Map(), probeQuality) <
-      INCUMBENT_HEALTHY_SEAT_FLOOR
+    evidence !== undefined &&
+    countHealthyPoolMembers(current, evidence) < INCUMBENT_HEALTHY_SEAT_FLOOR
   state = await retireFrequentDeadIncumbent(context, state, liveness)
   state = preserveMemberSlots(initial.members, state)
 

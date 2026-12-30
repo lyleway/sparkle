@@ -1,7 +1,7 @@
 // [INPUT] cursorStablePoolPin::createStablePoolPin (POS: Cursor 稳定池 `select` 单控制面在位守卫控制器) ·
 //         cursorStablePoolCollisionCore::hasPotentialUnoccupiedTarget/planCursorPoolPinDedup/GroupPinSnapshot (POS: 三组劣化席位无损疏散与跨组防撞散开纯逻辑) ·
 //         cursorStablePoolCore::POOL_HEALTH_CHECK/originalNodeNameOf (POS: Cursor 稳定池的纯逻辑) ·
-//         cursorStablePoolHealthRuntime::LOST_PIN_REPROBE_DELAY_MS/observeCursorActiveNode/getCursorActiveSinceMs/isCursorNodeQuarantined/getCursorEvidenceMap/getCachedPoolProbeQuality/warmCursorEvidenceCache/registerCursorHealthSwitchListener/registerCursorEvidenceRefreshListener/resetCursorHealthTracker/probePoolNodeOnce (POS: Cursor 稳定池连续时长追踪、台账与探活快照预热及候选按需测活) ·
+//         cursorStablePoolHealthRuntime::LOST_PIN_REPROBE_DELAY_MS/observeCursorActiveNode/getCursorActiveSinceMs/isCursorNodeQuarantined/getCursorEvidenceMap/warmCursorEvidenceCache/registerCursorHealthSwitchListener/registerCursorEvidenceRefreshListener/resetCursorHealthTracker/probePoolNodeOnce (POS: Cursor 稳定池连续时长追踪、台账预热与候选按需测活) ·
 //         cursorStablePoolHealthCore::sortPoolMembersByEvidence (POS: 池成员按稳定度证据重排纯逻辑) ·
 //         cursorStablePoolRetireCore::isFrequentDeadEvidence (POS: 确凿劣化判定单一事实源) ·
 //         cursorProxyGroup::CURSOR_DEDICATED_GROUP_NAMES (POS: Sparkle 分组命名的唯一出处) ·
@@ -23,7 +23,6 @@ import {
 import { originalNodeNameOf, POOL_HEALTH_CHECK } from './cursorStablePoolCore'
 import { sortPoolMembersByEvidence } from './cursorStablePoolHealthCore'
 import {
-  getCachedPoolProbeQuality,
   getCursorActiveSinceMs,
   getCursorEvidenceMap,
   isCursorNodeQuarantined,
@@ -62,7 +61,6 @@ function pickHealthyInitialSeat(
 ): string | undefined {
   const nowMs = Date.now()
   const evidence = getCursorEvidenceMap(nowMs)
-  const probeQuality = getCachedPoolProbeQuality()
   const occupied = new Set<string>()
   for (const [other, snap] of roundSnapshots) {
     if (other !== group && snap.fixed) {
@@ -77,10 +75,7 @@ function pickHealthyInitialSeat(
     const originalName = originalNodeNameOf(node)
     return (
       !isCursorNodeQuarantined(node, nowMs) &&
-      !(
-        originalName !== undefined &&
-        isFrequentDeadEvidence(evidence.get(originalName), probeQuality.get(originalName))
-      )
+      !(originalName !== undefined && isFrequentDeadEvidence(evidence.get(originalName)))
     )
   }
   return (
@@ -127,13 +122,11 @@ async function rebalanceSharedPinsOnce(): Promise<void> {
   })
   const nowMs = Date.now()
   const evidence = getCursorEvidenceMap(nowMs)
-  const probeQuality = getCachedPoolProbeQuality()
   const isAvoided = (node: string): boolean => {
     const originalName = originalNodeNameOf(node)
     return (
       isCursorNodeQuarantined(node, nowMs) ||
-      (originalName !== undefined &&
-        isFrequentDeadEvidence(evidence.get(originalName), probeQuality.get(originalName)))
+      (originalName !== undefined && isFrequentDeadEvidence(evidence.get(originalName)))
     )
   }
   if (ordered.length === 0 || !hasPotentialUnoccupiedTarget(ordered, isAvoided)) {
