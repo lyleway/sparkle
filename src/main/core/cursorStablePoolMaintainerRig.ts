@@ -22,6 +22,7 @@ import {
   type PoolRuntimeMemory
 } from './cursorStablePoolMaintainer'
 import { POOL_STATE_VERSION, poolMemberNames, type PoolState } from './cursorStablePoolState'
+import type { ProbeQualitySummary } from './proxyProbeQualityCore'
 
 export const START = 1_700_000_000_000
 export const PROFILE = 'p1'
@@ -63,6 +64,7 @@ export interface World {
   walkMode: 'normal' | 'unverified'
   evidence?: ReadonlyMap<string, NodeEvidence>
   evidenceLoads: number
+  probeQuality?: ReadonlyMap<string, ProbeQualitySummary>
   resolvedDomains?: ReadonlyMap<string, readonly string[]>
   openCircuitHosts?: ReadonlySet<string>
   protectedMembers?: ReadonlySet<string> | undefined | (() => ReadonlySet<string> | undefined)
@@ -84,6 +86,7 @@ export const worldOf = (overrides: Partial<World> = {}): World => ({
   walkMode: 'normal',
   evidence: undefined,
   evidenceLoads: 0,
+  probeQuality: undefined,
   resolvedDomains: undefined,
   openCircuitHosts: undefined,
   protectedMembers: new Set(),
@@ -102,6 +105,7 @@ const portsOf = (world: World): PoolPorts => ({
     world.evidenceLoads += 1
     return world.evidence ?? new Map()
   },
+  loadProbeQuality: world.probeQuality ? async () => world.probeQuality! : undefined,
   rankCandidates: async () => world.ranked,
   resolveDomains: world.resolvedDomains ? async () => world.resolvedDomains! : undefined,
   isHostCircuitOpen: world.openCircuitHosts

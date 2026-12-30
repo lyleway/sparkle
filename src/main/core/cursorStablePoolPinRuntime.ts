@@ -1,12 +1,11 @@
 // [INPUT] cursorStablePoolPin::createStablePoolPin (POS: Cursor 稳定池 `select` 单控制面在位守卫控制器) ·
 //         cursorStablePoolCollisionCore::hasPotentialUnoccupiedTarget/planCursorPoolPinDedup/GroupPinSnapshot (POS: 三组劣化席位无损疏散与跨组防撞散开纯逻辑) ·
 //         cursorStablePoolCore::POOL_HEALTH_CHECK/originalNodeNameOf (POS: Cursor 稳定池的纯逻辑) ·
-//         cursorStablePoolHealthRuntime::LOST_PIN_REPROBE_DELAY_MS/observeCursorActiveNode/getCursorActiveSinceMs/isCursorNodeQuarantined/getCursorEvidenceMap/warmCursorEvidenceCache/registerCursorHealthSwitchListener/registerCursorEvidenceRefreshListener/resetCursorHealthTracker/probePoolNodeOnce (POS: Cursor 稳定池连续时长追踪、台账预热与候选按需测活) ·
+//         cursorStablePoolHealthRuntime::LOST_PIN_REPROBE_DELAY_MS/observeCursorActiveNode/getCursorActiveSinceMs/isCursorNodeQuarantined/getCursorEvidenceMap/getCachedPoolProbeQuality/warmCursorEvidenceCache/registerCursorHealthSwitchListener/registerCursorEvidenceRefreshListener/resetCursorHealthTracker/probePoolNodeOnce (POS: Cursor 稳定池连续时长追踪、台账与探活快照预热及候选按需测活) ·
 //         cursorStablePoolHealthCore::sortPoolMembersByEvidence (POS: 池成员按稳定度证据重排纯逻辑) ·
 //         cursorStablePoolRetireCore::isFrequentDeadEvidence (POS: 确凿劣化判定单一事实源) ·
 //         cursorProxyGroup::CURSOR_DEDICATED_GROUP_NAMES (POS: Sparkle 分组命名的唯一出处) ·
 //         mihomoApi::mihomoGroupDetail/mihomoChangeProxy (POS: mihomo 控制器访问层) ·
-//         proxyTransportHealthView::isUdpProxyNodeName/registerUdpProxyNodeNamesListener (POS: 活跃订阅 UDP/QUIC 节点原名只读判定与首加载唤醒) ·
 //         systemPowerGuard::isSystemPowerReady (POS: 全局电源与网络就绪守卫) ·
 //         utils/log::appendAppLog (POS: 应用日志)
 // [OUTPUT] LOST_PIN_REPROBE_DELAY_MS · PIN_ALIGN_INTERVAL_MS · startCursorStablePoolPin · notifyStablePoolUnfixed · pollStablePoolPinNow
@@ -24,6 +23,7 @@ import {
 import { originalNodeNameOf, POOL_HEALTH_CHECK } from './cursorStablePoolCore'
 import { sortPoolMembersByEvidence } from './cursorStablePoolHealthCore'
 import {
+  getCachedPoolProbeQuality,
   getCursorActiveSinceMs,
   getCursorEvidenceMap,
   isCursorNodeQuarantined,
@@ -38,10 +38,6 @@ import {
 import { createStablePoolPin, type StablePoolPin } from './cursorStablePoolPin'
 import { isFrequentDeadEvidence } from './cursorStablePoolRetireCore'
 import { mihomoChangeProxy, mihomoGroupDetail } from './mihomoApi'
-import {
-  isUdpProxyNodeName,
-  registerUdpProxyNodeNamesListener
-} from './proxyTransportHealthView'
 import { isSystemPowerReady } from './systemPowerGuard'
 
 export { LOST_PIN_REPROBE_DELAY_MS }
@@ -50,10 +46,6 @@ export { LOST_PIN_REPROBE_DELAY_MS }
 export const PIN_ALIGN_INTERVAL_MS = POOL_HEALTH_CHECK.interval * 1000
 
 const displayName = (poolNode: string): string => originalNodeNameOf(poolNode) ?? poolNode
-const isUdpPoolNode = (poolNode: string): boolean => {
-  const originalName = originalNodeNameOf(poolNode)
-  return originalName !== undefined && isUdpProxyNodeName(originalName)
-}
 
 /** 各组最近一次观测到的 `select` 快照，支持一组在复测等待期间其余两组继续独立检查与防撞散开。 */
 const roundSnapshots = new Map<CursorDedicatedGroupName, GroupPinSnapshot>()
@@ -70,6 +62,7 @@ function pickHealthyInitialSeat(
 ): string | undefined {
   const nowMs = Date.now()
   const evidence = getCursorEvidenceMap(nowMs)
+  const probeQuality = getCachedPoolProbeQuality()
   const occupied = new Set<string>()
   for (const [other, snap] of roundSnapshots) {
     if (other !== group && snap.fixed) {
@@ -78,14 +71,16 @@ function pickHealthyInitialSeat(
   }
   const poolMembers = sortPoolMembersByEvidence(
     all.filter((node) => originalNodeNameOf(node) !== undefined),
-    evidence,
-    isUdpProxyNodeName
+    evidence
   )
   const isHealthy = (node: string): boolean => {
     const originalName = originalNodeNameOf(node)
     return (
       !isCursorNodeQuarantined(node, nowMs) &&
-      !(originalName !== undefined && isFrequentDeadEvidence(evidence.get(originalName)))
+      !(
+        originalName !== undefined &&
+        isFrequentDeadEvidence(evidence.get(originalName), probeQuality.get(originalName))
+      )
     )
   }
   return (
@@ -132,14 +127,16 @@ async function rebalanceSharedPinsOnce(): Promise<void> {
   })
   const nowMs = Date.now()
   const evidence = getCursorEvidenceMap(nowMs)
+  const probeQuality = getCachedPoolProbeQuality()
   const isAvoided = (node: string): boolean => {
     const originalName = originalNodeNameOf(node)
     return (
       isCursorNodeQuarantined(node, nowMs) ||
-      (originalName !== undefined && isFrequentDeadEvidence(evidence.get(originalName)))
+      (originalName !== undefined &&
+        isFrequentDeadEvidence(evidence.get(originalName), probeQuality.get(originalName)))
     )
   }
-  if (ordered.length === 0 || !hasPotentialUnoccupiedTarget(ordered, isAvoided, isUdpPoolNode)) {
+  if (ordered.length === 0 || !hasPotentialUnoccupiedTarget(ordered, isAvoided)) {
     return
   }
   const snapshotGens = new Map(
@@ -157,7 +154,7 @@ async function rebalanceSharedPinsOnce(): Promise<void> {
       ordered,
       (node) => !isAvoided(node) && !deadCandidates.has(node),
       evidence,
-      { isAvoided, isUdp: isUdpPoolNode }
+      { isAvoided }
     )
     if (moves.length === 0) {
       return
@@ -202,11 +199,7 @@ async function rebalanceSharedPinsOnce(): Promise<void> {
         }
         observeCursorActiveNode(move.group, move.to, Date.now())
         const reasonText =
-          move.reason === 'degraded'
-            ? 'evacuate degraded node'
-            : move.reason === 'prefer-tcp'
-              ? 'prefer tcp over udp'
-              : 'avoid shared node'
+          move.reason === 'degraded' ? 'evacuate degraded node' : 'avoid shared node'
         await appendAppLog(
           `[CursorStablePool]: [${move.group}] rebalanced ${displayName(move.from)} -> ${displayName(move.to)} (${reasonText})\n`
         )
@@ -253,12 +246,6 @@ registerCursorHealthSwitchListener((group, toNode) => {
 registerCursorEvidenceRefreshListener?.(() => {
   if (isSystemPowerReady()) {
     void runAlign()
-  }
-})
-
-registerUdpProxyNodeNamesListener?.(() => {
-  if (isSystemPowerReady() && roundSnapshots.size > 0) {
-    void rebalanceSharedPins()
   }
 })
 

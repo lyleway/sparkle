@@ -2,7 +2,7 @@
 //         cursorRuleInjection::isCursorTrafficHost (POS: Cursor 域名判定唯一出处) ·
 //         proxyTransportOutageCore::extractProxyDialErrorNode/parseProxyTransportDialError/ProxyEndpointIndex/ProxyTransportDialObservation (POS: 全系统代理端点精准归因与传输层建连失败解析) ·
 //         tcpDialFailureCore::isLocalNetworkFailure/isLocalIpv4NetworkDown/isNonNodeDialFailure (POS: 本机断网、IPv4 断网与非节点失败判定唯一出处)
-// [OUTPUT] RouteEvent · FailureEvent · TransportDialFailureEvent · StartupEvent · LocalNetworkDownEvent · ClientDisconnectEvent · ClientTurnStartEvent · ClientLogParseOptions · MoltenLogParseOptions · PoolPinEvent · PoolEvictionEvent · PoolDeadEvictionEvent · PoolDisconnectDiagEvent · CursorLogEvent · parseCursorLogLine · parseCursorClientTurnStartLine · parseCursorClientLogLine · parseCursorMoltenLogLine · extractMoltenDaemonLogPaths · parseCursorAppLogLine
+// [OUTPUT] RouteEvent · FailureEvent · TransportDialFailureEvent · HeadTimeoutEvent · StartupEvent · LocalNetworkDownEvent · ClientDisconnectEvent · ClientTurnStartEvent · ClientLogParseOptions · MoltenLogParseOptions · PoolPinEvent · PoolEvictionEvent · PoolDeadEvictionEvent · PoolDisconnectDiagEvent · CursorLogEvent · parseCursorLogLine · parseCursorClientTurnStartLine · parseCursorClientLogLine · parseCursorMoltenLogLine · extractMoltenDaemonLogPaths · parseCursorAppLogLine
 // [POS] 节点稳定度台账的日志解析入口：解析 mihomo 核心日志（Cursor 路由/端点优先归因的拨号失败/全系统代理传输层失败/本机 IPv4 断网/内核启动）与 Sparkle `app-*.log` 稳定池钉住/强换/3 轮探活死亡踢出/孤立断连实测诊断记录，
 //       并统一转出 `cursorClientLogParse` 的 Cursor 客户端与 Molten 引擎断连/起始时刻解析函数。纯函数，不碰 IO。
 
@@ -67,6 +67,13 @@ export interface TransportDialFailureEvent {
   readonly observation: ProxyTransportDialObservation
 }
 
+/** mihomo 内核定期健康检查二次响应超时告警（`failed to get the second response`）：用于识别长期高频超时抖动的低质节点。 */
+export interface HeadTimeoutEvent {
+  readonly kind: 'head-timeout'
+  readonly atMs: number
+  readonly node: string
+}
+
 export interface StartupEvent {
   readonly kind: 'startup'
   readonly atMs: number
@@ -122,6 +129,7 @@ export type CursorLogEvent =
   | RouteEvent
   | FailureEvent
   | TransportDialFailureEvent
+  | HeadTimeoutEvent
   | StartupEvent
   | LocalNetworkDownEvent
   | ClientDisconnectEvent
@@ -131,6 +139,8 @@ export type CursorLogEvent =
   | PoolDisconnectDiagEvent
 
 const LOG_TIME_PREFIX = /^time="([^"]+)" /
+const HEAD_TIMEOUT_LINE =
+  /^time="([^"]+)" level=error msg="(.+?) failed to get the second response from /
 /** 内核启动 / 配置初始加载标记：启动后 60 秒宽限窗内的拨号失败属于重启或装包冲击，不记到节点头上。 */
 const STARTUP_LINE =
   /^time="([^"]+)" level=info msg="(?:Start initial compatible provider |RESTful API listening at:)/
@@ -164,6 +174,18 @@ export function parseCursorLogLine(
     }
     const atMs = Date.parse(timeMatch[1])
     return Number.isNaN(atMs) ? undefined : { kind: 'local-network-down', atMs }
+  }
+
+  if (line.includes('failed to get the second response') && !line.includes('context canceled')) {
+    const headTimeout = HEAD_TIMEOUT_LINE.exec(line)
+    if (!headTimeout) {
+      return undefined
+    }
+    const atMs = Date.parse(headTimeout[1])
+    const node = headTimeout[2].trim()
+    return !Number.isNaN(atMs) && node.length > 0
+      ? { kind: 'head-timeout', atMs, node }
+      : undefined
   }
 
   if (!line.includes('[TCP]')) {

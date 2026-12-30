@@ -75,6 +75,7 @@ const EVENT_KIND_ORDER: Readonly<Record<CursorLogEvent['kind'], number>> = {
   route: 1,
   failure: 2,
   'transport-dial-failure': 2,
+  'head-timeout': 2,
   'client-disconnect': 3,
   'pool-pin': 4,
   'pool-eviction': 5,

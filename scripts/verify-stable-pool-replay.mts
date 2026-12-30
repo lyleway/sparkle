@@ -4,17 +4,17 @@
 //         src/main/core/cursorNodeEvidenceCore::emptyEvidenceLedger/isHealthyReplacementEvidence/isSolidEvidence/openEventWindow/rankByEvidence/recordCursorLogEvent/scoreNodeEvidence (POS: 稳定度台账纯逻辑) ·
 //         src/main/core/cursorNodeEvidenceParse::parseCursorAppLogLine/parseCursorLogLine (POS: 日志行纯解析) ·
 //         src/main/core/cursorProxyGroup::CURSOR_DEDICATED_GROUP_NAMES (POS: Cursor 专用组清单) ·
-//         src/main/core/cursorStablePoolCollisionCore::planCursorPoolPinDedup (POS: 三组防撞与 UDP→TCP 无损迁移) ·
-//         src/main/core/cursorStablePoolCore (POS: 稳定池候选建模、注入与 UDP 计数) ·
+//         src/main/core/cursorStablePoolCollisionCore::planCursorPoolPinDedup (POS: 三组防撞与劣化席位无损疏散) ·
+//         src/main/core/cursorStablePoolCore (POS: 稳定池候选建模与三组错位注入) ·
 //         src/main/core/cursorStablePoolMaintainer::maintainCursorStablePool/INITIAL_POOL_MEMORY (POS: 稳定池维护编排) ·
-//         src/main/core/cursorStablePoolPolicy::partitionCandidatesByTier/hasEligibleNonUdpReplacement (POS: 稳定池唯一四档策略真源) ·
-//         src/main/core/cursorStablePoolRetireCore::INCUMBENT_EMERGENCY_RELOAD_COOLDOWN_MS (POS: 紧急冷却常量) ·
+//         src/main/core/cursorStablePoolPolicy::isCleanFallbackEvidence/partitionCandidatesByTier (POS: 稳定池唯一纯质量优先分层真源) ·
+//         src/main/core/cursorStablePoolRetireCore::INCUMBENT_EVICTION_RELOAD_COOLDOWN_MS/isFrequentDeadEvidence (POS: 在位劣化淘汰与常规冷却) ·
 //         src/main/core/cursorStablePoolState::PoolState (POS: 稳定池状态) ·
 //         src/main/core/subscriptionQuotaCore::filterHealthySubscriptionEntries/resolveSubscriptionOwners (POS: 订阅余量与到期过滤)
 // [OUTPUT] 退出码 0 = 预演全量不变量通过；退出码 1 = 检测到不变量违规；退出码 2 = 本地无 Sparkle 日志或目录不可用
 // [POS] 装包前纯只读生产日志预演门禁（零写盘、零网络探测，1:1 对齐真实运行时口径）：
 //       读取当前 `profile.yaml` 活跃订阅并执行订阅配额过滤、同步扫入 `core-*.log` + `app-*.log` + `Cursor*` 客户端日志与 `sparkle-fast-delays.json` 延迟样本，
-//       在内存中端到端预演「v20 台账冷重建 → 真实延迟+口碑排序 → 四档分层 → 冷建池 → 现网漂移池收敛 + 三组落点分布」，装包前 3 秒确认无二阶回归。
+//       在内存中端到端预演「v21 台账冷重建 → 真实延迟+口碑排序 → 纯质量优先三档分层 → 冷建池 → 现网劣化池收敛 + 三组落点分布」，装包前 3 秒确认无二阶回归。
 
 import fs from 'node:fs'
 import { createRequire } from 'node:module'
@@ -54,10 +54,8 @@ const { planCursorPoolPinDedup } = requireSource(
   '../src/main/core/cursorStablePoolCollisionCore'
 ) as typeof import('../src/main/core/cursorStablePoolCollisionCore')
 const {
-  countUdpPoolMembers,
   CURSOR_STABLE_POOL_SIZE,
   injectCursorStablePool,
-  MAX_UDP_POOL_SEATS,
   originalNodeNameOf,
   poolNodeNameOf,
   selectPoolCatalog
@@ -65,10 +63,10 @@ const {
 const { INITIAL_POOL_MEMORY, maintainCursorStablePool } = requireSource(
   '../src/main/core/cursorStablePoolMaintainer'
 ) as typeof import('../src/main/core/cursorStablePoolMaintainer')
-const { hasEligibleNonUdpReplacement, partitionCandidatesByTier } = requireSource(
+const { isCleanFallbackEvidence, partitionCandidatesByTier } = requireSource(
   '../src/main/core/cursorStablePoolPolicy'
 ) as typeof import('../src/main/core/cursorStablePoolPolicy')
-const { INCUMBENT_EMERGENCY_RELOAD_COOLDOWN_MS } = requireSource(
+const { INCUMBENT_EVICTION_RELOAD_COOLDOWN_MS, isFrequentDeadEvidence } = requireSource(
   '../src/main/core/cursorStablePoolRetireCore'
 ) as typeof import('../src/main/core/cursorStablePoolRetireCore')
 const { filterHealthySubscriptionEntries, resolveSubscriptionOwners } = requireSource(
@@ -83,6 +81,7 @@ const KIND_ORDER: Readonly<Record<CursorLogEvent['kind'], number>> = {
   route: 1,
   failure: 2,
   'transport-dial-failure': 2,
+  'head-timeout': 2,
   'client-disconnect': 3,
   'pool-pin': 4,
   'pool-eviction': 5,
@@ -133,6 +132,7 @@ async function replayLogs(
   readonly evidence: ReadonlyMap<string, NodeEvidence>
   readonly totalEvents: number
   readonly diagEvents: number
+  readonly headTimeoutEvents: number
   readonly clientFiles: number
   readonly clientDisconnects: number
 }> {
@@ -186,6 +186,7 @@ async function replayLogs(
     evidence: scoreNodeEvidence(ledger, nowMs),
     totalEvents: events.length,
     diagEvents: events.filter((e) => e.kind === 'pool-disconnect-diag').length,
+    headTimeoutEvents: events.filter((e) => e.kind === 'head-timeout').length,
     clientFiles: discovered.length,
     clientDisconnects
   }
@@ -305,7 +306,6 @@ async function simulateMaintenance(
   let nowMs = startNowMs
   let mem = INITIAL_POOL_MEMORY
   const groupPins = new Map<string, string>()
-  const byName = new Map(catalog.entries.map((e) => [e.candidate.name, e.candidate]))
   const syncPins = (cur: PoolState): void => {
     const all = cur.members.map((m) => poolNodeNameOf(m.name))
     CURSOR_DEDICATED_GROUP_NAMES.forEach((group, idx) => {
@@ -319,10 +319,9 @@ async function simulateMaintenance(
       fixed: groupPins.get(group) ?? '',
       all
     }))
-    const moves = planCursorPoolPinDedup(snaps, () => true, evidence, {
-      isAvoided: (p) => evidence.get(originalNodeNameOf(p) ?? '')?.tier === 'bad',
-      isUdp: (p) => byName.get(originalNodeNameOf(p) ?? '')?.transport === 'udp'
-    })
+    const isAvoided = (p: string): boolean =>
+      isFrequentDeadEvidence(evidence.get(originalNodeNameOf(p) ?? ''))
+    const moves = planCursorPoolPinDedup(snaps, (p) => !isAvoided(p), evidence, { isAvoided })
     for (const m of moves) groupPins.set(m.group, m.to)
   }
   if (state && state.members.length > 0) syncPins(state)
@@ -364,7 +363,7 @@ async function simulateMaintenance(
     const out = await maintainCursorStablePool(ports, mem)
     mem = out.memory
     if (state && state.members.length > 0) syncPins(state)
-    nowMs += INCUMBENT_EMERGENCY_RELOAD_COOLDOWN_MS + 1_000
+    nowMs += INCUMBENT_EVICTION_RELOAD_COOLDOWN_MS + 1_000
   }
   return state
 }
@@ -377,11 +376,8 @@ async function main(): Promise<void> {
     console.error(`[verify:pool-replay] SKIP: log dir missing (${logDir})`)
     process.exit(2)
   }
-  const { evidence, totalEvents, diagEvents, clientFiles, clientDisconnects } = await replayLogs(
-    appDir,
-    logDir,
-    nowMs
-  )
+  const { evidence, totalEvents, diagEvents, headTimeoutEvents, clientFiles, clientDisconnects } =
+    await replayLogs(appDir, logDir, nowMs)
   const { profileId, profileName, entries, excludedNames } = await loadActiveSubscriptionCatalog(
     appDir,
     nowMs
@@ -399,44 +395,48 @@ async function main(): Promise<void> {
     ? (JSON.parse(fs.readFileSync(poolPath, 'utf8')) as PoolState)
     : undefined
   const catalog: PoolCatalog = { profileId: liveState?.profileId ?? profileId, entries }
+  const badCount = entries.filter((e) => evidence.get(e.candidate.name)?.tier === 'bad').length
 
   console.log(
     `[verify:pool-replay] profile=${profileId} (${profileName}), kept=${entries.length}, excludedQuota=[${excludedNames.join(', ')}], delays=${delays.size}`
   )
   console.log(
-    `[verify:pool-replay] replayed ${totalEvents} events (${diagEvents} disconnect diag, ${clientFiles} client logs / ${clientDisconnects} client-disc), ${evidence.size} scored nodes`
+    `[verify:pool-replay] replayed ${totalEvents} events (${diagEvents} disconnect diag, ${headTimeoutEvents} head-timeout, ${clientFiles} client logs / ${clientDisconnects} client-disc), ${evidence.size} scored nodes (${badCount} bad)`
   )
   console.log(
-    `[verify:pool-replay] eligible=${rankedCandidates.length} tiers: primaryTcp=${tiers.primaryTcp.length}, fallbackTcp=${tiers.fallbackTcp.length}, primaryUdp=${tiers.primaryUdp.length}, degradedTcp=${tiers.degradedTcp.length}, degradedUdp=${tiers.degradedUdp.length}`
+    `[verify:pool-replay] eligible=${rankedCandidates.length} quality tiers: primary=${tiers.primary.length}, fallback=${tiers.fallback.length}, degraded=${tiers.degraded.length}`
   )
 
   const coldFinal = await simulateMaintenance(catalog, rankedNames, evidence, undefined, nowMs)
   const coldNames = coldFinal?.members.map((m) => m.name) ?? []
-  const coldUdp = countUdpPoolMembers(coldNames.flatMap((n) => (byName.has(n) ? [byName.get(n)!] : [])))
-  const coldTcp = coldNames.length - coldUdp
-  console.log(`[verify:pool-replay] cold build (${coldTcp} TCP + ${coldUdp} UDP): [${coldNames.join(', ')}]`)
+  console.log(
+    `[verify:pool-replay] cold build (${coldNames.length}/${CURSOR_STABLE_POOL_SIZE}): [${coldNames.join(', ')}]`
+  )
 
   let failed = false
-  const cleanTcpTotal = tiers.primaryTcp.length + tiers.fallbackTcp.length
-  if (cleanTcpTotal >= CURSOR_STABLE_POOL_SIZE - MAX_UDP_POOL_SEATS && coldUdp > MAX_UDP_POOL_SEATS) {
-    console.error(`[verify:pool-replay] FAIL: cold build exceeded UDP cap (${coldUdp} > ${MAX_UDP_POOL_SEATS})`)
+  const cleanTotal = tiers.primary.length + tiers.fallback.length
+  if (coldNames.some((n) => isFrequentDeadEvidence(evidence.get(n)))) {
+    console.error('[verify:pool-replay] FAIL: cold build admitted degraded/bad node')
     failed = true
   }
-  if (coldNames.some((n) => evidence.get(n)?.tier === 'bad')) {
-    console.error('[verify:pool-replay] FAIL: cold build admitted bad node')
+  if (
+    cleanTotal > 0 &&
+    coldNames.some((n) => {
+      const ev = evidence.get(n)
+      return !isHealthyReplacementEvidence(ev) && !isCleanFallbackEvidence(ev)
+    })
+  ) {
+    console.error('[verify:pool-replay] FAIL: cold build leaked degraded tier node despite clean candidates')
     failed = true
   }
 
   if (liveState && liveState.members.length > 0) {
-    const liveStartUdp = countUdpPoolMembers(
-      liveState.members.flatMap((m) => (byName.has(m.name) ? [byName.get(m.name)!] : []))
-    )
-    const eligible = hasEligibleNonUdpReplacement(liveState, evidence, byName, {
-      eligibleNames: new Set(rankedNames)
-    })
+    const liveDegraded = liveState.members
+      .map((m) => m.name)
+      .filter((name) => isFrequentDeadEvidence(evidence.get(name)))
     const startAfterCooldown = Math.max(
       nowMs,
-      (liveState.lastEvictionReloadAtMs ?? 0) + INCUMBENT_EMERGENCY_RELOAD_COOLDOWN_MS + 1_000
+      (liveState.lastEvictionReloadAtMs ?? 0) + INCUMBENT_EVICTION_RELOAD_COOLDOWN_MS + 1_000
     )
     const converged = await simulateMaintenance(
       catalog,
@@ -446,13 +446,14 @@ async function main(): Promise<void> {
       startAfterCooldown
     )
     const convNames = converged?.members.map((m) => m.name) ?? []
-    const convUdp = countUdpPoolMembers(convNames.flatMap((n) => (byName.has(n) ? [byName.get(n)!] : [])))
-    const convTcp = convNames.length - convUdp
+    const convDegraded = convNames.filter((name) => isFrequentDeadEvidence(evidence.get(name)))
     console.log(
-      `[verify:pool-replay] live pool (${liveState.members.length - liveStartUdp} TCP + ${liveStartUdp} UDP, eligibleNonUdp=${eligible}) -> converged (${convTcp} TCP + ${convUdp} UDP): [${convNames.join(', ')}]`
+      `[verify:pool-replay] live pool (${liveState.members.length} seats, degraded=[${liveDegraded.join(', ')}]) -> converged (${convNames.length} seats, degraded=[${convDegraded.join(', ')}]): [${convNames.join(', ')}]`
     )
-    if (eligible && convUdp > MAX_UDP_POOL_SEATS) {
-      console.error(`[verify:pool-replay] FAIL: converged pool exceeded UDP cap (${convUdp} > ${MAX_UDP_POOL_SEATS})`)
+    if (cleanTotal >= CURSOR_STABLE_POOL_SIZE && convDegraded.length > 0) {
+      console.error(
+        `[verify:pool-replay] FAIL: converged pool still contains degraded incumbents: [${convDegraded.join(', ')}]`
+      )
       failed = true
     }
     const profile = {
@@ -467,15 +468,24 @@ async function main(): Promise<void> {
       })
     )
     const groups = profile['proxy-groups'] as Array<{ name: string; proxies: string[] }>
+    const topNodes = new Set<string>()
     for (const g of groups) {
       const top = g.proxies[0]
       const orig = originalNodeNameOf(top) ?? top
       const tr = byName.get(orig)?.transport ?? 'tcp'
-      console.log(`[verify:pool-replay]   ${g.name} top=${orig} (${tr}) healthy=${isHealthyReplacementEvidence(evidence.get(orig))}`)
-      if (convTcp >= CURSOR_DEDICATED_GROUP_NAMES.length && tr === 'udp') {
-        console.error(`[verify:pool-replay] FAIL: ${g.name} top seat is UDP despite ${convTcp} TCP seats`)
+      const ev = evidence.get(orig)
+      topNodes.add(orig)
+      console.log(
+        `[verify:pool-replay]   ${g.name} top=${orig} (${tr}) tier=${ev?.tier ?? 'unknown'} healthy=${!isFrequentDeadEvidence(ev)}`
+      )
+      if (cleanTotal >= CURSOR_STABLE_POOL_SIZE && isFrequentDeadEvidence(ev)) {
+        console.error(`[verify:pool-replay] FAIL: ${g.name} top seat ${orig} is degraded`)
         failed = true
       }
+    }
+    if (convNames.length >= CURSOR_DEDICATED_GROUP_NAMES.length && topNodes.size < CURSOR_DEDICATED_GROUP_NAMES.length) {
+      console.error('[verify:pool-replay] FAIL: Cursor dedicated groups did not land on distinct seats')
+      failed = true
     }
   }
 

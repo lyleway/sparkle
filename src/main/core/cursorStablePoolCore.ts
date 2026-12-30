@@ -7,9 +7,9 @@
 //         proxyProbeHistoryCore::resolveProbeRecord/ProbeSource (POS: 节点探测样本唯一取数口径) ·
 //         proxyTransportCore::ProxyTransport/resolveProxyTransport (POS: 节点底层传输协议 TCP/UDP 单一真源判定) ·
 //         regionPriority::isBlockedRegionNodeName (POS: 地区优先级与地区匹配)
-// [OUTPUT] CURSOR_STABLE_POOL_SIZE · MAX_UDP_POOL_SEATS · CURSOR_POOL_MAX_CANDIDATES · CURSOR_POOL_MAX_NON_UDP_PROBES_PER_SEAT · CURSOR_POOL_ADMISSION_PROBES · CURSOR_POOL_MAX_ADMISSION_DELAY_MS · CURSOR_POOL_MIN_THROUGHPUT_KBPS · CURSOR_POOL_MAX_UNMEASURED_FAILURES · POOL_HEALTH_CHECK · PoolCandidate · PoolCatalogEntry · PoolLiveness · AdmissionPlanInput · CursorProbeOutcome · CursorThroughputOutcome · DeferredSlowCandidate · PoolWalkOptions · PoolWalkOutcome · failureDomainOf · candidateDomainsOf · applyResolvedDomains · isCursorBlockedNodeName · isDynamicIpNodeName · toPoolCandidate · selectPoolCatalog · countUdpPoolMembers · hasRemainingNonUdpCandidates · planPoolAdmissions · walkCursorPoolCandidates · resolveStablePoolMembers · buildGroupFallbackOrder · injectCursorStablePool · omitStablePoolNodes · poolNodeNameOf · originalNodeNameOf · resolvePoolLiveness
-// [POS] Cursor 稳定池的纯逻辑：候选建模（真实 IP 故障域去重 + 传输协议族 UDP/QUIC 软上限，排除封禁地区与动态 IP 节点，其余凭实战稳定度与延迟公平竞争）、
-//       补位候选规划（6 席 = 3 主用 + 3 专属热备，正交拆开真实 IP 去重 `relaxDomain` 与 UDP/QUIC 上限 `relaxUdp` 两个开关，默认严守 `MAX_UDP_POOL_SEATS` = 1 保底 ≥ 5 席独立 TCP，防同一家裸 HY2 占满主位）、
+// [OUTPUT] CURSOR_STABLE_POOL_SIZE · CURSOR_POOL_MAX_CANDIDATES · CURSOR_POOL_MAX_PROBES_PER_SEAT · CURSOR_POOL_ADMISSION_PROBES · CURSOR_POOL_MAX_ADMISSION_DELAY_MS · CURSOR_POOL_MIN_THROUGHPUT_KBPS · CURSOR_POOL_MAX_UNMEASURED_FAILURES · POOL_HEALTH_CHECK · PoolCandidate · PoolCatalogEntry · PoolLiveness · AdmissionPlanInput · CursorProbeOutcome · CursorThroughputOutcome · DeferredSlowCandidate · PoolWalkOptions · PoolWalkOutcome · failureDomainOf · candidateDomainsOf · applyResolvedDomains · isCursorBlockedNodeName · isDynamicIpNodeName · toPoolCandidate · selectPoolCatalog · planPoolAdmissions · walkCursorPoolCandidates · resolveStablePoolMembers · buildGroupFallbackOrder · injectCursorStablePool · omitStablePoolNodes · poolNodeNameOf · originalNodeNameOf · resolvePoolLiveness
+// [POS] Cursor 稳定池的纯逻辑：候选建模（真实 IP 故障域去重、排除封禁地区与动态 IP 节点，全协议完全平等以真实质量与表现竞争）、
+//       补位候选规划（6 席 = 3 主用 + 3 专属热备，仅按真实质量排序与真实 IP 故障域去重，不设协议配额）、
 //       把成员以内联节点副本原地注入 `🎯 Cursor 主 / Latest / 3 专用` `select` 组（不建第二个池组、不放 DIRECT）、从控制器快照读出成员载入与存活状态。
 //       不碰 IO 与时钟，落盘在 cursorStablePoolStore，探测与编排在 cursorStablePoolMaintainer。
 
@@ -40,18 +40,11 @@ type ProxyRecord = Record<string, unknown>
 /** 池容量：3 个 Cursor 专用组各占 1 个主用席位 + 3 个 1:1 专属热备席位（Top 6），三组热备顺位完全错位不抢席。 */
 export const CURSOR_STABLE_POOL_SIZE = 6
 
-/**
- * UDP/QUIC 传输协议族（hysteria/hysteria2/tuic/wireguard 等）在池内的软上限：
- * 运营商出国 UDP 限流/黑洞或单家 HY2 静默断流会令 UDP 节点引发成批 PING timed out，限制 UDP 至多占 1 席可保底 ≥ 5 席独立 TCP，
- * 确保 3 个 Cursor 实例中至少 2 个常驻健康 TCP，且避免同一组 HY2 双双占满 Top 2 主位；订阅缺健康 TCP 时软回退不留空席。
- */
-export const MAX_UDP_POOL_SEATS = 1
-
 /** 单次 walk 最多顺次验证的候选数：足够覆盖优先档位，又避免坏网时漫无止境地扫描全量订阅。 */
 export const CURSOR_POOL_MAX_CANDIDATES = 8
 
-/** 单席补位阶段非 UDP 候选的总探测预算（最多两批共 16 个）：防前 8 个 TCP 失效/低速就提前放弃后续健康 TCP，同时在断网时封顶探测耗时。 */
-export const CURSOR_POOL_MAX_NON_UDP_PROBES_PER_SEAT = CURSOR_POOL_MAX_CANDIDATES * 2
+/** 单席补位阶段的总探测预算（最多两批共 16 个）：防前 8 个候选失效/低速就提前放弃后续优质候选，同时在断网时封顶探测耗时。 */
+export const CURSOR_POOL_MAX_PROBES_PER_SEAT = CURSOR_POOL_MAX_CANDIDATES * 2
 
 /** 内联副本的名字前缀：与 provider 节点、分组都不会重名，也让池节点在代理页一眼可辨。 */
 const POOL_NODE_PREFIX = '稳定池·'
@@ -195,48 +188,20 @@ export function selectPoolCatalog(proxies: readonly unknown[]): PoolCatalogEntry
 }
 
 export interface AdmissionPlanInput {
-  /** 已严格按稳定度证据与延迟排好、剔除了不可用节点的候选。 */
+  /** 已严格按质量、稳定度证据与延迟排好、剔除了垃圾节点的候选。 */
   readonly ranked: readonly PoolCandidate[]
   readonly members: readonly PoolCandidate[]
   /** 冷却中或本轮已被否决的节点名。 */
   readonly excluded: ReadonlySet<string>
-  /** 是否放宽真实 IP 故障域去重（不影响 UDP/QUIC 席位上限）。 */
+  /** 是否放宽真实 IP 故障域去重。 */
   readonly relaxDomain: boolean
-  /** 是否放宽 UDP/QUIC 席位软上限 {@link MAX_UDP_POOL_SEATS}（默认 false，仅在全订阅无可用非 UDP 候选时放宽）。 */
-  readonly relaxUdp?: boolean
   /** 本批次最大候选数（默认 {@link CURSOR_POOL_MAX_CANDIDATES}）。 */
   readonly limit?: number
 }
 
-/** 统计池成员中底层传输为 UDP/QUIC 的席位数（单一真源）。 */
-export function countUdpPoolMembers(members: readonly PoolCandidate[]): number {
-  let count = 0
-  for (const member of members) {
-    if (member.transport === 'udp') {
-      count += 1
-    }
-  }
-  return count
-}
-
-/** 判断候选目录中是否仍有未入池、未排除的非 UDP 节点（用于严控 UDP 软回退，严禁在仍有未测 TCP 时突破上限）。 */
-export function hasRemainingNonUdpCandidates(
-  ranked: readonly PoolCandidate[],
-  members: readonly PoolCandidate[],
-  excluded: ReadonlySet<string>
-): boolean {
-  const memberNames = new Set(members.map((member) => member.name))
-  return ranked.some(
-    (candidate) =>
-      candidate.transport !== 'udp' &&
-      !memberNames.has(candidate.name) &&
-      !excluded.has(candidate.name)
-  )
-}
-
 /**
  * 本轮补位要依次验证的候选（至多 `limit` 个，默认 {@link CURSOR_POOL_MAX_CANDIDATES}）。
- * 严格保持传入的稳定度→延迟顺序；`relaxDomain` 与 `relaxUdp` 正交独立，默认同时执行真实 IP 故障域去重与 UDP/QUIC 上限（{@link MAX_UDP_POOL_SEATS}）。
+ * 严格保持传入的质量→稳定度→延迟顺序，默认执行真实 IP 故障域去重。
  */
 export function planPoolAdmissions(input: AdmissionPlanInput): string[] {
   const {
@@ -244,7 +209,6 @@ export function planPoolAdmissions(input: AdmissionPlanInput): string[] {
     members,
     excluded,
     relaxDomain,
-    relaxUdp = false,
     limit = CURSOR_POOL_MAX_CANDIDATES
   } = input
   if (limit <= 0) {
@@ -257,13 +221,11 @@ export function planPoolAdmissions(input: AdmissionPlanInput): string[] {
       usedDomains.add(domain)
     }
   }
-  const udpCapped = !relaxUdp && countUdpPoolMembers(members) >= MAX_UDP_POOL_SEATS
   return ranked
     .filter(
       (candidate) =>
         !memberNames.has(candidate.name) &&
         !excluded.has(candidate.name) &&
-        !(udpCapped && candidate.transport === 'udp') &&
         (relaxDomain || !candidateDomainsOf(candidate).some((domain) => usedDomains.has(domain)))
     )
     .slice(0, limit)
@@ -335,46 +297,9 @@ export function buildGroupFallbackOrder(
 }
 
 /**
- * 在稳定分区的基础上按槽位生成单组顺序：
- * - 常规（`tcpNames.length >= groupCount`）：仅对 TCP 成员做主用/热备错位轮转，所有 UDP 成员恒定追加至末尾，
- *   杜绝热备轮转把 UDP 推到某组 `[1]` 抢占健康 TCP 前排热备位；
- * - 极少数不足 `groupCount` 个 TCP 节点的订阅：前 `T` 组各占独立 TCP，余组占独立 UDP 防冷启动撞席，其余备选仍严格 TCP 在前、UDP 在后。
- */
-function buildTcpFirstGroupOrder(
-  tcpNames: readonly string[],
-  udpNames: readonly string[],
-  slotIndex: number,
-  groupCount: number = CURSOR_DEDICATED_GROUP_NAMES.length
-): string[] {
-  if (udpNames.length === 0) {
-    return buildGroupFallbackOrder(tcpNames, slotIndex, groupCount)
-  }
-  if (tcpNames.length === 0) {
-    return buildGroupFallbackOrder(udpNames, slotIndex, groupCount)
-  }
-  if (tcpNames.length >= groupCount) {
-    return [
-      ...buildGroupFallbackOrder(tcpNames, slotIndex, groupCount),
-      ...rotateMembers(udpNames, slotIndex)
-    ]
-  }
-  const combined = [...tcpNames, ...udpNames]
-  const primary = combined[slotIndex % combined.length]
-  const remainingTcp = rotateMembers(
-    tcpNames.filter((name) => name !== primary),
-    slotIndex
-  )
-  const remainingUdp = rotateMembers(
-    udpNames.filter((name) => name !== primary),
-    slotIndex
-  )
-  return [primary, ...remainingTcp, ...remainingUdp]
-}
-
-/**
  * 把成员以带前缀的内联副本加进顶层 `proxies`（三组共用同一份内联节点，零重复定义），
  * 并将所有已注入的 Cursor 专用组原地收口为 1:1 专属热备错位优先的 `select` 池组（主 A→D→E→F / Latest B→E→F→D / Cursor3 C→F→D→E，
- * 移走易变自动组与 `DIRECT`——冷启动默认各自落首席天然无碰撞，切换全权由 Sparkle 单一守卫经证据排序执行）。
+ * 严格保留池内质量排序，移走易变自动组与 `DIRECT`——冷启动默认各自落首席天然无碰撞，切换全权由 Sparkle 单一守卫经证据排序执行）。
  * 没有成员、没有 Cursor 专用组或任一组已注入池副本时不动配置。返回新增的内联节点名（供未知成员清理放行）。
  */
 export function injectCursorStablePool(
@@ -401,24 +326,11 @@ export function injectCursorStablePool(
     return []
   }
 
-  // 席位注入阶段稳定分区：非 UDP（TCP）节点恒排在主用与全部热备席，UDP/QUIC 节点恒定后置兜底，避免冷启动或热重载退席把活跃 Cursor 组落到易黑洞的 HY2/UDP 席位
-  const tcpMembers: ProxyRecord[] = []
-  const udpMembers: ProxyRecord[] = []
-  for (const member of members) {
-    if (resolveProxyTransport(member.type, member) === 'udp') {
-      udpMembers.push(member)
-    } else {
-      tcpMembers.push(member)
-    }
-  }
-  const orderedMembers = [...tcpMembers, ...udpMembers]
-  const nodes = orderedMembers.map((member) => ({
+  const nodes = members.map((member) => ({
     ...structuredClone(member),
     name: poolNodeNameOf(String(member.name))
   }))
   const nodeNames = nodes.map((node) => node.name)
-  const tcpNames = nodeNames.slice(0, tcpMembers.length)
-  const udpNames = nodeNames.slice(tcpMembers.length)
   profile.proxies = [
     ...((profile.proxies as ProxyRecord[] | undefined) ?? []),
     ...nodes
@@ -431,7 +343,7 @@ export function injectCursorStablePool(
     const mergedGroup: ProxyGroupConfig = {
       name,
       type: 'select',
-      proxies: [...buildTcpFirstGroupOrder(tcpNames, udpNames, slotIndex), ...retainedLeaves]
+      proxies: [...buildGroupFallbackOrder(nodeNames, slotIndex), ...retainedLeaves]
     }
     groups[groupIndex] = mergedGroup
   }

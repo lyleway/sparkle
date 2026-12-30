@@ -26,9 +26,7 @@ import {
   type GroupPinSnapshot
 } from './cursorStablePoolCollisionCore'
 import {
-  countUdpPoolMembers,
   injectCursorStablePool,
-  MAX_UDP_POOL_SEATS,
   originalNodeNameOf,
   poolNodeNameOf
 } from './cursorStablePoolCore'
@@ -49,11 +47,12 @@ import {
 } from './cursorStablePoolHealthCore'
 import { createStablePoolPin } from './cursorStablePoolPin'
 import {
-  INCUMBENT_EMERGENCY_RELOAD_COOLDOWN_MS,
+  INCUMBENT_EVICTION_RELOAD_COOLDOWN_MS,
   isFrequentDeadEvidence,
   splitConfirmedRetirePlans
 } from './cursorStablePoolRetireCore'
 import { markEvictionReload } from './cursorStablePoolState'
+import { evaluateProbeHistoryQuality, type ProbeQualitySummary } from './proxyProbeQualityCore'
 
 const DAY = 24 * 60 * 60_000
 const NOW = Date.parse('2026-12-18T08:00:00.000Z')
@@ -394,70 +393,51 @@ describe('Cursor stable pool cross-module golden invariants', () => {
     assert.equal(isFrequentDeadEvidence(singleEv), false)
   })
 
-  it('Invariant 6: UDP seats never exceed MAX_UDP_POOL_SEATS when healthy TCP candidates exist, and drifted 3-UDP pools auto-converge to <=1 UDP', async () => {
-    const failingTcp = Array.from({ length: 10 }, (_, i) => `坏TCP-${i + 1}`)
+  it('Invariant 6: pure quality-first admission bans garbage/flaky/high-headTimeout nodes across protocols and admits proven veterans regardless of TCP/UDP', async () => {
+    const flakyProbe: ProbeQualitySummary = evaluateProbeHistoryQuality([
+      {
+        alive: true,
+        history: [
+          { time: '2026-12-29T00:00:00Z', delay: 0 },
+          { time: '2026-12-29T00:05:00Z', delay: 0 },
+          { time: '2026-12-29T00:10:00Z', delay: 110 }
+        ]
+      }
+    ])
     const catalog = catalogOf(
+      entry('垃圾探活TCP', 'g1.example.com', 'trojan'),
+      entry('高体检超时TCP', 'g2.example.com', 'vmess'),
       entry('日本JP-HY2', 'jp.mjhy2.com', 'hysteria2'),
       entry('韩国KR-HY2', 'kr.mjhy2.com', 'hysteria2'),
-      entry('日本 01', 'jp.yydzx.xyz', 'hysteria2'),
+      entry('印度-优化', 'in.example.com', 'vmess'),
       entry('新加坡 V2', '123.117.152.203', 'trojan'),
       entry('日本 V1', '56.155.4.204', 'trojan'),
-      ...failingTcp.map((name, i) => entry(name, `bad-tcp-${i + 1}.example.com`, 'trojan')),
-      entry('台湾 02', 'tw.tls.yytls.top', 'anytls'),
-      entry('韩国 02', 'kr.tls.yytls.top', 'anytls'),
-      entry('新加坡 02', 'sg.tls.yytls.top', 'anytls')
+      entry('台湾 02', 'tw.tls.yytls.top', 'anytls')
     )
-    const byName = new Map(catalog.entries.map((item) => [item.candidate.name, item.candidate]))
-    const udpCountOf = (names: readonly string[]): number =>
-      countUdpPoolMembers(names.flatMap((n) => (byName.has(n) ? [byName.get(n)!] : [])))
-
-    // Part A: 补位面对 >8 个失效 TCP，仍跳过排第 1 的 UDP，取第 11 个健康 TCP，UDP 席位恒 ≤ MAX_UDP_POOL_SEATS
-    const refillWorld = worldOf({
+    const world = worldOf({
       catalog,
-      ranked: ['日本 01', '韩国KR-HY2', ...failingTcp, '台湾 02', '韩国 02', '新加坡 02'],
-      failing: new Set(failingTcp),
-      stored: poolOf(['日本JP-HY2', '新加坡 V2', '日本 V1', '韩国 02', '新加坡 02']),
-      livenessProbe: livenessOf({
-        '日本JP-HY2': true,
-        '新加坡 V2': true,
-        '日本 V1': true,
-        '韩国 02': true,
-        '新加坡 02': true
-      })
-    })
-    await run(refillWorld)
-    assert.equal(udpCountOf(membersOf(refillWorld)), MAX_UDP_POOL_SEATS)
-    assert.equal(membersOf(refillWorld).includes('台湾 02'), true)
-
-    // Part B: 线上漂移成 3 UDP + 3 TCP 的存量池自动收敛至 <=1 UDP + >=5 TCP（不触碰活跃受保护节点）
-    const driftedWorld = worldOf({
-      catalog,
-      ranked: ['韩国 02', '新加坡 02'],
-      stored: poolOf(['日本JP-HY2', '韩国KR-HY2', '台湾 02', '新加坡 V2', '日本 01', '日本 V1']),
-      livenessProbe: livenessOf({
-        '日本JP-HY2': true,
-        '韩国KR-HY2': true,
-        '台湾 02': true,
-        '新加坡 V2': true,
-        '日本 01': true,
-        '日本 V1': true
-      }),
+      ranked: ['垃圾探活TCP', '高体检超时TCP', '日本JP-HY2', '韩国KR-HY2', '印度-优化', '新加坡 V2', '日本 V1', '台湾 02'],
       evidence: new Map([
-        ['新加坡 V2', { tier: 'proven', failureRate: 0, upperBound: 0.001, attempts: 5000 }]
+        ['高体检超时TCP', { tier: 'unknown', attempts: 200, failureRate: 0.01, upperBound: 0.03, headTimeouts72h: 9 }],
+        ['日本JP-HY2', { tier: 'proven', attempts: 2000, failureRate: 0, upperBound: 0.001 }],
+        ['韩国KR-HY2', { tier: 'proven', attempts: 9000, failureRate: 0.0003, upperBound: 0.0008 }]
       ]),
-      protectedMembers: new Set(['日本JP-HY2'])
+      probeQuality: new Map([['垃圾探活TCP', flakyProbe]])
     })
-    await run(driftedWorld)
-    assert.equal(udpCountOf(membersOf(driftedWorld)), MAX_UDP_POOL_SEATS)
-    assert.equal(
-      membersOf(driftedWorld).includes('日本JP-HY2'),
-      true,
-      'active protected UDP stays intact'
-    )
+    await run(world)
+    assert.deepEqual(membersOf(world), [
+      '日本JP-HY2',
+      '韩国KR-HY2',
+      '印度-优化',
+      '新加坡 V2',
+      '日本 V1',
+      '台湾 02'
+    ])
+    assert.equal(membersOf(world).includes('垃圾探活TCP'), false)
+    assert.equal(membersOf(world).includes('高体检超时TCP'), false)
   })
 
-  it('Invariant 7: end-to-end closed-loop convergence breaks Pin<->Retire deadlock to 0 bad seats, <=1 UDP, 6 full seats, and 0 oscillation', async () => {
-    // 复现 2026-12-22 真实盘面：3 UDP + 3 TCP，主组钉在 bad 日本JP-HY2、Cursor 3 钉在 bad 韩国KR-HY2、Latest 钉在 proven 新加坡 V2
+  it('Invariant 7: end-to-end closed-loop convergence breaks Pin<->Retire deadlock to 0 degraded seats, 6 full healthy seats, and 0 oscillation across protocols', async () => {
     const ledger = emptyEvidenceLedger()
     const win = openEventWindow(ledger, NOW)
     ledger.days['2026-12-18'] = {
@@ -504,11 +484,7 @@ describe('Cursor stable pool cross-module golden invariants', () => {
       entry('新加坡 02', 'sg02.example.com', 'anytls'),
       entry('德国 01', 'de01.example.com', 'trojan')
     )
-    const byName = new Map(catalog.entries.map((item) => [item.candidate.name, item.candidate]))
-    const udpCountOf = (names: readonly string[]): number =>
-      countUdpPoolMembers(names.flatMap((n) => (byName.has(n) ? [byName.get(n)!] : [])))
 
-    // 模拟 3 组真实选路状态 + 耦合的 Pin 疏散 + Maintainer 淘汰闭环
     const groupPins: Record<string, string> = {
       [CURSOR_DEDICATED_GROUP_NAME]: poolNodeNameOf('日本JP-HY2'),
       [CURSOR_LATEST_DEDICATED_GROUP_NAME]: poolNodeNameOf('新加坡 V2'),
@@ -521,7 +497,7 @@ describe('Cursor stable pool cross-module golden invariants', () => {
         poolOf(['日本JP-HY2', '韩国KR-HY2', '台湾 02', '新加坡 V2', '日本 01', '日本 V1']),
         START
       ),
-      nowMs: START + INCUMBENT_EMERGENCY_RELOAD_COOLDOWN_MS,
+      nowMs: START + INCUMBENT_EVICTION_RELOAD_COOLDOWN_MS,
       livenessProbe: livenessOf({
         '日本JP-HY2': true,
         '韩国KR-HY2': true,
@@ -570,14 +546,13 @@ describe('Cursor stable pool cross-module golden invariants', () => {
     }
     const tick1 = await run(world)
     assert.equal(tick1.changed, true)
-    assert.equal(world.applied.length, 1, 'all bad and excess UDP seats converge in 1 reload')
+    assert.equal(world.applied.length, 1, 'all bad seats converge in 1 reload')
     assert.equal(membersOf(world).length, 6)
     assert.equal(
       membersOf(world).filter((n) => isFrequentDeadEvidence(evidence.get(n))).length,
       0,
       '0 bad seats remain after single reload'
     )
-    assert.ok(udpCountOf(membersOf(world)) <= MAX_UDP_POOL_SEATS, 'UDP seats converge to <= 1')
     assert.equal(membersOf(world).includes('日本 V1'), true, 'spares single-incident 日本 V1')
 
     // Tick 2..11：后续 10 轮稳态 0 迁徙、0 重载、0 震荡
@@ -591,47 +566,35 @@ describe('Cursor stable pool cross-module golden invariants', () => {
     assert.equal(world.applied.length, 1)
   })
 
-  it('Invariant 8: concurrent active-protection recheck never lets retirement increase UDP seats past MAX_UDP_POOL_SEATS', () => {
-    const catalog = catalogOf(
-      entry('U1', 'u1.example.com', 'hysteria2'),
-      entry('T1', 't1.example.com', 'trojan'),
-      entry('T2', 't2.example.com', 'trojan'),
-      entry('T3', 't3.example.com', 'trojan'),
-      entry('T4', 't4.example.com', 'trojan'),
-      entry('T5', 't5.example.com', 'trojan'),
-      entry('T6', 't6.example.com', 'trojan'),
-      entry('U2', 'u2.example.com', 'hysteria2')
-    )
-    const byName = new Map(catalog.entries.map((item) => [item.candidate.name, item.candidate]))
-    const state = poolOf(['U1', 'T1', 'T2', 'T3', 'T4', 'T5'])
+  it('Invariant 8: concurrent active-protection TOCTOU recheck strictly shields every newly active incumbent while committing idle degraded retires', () => {
     const planned = [
       {
         target: { name: 'T1', reason: 'degraded' as const, tier: 'bad' as const, evictions24h: 2, evictions72h: 2, clientDisconnects24h: 0, clientDisconnects72h: 0 },
-        replacement: 'U2',
-        detail: 'udp-fallback'
+        replacement: 'R1',
+        detail: 'ok'
       },
       {
         target: { name: 'U1', reason: 'degraded' as const, tier: 'bad' as const, evictions24h: 2, evictions72h: 2, clientDisconnects24h: 0, clientDisconnects72h: 0 },
-        replacement: 'T6',
-        detail: 'tcp'
+        replacement: 'R2',
+        detail: 'ok'
       }
     ]
     for (const protectedSubset of [[], ['U1'], ['T1'], ['U1', 'T1']]) {
-      const { confirmed } = splitConfirmedRetirePlans(planned, new Set(protectedSubset), {
-        state,
-        candidateByName: byName
-      })
-      const removed = new Set(confirmed.map((c) => c.target.name))
-      const finalNames = [
-        ...state.members.map((m) => m.name).filter((n) => !removed.has(n)),
-        ...confirmed.map((c) => c.replacement)
-      ]
-      const finalUdp = countUdpPoolMembers(finalNames.map((n) => byName.get(n)!))
-      assert.ok(
-        finalUdp <= MAX_UDP_POOL_SEATS,
-        `protected=${JSON.stringify(protectedSubset)} produced ${finalUdp} UDP seats`
-      )
+      const protectedSet = new Set(protectedSubset)
+      const { confirmed, deferred } = splitConfirmedRetirePlans(planned, protectedSet)
+      for (const c of confirmed) {
+        assert.equal(protectedSet.has(c.target.name), false)
+      }
+      for (const d of deferred) {
+        assert.equal(d.deferReason, 'became-active')
+        assert.equal(protectedSet.has(d.target.name), true)
+      }
+      assert.equal(confirmed.length + deferred.length, planned.length)
     }
+    // Fail-safe when controller snapshot is unavailable during recheck
+    const unavailable = splitConfirmedRetirePlans(planned, undefined)
+    assert.equal(unavailable.confirmed.length, 0)
+    assert.equal(unavailable.deferred.length, 2)
   })
 
   it('Invariant 9: 7-day real-world transport health replay catches multi-wave outages, holds 24h burst bans, preserves exactNode attribution, isolates single-port failures, and suppresses ISP-wide jitter', () => {
@@ -761,23 +724,19 @@ describe('Cursor stable pool cross-module golden invariants', () => {
     assert.equal(suppressed.hostCircuitOpened, undefined)
   })
 
-  it('Invariant 10: disconnect diag node=alive spares healthy TCP veterans, clean zero-loss TCP always beats untested UDP, and drifted 5-UDP pools converge back to 5 TCP + 1 UDP with 3/3 groups on distinct TCP', async () => {
-    // 1) 底线 2：实盘 2026-12-28 日本-优化3 被 +42.7s disconnect diag node=alive 实测免责，绝不冤判 bad
+  it('Invariant 10: disconnect diag node=alive spares healthy veterans, probe-degraded & fast-bad incumbents evacuate via Pin and retire in 1 reload with 0 oscillation', async () => {
     const ledger = emptyEvidenceLedger()
     const win = openEventWindow(ledger, NOW)
     const dayKey = new Date(NOW).toISOString().slice(0, 10)
     const oldDayKey = new Date(NOW - 5 * DAY).toISOString().slice(0, 10)
-    // 近 3 天零故障，仅 5 天前有少量历史拨号失败（还原实盘 14 个零 72h 实损干净老牌 TCP 被误排成 Bucket 3 的真实场景）
     ledger.days[oldDayKey] = {
-      '新加坡-优化3': [2440, 10, 0], // 0.41% 失败率（Bucket 3 干净 TCP）
-      '美国USLA-A': [930, 10, 0], // 1.06% 失败率（Bucket 3 干净 TCP）
-      '加拿大-优化2': [209, 3, 0], // 1.42% 失败率（Bucket 3 干净 TCP）
-      '韩国 02': [288, 7, 0], // 2.37% 失败率（Bucket 3 干净 TCP）
-      '坏Bucket3-高失败': [100, 12, 0] // 非 bad（>3 天前）但 10.7% 失败率 > 5%，绝不放行
+      '新加坡-优化3': [2440, 10, 0],
+      '坏Bucket3-高失败': [100, 12, 0]
     }
     ledger.days[dayKey] = {
       '日本-优化3': [5800, 12, 0],
-      '坏Bucket3-有宕机': [2000, 0, 0] // 有 1 次 72h 宕机，绝不放行
+      '德国-优化': [70, 1, 1], // 12.8% 等效失败率 + 真实强切 -> v21 高危速判 bad!
+      '坏Bucket3-有宕机': [2000, 0, 0]
     }
     ledger.outageEpisodes['坏Bucket3-有宕机'] = [NOW - 2 * 60 * 60_000]
     const d1 = NOW - 6 * 60 * 60_000
@@ -795,117 +754,96 @@ describe('Cursor stable pool cross-module golden invariants', () => {
     const evidence = scoreNodeEvidence(ledger, NOW)
     assert.notEqual(evidence.get('日本-优化3')?.tier, 'bad', 'exonerated 日本-优化3 must not be banned as bad')
     assert.equal(evidence.get('日本-优化3')?.clientDisconnects24h, 0)
-    assert.equal(evidence.get('坏Bucket3-高失败')?.tier, 'unknown', 'old >5% node must be non-bad yet still rejected by fallback gate')
-    assert.equal(evidence.get('坏Bucket3-有宕机')?.tier, 'unknown', 'single-outage node must be non-bad yet still rejected by fallback gate')
+    assert.equal(evidence.get('德国-优化')?.tier, 'bad', 'high-risk evicted 德国-优化 must be fast-banned as bad')
+    assert.equal(evidence.get('坏Bucket3-高失败')?.tier, 'unknown')
+    assert.equal(evidence.get('坏Bucket3-有宕机')?.tier, 'unknown')
 
-    // 2) 底线 3：当前 1 TCP + 5 UDP 漂移池（含 2 组正在 UDP 上）遇到 4 个干净 Bucket-3 TCP + 19 个未测 UDP 时，
-    //    先 1 轮把全部 3 个空闲超标 UDP 换成干净 TCP（绝不放行高失败或有宕机 Bucket 3），Pin 立即把 3/3 组无损迁回 TCP，
-    //    再 1 轮把最后 1 个超标 UDP 收敛至 5 TCP + 1 尾部 UDP
+    // 在位席位 探活滑坡节点（40% 池探活超时）触发 Pin 立即无损疏散 + Maintainer 单次重载清退，绝不回流
+    const poorIncumbentProbe = evaluateProbeHistoryQuality([
+      {
+        alive: true,
+        history: [
+          { time: '2026-12-29T00:00:00Z', delay: 0 },
+          { time: '2026-12-29T00:05:00Z', delay: 0 },
+          { time: '2026-12-29T00:10:00Z', delay: 120 },
+          { time: '2026-12-29T00:15:00Z', delay: 130 },
+          { time: '2026-12-29T00:20:00Z', delay: 140 }
+        ]
+      }
+    ])
+    const probeQuality = new Map<string, ProbeQualitySummary>([['探活滑坡节点', poorIncumbentProbe]])
+
     const catalog = catalogOf(
-      entry('美国LA-优化3-GPT', 't1.alpha.net', 'vmess'),
-      entry('新加坡-优化3', 't2.beta.net', 'vmess'),
-      entry('美国USLA-A', 't3.gamma.net', 'anytls'),
-      entry('加拿大-优化2', 't4.delta.net', 'vmess'),
-      entry('韩国 02', 't5.epsilon.net', 'anytls'),
-      entry('坏Bucket3-高失败', 'tbad1.zeta.net', 'vmess'),
-      entry('坏Bucket3-有宕机', 'tbad2.eta.net', 'vmess'),
-      entry('墨西哥 01', 'u1.theta.net', 'hysteria2'),
-      entry('新加坡 01', 'u2.iota.net', 'hysteria2'),
-      entry('新加坡SG-HY2', 'u3.kappa.net', 'hysteria2'),
-      entry('越南 01', 'u4.lambda.net', 'hysteria2'),
-      entry('美国 01', 'u5.mu.net', 'hysteria2'),
-      entry('未测UDP-6', 'u6.nu.net', 'hysteria2')
+      entry('德国-优化', 'de.alpha.net', 'vmess'),
+      entry('探活滑坡节点', 'flaky.beta.net', 'anytls'),
+      entry('新加坡-优化3', 'sg3.gamma.net', 'vmess'),
+      entry('韩国KR-HY2', 'kr.delta.net', 'hysteria2'),
+      entry('日本-优化3', 'jp3.epsilon.net', 'vmess'),
+      entry('印度-优化', 'in.zeta.net', 'vmess'),
+      entry('日本JP-HY2', 'jphy2.eta.net', 'hysteria2'),
+      entry('新加坡SG-HY2', 'sghy2.theta.net', 'hysteria2'),
+      entry('坏Bucket3-高失败', 'bad1.iota.net', 'vmess'),
+      entry('坏Bucket3-有宕机', 'bad2.kappa.net', 'vmess')
     )
-    const byName = new Map(catalog.entries.map((item) => [item.candidate.name, item.candidate]))
-    const isUdpOrig = (name: string): boolean => byName.get(name)?.transport === 'udp'
-    const udpCountOf = (names: readonly string[]): number =>
-      countUdpPoolMembers(names.flatMap((n) => (byName.has(n) ? [byName.get(n)!] : [])))
-
     const groupPins: Record<string, string> = {
-      [CURSOR_DEDICATED_GROUP_NAME]: poolNodeNameOf('墨西哥 01'),
-      [CURSOR_LATEST_DEDICATED_GROUP_NAME]: poolNodeNameOf('美国LA-优化3-GPT'),
-      [CURSOR_3_DEDICATED_GROUP_NAME]: poolNodeNameOf('新加坡SG-HY2')
+      [CURSOR_DEDICATED_GROUP_NAME]: poolNodeNameOf('德国-优化'),
+      [CURSOR_LATEST_DEDICATED_GROUP_NAME]: poolNodeNameOf('探活滑坡节点'),
+      [CURSOR_3_DEDICATED_GROUP_NAME]: poolNodeNameOf('韩国KR-HY2')
     }
     const world = worldOf({
       catalog,
-      ranked: [
-        '未测UDP-6',
-        '坏Bucket3-有宕机',
-        '新加坡-优化3',
-        '美国USLA-A',
-        '加拿大-优化2',
-        '韩国 02',
-        '坏Bucket3-高失败'
-      ],
+      ranked: ['坏Bucket3-有宕机', '坏Bucket3-高失败', '日本JP-HY2', '新加坡SG-HY2'],
       stored: markEvictionReload(
-        poolOf(['美国LA-优化3-GPT', '新加坡 01', '新加坡SG-HY2', '墨西哥 01', '越南 01', '美国 01']),
+        poolOf(['德国-优化', '探活滑坡节点', '韩国KR-HY2', '日本-优化3', '印度-优化', '新加坡-优化3']),
         START
       ),
-      nowMs: START + INCUMBENT_EMERGENCY_RELOAD_COOLDOWN_MS + 1_000,
+      nowMs: START + INCUMBENT_EVICTION_RELOAD_COOLDOWN_MS + 1_000,
       livenessProbe: livenessOf({
-        '美国LA-优化3-GPT': true,
-        '新加坡 01': true,
-        '新加坡SG-HY2': true,
-        '墨西哥 01': true,
-        '越南 01': true,
-        '美国 01': true
+        '德国-优化': true,
+        '探活滑坡节点': true,
+        '韩国KR-HY2': true,
+        '日本-优化3': true,
+        '印度-优化': true,
+        '新加坡-优化3': true
       }),
       evidence,
-      protectedMembers: () => {
-        const set = new Set<string>()
-        for (const pin of Object.values(groupPins)) {
-          const orig = originalNodeNameOf(pin)
-          if (orig) set.add(orig)
-        }
-        return set
-      }
+      probeQuality,
+      protectedMembers: () =>
+        new Set(
+          Object.values(groupPins).flatMap((p) => {
+            const orig = originalNodeNameOf(p)
+            return orig ? [orig] : []
+          })
+        )
     })
 
-    // Tick 1：清退 3 个未占用超标 UDP → 换入 3 个干净 TCP → 池变为 4 TCP + 2 UDP
-    const tick1 = await run(world)
-    assert.equal(tick1.changed, true)
-    assert.equal(udpCountOf(membersOf(world)), 2)
-    assert.equal(membersOf(world).includes('坏Bucket3-高失败'), false)
-    assert.equal(membersOf(world).includes('坏Bucket3-有宕机'), false)
-
-    // 重载后 Pin 立即把停留在 UDP 上的 2 个组无损迁入刚入池的空闲 TCP → 3/3 组全在互异 TCP 上
+    // Pin 立即把驻留在 德国-优化（bad）和 探活滑坡节点（poorForIncumbent）的组无损迁入空闲健康席位
     const snaps: GroupPinSnapshot[] = CURSOR_DEDICATED_GROUP_NAMES.map((group) => ({
       group,
       fixed: groupPins[group],
       all: membersOf(world).map(poolNodeNameOf)
     }))
     const moves = planCursorPoolPinDedup(snaps, () => true, evidence, {
-      isUdp: (poolNode) => isUdpOrig(originalNodeNameOf(poolNode) ?? poolNode)
+      isAvoided: (p) => {
+        const orig = originalNodeNameOf(p) ?? ''
+        return isFrequentDeadEvidence(evidence.get(orig), probeQuality.get(orig))
+      }
     })
-    assert.equal(moves.length, 2, 'both UDP-seated groups must immediately migrate onto unoccupied TCP')
+    assert.equal(moves.length, 2)
     for (const m of moves) {
-      assert.equal(m.reason, 'prefer-tcp')
+      assert.equal(m.reason, 'degraded')
       groupPins[m.group] = m.to
     }
-    assert.equal(new Set(Object.values(groupPins)).size, 3)
-    for (const pin of Object.values(groupPins)) {
-      assert.equal(isUdpOrig(originalNodeNameOf(pin) ?? pin), false, `${pin} must be TCP`)
-    }
 
-    // Tick 2（1h 后）：两个 UDP 均已释放保护 → 收敛最后 1 个超标 UDP → 最终稳态 5 TCP + 1 尾部 UDP
-    world.nowMs += INCUMBENT_EMERGENCY_RELOAD_COOLDOWN_MS + 1_000
-    world.livenessProbe = livenessOf(Object.fromEntries(membersOf(world).map((n) => [n, true])))
-    const tick2 = await run(world)
-    assert.equal(tick2.changed, true)
-    assert.equal(udpCountOf(membersOf(world)), MAX_UDP_POOL_SEATS)
+    // Maintainer 一次重载同时踢掉 德国-优化 与 探活滑坡节点，跳过 坏Bucket3-* 换入 日本JP-HY2 与 新加坡SG-HY2
+    const tick = await run(world)
+    assert.equal(tick.changed, true)
+    assert.equal(membersOf(world).includes('德国-优化'), false)
+    assert.equal(membersOf(world).includes('探活滑坡节点'), false)
+    assert.equal(membersOf(world).includes('坏Bucket3-高失败'), false)
+    assert.equal(membersOf(world).includes('坏Bucket3-有宕机'), false)
+    assert.equal(membersOf(world).includes('日本JP-HY2'), true)
+    assert.equal(membersOf(world).includes('新加坡SG-HY2'), true)
     assert.equal(membersOf(world).length, 6)
-    const injectedProfile = {
-      proxies: [],
-      'proxy-groups': CURSOR_DEDICATED_GROUP_NAMES.map((name) => ({ name, type: 'select', proxies: ['DIRECT'] }))
-    } as unknown as MihomoConfig
-    injectCursorStablePool(
-      injectedProfile,
-      membersOf(world).map((name) => catalog.entries.find((e) => e.candidate.name === name)!.record)
-    )
-    const finalGroups = injectedProfile['proxy-groups'] as Array<{ name: string; proxies: string[] }>
-    for (const g of finalGroups) {
-      assert.equal(isUdpOrig(originalNodeNameOf(g.proxies[5]) ?? ''), true, `${g.name} must keep the single UDP strictly at tail [5]`)
-      assert.ok(g.proxies.slice(0, 5).every((n) => !isUdpOrig(originalNodeNameOf(n) ?? '')))
-    }
   })
 })

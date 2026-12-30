@@ -1,8 +1,8 @@
 // [INPUT] 无外部模块依赖（纯数据结构与反序列化校验）
 // [OUTPUT] EVIDENCE_LEDGER_VERSION · NodeTally · DialBurstState · RouteHistoryEntry · RecentClientDisconnect · GroupLastRoute · ActivePoolPin · PendingConfirmedDead · PendingProbeEviction · ScanPosition · EvidenceLedger · emptyEvidenceLedger · parseEvidenceLedger
-// [POS] 节点稳定度台账的数据结构、空台账构造与落盘反序列化校验（v20：新增 `disconnect diag` 非单节点故障免责回滚并自动从近 21 天日志无损重算；保留纯时间戳 `poolEvictions` 统一真实断连/故障损失口径、全系统代理传输层宕机与稳定池 3 轮连死踢出合并表 `outageEpisodes`、滞留老连接 `bornAtMs` 防同事故双记、按组切叶历史 `routeHistory` 与纯探针零记账），供 cursorNodeEvidenceCore、cursorNodeEvidenceEviction、cursorNodeEvidenceDisconnect、cursorNodeEvidenceRoute 与 cursorNodeEvidenceScore 共用。
+// [POS] 节点稳定度台账的数据结构、空台账构造与落盘反序列化校验（v21：新增内核体检超时记录 `headTimeouts` 与高危差节点速判并自动从近 21 天日志无损重算；保留 `disconnect diag` 免责回滚、纯时间戳 `poolEvictions`、全系统代理传输层宕机合并表 `outageEpisodes`、滞留老连接 `bornAtMs` 防双记与按组切叶历史 `routeHistory`），供 cursorNodeEvidenceCore、cursorNodeEvidenceEviction、cursorNodeEvidenceDisconnect、cursorNodeEvidenceRoute 与 cursorNodeEvidenceScore 共用。
 
-export const EVIDENCE_LEDGER_VERSION = 20
+export const EVIDENCE_LEDGER_VERSION = 21
 
 export type NodeTally = [routed: number, failed: number, evictions: number]
 export type DialBurstState = [bucket: number, count: number]
@@ -78,6 +78,8 @@ export interface EvidenceLedger {
   clientDisconnects: Record<string, number[]>
   /** 订阅原名 → 近 72 小时全系统代理传输层大面积宕机波段或稳定池连续 3 轮探活死亡踢出时间戳列表（60 分钟双向幂等归并）。 */
   outageEpisodes: Record<string, number[]>
+  /** 订阅原名 → 近 72 小时 mihomo 内核体检超时（`failed to get the second response`）时间戳列表（5 分钟去重），用于过滤长期反复超时抖动的差节点。 */
+  headTimeouts: Record<string, number[]>
   /** 近 2 分钟内的原始客户端断连节点滑动窗，用于跨增量扫描识别 ±60 秒跨节点群体波动并回溯免责。 */
   recentClientDisconnects: RecentClientDisconnect[]
   /** 最近一次内核启动时间戳（毫秒）：之后 60 秒内的失败与强换属于重启冲击，不记到节点头上。 */
@@ -105,6 +107,7 @@ export function emptyEvidenceLedger(): EvidenceLedger {
     poolEvictions: {},
     clientDisconnects: {},
     outageEpisodes: {},
+    headTimeouts: {},
     recentClientDisconnects: [],
     lastStartupAtMs: 0,
     lastLocalNetworkDownAtMs: 0,
@@ -183,6 +186,7 @@ export function parseEvidenceLedger(value: unknown): EvidenceLedger | undefined 
     poolEvictions,
     clientDisconnects,
     outageEpisodes,
+    headTimeouts,
     recentClientDisconnects,
     lastStartupAtMs,
     lastLocalNetworkDownAtMs,
@@ -214,6 +218,8 @@ export function parseEvidenceLedger(value: unknown): EvidenceLedger | undefined 
     Object.values(clientDisconnects).every(isTimestampList) &&
     isRecord(outageEpisodes) &&
     Object.values(outageEpisodes).every(isTimestampList) &&
+    isRecord(headTimeouts) &&
+    Object.values(headTimeouts).every(isTimestampList) &&
     Array.isArray(recentClientDisconnects) &&
     recentClientDisconnects.every(isRecentClientDisconnect) &&
     isCount(lastStartupAtMs) &&

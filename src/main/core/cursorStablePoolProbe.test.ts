@@ -10,13 +10,21 @@ import { createSystemPowerGuard } from './systemPowerGuardCore'
 const world = {
   readings: new Map<string, ThroughputReading>(),
   remembered: [] as string[],
-  logs: [] as string[]
+  logs: [] as string[],
+  providers: {} as Record<string, { proxies?: Array<Record<string, unknown>> }>,
+  proxies: {} as Record<string, Record<string, unknown>>
 }
 
 describe('cursorStablePoolProbe', () => {
   let probe: typeof ProbeModule
 
   before(() => {
+    mock.module('./mihomoApi', {
+      exports: {
+        mihomoProxyProviders: async () => ({ providers: world.providers }),
+        mihomoProxies: async () => ({ proxies: world.proxies })
+      }
+    })
     mock.module('../utils/log', {
       exports: {
         appendAppLog: async (line: string): Promise<void> => {
@@ -50,6 +58,8 @@ describe('cursorStablePoolProbe', () => {
     world.readings.clear()
     world.remembered = []
     world.logs = []
+    world.providers = {}
+    world.proxies = {}
   })
 
   it('remembers healthy throughput nodes and logs low-speed or zero-data failures', async () => {
@@ -191,5 +201,39 @@ describe('cursorStablePoolProbe', () => {
     } finally {
       resetSystemPowerGuardForTests()
     }
+  })
+
+  it('loads and merges live provider and inline pool probe histories via loadLivePoolProbeQuality', async () => {
+    world.providers = {
+      p1: {
+        proxies: [
+          {
+            name: '德国-优化',
+            alive: true,
+            history: [{ time: '2026-12-30T01:00:00Z', delay: 180 }]
+          },
+          {
+            name: '韩国KR-HY2',
+            alive: true,
+            history: [{ time: '2026-12-30T01:00:00Z', delay: 65 }]
+          }
+        ]
+      }
+    }
+    world.proxies = {
+      '稳定池·德国-优化': {
+        alive: true,
+        history: [
+          { time: '2026-12-30T02:00:00Z', delay: 0 },
+          { time: '2026-12-30T02:05:00Z', delay: 0 },
+          { time: '2026-12-30T02:10:00Z', delay: 200 },
+          { time: '2026-12-30T02:15:00Z', delay: 210 },
+          { time: '2026-12-30T02:20:00Z', delay: 220 }
+        ]
+      }
+    }
+    const merged = await probe.loadLivePoolProbeQuality('p1')
+    assert.equal(merged.get('德国-优化')?.poorForIncumbent, true)
+    assert.equal(merged.get('韩国KR-HY2')?.poorForAdmission, false)
   })
 })

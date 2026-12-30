@@ -86,7 +86,7 @@ function evidenceOf(tier: NodeEvidence['tier'], upperBound: number): NodeEvidenc
   }
 }
 
-describe('Layer 1: TCP strictly preferred over UDP in Cursor stable pool', () => {
+describe('Layer 1: Pure quality-first ordering across protocols in Cursor stable pool', () => {
   afterEach(() => {
     registerUdpProxyNodeNamesListener(undefined)
     setUdpProxyNodeNames(undefined)
@@ -118,7 +118,7 @@ describe('Layer 1: TCP strictly preferred over UDP in Cursor stable pool', () =>
     assert.equal(getUdpProxyNodeNamesSnapshot().size, 3)
   })
 
-  it('injectCursorStablePool stably partitions TCP ahead of UDP and keeps UDP strictly at the tail of every group', () => {
+  it('injectCursorStablePool preserves exact quality order across TCP and UDP with 1:1 disjoint hot-standby stagger', () => {
     const makeProfile = () =>
       ({
         proxies: [],
@@ -129,168 +129,89 @@ describe('Layer 1: TCP strictly preferred over UDP in Cursor stable pool', () =>
         ]
       }) as unknown as MihomoConfig
 
-    // 1) Normal 5 TCP + 1 UDP pool (exact production shape): UDP must sit at index [5] in ALL 3 groups (never rotated to [1])
-    const profile51 = makeProfile()
-    const members51 = [
-      { name: '🇵🇭 菲律宾 01', type: 'hysteria2', server: 'ph.quic.example.com', port: 28016 },
-      { name: '新加坡-优化2-GPT', type: 'vmess', server: 'sg2.example.com', port: 443 },
-      { name: '🇸🇬 新加坡 02', type: 'anytls', server: 'sg02.example.com', port: 443 },
-      { name: '日本JP-A', type: 'anytls', server: 'jp.example.com', port: 443 },
-      { name: '🇯🇵 日本 02', type: 'anytls', server: 'jp02.example.com', port: 443 },
-      { name: '日本-优化3', type: 'vmess', server: 'jp3.example.com', port: 443 }
+    const profile = makeProfile()
+    const members = [
+      { name: '韩国KR-HY2', type: 'hysteria2', server: 'kr.quic.example.com', port: 28016 },
+      { name: '🇯🇵 日本 01', type: 'hysteria2', server: 'jp01.quic.example.com', port: 28017 },
+      { name: '印度-优化', type: 'vmess', server: 'in.example.com', port: 443 },
+      { name: '日本JP-HY2', type: 'hysteria2', server: 'jp.quic.example.com', port: 28018 },
+      { name: '新加坡SG-HY2', type: 'hysteria2', server: 'sg.quic.example.com', port: 28019 },
+      { name: '🇺🇸 美国 02', type: 'anytls', server: 'us02.example.com', port: 443 }
     ]
-    const injected51 = injectCursorStablePool(profile51, members51)
-    const udpPoolName = poolNodeNameOf('🇵🇭 菲律宾 01')
-    assert.equal(injected51[injected51.length - 1], udpPoolName)
-    const groups51 = profile51['proxy-groups'] as Array<{ name: string; proxies: string[] }>
-    assert.equal(new Set(groups51.map((g) => g.proxies[0])).size, 3)
-    for (const g of groups51) {
-      assert.equal(g.proxies.length, 6)
-      assert.equal(new Set(g.proxies).size, 6)
-      assert.equal(
-        g.proxies[5],
-        udpPoolName,
-        `${g.name} must keep UDP strictly at tail index [5], got ${JSON.stringify(g.proxies)}`
-      )
-    }
+    const injected = injectCursorStablePool(profile, members)
+    const [pA, pB, pC, pD, pE, pF] = members.map((m) => poolNodeNameOf(m.name))
+    assert.deepEqual(injected, [pA, pB, pC, pD, pE, pF])
 
-    // 2) 4 TCP + 2 UDP: all 4 TCP strictly precede both UDP nodes in every group, and the 2 UDP nodes stagger
-    const profile42 = makeProfile()
-    const members42 = [
-      { name: 'UDP-1', type: 'hysteria2', server: 'u1.example.com', port: 443 },
-      { name: 'TCP-1', type: 'trojan', server: 't1.example.com', port: 443 },
-      { name: 'TCP-2', type: 'vless', server: 't2.example.com', port: 443 },
-      { name: 'UDP-2', type: 'tuic', server: 'u2.example.com', port: 443 },
-      { name: 'TCP-3', type: 'ss', server: 't3.example.com', port: 443 },
-      { name: 'TCP-4', type: 'anytls', server: 't4.example.com', port: 443 }
-    ]
-    injectCursorStablePool(profile42, members42)
-    const udpSet42 = new Set([poolNodeNameOf('UDP-1'), poolNodeNameOf('UDP-2')])
-    for (const g of profile42['proxy-groups'] as Array<{ name: string; proxies: string[] }>) {
-      assert.equal(g.proxies.length, 6)
-      assert.ok(g.proxies.slice(0, 4).every((n) => !udpSet42.has(n)))
-      assert.ok(g.proxies.slice(4).every((n) => udpSet42.has(n)))
-    }
-
-    // 3) Degraded 2 TCP + 2 UDP (<3 TCP): distinct cold-start primaries (no collision) & non-primary TCPs still precede UDPs
-    const profile22 = makeProfile()
-    const members22 = [
-      { name: 'UDP-1', type: 'hysteria2', server: 'u1.example.com', port: 443 },
-      { name: 'TCP-1', type: 'vless', server: 't1.example.com', port: 443 },
-      { name: 'TCP-2', type: 'anytls', server: 't2.example.com', port: 443 },
-      { name: 'UDP-2', type: 'tuic', server: 'u2.example.com', port: 443 }
-    ]
-    injectCursorStablePool(profile22, members22)
-    const groups22 = profile22['proxy-groups'] as Array<{ name: string; proxies: string[] }>
-    assert.deepEqual(
-      groups22.map((g) => g.proxies[0]),
-      [poolNodeNameOf('TCP-1'), poolNodeNameOf('TCP-2'), poolNodeNameOf('UDP-1')]
-    )
-    assert.deepEqual(groups22[2].proxies, [
-      poolNodeNameOf('UDP-1'),
-      poolNodeNameOf('TCP-1'),
-      poolNodeNameOf('TCP-2'),
-      poolNodeNameOf('UDP-2')
-    ])
-
-    // 4) Pure UDP (0 TCP + 4 UDP): falls back cleanly with distinct staggered primaries and standbys
-    const profile04 = makeProfile()
-    const members04 = [
-      { name: 'UDP-1', type: 'hysteria2', server: 'u1.example.com', port: 443 },
-      { name: 'UDP-2', type: 'hysteria2', server: 'u2.example.com', port: 443 },
-      { name: 'UDP-3', type: 'tuic', server: 'u3.example.com', port: 443 },
-      { name: 'UDP-4', type: 'wireguard', server: 'u4.example.com', port: 443 }
-    ]
-    injectCursorStablePool(profile04, members04)
-    const groups04 = profile04['proxy-groups'] as Array<{ name: string; proxies: string[] }>
-    assert.equal(new Set(groups04.map((g) => g.proxies[0])).size, 3)
-    for (const g of groups04) {
-      assert.equal(new Set(g.proxies).size, 4)
-    }
+    const groups = profile['proxy-groups'] as Array<{ name: string; proxies: string[] }>
+    assert.deepEqual(groups[0].proxies, [pA, pD, pE, pF, pB, pC])
+    assert.deepEqual(groups[1].proxies, [pB, pE, pF, pD, pC, pA])
+    assert.deepEqual(groups[2].proxies, [pC, pF, pD, pE, pA, pB])
   })
 
-  it('sortPoolMembersByEvidence and pickReplacements rank Healthy TCP > Healthy UDP > Bad TCP > Bad UDP', () => {
-    const udpNames = new Set(['UDP-Good', 'UDP-Bad'])
-    const isUdp = (name: string): boolean => udpNames.has(name)
+  it('sortPoolMembersByEvidence and pickReplacements rank strictly by real stability evidence regardless of TCP/UDP protocol', () => {
     const evidence = new Map<string, NodeEvidence>([
-      ['UDP-Good', evidenceOf('proven', 0.001)],
-      ['TCP-Unknown', evidenceOf('unknown', 0.01)],
+      ['UDP-Best', evidenceOf('proven', 0.001)],
       ['TCP-Proven', evidenceOf('proven', 0.002)],
+      ['TCP-Unknown', evidenceOf('unknown', 0.01)],
       ['TCP-Bad', evidenceOf('bad', 0.2)],
       ['UDP-Bad', evidenceOf('bad', 0.15)]
     ])
-    const all = ['UDP-Bad', 'UDP-Good', 'TCP-Bad', 'TCP-Unknown', 'TCP-Proven'].map(poolNodeNameOf)
-    const sorted = sortPoolMembersByEvidence(all, evidence, isUdp)
+    const all = ['UDP-Bad', 'UDP-Best', 'TCP-Bad', 'TCP-Unknown', 'TCP-Proven'].map(poolNodeNameOf)
+    const sorted = sortPoolMembersByEvidence(all, evidence)
     assert.deepEqual(sorted, [
+      poolNodeNameOf('UDP-Best'),
       poolNodeNameOf('TCP-Proven'),
       poolNodeNameOf('TCP-Unknown'),
-      poolNodeNameOf('UDP-Good'),
-      poolNodeNameOf('TCP-Bad'),
-      poolNodeNameOf('UDP-Bad')
+      poolNodeNameOf('UDP-Bad'),
+      poolNodeNameOf('TCP-Bad')
     ])
 
-    // Even with empty evidence, TCP still precedes UDP deterministically
-    const sortedEmpty = sortPoolMembersByEvidence(
-      [poolNodeNameOf('UDP-Good'), poolNodeNameOf('TCP-Unknown')],
-      undefined,
-      isUdp
-    )
-    assert.deepEqual(sortedEmpty, [poolNodeNameOf('TCP-Unknown'), poolNodeNameOf('UDP-Good')])
+    // Empty evidence preserves exact input order without protocol reordering
+    const rawOrder = [poolNodeNameOf('UDP-Best'), poolNodeNameOf('TCP-Unknown')]
+    assert.deepEqual(sortPoolMembersByEvidence(rawOrder, undefined), rawOrder)
 
     const tracker = createCursorPoolHealthTracker()
     const picked = tracker.pickReplacements(
       all,
       poolNodeNameOf('TCP-Proven'),
       1_000_000,
-      new Set([poolNodeNameOf('UDP-Good')]),
+      new Set([poolNodeNameOf('UDP-Best')]),
       new Set(['TCP-Bad', 'UDP-Bad']),
-      evidence,
-      isUdp
+      evidence
     )
     assert.equal(picked[0], poolNodeNameOf('TCP-Unknown'))
-    assert.equal(picked[1], poolNodeNameOf('UDP-Good'))
+    assert.equal(picked[1], poolNodeNameOf('UDP-Best'))
   })
 
-  it('planCursorPoolPinDedup migrates active UDP group to unoccupied healthy TCP without oscillation or collision', () => {
-    const TCP1 = poolNodeNameOf('日本JP-A')
-    const TCP2 = poolNodeNameOf('新加坡-优化1')
-    const TCP3 = poolNodeNameOf('新加坡-优化2-GPT')
-    const UDP1 = poolNodeNameOf('🇮🇩 印度尼西亚 01')
-    const all = [TCP1, TCP2, TCP3, UDP1]
-    const isUdp = (node: string): boolean => node === UDP1
-    const isAvoided = (): boolean => false
+  it('planCursorPoolPinDedup evacuates degraded seats to best unoccupied healthy seat regardless of protocol and keeps historical log replay compatibility', () => {
+    const BEST_HY2 = poolNodeNameOf('韩国KR-HY2')
+    const GOOD_TCP = poolNodeNameOf('印度-优化')
+    const GOOD_HY2 = poolNodeNameOf('日本JP-HY2')
+    const BAD_TCP = poolNodeNameOf('德国-优化')
+    const all = [BEST_HY2, GOOD_TCP, GOOD_HY2, BAD_TCP]
+    const isAvoided = (node: string): boolean => node === BAD_TCP
 
     const snaps: GroupPinSnapshot[] = [
-      { group: CURSOR_DEDICATED_GROUP_NAME, fixed: TCP1, all, sinceMs: 1000 },
-      { group: CURSOR_LATEST_DEDICATED_GROUP_NAME, fixed: TCP2, all, sinceMs: 2000 },
-      { group: CURSOR_3_DEDICATED_GROUP_NAME, fixed: UDP1, all, sinceMs: 3000 }
+      { group: CURSOR_DEDICATED_GROUP_NAME, fixed: BEST_HY2, all, sinceMs: 1000 },
+      { group: CURSOR_LATEST_DEDICATED_GROUP_NAME, fixed: GOOD_TCP, all, sinceMs: 2000 },
+      { group: CURSOR_3_DEDICATED_GROUP_NAME, fixed: BAD_TCP, all, sinceMs: 3000 }
     ]
-    assert.equal(hasPotentialUnoccupiedTarget(snaps, isAvoided, isUdp), true)
-    const moves = planCursorPoolPinDedup(snaps, () => true, undefined, { isAvoided, isUdp })
+    assert.equal(hasPotentialUnoccupiedTarget(snaps, isAvoided), true)
+    const moves = planCursorPoolPinDedup(snaps, () => true, undefined, { isAvoided })
     assert.deepEqual(moves, [
-      { group: CURSOR_3_DEDICATED_GROUP_NAME, from: UDP1, to: TCP3, reason: 'prefer-tcp' }
+      { group: CURSOR_3_DEDICATED_GROUP_NAME, from: BAD_TCP, to: GOOD_HY2, reason: 'degraded' }
     ])
 
-    // Steady state after migration: zero moves and zero probes
+    // Steady state across healthy TCP + UDP seats: zero protocol-churn moves
     const afterSnaps: GroupPinSnapshot[] = [
       snaps[0],
       snaps[1],
-      { group: CURSOR_3_DEDICATED_GROUP_NAME, fixed: TCP3, all, sinceMs: 4000 }
+      { group: CURSOR_3_DEDICATED_GROUP_NAME, fixed: GOOD_HY2, all, sinceMs: 4000 }
     ]
-    assert.equal(hasPotentialUnoccupiedTarget(afterSnaps, isAvoided, isUdp), false)
-    assert.deepEqual(planCursorPoolPinDedup(afterSnaps, () => true, undefined, { isAvoided, isUdp }), [])
+    assert.equal(hasPotentialUnoccupiedTarget(afterSnaps, isAvoided), false)
+    assert.deepEqual(planCursorPoolPinDedup(afterSnaps, () => true, undefined, { isAvoided }), [])
 
-    // When all healthy TCP seats are occupied (only 2 TCP + 1 UDP), never collide with sibling groups
-    const tightAll = [TCP1, TCP2, UDP1]
-    const tightSnaps: GroupPinSnapshot[] = [
-      { group: CURSOR_DEDICATED_GROUP_NAME, fixed: TCP1, all: tightAll, sinceMs: 1000 },
-      { group: CURSOR_LATEST_DEDICATED_GROUP_NAME, fixed: TCP2, all: tightAll, sinceMs: 2000 },
-      { group: CURSOR_3_DEDICATED_GROUP_NAME, fixed: UDP1, all: tightAll, sinceMs: 3000 }
-    ]
-    assert.equal(hasPotentialUnoccupiedTarget(tightSnaps, isAvoided, isUdp), false)
-    assert.deepEqual(planCursorPoolPinDedup(tightSnaps, () => true, undefined, { isAvoided, isUdp }), [])
-
-    // App log parser treats `prefer tcp over udp` as non-penalizing pool-pin (switched: true)
+    // Historical app log line with legacy `prefer tcp over udp` still parses losslessly as non-penalizing pool-pin
     const parsed = parseCursorAppLogLine(
       '2026-12-28T03:00:00.000Z [CursorStablePool]: [🎯 Cursor 3 专用] rebalanced 🇮🇩 印度尼西亚 01 -> 新加坡-优化2-GPT (prefer tcp over udp)'
     )

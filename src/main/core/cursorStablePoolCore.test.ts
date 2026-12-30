@@ -8,18 +8,16 @@ import {
 import {
   applyResolvedDomains,
   buildGroupFallbackOrder,
-  countUdpPoolMembers,
+  CURSOR_POOL_ADMISSION_PROBES,
   CURSOR_POOL_MAX_CANDIDATES,
-  CURSOR_POOL_MAX_NON_UDP_PROBES_PER_SEAT,
+  CURSOR_POOL_MAX_PROBES_PER_SEAT,
   CURSOR_POOL_MAX_UNMEASURED_FAILURES,
   CURSOR_POOL_MIN_THROUGHPUT_KBPS,
   CURSOR_STABLE_POOL_SIZE,
   failureDomainOf,
-  hasRemainingNonUdpCandidates,
   injectCursorStablePool,
   isCursorBlockedNodeName,
   isDynamicIpNodeName,
-  MAX_UDP_POOL_SEATS,
   omitStablePoolNodes,
   originalNodeNameOf,
   planPoolAdmissions,
@@ -230,18 +228,15 @@ describe('planPoolAdmissions', () => {
     )
   })
 
-  it('caps UDP/QUIC admissions orthogonally from relaxDomain and only unlocks UDP when relaxUdp is explicitly enabled', () => {
-    assert.equal(MAX_UDP_POOL_SEATS, 1)
-    assert.equal(CURSOR_POOL_MAX_NON_UDP_PROBES_PER_SEAT, CURSOR_POOL_MAX_CANDIDATES * 2)
+  it('treats TCP and UDP/QUIC equally in strict quality rank order and respects explicit limit', () => {
+    assert.equal(CURSOR_POOL_MAX_PROBES_PER_SEAT, CURSOR_POOL_MAX_CANDIDATES * 2)
+    assert.equal(CURSOR_POOL_ADMISSION_PROBES, 3)
     const udp1: PoolCandidate = { name: 'hy2-1', domain: 'u1.com', transport: 'udp' }
     const udp2: PoolCandidate = { name: 'hy2-2', domain: 'u2.com', transport: 'udp' }
     const udp3: PoolCandidate = { name: 'hy2-3', domain: 'u3.com', transport: 'udp' }
     const tcp1: PoolCandidate = { name: 'tcp-1', domain: 't1.com', transport: 'tcp' }
     const tcp2: PoolCandidate = { name: 'tcp-2', domain: 't1.com', transport: 'tcp' }
 
-    assert.equal(countUdpPoolMembers([udp1, tcp1, udp2]), 2)
-    assert.equal(hasRemainingNonUdpCandidates([udp2, tcp1], [udp1], new Set()), true)
-    assert.equal(hasRemainingNonUdpCandidates([udp2, tcp1], [udp1], new Set(['tcp-1'])), false)
     assert.equal(
       planPoolAdmissions({
         ranked: [tcp1],
@@ -256,23 +251,12 @@ describe('planPoolAdmissions', () => {
     assert.deepEqual(
       planPoolAdmissions({
         ranked: [udp1, udp2, udp3, tcp1, tcp2],
-        members: [],
-        excluded: new Set(),
-        relaxDomain: false
-      }),
-      ['hy2-1', 'hy2-2', 'hy2-3', 'tcp-1', 'tcp-2'],
-      'below UDP cap, UDP candidates keep their exact rank order'
-    )
-
-    assert.deepEqual(
-      planPoolAdmissions({
-        ranked: [udp1, udp2, udp3, tcp1, tcp2],
         members: [udp1],
         excluded: new Set(),
         relaxDomain: false
       }),
-      ['tcp-1', 'tcp-2'],
-      'at UDP cap, strict pass skips additional UDP nodes so TCP seats are guaranteed'
+      ['hy2-2', 'hy2-3', 'tcp-1', 'tcp-2'],
+      'quality rank order applies equally across TCP and UDP without artificial protocol quotas'
     )
 
     assert.deepEqual(
@@ -282,32 +266,8 @@ describe('planPoolAdmissions', () => {
         excluded: new Set(),
         relaxDomain: true
       }),
-      ['tcp-2'],
-      'relaxDomain alone unlocks same-domain TCP without bypassing MAX_UDP_POOL_SEATS'
-    )
-
-    assert.deepEqual(
-      planPoolAdmissions({
-        ranked: [udp1, udp2, udp3],
-        members: [udp1],
-        excluded: new Set(),
-        relaxDomain: true,
-        relaxUdp: false
-      }),
-      [],
-      'relaxDomain without relaxUdp must never admit extra UDP nodes'
-    )
-
-    assert.deepEqual(
-      planPoolAdmissions({
-        ranked: [udp1, udp2, udp3],
-        members: [udp1],
-        excluded: new Set(),
-        relaxDomain: true,
-        relaxUdp: true
-      }),
-      ['hy2-2', 'hy2-3'],
-      'explicit relaxUdp pass falls back to UDP so UDP-only subscriptions never leave empty seats'
+      ['hy2-2', 'hy2-3', 'tcp-2'],
+      'relaxDomain unlocks same-domain candidates while keeping exact quality order'
     )
   })
 })
@@ -318,19 +278,21 @@ describe('walkCursorPoolCandidates', () => {
     kbps: 420.4
   })
 
-  it('admits the first candidate passing two reachability probes and the throughput floor, rejecting slow nodes', async () => {
+  it('admits the first candidate passing three reachability probes and the throughput floor, rejecting slow or flaky nodes', async () => {
     const reachCalls: string[] = []
     const bwCalls: string[] = []
     const reachScript: Record<string, CursorProbeOutcome[]> = {
       dead: [{ kind: 'failed' }],
-      flaky: [{ kind: 'ok', delayMs: 90 }, { kind: 'failed' }],
+      flaky: [{ kind: 'ok', delayMs: 90 }, { kind: 'ok', delayMs: 95 }, { kind: 'failed' }],
       slow: [
         { kind: 'ok', delayMs: 310 },
-        { kind: 'ok', delayMs: 320 }
+        { kind: 'ok', delayMs: 320 },
+        { kind: 'ok', delayMs: 315 }
       ],
       solid: [
         { kind: 'ok', delayMs: 62.4 },
-        { kind: 'ok', delayMs: 58.6 }
+        { kind: 'ok', delayMs: 58.6 },
+        { kind: 'ok', delayMs: 60.2 }
       ]
     }
     const bwScript: Record<string, CursorThroughputOutcome> = {
@@ -353,11 +315,22 @@ describe('walkCursorPoolCandidates', () => {
     assert.deepEqual(outcome, {
       kind: 'passed',
       node: 'solid',
-      detail: 'api2.cursor.sh 62ms / 59ms, 420 KB/s',
+      detail: 'api2.cursor.sh 62ms / 59ms / 60ms, 420 KB/s',
       rejected: ['dead', 'flaky', 'slow'],
       deferred: []
     })
-    assert.deepEqual(reachCalls, ['dead', 'flaky', 'flaky', 'slow', 'slow', 'solid', 'solid'])
+    assert.deepEqual(reachCalls, [
+      'dead',
+      'flaky',
+      'flaky',
+      'flaky',
+      'slow',
+      'slow',
+      'slow',
+      'solid',
+      'solid',
+      'solid'
+    ])
     assert.deepEqual(bwCalls, ['slow', 'solid'])
   })
 
@@ -431,11 +404,13 @@ describe('walkCursorPoolCandidates', () => {
     const script: Record<string, CursorProbeOutcome[]> = {
       'us-slow': [
         { kind: 'ok', delayMs: 907 },
-        { kind: 'ok', delayMs: 1029 }
+        { kind: 'ok', delayMs: 1029 },
+        { kind: 'ok', delayMs: 950 }
       ],
       'jp-cold-spike': [
         { kind: 'ok', delayMs: 948 },
-        { kind: 'ok', delayMs: 366 }
+        { kind: 'ok', delayMs: 366 },
+        { kind: 'ok', delayMs: 350 }
       ]
     }
     const outcome = await walkCursorPoolCandidates(
@@ -456,12 +431,12 @@ describe('walkCursorPoolCandidates', () => {
     assert.deepEqual(outcome, {
       kind: 'passed',
       node: 'jp-cold-spike',
-      detail: 'api2.cursor.sh 948ms / 366ms, 400 KB/s',
+      detail: 'api2.cursor.sh 948ms / 366ms / 350ms, 400 KB/s',
       rejected: [],
       deferred: [{ node: 'us-slow', minDelayMs: 907 }]
     })
     assert.deepEqual(bwCalls, ['jp-cold-spike'], 'deferred slow node must skip throughput probe')
-    assert.deepEqual(slowLogs, ['us-slow:907/1029'])
+    assert.deepEqual(slowLogs, ['us-slow:907/1029/950'])
   })
 })
 

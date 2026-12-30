@@ -1,12 +1,13 @@
 // [INPUT] seededProperty::forSeedsAsync (POS: 固定 seed 随机化不变量测试工具) ·
 //         cursorNodeEvidenceCore (POS: 节点稳定度台账事件分发与评分纯逻辑) ·
 //         cursorProxyGroup::CURSOR_DEDICATED_GROUP_NAMES (POS: Cursor 专用组清单) ·
-//         cursorStablePoolCollisionCore::planCursorPoolPinDedup/GroupPinSnapshot (POS: 三组防撞与 UDP→TCP 无损迁移) ·
-//         cursorStablePoolCore (POS: 稳定池候选建模、注入与 UDP 计数) ·
+//         cursorStablePoolCollisionCore::planCursorPoolPinDedup/GroupPinSnapshot (POS: 三组防撞与劣化席位无损疏散) ·
+//         cursorStablePoolCore (POS: 稳定池候选建模与三组错位注入) ·
 //         cursorStablePoolMaintainerRig (POS: 稳定池维护世界夹具) ·
-//         cursorStablePoolPolicy::isCleanFallbackTcpEvidence/MAX_TCP_FALLBACK_FAILURE_RATE (POS: 稳定池唯一四档策略真源) ·
-//         cursorStablePoolRetireCore::INCUMBENT_EMERGENCY_RELOAD_COOLDOWN_MS/splitConfirmedRetirePlans (POS: 在位淘汰纯决策)
-// [OUTPUT] 随机化全链路属性不变量测试（200 固定 seed，覆盖冷建池、死席补位、漂移池收敛、TOCTOU 并发与 disconnect diag 90s 闭环）
+//         cursorStablePoolPolicy::isCleanFallbackEvidence (POS: 稳定池唯一纯质量优先三档分层真源) ·
+//         cursorStablePoolRetireCore::INCUMBENT_EMERGENCY_RELOAD_COOLDOWN_MS/isFrequentDeadEvidence/splitConfirmedRetirePlans (POS: 在位淘汰纯决策) ·
+//         proxyProbeQualityCore::evaluateProbeHistoryQuality/ProbeQualitySummary (POS: 实时探活历史质量判定)
+// [OUTPUT] 随机化全链路属性不变量测试（200 固定 seed，覆盖冷建池、死席补位、在位劣化收敛、TOCTOU 并发与 disconnect diag 90s 闭环）
 // [POS] Cursor 稳定池最高级别回归防线：以 200 组确定性随机订阅与故障世界暴力校验 5 条核心数学铁律，杜绝局部修补引发二阶回归。
 
 import assert from 'node:assert/strict'
@@ -26,11 +27,9 @@ import {
 } from './cursorProxyGroup'
 import { planCursorPoolPinDedup, type GroupPinSnapshot } from './cursorStablePoolCollisionCore'
 import {
-  countUdpPoolMembers,
-  CURSOR_POOL_MAX_NON_UDP_PROBES_PER_SEAT,
+  CURSOR_POOL_MAX_PROBES_PER_SEAT,
   CURSOR_STABLE_POOL_SIZE,
   injectCursorStablePool,
-  MAX_UDP_POOL_SEATS,
   originalNodeNameOf,
   poolNodeNameOf,
   type PoolCatalogEntry
@@ -45,21 +44,56 @@ import {
   START,
   worldOf
 } from './cursorStablePoolMaintainerRig'
-import { isCleanFallbackTcpEvidence } from './cursorStablePoolPolicy'
+import { isCleanFallbackEvidence } from './cursorStablePoolPolicy'
 import {
-  INCUMBENT_EMERGENCY_RELOAD_COOLDOWN_MS,
+  INCUMBENT_EVICTION_RELOAD_COOLDOWN_MS,
+  isFrequentDeadEvidence,
   splitConfirmedRetirePlans
 } from './cursorStablePoolRetireCore'
 import { markEvictionReload } from './cursorStablePoolState'
+import { evaluateProbeHistoryQuality, type ProbeQualitySummary } from './proxyProbeQualityCore'
 import { forSeeds, forSeedsAsync, type Random } from './seededProperty'
 
 const DAY = 24 * 60 * 60_000
 const NOW = Date.parse('2026-12-29T08:00:00.000Z')
 
+const POOR_ADMISSION_PROBE: ProbeQualitySummary = evaluateProbeHistoryQuality([
+  {
+    alive: true,
+    history: [
+      { time: '2026-12-29T00:00:00Z', delay: 0 },
+      { time: '2026-12-29T00:05:00Z', delay: 0 },
+      { time: '2026-12-29T00:10:00Z', delay: 120 },
+      { time: '2026-12-29T00:15:00Z', delay: 130 },
+      { time: '2026-12-29T00:20:00Z', delay: 140 },
+      { time: '2026-12-29T00:25:00Z', delay: 150 },
+      { time: '2026-12-29T00:30:00Z', delay: 150 },
+      { time: '2026-12-29T00:35:00Z', delay: 150 },
+      { time: '2026-12-29T00:40:00Z', delay: 150 },
+      { time: '2026-12-29T00:45:00Z', delay: 150 },
+      { time: '2026-12-29T00:50:00Z', delay: 150 }
+    ]
+  }
+])
+
+const POOR_INCUMBENT_PROBE: ProbeQualitySummary = evaluateProbeHistoryQuality([
+  {
+    alive: true,
+    history: [
+      { time: '2026-12-29T00:00:00Z', delay: 0 },
+      { time: '2026-12-29T00:05:00Z', delay: 0 },
+      { time: '2026-12-29T00:10:00Z', delay: 120 },
+      { time: '2026-12-29T00:15:00Z', delay: 130 },
+      { time: '2026-12-29T00:20:00Z', delay: 140 }
+    ]
+  }
+])
+
 interface SyntheticWorldSpec {
   readonly entries: PoolCatalogEntry[]
   readonly ranked: string[]
   readonly evidence: Map<string, NodeEvidence>
+  readonly probeQuality: Map<string, ProbeQualitySummary>
   readonly failing: Set<string>
   readonly slowDelays: Map<string, number>
   readonly openCircuitHosts: Set<string>
@@ -68,6 +102,7 @@ interface SyntheticWorldSpec {
 function buildRandomCatalog(rand: Random): SyntheticWorldSpec {
   const entries: PoolCatalogEntry[] = []
   const evidence = new Map<string, NodeEvidence>()
+  const probeQuality = new Map<string, ProbeQualitySummary>()
   const failing = new Set<string>()
   const slowDelays = new Map<string, number>()
   const openCircuitHosts = new Set<string>()
@@ -75,33 +110,35 @@ function buildRandomCatalog(rand: Random): SyntheticWorldSpec {
     name: string,
     host: string,
     proto: 'trojan' | 'anytls' | 'vmess' | 'hysteria2',
-    ev?: NodeEvidence
+    ev?: NodeEvidence,
+    pq?: ProbeQualitySummary
   ): void => {
     entries.push(entry(name, host, proto))
     if (ev) evidence.set(name, ev)
+    if (pq) probeQuality.set(name, pq)
     if (rand.chance(0.22)) failing.add(name)
     else if (rand.chance(0.15)) slowDelays.set(name, 950)
   }
 
-  const nPrimaryTcp = rand.int(0, 8)
-  const nFallbackTcp = rand.int(0, 8)
-  const nDegradedTcp = rand.int(0, 5)
-  const nUdp = rand.int(0, 10)
+  const nPrimary = rand.int(0, 10)
+  const nFallback = rand.int(0, 8)
+  const nDegraded = rand.int(0, 6)
+  const nPoorProbe = rand.int(0, 5)
   const nBad = rand.int(0, 4)
 
-  for (let i = 0; i < nPrimaryTcp; i += 1) {
-    const proto = i % 2 === 0 ? 'vmess' : 'anytls'
+  for (let i = 0; i < nPrimary; i += 1) {
+    const proto = i % 3 === 0 ? 'hysteria2' : i % 3 === 1 ? 'anytls' : 'vmess'
     const ev: NodeEvidence | undefined =
       i % 3 === 0
         ? { tier: 'proven', failureRate: 0.0005, upperBound: 0.0015, attempts: 4000 }
         : i % 3 === 1
           ? { tier: 'unknown', failureRate: 0, upperBound: 0.004, attempts: 1200 }
           : undefined
-    addNode(`PTCP-${i}`, `pt${i}.d${i % 6}.net`, proto, ev)
+    addNode(`PRI-${i}`, `p${i}.d${i % 6}.net`, proto, ev)
   }
-  for (let i = 0; i < nFallbackTcp; i += 1) {
+  for (let i = 0; i < nFallback; i += 1) {
     const rate = 0.005 + rand.next() * 0.04
-    addNode(`FTCP-${i}`, `ft${i}.f${i % 6}.net`, 'vmess', {
+    addNode(`FB-${i}`, `f${i}.f${i % 6}.net`, i % 2 === 0 ? 'vmess' : 'hysteria2', {
       tier: 'unknown',
       failureRate: rate,
       upperBound: rate + 0.015,
@@ -109,24 +146,32 @@ function buildRandomCatalog(rand: Random): SyntheticWorldSpec {
       failureEvents: 5,
       evictions72h: 0,
       clientDisconnects72h: 0,
-      outages72h: 0
+      outages72h: 0,
+      headTimeouts72h: rand.int(0, 3)
     })
   }
-  for (let i = 0; i < nDegradedTcp; i += 1) {
-    const byOutage = i % 2 === 0
-    addNode(`DTCP-${i}`, `dt${i}.g${i % 5}.net`, 'trojan', {
+  for (let i = 0; i < nDegraded; i += 1) {
+    const kind = i % 3
+    addNode(`DEG-${i}`, `d${i}.g${i % 5}.net`, i % 2 === 0 ? 'trojan' : 'hysteria2', {
       tier: 'unknown',
-      failureRate: byOutage ? 0.01 : 0.08 + rand.next() * 0.1,
+      failureRate: kind === 0 ? 0.01 : 0.08 + rand.next() * 0.1,
       upperBound: 0.15,
       attempts: 300,
       failureEvents: 4,
       evictions72h: 0,
       clientDisconnects72h: 0,
-      outages72h: byOutage ? 1 : 0
+      outages72h: kind === 0 ? 1 : 0,
+      headTimeouts72h: kind === 2 ? 6 : 0
     })
   }
-  for (let i = 0; i < nUdp; i += 1) {
-    addNode(`UDP-${i}`, `u${i}.u${i % 6}.net`, 'hysteria2')
+  for (let i = 0; i < nPoorProbe; i += 1) {
+    addNode(
+      `FLAKY-${i}`,
+      `fl${i}.fl${i % 4}.net`,
+      i % 2 === 0 ? 'vmess' : 'hysteria2',
+      undefined,
+      i % 2 === 0 ? POOR_ADMISSION_PROBE : POOR_INCUMBENT_PROBE
+    )
   }
   for (let i = 0; i < nBad; i += 1) {
     addNode(`BAD-${i}`, `b${i}.b${i % 4}.net`, i % 2 === 0 ? 'trojan' : 'hysteria2', {
@@ -139,13 +184,13 @@ function buildRandomCatalog(rand: Random): SyntheticWorldSpec {
     })
   }
   if (entries.length === 0) {
-    addNode('PTCP-fallback', 'pt0.solo.net', 'anytls')
+    addNode('PRI-solo', 'p0.solo.net', 'anytls')
   }
   if (rand.chance(0.25) && entries.length > 2) {
     if (rand.chance(0.5)) {
-      // 对抗模式：整批 Tier-1 primaryTcp 入口同时 5m 短路熔断，验证空池仍先选健康 Tier 2/3 而绝不抢跑熔断入口
+      // 对抗模式：整批 Tier-1 primary 入口同时 5m 短路熔断，验证空池仍先选健康 Tier 2/3 而绝不抢跑熔断入口
       for (const e of entries) {
-        if (e.candidate.name.startsWith('PTCP-')) {
+        if (e.candidate.name.startsWith('PRI-')) {
           openCircuitHosts.add(String(e.record.server))
         }
       }
@@ -155,7 +200,6 @@ function buildRandomCatalog(rand: Random): SyntheticWorldSpec {
     }
   }
 
-  // 刻意把 UDP 与劣化 Bucket 3 混排在前列，逼真还原实盘「未测 UDP 在 Bucket 2 排在老牌 TCP 前面」的最坏输入序
   const ranked = entries.map((e) => e.candidate.name)
   for (let i = ranked.length - 1; i > 0; i -= 1) {
     const j = rand.int(0, i)
@@ -163,19 +207,19 @@ function buildRandomCatalog(rand: Random): SyntheticWorldSpec {
     ranked[i] = ranked[j]
     ranked[j] = tmp
   }
-  return { entries, ranked, evidence, failing, slowDelays, openCircuitHosts }
+  return { entries, ranked, evidence, probeQuality, failing, slowDelays, openCircuitHosts }
 }
 
 describe('Cursor stable pool 200-seed randomized property invariants', () => {
-  it('Property 1 (200 seeds): cold fill & partial refill enforce strict TCP-first SSOT, zero bad admission, zero non-empty degraded Bucket-3 pollution, and tail UDP ordering', async () => {
+  it('Property 1 (200 seeds): cold fill enforces pure quality-first SSOT, zero bad/poor-probe/degraded pollution when clean passing candidates exist, and 3-group distinct staggered injection', async () => {
     await forSeedsAsync(200, async (rand) => {
       const spec = buildRandomCatalog(rand)
       const catalog = catalogOf(...spec.entries)
-      const byName = new Map(spec.entries.map((e) => [e.candidate.name, e.candidate]))
       const world = worldOf({
         catalog,
         ranked: spec.ranked,
         evidence: spec.evidence,
+        probeQuality: spec.probeQuality,
         failing: spec.failing,
         slowDelays: spec.slowDelays,
         openCircuitHosts: spec.openCircuitHosts
@@ -183,23 +227,11 @@ describe('Cursor stable pool 200-seed randomized property invariants', () => {
 
       await run(world)
       const finalMembers = membersOf(world)
-      const isCleanTcp = (name: string): boolean => {
-        const c = byName.get(name)
+      const isCleanHealthy = (name: string): boolean => {
         const ev = spec.evidence.get(name)
-        return (
-          c !== undefined &&
-          c.transport !== 'udp' &&
-          ev?.tier !== 'bad' &&
-          (isHealthyReplacementEvidence(ev) || isCleanFallbackTcpEvidence(ev))
-        )
-      }
-      const isDegradedBucket3 = (name: string): boolean => {
-        const c = byName.get(name)
-        const ev = spec.evidence.get(name)
-        if (!c || ev?.tier === 'bad') return false
-        return c.transport !== 'udp'
-          ? !isHealthyReplacementEvidence(ev) && !isCleanFallbackTcpEvidence(ev)
-          : !isHealthyReplacementEvidence(ev)
+        const pq = spec.probeQuality.get(name)
+        if (ev?.tier === 'bad' || pq?.poorForAdmission) return false
+        return isHealthyReplacementEvidence(ev) || isCleanFallbackEvidence(ev, pq)
       }
 
       // 铁律 1：绝不准入任何 bad 节点
@@ -207,19 +239,23 @@ describe('Cursor stable pool 200-seed randomized property invariants', () => {
         assert.notEqual(spec.evidence.get(m)?.tier, 'bad', `admitted bad node ${m}`)
       }
 
-      // 铁律 2：只要存在任意通过探活且未熔断的干净 TCP 或干净 UDP，绝不把劣化 Bucket 3 放进池内；且空池存在未熔断健康候选时，第 1 席绝不抢跑熔断入口
+      // 铁律 2：只要存在任意通过探活且未熔断的干净健康候选（TCP 或 UDP），绝不把劣化/垃圾探活候选放进池内，也不抢跑熔断入口
       const anyCleanPassing = spec.entries.some((e) => {
         const name = e.candidate.name
-        const ev = spec.evidence.get(name)
-        if (ev?.tier === 'bad' || spec.failing.has(name)) return false
-        if (spec.openCircuitHosts.has(String(e.record.server))) return false
-        return e.candidate.transport !== 'udp'
-          ? isHealthyReplacementEvidence(ev) || isCleanFallbackTcpEvidence(ev)
-          : isHealthyReplacementEvidence(ev)
+        return (
+          isCleanHealthy(name) &&
+          !spec.failing.has(name) &&
+          !spec.openCircuitHosts.has(String(e.record.server))
+        )
       })
       if (anyCleanPassing) {
         for (const m of finalMembers) {
-          assert.equal(isDegradedBucket3(m), false, `degraded Bucket-3 ${m} leaked when clean node existed`)
+          assert.equal(isCleanHealthy(m), true, `degraded or poor-probe ${m} leaked when clean node existed`)
+          assert.equal(
+            isFrequentDeadEvidence(spec.evidence.get(m), spec.probeQuality.get(m)),
+            false,
+            `retire-eligible node ${m} must never be admitted when clean node existed`
+          )
           const srv = String(spec.entries.find((e) => e.candidate.name === m)?.record.server ?? '')
           assert.equal(
             spec.openCircuitHosts.has(srv),
@@ -229,32 +265,24 @@ describe('Cursor stable pool 200-seed randomized property invariants', () => {
         }
       }
 
-      // 铁律 3：若可测且未熔断的健康干净 TCP 不少于 5 个（在预算内），最终池必然 ≥ 5 TCP 且 ≤ 1 UDP，且注入后所有 UDP 严格位于每组末尾
-      const availableCleanTcp = spec.entries.filter((e) => {
-        const name = e.candidate.name
-        return (
-          isCleanTcp(name) &&
-          !spec.failing.has(name) &&
+      // 铁律 3：若健康干净候选数量充足且未超探活预算，满额填满 6 席
+      const availableClean = spec.entries.filter(
+        (e) =>
+          isCleanHealthy(e.candidate.name) &&
+          !spec.failing.has(e.candidate.name) &&
           !spec.openCircuitHosts.has(String(e.record.server))
-        )
-      })
-      const failingCleanTcp = spec.entries.filter(
-        (e) => isCleanTcp(e.candidate.name) && spec.failing.has(e.candidate.name)
+      )
+      const failingClean = spec.entries.filter(
+        (e) => isCleanHealthy(e.candidate.name) && spec.failing.has(e.candidate.name)
       )
       if (
-        availableCleanTcp.length >= CURSOR_STABLE_POOL_SIZE - MAX_UDP_POOL_SEATS &&
-        failingCleanTcp.length <= CURSOR_POOL_MAX_NON_UDP_PROBES_PER_SEAT - 6
+        availableClean.length >= CURSOR_STABLE_POOL_SIZE &&
+        failingClean.length <= CURSOR_POOL_MAX_PROBES_PER_SEAT - CURSOR_STABLE_POOL_SIZE
       ) {
-        const udpMembers = finalMembers.filter((m) => byName.get(m)?.transport === 'udp')
-        const tcpMembers = finalMembers.filter((m) => byName.get(m)?.transport !== 'udp')
-        assert.ok(
-          tcpMembers.length >= 5,
-          `expected >=5 TCP when ${availableCleanTcp.length} clean TCP available, got ${tcpMembers.length} (${finalMembers.join(',')})`
-        )
-        assert.ok(udpMembers.length <= MAX_UDP_POOL_SEATS, `expected <=1 UDP, got ${udpMembers.length}`)
+        assert.equal(finalMembers.length, CURSOR_STABLE_POOL_SIZE)
       }
 
-      // 铁律 4：无论池里最终有几个 TCP 与几个 UDP，注入三组后每组中所有 UDP 永远位于末尾（至少当 TCP >= 3 时，前 3 位全 TCP）
+      // 铁律 4：注入三组后保持完整集合且当席位 ≥ 3 时三组默认首选严格互异
       if (finalMembers.length > 0) {
         const profile = {
           proxies: [],
@@ -269,73 +297,77 @@ describe('Cursor stable pool 200-seed randomized property invariants', () => {
           finalMembers.map((name) => spec.entries.find((e) => e.candidate.name === name)!.record)
         )
         const groups = profile['proxy-groups'] as Array<{ name: string; proxies: string[] }>
-        const tcpCount = finalMembers.filter((m) => byName.get(m)?.transport !== 'udp').length
-        if (tcpCount >= CURSOR_DEDICATED_GROUP_NAMES.length) {
-          for (const g of groups) {
-            const firstUdpIdx = g.proxies.findIndex(
-              (p) => byName.get(originalNodeNameOf(p) ?? '')?.transport === 'udp'
-            )
-            if (firstUdpIdx !== -1) {
-              assert.ok(firstUdpIdx >= tcpCount, `group ${g.name} placed UDP at ${firstUdpIdx} before TCP`)
-            }
-          }
+        if (finalMembers.length >= CURSOR_DEDICATED_GROUP_NAMES.length) {
+          assert.equal(new Set(groups.map((g) => g.proxies[0])).size, CURSOR_DEDICATED_GROUP_NAMES.length)
+        }
+        for (const g of groups) {
+          assert.equal(new Set(g.proxies).size, finalMembers.length)
         }
       }
     })
   })
 
-  it('Property 2 (200 seeds): drifted multi-UDP / multi-bad pools never evict active protected seats, preserve UDP cap under TOCTOU flips, and converge monotonically to >=5 TCP + 3/3 distinct TCP groups', async () => {
+  it('Property 2 (200 seeds): pools with bad/probe-degraded/compound-degraded incumbents never evict active protected seats and converge monotonically to 0 degraded incumbents + 3/3 distinct healthy groups with 0 oscillation', async () => {
     await forSeedsAsync(200, async (rand) => {
-      const tcpEntries = Array.from({ length: rand.int(5, 9) }, (_, i) =>
-        entry(`TCP-${i}`, `t${i}.dom${i}.net`, i % 2 === 0 ? 'vmess' : 'anytls')
+      const cleanEntries = Array.from({ length: rand.int(6, 9) }, (_, i) =>
+        entry(`GOOD-${i}`, `g${i}.dom${i}.net`, i % 2 === 0 ? 'hysteria2' : 'anytls')
       )
-      const udpEntries = Array.from({ length: 6 }, (_, i) =>
-        entry(`UDP-${i}`, `u${i}.udom${i}.net`, 'hysteria2')
+      const badEntries = Array.from({ length: 4 }, (_, i) =>
+        entry(`BAD-${i}`, `b${i}.bdom${i}.net`, i % 2 === 0 ? 'vmess' : 'hysteria2')
       )
-      const degradedB3 = entry('BAD-B3', 'b3.bad.net', 'trojan')
-      const allEntries = [...tcpEntries, ...udpEntries, degradedB3]
-      const byName = new Map(allEntries.map((e) => [e.candidate.name, e.candidate]))
-      const evidence = new Map<string, NodeEvidence>([
-        [
-          'BAD-B3',
-          {
-            tier: 'unknown',
-            failureRate: 0.12,
-            upperBound: 0.18,
-            attempts: 200,
-            failureEvents: 8,
-            outages72h: 1
-          }
-        ]
+      const garbageCandidate = entry('GARBAGE-PROBE', 'gb.bad.net', 'trojan')
+      const allEntries = [...cleanEntries, ...badEntries, garbageCandidate]
+      const evidence = new Map<string, NodeEvidence>()
+      const probeQuality = new Map<string, ProbeQualitySummary>([
+        ['GARBAGE-PROBE', POOR_ADMISSION_PROBE]
       ])
-      // 随机将一半 TCP 设为 Bucket 3 干净老牌（0 72h 实损/宕机，<= 4% 失败率）
-      for (const e of tcpEntries) {
-        if (rand.chance(0.5)) {
-          evidence.set(e.candidate.name, {
+
+      // 混合三种在位劣化类型：bad、探活滑坡 poorForIncumbent、近 72h 实损+高体检超时复合劣化
+      for (let i = 0; i < badEntries.length; i += 1) {
+        const name = badEntries[i].candidate.name
+        if (i === 0) {
+          evidence.set(name, {
+            tier: 'bad',
+            failureRate: 0.05,
+            upperBound: 0.08,
+            attempts: 400,
+            evictions24h: 2,
+            evictions72h: 2
+          })
+        } else if (i === 1) {
+          probeQuality.set(name, POOR_INCUMBENT_PROBE)
+        } else if (i === 2) {
+          evidence.set(name, {
             tier: 'unknown',
-            failureRate: 0.01 + rand.next() * 0.03,
-            upperBound: 0.05,
-            attempts: 600,
-            failureEvents: 6,
-            evictions72h: 0,
-            clientDisconnects72h: 0,
-            outages72h: 0
+            failureRate: 0.01,
+            upperBound: 0.02,
+            attempts: 500,
+            evictions72h: 1,
+            headTimeouts72h: 6
+          })
+        } else {
+          evidence.set(name, {
+            tier: 'unknown',
+            failureRate: 0.01,
+            upperBound: 0.03,
+            attempts: 500,
+            clientDisconnects72h: 1,
+            outages72h: 1
           })
         }
       }
 
-      // 构造极端漂移初始池（0..2 TCP + 4..6 UDP）
-      const initTcpCount = rand.int(0, 2)
+      const initBadCount = rand.int(1, 4)
       const initMembers = [
-        ...tcpEntries.slice(0, initTcpCount).map((e) => e.candidate.name),
-        ...udpEntries.slice(0, CURSOR_STABLE_POOL_SIZE - initTcpCount).map((e) => e.candidate.name)
+        ...badEntries.slice(0, initBadCount).map((e) => e.candidate.name),
+        ...cleanEntries.slice(0, CURSOR_STABLE_POOL_SIZE - initBadCount).map((e) => e.candidate.name)
       ]
       const groupPins: Record<string, string> = {
         [CURSOR_DEDICATED_GROUP_NAMES[0]]: poolNodeNameOf(initMembers[0]),
         [CURSOR_DEDICATED_GROUP_NAMES[1]]: poolNodeNameOf(initMembers[1]),
         [CURSOR_DEDICATED_GROUP_NAMES[2]]: poolNodeNameOf(initMembers[2])
       }
-      const flipVictim = rand.chance(0.35) ? initMembers[3] : undefined
+      const flipVictim = rand.chance(0.35) ? initMembers[0] : undefined
       let reads = 0
       const currentProtected = (): ReadonlySet<string> => {
         reads += 1
@@ -353,15 +385,33 @@ describe('Cursor stable pool 200-seed randomized property invariants', () => {
 
       const world = worldOf({
         catalog: catalogOf(...allEntries),
-        ranked: ['BAD-B3', ...udpEntries.map((e) => e.candidate.name), ...tcpEntries.map((e) => e.candidate.name)],
+        ranked: ['GARBAGE-PROBE', ...badEntries.map((e) => e.candidate.name), ...cleanEntries.map((e) => e.candidate.name)],
         stored: markEvictionReload(poolOf(initMembers), START),
-        nowMs: START + INCUMBENT_EMERGENCY_RELOAD_COOLDOWN_MS + 1_000,
+        nowMs: START + INCUMBENT_EVICTION_RELOAD_COOLDOWN_MS + 1_000,
         livenessProbe: livenessOf(Object.fromEntries(initMembers.map((m) => [m, true]))),
         evidence,
+        probeQuality,
         protectedMembers: currentProtected
       })
 
-      // Tick 1：绝不淘汰受保护成员（含 TOCTOU 临时变活跃者）、绝不准入 BAD-B3
+      const syncPins = (): number => {
+        const all = membersOf(world).map(poolNodeNameOf)
+        const snaps: GroupPinSnapshot[] = CURSOR_DEDICATED_GROUP_NAMES.map((group) => ({
+          group,
+          fixed: groupPins[group],
+          all
+        }))
+        const moves = planCursorPoolPinDedup(snaps, () => true, evidence, {
+          isAvoided: (p) => {
+            const orig = originalNodeNameOf(p) ?? ''
+            return isFrequentDeadEvidence(evidence.get(orig), probeQuality.get(orig))
+          }
+        })
+        for (const m of moves) groupPins[m.group] = m.to
+        return moves.length
+      }
+
+      // Tick 1：绝不淘汰活跃受保护席位、绝不准入 GARBAGE-PROBE
       const protectedAtCommit = new Set(
         Object.values(groupPins).flatMap((p) => {
           const orig = originalNodeNameOf(p)
@@ -374,22 +424,10 @@ describe('Cursor stable pool 200-seed randomized property invariants', () => {
       for (const p of protectedAtCommit) {
         assert.ok(after1.includes(p), `protected member ${p} was evicted!`)
       }
-      assert.equal(after1.includes('BAD-B3'), false, 'degraded Bucket-3 leaked during convergence')
+      assert.equal(after1.includes('GARBAGE-PROBE'), false, 'poor-probe garbage leaked during convergence')
 
-      // Pin 无损迁移（UDP -> 新入池的空闲 TCP）
-      const snaps: GroupPinSnapshot[] = CURSOR_DEDICATED_GROUP_NAMES.map((group) => ({
-        group,
-        fixed: groupPins[group],
-        all: after1.map(poolNodeNameOf)
-      }))
-      const moves = planCursorPoolPinDedup(snaps, () => true, evidence, {
-        isUdp: (poolNode) => byName.get(originalNodeNameOf(poolNode) ?? '')?.transport === 'udp'
-      })
-      for (const m of moves) {
-        groupPins[m.group] = m.to
-      }
-
-      // Tick 2 & 3（1h 步进，无 TOCTOU 干扰）必须单调收敛至 <= 1 UDP 且 3/3 组全在互异 TCP 上
+      // Pin 疏散 + Tick 2/3 收敛至 0 劣化席位、3/3 互异健康组、0 震荡
+      syncPins()
       world.protectedMembers = () =>
         new Set<string>(
           Object.values(groupPins).flatMap((p) => {
@@ -398,39 +436,43 @@ describe('Cursor stable pool 200-seed randomized property invariants', () => {
           })
         )
       for (let tick = 0; tick < 2; tick += 1) {
-        world.nowMs += INCUMBENT_EMERGENCY_RELOAD_COOLDOWN_MS + 1_000
+        world.nowMs += INCUMBENT_EVICTION_RELOAD_COOLDOWN_MS + 1_000
         world.livenessProbe = livenessOf(Object.fromEntries(membersOf(world).map((m) => [m, true])))
         await run(world)
-        const s: GroupPinSnapshot[] = CURSOR_DEDICATED_GROUP_NAMES.map((group) => ({
-          group,
-          fixed: groupPins[group],
-          all: membersOf(world).map(poolNodeNameOf)
-        }))
-        for (const m of planCursorPoolPinDedup(s, () => true, evidence, {
-          isUdp: (poolNode) => byName.get(originalNodeNameOf(poolNode) ?? '')?.transport === 'udp'
-        })) {
-          groupPins[m.group] = m.to
-        }
+        syncPins()
       }
 
       const finalPool = membersOf(world)
-      const finalUdp = countUdpPoolMembers(finalPool.flatMap((n) => (byName.has(n) ? [byName.get(n)!] : [])))
-      assert.ok(finalUdp <= MAX_UDP_POOL_SEATS, `did not converge to <=1 UDP: got ${finalUdp}`)
+      assert.equal(finalPool.length, CURSOR_STABLE_POOL_SIZE)
+      for (const m of finalPool) {
+        assert.equal(
+          isFrequentDeadEvidence(evidence.get(m), probeQuality.get(m)),
+          false,
+          `degraded incumbent ${m} remained after convergence`
+        )
+      }
       assert.equal(new Set(Object.values(groupPins)).size, 3, '3/3 groups must occupy distinct seats')
       for (const pin of Object.values(groupPins)) {
-        assert.notEqual(
-          byName.get(originalNodeNameOf(pin) ?? '')?.transport,
-          'udp',
-          `group remained on UDP ${pin} despite >=5 TCP seats`
+        const orig = originalNodeNameOf(pin) ?? ''
+        assert.equal(
+          isFrequentDeadEvidence(evidence.get(orig), probeQuality.get(orig)),
+          false,
+          `group remained on degraded ${pin}`
         )
       }
 
-      // 验证 splitConfirmedRetirePlans 在随机并发跳过 UDP 退席时严守 UDP 上限
+      // 稳态二次检查：0 Pin 搬迁 + 0 重载（零震荡）
+      world.nowMs += INCUMBENT_EVICTION_RELOAD_COOLDOWN_MS + 1_000
+      world.livenessProbe = livenessOf(Object.fromEntries(finalPool.map((m) => [m, true])))
+      assert.equal(syncPins(), 0, 'steady state must have 0 pin moves')
+      assert.equal((await run(world)).changed, false, 'steady state must have 0 reloads')
+
+      // TOCTOU 二次复核：被保护目标绝不提交
       const split = splitConfirmedRetirePlans(
         [
           {
             target: {
-              name: udpEntries[0].candidate.name,
+              name: badEntries[0].candidate.name,
               reason: 'degraded',
               tier: 'bad',
               evictions24h: 2,
@@ -438,39 +480,14 @@ describe('Cursor stable pool 200-seed randomized property invariants', () => {
               clientDisconnects24h: 0,
               clientDisconnects72h: 0
             },
-            replacement: tcpEntries[0].candidate.name,
-            detail: 'tcp'
-          },
-          {
-            target: {
-              name: tcpEntries[1].candidate.name,
-              reason: 'degraded',
-              tier: 'bad',
-              evictions24h: 2,
-              evictions72h: 2,
-              clientDisconnects24h: 0,
-              clientDisconnects72h: 0
-            },
-            replacement: udpEntries[1].candidate.name,
-            detail: 'udp',
-            usedUdpFallback: true
+            replacement: cleanEntries[0].candidate.name,
+            detail: 'ok'
           }
         ],
-        new Set([udpEntries[0].candidate.name]),
-        {
-          state: poolOf([
-            udpEntries[0].candidate.name,
-            tcpEntries[1].candidate.name,
-            tcpEntries[2].candidate.name,
-            tcpEntries[3].candidate.name,
-            tcpEntries[4].candidate.name,
-            tcpEntries[0].candidate.name
-          ]),
-          candidateByName: byName
-        }
+        new Set([badEntries[0].candidate.name])
       )
       assert.deepEqual(split.confirmed, [])
-      assert.equal(split.deferred.some((d) => d.deferReason === 'udp-cap'), true)
+      assert.equal(split.deferred[0]?.deferReason, 'became-active')
     })
   })
 

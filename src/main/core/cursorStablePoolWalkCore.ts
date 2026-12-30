@@ -3,8 +3,8 @@
 // [POS] Cursor 稳定池候选准入遍历的纯逻辑：按序对候选执行双次 `api2.cursor.sh` 直连探测、稳态延迟红线校验与有效下载吞吐底线校验，
 //       超延迟红线归入 `deferred` 免吞吐探测，设施不可用时中止不归咎节点；由 `cursorStablePoolCore` 统一对外导出。
 
-/** 入池前对 api2.cursor.sh 连续直测成功的次数：过滤单次偶发连通或握手抖动的节点。 */
-export const CURSOR_POOL_ADMISSION_PROBES = 2
+/** 入池前对 api2.cursor.sh 连续直测成功的次数：3 次全过才准入，压低间歇性 20% 丢包抖动节点碰运气蒙混过关的概率。 */
+export const CURSOR_POOL_ADMISSION_PROBES = 3
 
 /** 常规补位对 api2.cursor.sh 直测的稳态延迟红线（ms）：按较快一次判定，放过首次冷握手抖动，拦住持续高延迟节点；兜底轮放宽。 */
 export const CURSOR_POOL_MAX_ADMISSION_DELAY_MS = 800

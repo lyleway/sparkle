@@ -1,5 +1,5 @@
 // [INPUT] cursorNodeEvidenceSchema::EvidenceLedger (POS: 节点稳定度台账的数据结构)
-// [OUTPUT] EvidenceTier · NodeEvidence · BAD_RECENT_DAYS · PROVEN_EVICTION_COOLDOWN_DAYS · EVICTION_FAILURE_WEIGHT · MIN_EVICTION_EVENTS_FOR_BAD · LOSS_WINDOW_24H_MS · BAD_LOSS_THRESHOLD_24H · BAD_LOSS_THRESHOLD_72H · BAD_OUTAGE_THRESHOLD_24H · BAD_OUTAGE_THRESHOLD_72H · SOLID_MAX_LOSSES_72H · EVICTION_RETENTION_MS · GOOD_MAX_FAILURE_RATE · SINGLE_FAILURE_BUCKET2_MAX_RATE · hasActiveBurstBan · isOutageDegradedEvidence · scoreNodeEvidence · isSolidEvidence · isHealthyReplacementEvidence · rankByEvidence · sortByEvidence
+// [OUTPUT] EvidenceTier · NodeEvidence · BAD_RECENT_DAYS · PROVEN_EVICTION_COOLDOWN_DAYS · EVICTION_FAILURE_WEIGHT · MIN_EVICTION_EVENTS_FOR_BAD · BAD_HIGH_RISK_LOWER_BOUND · BAD_SMALL_SAMPLE_MIN_ATTEMPTS · BAD_EXTREME_RATE_MIN_ATTEMPTS · BAD_EXTREME_FAILURE_RATE · MAX_HEALTHY_HEAD_TIMEOUTS_72H · VERIFIED_ZERO_LOSS_MIN_ATTEMPTS · VERIFIED_ZERO_LOSS_MAX_UPPER_BOUND · LOSS_WINDOW_24H_MS · BAD_LOSS_THRESHOLD_24H · BAD_LOSS_THRESHOLD_72H · BAD_OUTAGE_THRESHOLD_24H · BAD_OUTAGE_THRESHOLD_72H · SOLID_MAX_LOSSES_72H · EVICTION_RETENTION_MS · GOOD_MAX_FAILURE_RATE · SINGLE_FAILURE_BUCKET2_MAX_RATE · hasActiveBurstBan · isOutageDegradedEvidence · scoreNodeEvidence · isSolidEvidence · isHealthyReplacementEvidence · rankByEvidence · sortByEvidence
 // [POS] 节点稳定度台账的双尺度评分与排序纯逻辑：
 //       1) 长期口碑：把经真实业务故障佐证的强换按等效失败权重并入半衰期 7 天加权 95% Wilson 区间连续排序（有分母、无悬崖、消除暴露偏差，准稳健档附带近 72h 真实损失 ≤ 1 次且零宕机波段）；
 //       2) 统一熔断与足额冷静期：业务实损（真实故障强切 + 孤立真实断连）与全系统代理宕机波段（传输层大面积崩溃 + 稳定池 3 轮探活连死踢出）各自独立判级绝不跨维相加——
@@ -29,6 +29,23 @@ export const EVICTION_FAILURE_WEIGHT = 10
 
 /** 强换维度硬判 `bad` 至少需要的独立强换次数（自带 5 分钟去重，防止单次偶发事故里的拨号失败 + 强换叠加把新节点一击禁赛）。 */
 export const MIN_EVICTION_EVENTS_FOR_BAD = 2
+
+/** 高危速判 `bad` 的 95% Wilson 下界红线（3%）：发生真实强切且伴随故障事件使下界 ≥ 3% 时立刻判 `bad` 清退（防 12%–45% 差节点赖在池里）。 */
+export const BAD_HIGH_RISK_LOWER_BOUND = 0.03
+
+/** 小样本全败速判 `bad` 的最低尝试数（≥ 3 次全失败且零成功路由，直接禁入）。 */
+export const BAD_SMALL_SAMPLE_MIN_ATTEMPTS = 3
+
+/** 极端高失败率速判 `bad` 的样本与失败率门槛（≥ 10 次暴露且加权失败率 ≥ 15% 且 ≥ 2 次独立故障事件）。 */
+export const BAD_EXTREME_RATE_MIN_ATTEMPTS = 10
+export const BAD_EXTREME_FAILURE_RATE = 0.15
+
+/** 近 72 小时内核体检超时（`failed to get the second response`）允许保留在健康候选档的上限；超过即降入 Bucket 3 禁入健康档。 */
+export const MAX_HEALTHY_HEAD_TIMEOUTS_72H = 3
+
+/** 实战零实损劳模升入 Bucket 1 的最低暴露与上界门槛（≥200 次路由、72h 零实损零宕机、上界 ≤ 1%），优先于未测盲抽节点。 */
+export const VERIFIED_ZERO_LOSS_MIN_ATTEMPTS = 200
+export const VERIFIED_ZERO_LOSS_MAX_UPPER_BOUND = 0.01
 
 /** 滚动 24 小时高频真实损失统计窗。 */
 export const LOSS_WINDOW_24H_MS = DAY_MS
@@ -79,6 +96,8 @@ export interface NodeEvidence {
   readonly outages24h?: number
   /** 滚动 72 小时内全系统代理传输层宕机波段或稳定池 3 轮探活死亡踢出次数。 */
   readonly outages72h?: number
+  /** 滚动 72 小时内 mihomo 内核体检超时（`failed to get the second response`）去重次数。 */
+  readonly headTimeouts72h?: number
   /** 仅当全系统代理传输层宕机维度本身触发 `bad`（24h 频发冷静期或 72h ≥ 3 次）时置 true，供非 Cursor 分组精准共享绕行，避免与纯 Cursor 长流实损串台。 */
   readonly outageBad?: boolean
 }
@@ -174,6 +193,9 @@ export function hasActiveBurstBan(
 }
 
 function classify(
+  ok: number,
+  attempts: number,
+  failureRate: number,
   rawDialEvents: number,
   rawEvictionEvents: number,
   lower: number,
@@ -183,24 +205,40 @@ function classify(
   businessBurstBanned: boolean,
   losses72h: number,
   outageBurstBanned: boolean,
-  outages72h: number
+  outages72h: number,
+  headTimeouts72h: number
 ): EvidenceTier {
   // 业务实损与传输层宕机波段各自独立触发阈值，绝不跨维相加防同事故双记；
-  // 任一维度命中 24h 频发冷静期、72h ≥ 3 次，或统计学 95% 置信度确认劣于 0.5% 一律硬判 bad。
+  // 任一维度命中 24h 频发冷静期、72h ≥ 3 次、常规 95% 置信度确认劣于 0.5%，
+  // 或出现真实强切+高危下界 ≥ 3%、小样本全败（≥3 次零成功）、极端高失败率（≥15%）一律硬判 bad。
+  const totalFailureEvents = rawDialEvents + rawEvictionEvents
   const meetsBadEventCount =
     rawEvictionEvents >= MIN_EVICTION_EVENTS_FOR_BAD || rawDialEvents >= MIN_FAILURES_FOR_BAD
+  const highRiskEvicted =
+    rawEvictionEvents >= 1 && totalFailureEvents >= 2 && lower >= BAD_HIGH_RISK_LOWER_BOUND
+  const smallSampleAllFailed =
+    ok === 0 && attempts >= BAD_SMALL_SAMPLE_MIN_ATTEMPTS && totalFailureEvents >= 1
+  const extremeFailureRate =
+    attempts >= BAD_EXTREME_RATE_MIN_ATTEMPTS &&
+    failureRate >= BAD_EXTREME_FAILURE_RATE &&
+    totalFailureEvents >= 2
   if (
     businessBurstBanned ||
     losses72h >= BAD_LOSS_THRESHOLD_72H ||
     outageBurstBanned ||
     outages72h >= BAD_OUTAGE_THRESHOLD_72H ||
-    (hasRecentFailure && meetsBadEventCount && lower >= BAD_MIN_FAILURE_RATE)
+    (hasRecentFailure &&
+      ((meetsBadEventCount && lower >= BAD_MIN_FAILURE_RATE) ||
+        highRiskEvicted ||
+        smallSampleAllFailed ||
+        extremeFailureRate))
   ) {
     return 'bad'
   }
   return !hasRecentEviction7d &&
     losses72h === 0 &&
     outages72h === 0 &&
+    headTimeouts72h === 0 &&
     upper <= PROVEN_MAX_FAILURE_RATE
     ? 'proven'
     : 'unknown'
@@ -244,7 +282,8 @@ export function scoreNodeEvidence(
     ...routed.keys(),
     ...Object.keys(ledger.poolEvictions),
     ...Object.keys(ledger.clientDisconnects),
-    ...Object.keys(ledger.outageEpisodes)
+    ...Object.keys(ledger.outageEpisodes),
+    ...Object.keys(ledger.headTimeouts ?? {})
   ])
   const scores = new Map<string, NodeEvidence>()
   for (const node of allNodes) {
@@ -273,6 +312,11 @@ export function scoreNodeEvidence(
     )
     const outages24h = countRecentTimestamps(outageTimestamps, nowMs, LOSS_WINDOW_24H_MS)
     const outages72h = countRecentTimestamps(outageTimestamps, nowMs, EVICTION_RETENTION_MS)
+    const headTimeouts72h = countRecentTimestamps(
+      ledger.headTimeouts?.[node],
+      nowMs,
+      EVICTION_RETENTION_MS
+    )
     const losses72h = evictions72h + clientDisconnects72h
     const businessTimestamps =
       poolEvictionTimestamps || disconnectTimestamps
@@ -284,7 +328,8 @@ export function scoreNodeEvidence(
       attempts <= 0 &&
       !businessBurstBanned &&
       losses72h < BAD_LOSS_THRESHOLD_72H &&
-      outages72h <= 0
+      outages72h <= 0 &&
+      headTimeouts72h <= 0
     ) {
       continue
     }
@@ -293,6 +338,9 @@ export function scoreNodeEvidence(
     const [lower, upperBound] = wilsonInterval(effectiveBad, attempts)
     scores.set(node, {
       tier: classify(
+        ok,
+        attempts,
+        failureRate,
         dialCount,
         evictCount,
         lower,
@@ -302,7 +350,8 @@ export function scoreNodeEvidence(
         businessBurstBanned,
         losses72h,
         outageBurstBanned,
-        outages72h
+        outages72h,
+        headTimeouts72h
       ),
       failureRate,
       upperBound,
@@ -314,6 +363,7 @@ export function scoreNodeEvidence(
       clientDisconnects72h,
       outages24h,
       outages72h,
+      ...(headTimeouts72h > 0 ? { headTimeouts72h } : {}),
       ...(outageBad ? { outageBad: true } : {})
     })
   }
@@ -329,15 +379,19 @@ interface RankedEntry {
   readonly upperBound: number
 }
 
-/** 是否属于准稳健档（Bucket 1）：非 `bad`、Wilson 95% 上界 ≤ `GOOD_MAX_FAILURE_RATE`、近 72h 真实损失 ≤ 1 次且零宕机波段。 */
+/** 是否属于准稳健档（Bucket 1）：非 `bad`、零宕机波段、近 72h 体检超时 ≤ 1，且满足常规上界 ≤ 0.5%（实损 ≤ 1）或 ≥ 200 次实战零实损且上界 ≤ 1%。 */
 export function isSolidEvidence(ev: NodeEvidence | undefined): boolean {
-  const losses72h = (ev?.evictions72h ?? 0) + (ev?.clientDisconnects72h ?? 0)
+  if (!ev || ev.tier === 'bad' || (ev.outages72h ?? 0) > 0 || (ev.headTimeouts72h ?? 0) > 1) {
+    return false
+  }
+  const losses72h = (ev.evictions72h ?? 0) + (ev.clientDisconnects72h ?? 0)
+  if (ev.upperBound <= GOOD_MAX_FAILURE_RATE && losses72h <= SOLID_MAX_LOSSES_72H) {
+    return true
+  }
   return (
-    ev !== undefined &&
-    ev.tier !== 'bad' &&
-    ev.upperBound <= GOOD_MAX_FAILURE_RATE &&
-    losses72h <= SOLID_MAX_LOSSES_72H &&
-    (ev.outages72h ?? 0) === 0
+    ev.attempts >= VERIFIED_ZERO_LOSS_MIN_ATTEMPTS &&
+    losses72h === 0 &&
+    ev.upperBound <= VERIFIED_ZERO_LOSS_MAX_UPPER_BOUND
   )
 }
 
@@ -348,7 +402,7 @@ function stabilityBucket(ev: NodeEvidence | undefined): number {
   if (ev.tier === 'proven') {
     return 0
   }
-  if ((ev.outages72h ?? 0) > 0) {
+  if ((ev.outages72h ?? 0) > 0 || (ev.headTimeouts72h ?? 0) > MAX_HEALTHY_HEAD_TIMEOUTS_72H) {
     return 3
   }
   if (isSolidEvidence(ev)) {

@@ -84,11 +84,15 @@ export {
 } from './cursorNodeEvidenceSchema'
 
 export {
+  BAD_HIGH_RISK_LOWER_BOUND,
+  BAD_EXTREME_FAILURE_RATE,
+  BAD_EXTREME_RATE_MIN_ATTEMPTS,
   BAD_LOSS_THRESHOLD_24H,
   BAD_LOSS_THRESHOLD_72H,
   BAD_OUTAGE_THRESHOLD_24H,
   BAD_OUTAGE_THRESHOLD_72H,
   BAD_RECENT_DAYS,
+  BAD_SMALL_SAMPLE_MIN_ATTEMPTS,
   EVICTION_FAILURE_WEIGHT,
   EVICTION_RETENTION_MS,
   GOOD_MAX_FAILURE_RATE,
@@ -97,6 +101,7 @@ export {
   isOutageDegradedEvidence,
   isSolidEvidence,
   LOSS_WINDOW_24H_MS,
+  MAX_HEALTHY_HEAD_TIMEOUTS_72H,
   MIN_EVICTION_EVENTS_FOR_BAD,
   PROVEN_EVICTION_COOLDOWN_DAYS,
   rankByEvidence,
@@ -104,12 +109,15 @@ export {
   SINGLE_FAILURE_BUCKET2_MAX_RATE,
   SOLID_MAX_LOSSES_72H,
   sortByEvidence,
+  VERIFIED_ZERO_LOSS_MAX_UPPER_BOUND,
+  VERIFIED_ZERO_LOSS_MIN_ATTEMPTS,
   type EvidenceTier,
   type NodeEvidence
 } from './cursorNodeEvidenceScore'
 
 const DAY_MS = 24 * 60 * 60_000
 const FAILURE_DEDUPE_MS = 30_000
+const HEAD_TIMEOUT_DEDUPE_MS = 5 * 60_000
 const STARTUP_GRACE_MS = 60_000
 const RETENTION_DAYS = 21
 const FAILURE_MEMORY_PRUNE_SIZE = 128
@@ -370,6 +378,15 @@ export function recordCursorLogEvent(
     return
   }
 
+  if (event.kind === 'head-timeout') {
+    const leaf = originalNodeNameOf(event.node) ?? event.node
+    const list = (ledger.headTimeouts[leaf] ??= [])
+    if (!list.some((prev) => Math.abs(event.atMs - prev) < HEAD_TIMEOUT_DEDUPE_MS)) {
+      list.push(event.atMs)
+    }
+    return
+  }
+
   if (event.kind === 'client-disconnect') {
     if (isUncoveredColdDisconnect(ledger.lastRoute, ledger.routeHistory, event.atMs, event.group, event.bornAtMs, window.coreCoverageSpans)) {
       return
@@ -449,6 +466,16 @@ export function pruneEvidenceLedger(ledger: EvidenceLedger, nowMs: number): void
   }
   pruneEvictionState(ledger, nowMs, EVICTION_RETENTION_MS, FUTURE_TOLERANCE_MS)
   pruneClientDisconnects(ledger, nowMs, EVICTION_RETENTION_MS, FUTURE_TOLERANCE_MS)
+  const headFloor = nowMs - EVICTION_RETENTION_MS
+  const headCeiling = nowMs + FUTURE_TOLERANCE_MS
+  for (const [node, list] of Object.entries(ledger.headTimeouts)) {
+    const kept = list.filter((atMs) => atMs >= headFloor && atMs <= headCeiling)
+    if (kept.length > 0) {
+      ledger.headTimeouts[node] = kept
+    } else {
+      delete ledger.headTimeouts[node]
+    }
+  }
   pruneExpiredRouteGrace(ledger.lastRoute, nowMs)
   pruneRouteHistory(ledger.routeHistory, nowMs, EVICTION_RETENTION_MS, FUTURE_TOLERANCE_MS)
   const minBucket = Math.floor((nowMs - FAILURE_DEDUPE_MS * 2) / FAILURE_DEDUPE_MS)

@@ -1,35 +1,31 @@
 // [INPUT] cursorNodeEvidenceCore::NodeEvidence (POS: 节点稳定度台账的评分与排序纯逻辑) ·
 //         cursorStablePoolAdmit::AdmissionContext (POS: 单列表分批准入与熔断探测上下文) ·
-//         cursorStablePoolCore::CURSOR_STABLE_POOL_SIZE/MAX_UDP_POOL_SEATS/PoolCandidate/PoolCatalogEntry/PoolLiveness/PoolWalkOutcome (POS: Cursor 稳定池的纯逻辑) ·
-//         cursorStablePoolPolicy::collectDnsPrefetchNames/hasEligibleNonUdpReplacement/partitionCandidatesByTier (POS: Cursor 稳定池全局唯一的候选分层与 TCP 优先策略真源) ·
-//         cursorStablePoolRetireCore (POS: 在位劣化安全淘汰与超标 UDP 受控收敛纯决策) ·
+//         cursorStablePoolCore::CURSOR_STABLE_POOL_SIZE/PoolCandidate/PoolCatalogEntry/PoolLiveness/PoolWalkOutcome (POS: Cursor 稳定池的纯逻辑) ·
+//         cursorStablePoolPolicy::collectDnsPrefetchNames/partitionCandidatesByTier (POS: Cursor 稳定池全局唯一的纯质量优先分层策略真源) ·
+//         cursorStablePoolRetireCore (POS: 在位劣化安全淘汰纯决策) ·
 //         cursorStablePoolState (POS: Cursor 稳定池的持久状态与纯转移) ·
-//         cursorStablePoolTieredAdmit::admitSeatByTier/fillSeats (POS: 全局唯一四档单调准入与空席补位编排)
+//         cursorStablePoolTieredAdmit::admitSeatByTier/fillSeats (POS: 全局唯一纯质量优先准入与空席补位编排) ·
+//         proxyProbeQualityCore::ProbeQualitySummary (POS: 节点实时探活历史质量判定)
 // [OUTPUT] INCUMBENT_EVICTION_RELOAD_COOLDOWN_MS · INCUMBENT_EMERGENCY_RELOAD_COOLDOWN_MS · INCUMBENT_HEALTHY_SEAT_FLOOR · PoolCatalog · PoolLivenessProbe · PoolPorts · PoolRuntimeMemory · MaintenanceOutcome · INITIAL_POOL_MEMORY · maintainCursorStablePool
-// [POS] Cursor 稳定池的维护编排：刷新稳定度台账 → 对账订阅与成员 → 记存活 → 经全局唯一四档单调策略（`cursorStablePoolPolicy` + `cursorStablePoolTieredAdmit`）补位至 6 席（TCP 严先于 UDP、真实 IP 去重、非空池拒收劣化 Bucket 3）→
-//       带三道安全闸门（在位选路双复核 + 常规 6h / 健康不足 4 席或存在可收敛超标 UDP 时 1h 冷却整批替换 + 复用同一四档单调准入入口 `admitSeatByTier` 并复核并发 UDP 单调性）的在位劣化淘汰与超标 UDP 受控收敛；成员集合变化时落盘并让内核采用新配置。
+// [POS] Cursor 稳定池的维护编排（协议无关、质量唯一准绳）：刷新稳定度台账与实时探活质量 → 对账订阅与成员 → 记存活 →
+//       经全局唯一质量优先分层策略（`cursorStablePoolPolicy` + `cursorStablePoolTieredAdmit`）补位至 6 席（垃圾节点禁入、真实 IP 去重、非空池拒收劣化候选）→
+//       带三道安全闸门（在位选路双复核 + 常规 6h / 健康不足 4 席时 1h 冷却整批替换 + 复用同一准入入口 `admitSeatByTier`）的在位劣化安全淘汰；成员集合变化时落盘并让内核采用新配置。
 // 探测、订阅读取、DNS 解析、控制器与时钟全部由端口注入，本模块不碰 IO，行为可以脱离 mihomo 直接测试。
 
 import type { NodeEvidence } from './cursorNodeEvidenceCore'
 import type { AdmissionContext } from './cursorStablePoolAdmit'
 import {
   CURSOR_STABLE_POOL_SIZE,
-  MAX_UDP_POOL_SEATS,
   type PoolCandidate,
   type PoolCatalogEntry,
   type PoolLiveness,
   type PoolWalkOutcome
 } from './cursorStablePoolCore'
-import {
-  collectDnsPrefetchNames,
-  hasEligibleNonUdpReplacement,
-  partitionCandidatesByTier
-} from './cursorStablePoolPolicy'
+import { collectDnsPrefetchNames, partitionCandidatesByTier } from './cursorStablePoolPolicy'
 import {
   applyConfirmedRetires,
   applyResolvedDomainsToMap,
   canAttemptIncumbentRetire,
-  countExcessUdpMembers,
   countHealthyPoolMembers,
   formatFrequentDeadDetail,
   INCUMBENT_HEALTHY_SEAT_FLOOR,
@@ -50,6 +46,7 @@ import {
   type PoolState
 } from './cursorStablePoolState'
 import { admitSeatByTier, fillSeats } from './cursorStablePoolTieredAdmit'
+import type { ProbeQualitySummary } from './proxyProbeQualityCore'
 
 export {
   INCUMBENT_EMERGENCY_RELOAD_COOLDOWN_MS,
@@ -70,8 +67,10 @@ export type PoolLivenessProbe =
 export interface PoolPorts {
   now: () => number
   loadCatalog: () => Promise<PoolCatalog | undefined>
-  /** 可选：每轮维护刷新一次稳定度台账（供排序与 24h 频死淘汰共用，避免同轮重复扫盘）。 */
+  /** 可选：每轮维护刷新一次稳定度台账（供排序与在位劣化淘汰共用，避免同轮重复扫盘）。 */
   loadEvidence?: () => Promise<ReadonlyMap<string, NodeEvidence>>
+  /** 可选：每轮维护读取一次内核 provider + 池副本的近期探活历史质量（垃圾节点禁入与在位滑坡踢出共用）。 */
+  loadProbeQuality?: (profileId: string) => Promise<ReadonlyMap<string, ProbeQualitySummary>>
   rankCandidates: (
     catalog: PoolCatalog,
     evidence?: ReadonlyMap<string, NodeEvidence>,
@@ -116,6 +115,7 @@ interface RunContext {
   readonly catalog: PoolCatalog
   readonly byName: ReadonlyMap<string, PoolCatalogEntry>
   readonly evidence: ReadonlyMap<string, NodeEvidence> | undefined
+  readonly probeQuality: ReadonlyMap<string, ProbeQualitySummary> | undefined
   readonly resolvedCandidates: Map<string, PoolCandidate>
   rankedCache: readonly PoolCandidate[] | undefined
 }
@@ -145,14 +145,6 @@ const memberCandidates = (context: RunContext, state: PoolState): PoolCandidate[
     const candidate = candidateOf(context, member.name)
     return candidate ? [candidate] : []
   })
-
-const buildCandidateMap = (context: RunContext): Map<string, PoolCandidate> => {
-  const map = new Map<string, PoolCandidate>()
-  for (const [name, entry] of context.byName) {
-    map.set(name, context.resolvedCandidates.get(name) ?? entry.candidate)
-  }
-  return map
-}
 
 async function ensureRankedWithDomains(
   context: RunContext,
@@ -192,6 +184,7 @@ function admissionContextOf(context: RunContext): AdmissionContext {
     profileId: context.catalog.profileId,
     now: () => context.ports.now(),
     ...(context.evidence ? { evidence: context.evidence } : {}),
+    ...(context.probeQuality ? { probeQuality: context.probeQuality } : {}),
     memberCandidates: (state) => memberCandidates(context, state),
     candidateOf: (name) => candidateOf(context, name),
     ...(checkCircuit
@@ -234,7 +227,7 @@ async function readProtectedSet(ports: PoolPorts): Promise<ReadonlySet<string> |
     : new Set<string>()
 }
 
-/** 在位劣化安全淘汰与超标 UDP 受控收敛：常规 6h 冷却、健康不足 4 席或存在可收敛超标 UDP 时 1h 冷却，冷却一到复用全局唯一四档策略整批替换。 */
+/** 在位劣化安全淘汰：常规 6h 冷却、健康不足 4 席时 1h 冷却，冷却一到复用全局唯一质量优先分层策略整批替换。 */
 async function retireFrequentDeadIncumbent(
   context: RunContext,
   state: PoolState,
@@ -242,48 +235,25 @@ async function retireFrequentDeadIncumbent(
 ): Promise<PoolState> {
   const { ports } = context
   const evidence = context.evidence ?? new Map<string, NodeEvidence>()
+  const probeQuality = context.probeQuality
   const nowMs = ports.now()
-  const candidateMap = buildCandidateMap(context)
-  const admitCtx = admissionContextOf(context)
-  const excessUdp = countExcessUdpMembers(state, candidateMap)
-  const staticEligibleOpts = admitCtx.isHostCircuitOpen
-    ? { isHostCircuitOpen: admitCtx.isHostCircuitOpen }
-    : undefined
   if (
     !liveness ||
-    (evidence.size === 0 && excessUdp === 0) ||
-    !canAttemptIncumbentRetire(state, evidence, nowMs, candidateMap, staticEligibleOpts)
+    (evidence.size === 0 && (!probeQuality || probeQuality.size === 0)) ||
+    !canAttemptIncumbentRetire(state, evidence, nowMs, probeQuality)
   ) {
     return state
   }
   const protectedMembers = await readProtectedSet(ports)
-  const rawTargets = protectedMembers
-    ? selectRetireTargets(
-        state,
-        liveness,
-        evidence,
-        protectedMembers,
-        nowMs,
-        candidateMap,
-        staticEligibleOpts
-      )
+  const targets = protectedMembers
+    ? selectRetireTargets(state, liveness, evidence, protectedMembers, nowMs, probeQuality)
     : []
-  if (rawTargets.length === 0) {
-    return state
-  }
-  const allRanked = await ensureRankedWithDomains(context, removeMembers(state, [rawTargets[0].name]))
-  const rankedEligibleOpts = {
-    eligibleNames: new Set(allRanked.map((candidate) => candidate.name)),
-    ...(admitCtx.isHostCircuitOpen ? { isHostCircuitOpen: admitCtx.isHostCircuitOpen } : {})
-  }
-  const hasLiveNonUdp = hasEligibleNonUdpReplacement(state, evidence, candidateMap, rankedEligibleOpts)
-  const targets = hasLiveNonUdp
-    ? rawTargets
-    : rawTargets.filter((target) => target.reason !== 'excess-udp')
   if (targets.length === 0) {
     return state
   }
-  const tiers = partitionCandidatesByTier(allRanked, evidence)
+  const allRanked = await ensureRankedWithDomains(context, removeMembers(state, [targets[0].name]))
+  const tiers = partitionCandidatesByTier(allRanked, evidence, probeQuality)
+  const admitCtx = admissionContextOf(context)
   const rejected = new Set<string>()
   const deferred = new Map<string, number>()
   const excluded = new Set(targets.map((item) => item.name))
@@ -293,14 +263,11 @@ async function retireFrequentDeadIncumbent(
     const withoutTarget = removeMembers(probeState, [target.name])
     const step = await admitSeatByTier(admitCtx, withoutTarget, tiers, excluded, rejected, deferred, {
       logAdmission: false,
-      allowUdp: target.reason !== 'excess-udp',
-      allowUdpFallback: target.reason !== 'excess-udp',
       allowDegradedOnEmpty: false
     })
     if (step.kind !== 'admitted') {
-      const label = target.reason === 'excess-udp' ? 'excess UDP' : 'degraded'
       await ports.log(
-        `deferred retiring ${label} member ${target.name} (${formatFrequentDeadDetail(target)}): no qualified replacement`
+        `deferred retiring degraded member ${target.name} (${formatFrequentDeadDetail(target)}): no qualified replacement`
       )
       continue
     }
@@ -309,8 +276,7 @@ async function retireFrequentDeadIncumbent(
     planned.push({
       target,
       replacement: step.node,
-      detail: step.detail,
-      ...(step.usedUdpFallback ? { usedUdpFallback: true } : {})
+      detail: step.detail
     })
   }
   if (planned.length === 0) {
@@ -318,30 +284,20 @@ async function retireFrequentDeadIncumbent(
   }
   const { confirmed, deferred: activeDeferred } = splitConfirmedRetirePlans(
     planned,
-    await readProtectedSet(ports),
-    { state, candidateByName: candidateMap }
+    await readProtectedSet(ports)
   )
   for (const item of activeDeferred) {
-    const label = item.target.reason === 'excess-udp' ? 'excess UDP' : 'degraded'
-    const reasonText =
-      item.deferReason === 'udp-cap'
-        ? `skipped to respect max UDP seats (${MAX_UDP_POOL_SEATS})`
-        : 'became active during replacement probe'
-    await ports.log(`deferred retiring ${label} member ${item.target.name}: ${reasonText}`)
+    await ports.log(
+      `deferred retiring degraded member ${item.target.name}: became active during replacement probe`
+    )
   }
   if (confirmed.length === 0) {
     return state
   }
   for (const item of confirmed) {
-    if (item.target.reason === 'excess-udp') {
-      await ports.log(
-        `retired excess UDP member ${item.target.name} (max_udp=${MAX_UDP_POOL_SEATS}, ${formatFrequentDeadDetail(item.target)}), replaced with ${item.replacement} (${item.detail})`
-      )
-    } else {
-      await ports.log(
-        `retired degraded member ${item.target.name} (${formatFrequentDeadDetail(item.target)}), replaced with ${item.replacement} (${item.detail})`
-      )
-    }
+    await ports.log(
+      `retired degraded member ${item.target.name} (${formatFrequentDeadDetail(item.target)}), replaced with ${item.replacement} (${item.detail})`
+    )
   }
   return applyConfirmedRetires(state, confirmed, nowMs)
 }
@@ -374,6 +330,9 @@ export async function maintainCursorStablePool(
   const evidence = ports.loadEvidence
     ? await ports.loadEvidence().catch(() => undefined)
     : undefined
+  const probeQuality = ports.loadProbeQuality
+    ? await ports.loadProbeQuality(catalog.profileId).catch(() => undefined)
+    : undefined
 
   const stored = await ports.loadState()
   const initial =
@@ -385,6 +344,7 @@ export async function maintainCursorStablePool(
     catalog,
     byName: new Map(catalog.entries.map((entry) => [entry.candidate.name, entry])),
     evidence,
+    probeQuality,
     resolvedCandidates: new Map(),
     rankedCache: undefined
   }
@@ -397,13 +357,10 @@ export async function maintainCursorStablePool(
   const filled = await fillSeats(admissionContextOf(context), state, memory.fillRetryAtMs)
   state = filled.state
   const hasHealthyShortfall = (current: PoolState): boolean =>
-    evidence !== undefined &&
-    countHealthyPoolMembers(current, evidence) < INCUMBENT_HEALTHY_SEAT_FLOOR
-  const hasExcessUdp = (current: PoolState): boolean =>
-    countExcessUdpMembers(current, buildCandidateMap(context)) > 0
-  if (sameMembers(initial, state) || hasHealthyShortfall(state) || hasExcessUdp(state)) {
-    state = await retireFrequentDeadIncumbent(context, state, liveness)
-  }
+    (evidence !== undefined || probeQuality !== undefined) &&
+    countHealthyPoolMembers(current, evidence ?? new Map(), probeQuality) <
+      INCUMBENT_HEALTHY_SEAT_FLOOR
+  state = await retireFrequentDeadIncumbent(context, state, liveness)
   state = preserveMemberSlots(initial.members, state)
 
   const changed = !sameMembers(initial, state)

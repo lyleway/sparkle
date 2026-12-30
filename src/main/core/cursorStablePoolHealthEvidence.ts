@@ -3,8 +3,9 @@
 //         cursorProxyGroup::CursorDedicatedGroupName (POS: Sparkle 分组命名类型) ·
 //         cursorStablePoolCore::originalNodeNameOf (POS: Cursor 稳定池原名剥离) ·
 //         cursorStablePoolHealthCore::CursorPoolHealthTracker (POS: Cursor 稳定池单组状态追踪器) ·
-//         cursorStablePoolRetireCore::isFrequentDeadEvidence (POS: 节点稳定度确凿劣化判定单一事实源)
-// [OUTPUT] EVICTION_REFRESH_DELAY_MS · DIAG_EXONERATION_REFRESH_DELAY_MS · warmCursorEvidenceCache · getCursorEvidenceMap · getCachedGroupLastSwitchAtMs · isCursorNodeEvidenceDegraded · collectDegradedOriginalNames · registerCursorEvidenceRefreshListener · cancelPostFailoverEvidenceRefresh · schedulePostFailoverEvidenceRefresh · scheduleDiagExonerationEvidenceRefresh · buildCursorPoolStatus
+//         cursorStablePoolRetireCore::isFrequentDeadEvidence (POS: 节点稳定度确凿劣化判定单一事实源) ·
+//         proxyProbeQualityCore::ProbeQualitySummary (POS: 节点实时探活历史质量判定)
+// [OUTPUT] EVICTION_REFRESH_DELAY_MS · DIAG_EXONERATION_REFRESH_DELAY_MS · warmCursorEvidenceCache · getCursorEvidenceMap · getCachedGroupLastSwitchAtMs · setCachedPoolProbeQuality · getCachedPoolProbeQuality · isCursorNodeEvidenceDegraded · collectDegradedOriginalNames · registerCursorEvidenceRefreshListener · cancelPostFailoverEvidenceRefresh · schedulePostFailoverEvidenceRefresh · scheduleDiagExonerationEvidenceRefresh · buildCursorPoolStatus
 // [POS] Cursor 稳定池运行时的离线台账只读视图、启动缓存预热与切换/免责后去抖补刷辅助（稳态零写盘零定时器）：
 //       与 `cursorStablePoolHealthRuntime` 协作，把启动 JSON 预热、切换后 65 秒证据补刷、孤立断流免责后 2 秒即时补刷与代理页零磁盘读快照从主切换执行器中解耦。
 
@@ -23,6 +24,7 @@ import type { CursorDedicatedGroupName } from './cursorProxyGroup'
 import { originalNodeNameOf } from './cursorStablePoolCore'
 import type { CursorPoolHealthTracker } from './cursorStablePoolHealthCore'
 import { isFrequentDeadEvidence } from './cursorStablePoolRetireCore'
+import type { ProbeQualitySummary } from './proxyProbeQualityCore'
 
 /** failover 后跨过 60 秒后验佐证窗再增量补刷一次台账（+5 秒日志落盘余量），把实损感知盲窗从 30 分钟压到 65 秒。 */
 export const EVICTION_REFRESH_DELAY_MS = EVICTION_CORROBORATION_WINDOW_MS + 5_000
@@ -34,6 +36,19 @@ let postFailoverRefreshTimer: NodeJS.Timeout | undefined
 let postFailoverRefreshDueAtMs = 0
 let pendingFollowUpDelayMs: number | undefined
 let evidenceRefreshListener: (() => void) | undefined
+let cachedProbeQuality: ReadonlyMap<string, ProbeQualitySummary> = new Map()
+
+/** 更新主进程内存中的实时探活质量快照，供 Pin 疏散与故障切换 O(1) 同步避让滑坡席位。 */
+export function setCachedPoolProbeQuality(
+  quality: ReadonlyMap<string, ProbeQualitySummary>
+): void {
+  cachedProbeQuality = quality
+}
+
+/** 读取主进程内存中最新缓存的节点探活质量快照（零磁盘 IO）。 */
+export function getCachedPoolProbeQuality(): ReadonlyMap<string, ProbeQualitySummary> {
+  return cachedProbeQuality
+}
 
 function mergeFollowUpDelay(current: number | undefined, next: number): number {
   return current === undefined ? next : Math.min(current, next)
@@ -53,7 +68,7 @@ export function getCursorEvidenceMap(
   return getCachedCursorNodeEvidence(nowMs)
 }
 
-/** 查询池节点在离线稳定度台账中是否已确凿劣化（纯内存 O(1) 读，供三组防撞协调跳过待淘汰坏席位）。 */
+/** 查询池节点在离线稳定度台账或实时探活质量中是否已确凿劣化（纯内存 O(1) 读，供三组防撞协调跳过待淘汰坏席位）。 */
 export function isCursorNodeEvidenceDegraded(
   poolNode: string,
   nowMs: number = Date.now()
@@ -62,15 +77,20 @@ export function isCursorNodeEvidenceDegraded(
   if (!originalName) {
     return false
   }
-  return isFrequentDeadEvidence(getCachedCursorNodeEvidence(nowMs).get(originalName))
+  return isFrequentDeadEvidence(
+    getCachedCursorNodeEvidence(nowMs).get(originalName),
+    cachedProbeQuality.get(originalName)
+  )
 }
 
 export function collectDegradedOriginalNames(
-  evidence: ReadonlyMap<string, NodeEvidence>
+  evidence: ReadonlyMap<string, NodeEvidence>,
+  probeQuality: ReadonlyMap<string, ProbeQualitySummary> = cachedProbeQuality
 ): ReadonlySet<string> {
   const degraded = new Set<string>()
-  for (const [name, ev] of evidence) {
-    if (isFrequentDeadEvidence(ev)) {
+  const names = new Set<string>([...evidence.keys(), ...probeQuality.keys()])
+  for (const name of names) {
+    if (isFrequentDeadEvidence(evidence.get(name), probeQuality.get(name))) {
       degraded.add(name)
     }
   }

@@ -3,8 +3,9 @@
 //         cursorStablePoolDns::resolvePoolServerDomains (POS: 真实 IP 故障域解析) ·
 //         cursorStablePoolDnsCore::getCachedResolvedServerIps (POS: 缓存公网 IP 只读视图) ·
 //         proxyTransportHealthBus::isProxyTransportHostCircuitOpen/refreshProxyTransportEndpointIndex (POS: 代理传输健康实时总线与物理入口短路熔断) ·
-//         cursorStablePoolProbe::classifyCursorProbeError/probeCursorCandidate/probeCursorThroughput/probeCursorThroughputWithLog/probeLoadedPoolLiveness (POS: 准入直测与带宽实测、维护轮在位/热备存活直测与探测错误分类) ·
+//         cursorStablePoolProbe::classifyCursorProbeError/loadLivePoolProbeQuality/probeCursorCandidate/probeCursorThroughput/probeCursorThroughputWithLog/probeLoadedPoolLiveness (POS: 准入直测与带宽实测、维护轮存活与实时探活质量聚合) ·
 //         cursorProxyGroup::CURSOR_DEDICATED_GROUP_NAME/CURSOR_DELAY_TEST_URL (POS: Sparkle 分组名与目标地址常量) ·
+//         cursorStablePoolHealthEvidence::setCachedPoolProbeQuality (POS: 实时探活质量内存快照同步) ·
 //         cursorStablePoolPinRuntime::pollStablePoolPinNow (POS: Cursor 稳定池粘性固定接线) ·
 //         cursorStablePoolStore::loadCursorStablePoolState/saveCursorStablePoolState (POS: 稳定池状态的落盘) ·
 //         cursorNodeEvidenceStore::refreshCursorNodeEvidence · cursorNodeEvidenceCore::isSolidEvidence/rankByEvidence/NodeEvidence (POS: 节点稳定度台账) ·
@@ -19,8 +20,8 @@
 //         mihomoProbeCoordinator::withMihomoDelayProbeSlot (POS: 全局 delay 并发槽) ·
 //         runtimeConfigSync::regenerateAndSyncProfile (POS: 运行时配置对齐接线) · utils/dirs::profilesDir · utils/yaml::parseYaml · utils/log::appendAppLog
 // [OUTPUT] RankCandidateDeps · classifyCursorProbeError · probeCursorThroughput · loadFastDelays · rankPoolCandidates · readProtectedCursorPoolMembers · runCursorStablePoolMaintenance · startCursorStablePoolLoop
-// [POS] Cursor 稳定池维护的运行时接线：把订阅、真实 IP 故障域 DNS 解析、活跃连接保护、台账刷新、主 provider 双次直测 api2.cursor.sh + 独立下载吞吐底线、控制器与配置对齐装配成维护编排的端口；
-// 排序严格以稳定度台账优先、延迟次之，严禁按地区偏置，并配合真实 IP 去重与 UDP/QUIC 软上限 1 席防传输层团灭；常规 30 分钟一轮，冷启动缺实测样本 15 秒补查、成员首次判死 5 分钟复核淘汰；`cursorBidiOptimize` 关闭时池既不注入也不维护。
+// [POS] Cursor 稳定池维护的运行时接线：把订阅、真实 IP 故障域 DNS 解析、活跃连接保护、台账刷新、实时内核探活历史质量评估、主 provider 三次直测 api2.cursor.sh + 独立下载吞吐底线、控制器与配置对齐装配成维护编排的端口；
+// 排序严格以真实质量与稳定度台账优先、延迟次之，严禁按地区或协议偏置，配合真实 IP 去重防单点团灭；常规 30 分钟一轮，冷启动缺实测样本 15 秒补查、成员首次判死 5 分钟复核淘汰；`cursorBidiOptimize` 关闭时池既不注入也不维护。
 
 import { readFile } from 'fs/promises'
 import path from 'path'
@@ -49,9 +50,11 @@ import {
   type PoolPorts,
   type PoolRuntimeMemory
 } from './cursorStablePoolMaintainer'
+import { setCachedPoolProbeQuality } from './cursorStablePoolHealthEvidence'
 import { pollStablePoolPinNow } from './cursorStablePoolPinRuntime'
 import {
   classifyCursorProbeError,
+  loadLivePoolProbeQuality,
   probeCursorCandidate,
   probeCursorThroughput,
   probeCursorThroughputWithLog,
@@ -321,11 +324,13 @@ function createPorts(): PoolPorts {
   return {
     now: Date.now,
     loadCatalog,
-    loadEvidence: async () => {
-      const evidence = await refreshCursorNodeEvidence()
-      // 刷新台账后立刻触发一次无损对齐，确保新晋 bad 席位在进入淘汰保护检查前先无损疏散，破除冷启动与在位死锁
+    loadEvidence: async () => refreshCursorNodeEvidence(),
+    loadProbeQuality: async (profileId) => {
+      const quality = await loadLivePoolProbeQuality(profileId)
+      setCachedPoolProbeQuality(quality)
+      // 刷新台账与实时探活质量后立刻触发一次无损对齐，确保新晋 bad 或探活滑坡席位在进入淘汰保护检查前先无损疏散，破除在位死锁
       await pollStablePoolPinNow().catch(() => undefined)
-      return evidence
+      return quality
     },
     rankCandidates: (catalog, evidence, options) =>
       rankPoolCandidates(catalog, runtimeRankDeps, evidence, {

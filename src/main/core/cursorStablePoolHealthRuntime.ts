@@ -4,16 +4,15 @@
 //         cursorProxyGroup::CURSOR_DEDICATED_GROUP_NAMES (POS: Sparkle 分组命名唯一出处) ·
 //         cursorRuleInjection::isCursorTrafficHost (POS: Cursor 域名判定唯一出处) ·
 //         cursorStablePoolCore::originalNodeNameOf (POS: Cursor 稳定池纯逻辑) ·
-//         cursorStablePoolHealthEvidence::EVICTION_REFRESH_DELAY_MS/warmCursorEvidenceCache/getCachedGroupLastSwitchAtMs/getCursorEvidenceMap/isCursorNodeEvidenceDegraded/collectDegradedOriginalNames/registerCursorEvidenceRefreshListener/cancelPostFailoverEvidenceRefresh/schedulePostFailoverEvidenceRefresh/scheduleDiagExonerationEvidenceRefresh/buildCursorPoolStatus (POS: 稳定池离线台账只读视图、启动预热与去抖补刷) ·
+//         cursorStablePoolHealthEvidence::EVICTION_REFRESH_DELAY_MS/warmCursorEvidenceCache/getCachedGroupLastSwitchAtMs/getCachedPoolProbeQuality/getCursorEvidenceMap/isCursorNodeEvidenceDegraded/collectDegradedOriginalNames/registerCursorEvidenceRefreshListener/cancelPostFailoverEvidenceRefresh/schedulePostFailoverEvidenceRefresh/scheduleDiagExonerationEvidenceRefresh/buildCursorPoolStatus (POS: 稳定池离线台账只读视图、启动预热与去抖补刷) ·
 //         cursorStablePoolHealthProbe::LOST_PIN_REPROBE_DELAY_MS/PoolNodeProbeStatus/sleepUnref/probePoolNodeOnce/probePoolNodeTwoRounds/probeLoneDisconnectForGroup/collectSiblingOccupiedNodes (POS: Cursor 稳定池单点、两轮复测与孤立断流双探测诊断原语) ·
 //         mihomoProxyDelayCore::isMihomoApiResourceNotFoundError (POS: 节点延迟探测错误判定) ·
-//         proxyTransportHealthView::isUdpProxyNodeName (POS: 活跃订阅 UDP/QUIC 节点原名只读判定) ·
 //         service/serviceErrors::isServiceConnectionError (POS: service API 连接错误分类) ·
 //         systemPowerGuard::getSystemPowerEpoch/isPowerEpochStillValid/isSystemPowerReady (POS: 全局电源与网络就绪守卫) ·
 //         tcpDialFailureCore::LOCAL_NETWORK_GRACE_MS/isLocalNetworkFailure/isLocalIpv4NetworkDown/parseTcpDialTarget/isNonNodeDialFailure (POS: 内核拨号失败、本机 IPv4 断网与非节点失败纯判定唯一出处) ·
 //         mihomoApi::mihomoChangeProxy/mihomoGroupDetail/subscribeMihomoAlerts (POS: mihomo 控制器访问层) ·
 //         config::getAppConfig · utils/errorMessage::describeError · utils/log::appendAppLog
-// [OUTPUT] LOST_PIN_REPROBE_DELAY_MS · EVICTION_REFRESH_DELAY_MS · PoolNodeProbeStatus · observeCursorActiveNode · getCursorActiveSinceMs · getCursorActiveSwitchedAtMs · quarantineCursorNode · isCursorNodeQuarantined · isCursorNodeEvidenceDegraded · warmCursorEvidenceCache · getCursorEvidenceMap · registerCursorHealthSwitchListener · registerCursorEvidenceRefreshListener · resetCursorHealthTracker · cancelPostFailoverEvidenceRefresh · getCursorPoolStatus · probePoolNodeOnce · probePoolNodeTwoRounds · failoverCursorGroup · startCursorStablePoolHealthGuard
+// [OUTPUT] LOST_PIN_REPROBE_DELAY_MS · EVICTION_REFRESH_DELAY_MS · PoolNodeProbeStatus · observeCursorActiveNode · getCursorActiveSinceMs · getCursorActiveSwitchedAtMs · quarantineCursorNode · isCursorNodeQuarantined · isCursorNodeEvidenceDegraded · warmCursorEvidenceCache · getCursorEvidenceMap · getCachedPoolProbeQuality · registerCursorHealthSwitchListener · registerCursorEvidenceRefreshListener · resetCursorHealthTracker · cancelPostFailoverEvidenceRefresh · getCursorPoolStatus · probePoolNodeOnce · probePoolNodeTwoRounds · failoverCursorGroup · startCursorStablePoolHealthGuard
 // [POS] Cursor 稳定池三组独立单控制面故障切换执行器与实时数据面守卫运行时（零写盘）：
 //       1) 监听 mihomo 独立告警流，与离线台账共用 `isLocalIpv4NetworkDown` + `LOCAL_NETWORK_GRACE_MS`（30 秒恢复宽限窗）及 `parseTcpDialTarget` + `isCursorTrafficHost`（仅认 Cursor 官方域名）；
 //          单 15s 突发窗 ≥ 2 次拨号失败即触发非阻塞两轮独立复测（间隔 3s，瞬抖原地不动、双挂记 `dial-burst switch` 切走）；2 分钟内跨 ≥ 3 个独立突发窗且累计 ≥ 6 次失败即判劣化切换（记 `degraded switch`，抖动期转复测并保留原 `trigger`）；
@@ -52,6 +51,7 @@ import {
   collectDegradedOriginalNames,
   EVICTION_REFRESH_DELAY_MS,
   getCachedGroupLastSwitchAtMs,
+  getCachedPoolProbeQuality,
   getCursorEvidenceMap,
   isCursorNodeEvidenceDegraded,
   registerCursorEvidenceRefreshListener,
@@ -70,7 +70,6 @@ import {
 } from './cursorStablePoolHealthProbe'
 import { mihomoChangeProxy, mihomoGroupDetail, subscribeMihomoAlerts } from './mihomoApi'
 import { isMihomoApiResourceNotFoundError } from './mihomoProxyDelayCore'
-import { isUdpProxyNodeName } from './proxyTransportHealthView'
 import { getSystemPowerEpoch, isPowerEpochStillValid, isSystemPowerReady } from './systemPowerGuard'
 import {
   isLocalIpv4NetworkDown,
@@ -83,6 +82,7 @@ import {
 export {
   cancelPostFailoverEvidenceRefresh,
   EVICTION_REFRESH_DELAY_MS,
+  getCachedPoolProbeQuality,
   getCursorEvidenceMap,
   isCursorNodeEvidenceDegraded,
   LOST_PIN_REPROBE_DELAY_MS,
@@ -234,8 +234,7 @@ function pickGroupReplacements(
     nowMs,
     collectSiblingOccupiedNodes(trackers, group),
     collectDegradedOriginalNames(evidence),
-    evidence,
-    isUdpProxyNodeName
+    evidence
   )
 }
 

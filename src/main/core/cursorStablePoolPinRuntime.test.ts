@@ -10,7 +10,7 @@ import {
 import type { NodeEvidence } from './cursorNodeEvidenceCore'
 import { originalNodeNameOf, poolNodeNameOf } from './cursorStablePoolCore'
 import type * as PinRuntime from './cursorStablePoolPinRuntime'
-import { setUdpProxyNodeNames } from './proxyTransportHealthView'
+import { evaluateProbeHistoryQuality, type ProbeQualitySummary } from './proxyProbeQualityCore'
 import { resetSystemPowerGuardForTests, setSystemPowerGuardForTests } from './systemPowerGuard'
 import { createSystemPowerGuard } from './systemPowerGuardCore'
 
@@ -33,6 +33,7 @@ const world = {
   quarantined: new Set<string>(),
   degraded: new Set<string>(),
   evidence: new Map<string, NodeEvidence>(),
+  probeQuality: new Map<string, ProbeQualitySummary>(),
   warmCalls: 0,
   healthSwitchListener: undefined as ((group: string, toNode: string) => void) | undefined,
   evidenceRefreshListener: undefined as (() => void) | undefined,
@@ -59,6 +60,7 @@ function resetWorld(): void {
   world.quarantined = new Set()
   world.degraded = new Set()
   world.evidence = new Map()
+  world.probeQuality = new Map()
   world.warmCalls = 0
   world.activeSince = new Map()
   world.detailError = undefined
@@ -66,7 +68,6 @@ function resetWorld(): void {
   world.changeError = undefined
   world.detailCalls = 0
   world.probeHook = undefined
-  setUdpProxyNodeNames(undefined)
   world.calls = []
   world.failoverCalls = []
   world.logs = []
@@ -100,6 +101,7 @@ function installMocks(): void {
         }
         return merged
       },
+      getCachedPoolProbeQuality: (): ReadonlyMap<string, ProbeQualitySummary> => world.probeQuality,
       warmCursorEvidenceCache: async (): Promise<void> => {
         world.warmCalls += 1
       },
@@ -357,21 +359,28 @@ describe('cursorStablePoolPinRuntime (select single-arbitrator)', () => {
     assert.ok([B, D].includes(world.groups[CURSOR_3_DEDICATED_GROUP_NAME].now))
   })
 
-  it('re-runs rebalance immediately when UDP node set finishes loading while a rebalance probe is already in flight', async () => {
+  it('losslessly evacuates an active seat immediately when its cached real-time probe quality degrades to poorForIncumbent', async () => {
     world.groups[CURSOR_DEDICATED_GROUP_NAME].now = A
-    world.groups[CURSOR_LATEST_DEDICATED_GROUP_NAME].now = A
+    world.groups[CURSOR_LATEST_DEDICATED_GROUP_NAME].now = B
     world.groups[CURSOR_3_DEDICATED_GROUP_NAME].now = D
     world.activeSince.set(CURSOR_DEDICATED_GROUP_NAME, { node: A, sinceMs: 1_000 })
-    world.activeSince.set(CURSOR_LATEST_DEDICATED_GROUP_NAME, { node: A, sinceMs: 5_000 })
-    world.activeSince.set(CURSOR_3_DEDICATED_GROUP_NAME, { node: D, sinceMs: 2_000 })
-
-    let injectedUdp = false
-    world.probeHook = async (node) => {
-      if (node === B && !injectedUdp) {
-        injectedUdp = true
-        setUdpProxyNodeNames(new Set(['新加坡 02']))
-      }
-    }
+    world.activeSince.set(CURSOR_LATEST_DEDICATED_GROUP_NAME, { node: B, sinceMs: 2_000 })
+    world.activeSince.set(CURSOR_3_DEDICATED_GROUP_NAME, { node: D, sinceMs: 3_000 })
+    world.probeQuality.set(
+      '新加坡 02',
+      evaluateProbeHistoryQuality([
+        {
+          alive: true,
+          history: [
+            { time: '2026-12-30T00:00:00Z', delay: 0 },
+            { time: '2026-12-30T00:05:00Z', delay: 0 },
+            { time: '2026-12-30T00:10:00Z', delay: 120 },
+            { time: '2026-12-30T00:15:00Z', delay: 130 },
+            { time: '2026-12-30T00:20:00Z', delay: 140 }
+          ]
+        }
+      ])
+    )
 
     await runtime.pollStablePoolPinNow()
     await flush()
@@ -379,7 +388,7 @@ describe('cursorStablePoolPinRuntime (select single-arbitrator)', () => {
     assert.equal(world.groups[CURSOR_DEDICATED_GROUP_NAME].now, A)
     assert.equal(world.groups[CURSOR_LATEST_DEDICATED_GROUP_NAME].now, B)
     assert.equal(world.groups[CURSOR_3_DEDICATED_GROUP_NAME].now, C)
-    assert.match(world.logs.join('\n'), /rebalanced 新加坡 02 -> 新加坡 01 \(prefer tcp over udp\)/)
+    assert.match(world.logs.join('\n'), /rebalanced 新加坡 02 -> 新加坡 01 \(evacuate degraded node\)/)
   })
 
   it('covers initial-seat fallbacks, rebalance write failure, health switch listener, and start idempotency', async () => {

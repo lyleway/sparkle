@@ -1,13 +1,16 @@
 // [INPUT] cursorStablePoolCore::CURSOR_POOL_MIN_THROUGHPUT_KBPS/CursorThroughputOutcome/PoolLiveness/poolNodeNameOf (POS: Cursor 稳定池的纯逻辑) ·
+//         mihomoApi::mihomoProxies/mihomoProxyProviders (POS: mihomo 控制器只读查询) ·
 //         mihomoProxyDelayCore::isMihomoApiResourceNotFoundError (POS: 节点延迟探测错误判定) ·
 //         nodeThroughputMemory::rememberHealthyThroughputNode (POS: 跨组健康吞吐缓存) ·
+//         proxyProbeQualityCore::collectPoolInlineProbeQuality/collectProviderProbeQuality/mergeProbeQualityMaps/ProbeQualitySummary (POS: 节点实时探活历史质量判定) ·
 //         service/serviceErrors::ServiceAPIError/isServiceConnectionError (POS: service API 连接/拒绝错误分类) ·
+//         sparkleFastProviderCore::FAST_NODE_PROVIDER_ID (POS: sparkle-fast provider ID) ·
 //         sparkleNodeQualityCore::ADMISSION_KBPS/ThroughputReading (POS: 节点质量闸门纯决策层) ·
 //         sparkleThroughputProbe::measureNodeThroughput/GOOGLE_TARGET/CONTROL_TARGET/ThroughputTarget (POS: 单节点下载吞吐实测) ·
 //         systemPowerGuard::getSystemPowerEpoch/isPowerEpochStillValid (POS: 全局电源与网络就绪守卫) ·
 //         utils/errorMessage::describeError (POS: 错误文案提取) ·
 //         utils/log::appendAppLog (POS: 应用日志)
-// [OUTPUT] probeCursorCandidate · probeCursorThroughput · probeCursorThroughputWithLog · classifyCursorProbeError · probeLoadedPoolLiveness
+// [OUTPUT] probeCursorCandidate · probeCursorThroughput · probeCursorThroughputWithLog · classifyCursorProbeError · probeLoadedPoolLiveness · loadLivePoolProbeQuality
 // [POS] Cursor 稳定池探测辅助：封装独立带宽实测（不读写自动选择沉底）、mihomo 单点延迟探测错误分类（区分节点失败与设施不可用），以及 `select` 模式下维护轮按需并发直测已载入池席位存活。
 
 import { isServiceConnectionError, ServiceAPIError } from '../service/serviceErrors'
@@ -20,8 +23,16 @@ import {
   type CursorThroughputOutcome,
   type PoolLiveness
 } from './cursorStablePoolCore'
+import { mihomoProxies, mihomoProxyProviders } from './mihomoApi'
 import { isMihomoApiResourceNotFoundError } from './mihomoProxyDelayCore'
 import { rememberHealthyThroughputNode } from './nodeThroughputMemory'
+import {
+  collectPoolInlineProbeQuality,
+  collectProviderProbeQuality,
+  mergeProbeQualityMaps,
+  type ProbeQualitySummary
+} from './proxyProbeQualityCore'
+import { FAST_NODE_PROVIDER_ID } from './sparkleFastProviderCore'
 import { ADMISSION_KBPS, type ThroughputReading } from './sparkleNodeQualityCore'
 import {
   CONTROL_TARGET,
@@ -176,4 +187,21 @@ export async function probeLoadedPoolLiveness(
     return undefined
   }
   return unavailableErrors === loaded.size ? undefined : { loaded, observed }
+}
+
+/** 聚合主订阅 provider、`sparkle-fast` 与顶层池副本 `/proxies` 的实时探测历史质量（失败时返回空映射，永不抛出）。 */
+export async function loadLivePoolProbeQuality(
+  profileId: string
+): Promise<ReadonlyMap<string, ProbeQualitySummary>> {
+  const [providersRes, proxiesRes] = await Promise.all([
+    mihomoProxyProviders().catch(() => undefined),
+    mihomoProxies().catch(() => undefined)
+  ])
+  const providerQuality = providersRes
+    ? collectProviderProbeQuality(providersRes.providers, [profileId, FAST_NODE_PROVIDER_ID])
+    : new Map<string, ProbeQualitySummary>()
+  const poolQuality = proxiesRes
+    ? collectPoolInlineProbeQuality(proxiesRes.proxies)
+    : new Map<string, ProbeQualitySummary>()
+  return mergeProbeQualityMaps(providerQuality, poolQuality)
 }
