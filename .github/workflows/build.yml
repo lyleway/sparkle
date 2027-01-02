@@ -7,8 +7,6 @@ on:
         description: 'Tag version to release'
         required: false
   push:
-    branches:
-      - master
     tags:
       - v*
     paths-ignore:
@@ -229,6 +227,7 @@ jobs:
             !dist/sparkle*blockmap*
             latest.yml
             changelog.md
+          retention-days: 1
 
       - name: Report Failure
         if: failure()
