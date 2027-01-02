@@ -6,9 +6,14 @@ on:
   workflow_dispatch:
   # disable issue event
 
+concurrency:
+  group: review-issues-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   review:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Generate Token
         uses: tibdex/github-app-token@v2

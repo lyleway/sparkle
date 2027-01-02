@@ -10,7 +10,7 @@ const BADGE_TITLE = /<title>([^<]*)<\/title>/
 const BADGE_STATE = /^[a-z][a-z ]{0,19}$/
 const ONLY_DOTS = /^\.+$/
 
-/** `build.yml` 是唯一在 push 到主分支时跑的 CI 工作流；改名后徽章 404，提示会说「取不到」，测试同时核对这个文件名。 */
+/** `build.yml` 是发版 tag（`v*`）与手动触发时运行的 CI 工作流；改名后徽章 404，提示会说「取不到」，测试同时核对这个文件名。 */
 export const CI_WORKFLOW_FILE = 'build.yml'
 
 /** 实测一次徽章请求经代理约 1–4 秒；留出余量，又不让离线或被黑洞的网络把装包路径拖得太久。 */

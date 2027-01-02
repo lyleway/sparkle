@@ -1,5 +1,5 @@
 // [INPUT] ciStatusCore::CI_WORKFLOW_FILE/CI_STATUS_TIMEOUT_MS/CiStatusDeps/FetchTextResult/parseGithubSlug/parseBadgeState/createFetchText/checkCiStatus (POS: 远程 CI 状态提示的全部判断，git 与网络由调用方注入) ·
-//         .github/workflows/build.yml（核对被读取的工作流文件真实存在、且在 push 到 master 时触发）· js-yaml::load (POS: 解析工作流) ·
+//         .github/workflows/build.yml（核对被读取的工作流文件真实存在、且仅在 v* tag 与手动触发时运行）· js-yaml::load (POS: 解析工作流) ·
 //         testing/localServer::withLocalServer (POS: 脚本测试共用的本机假 HTTP 服务，跑完回调必关)
 // [OUTPUT] （无导出，仅测试）
 // [POS] 远程 CI 状态提示的行为测试：远程地址的各种写法、徽章标题的读法（含来自网络的恶意内容）、每一种「跳过」的原因、
@@ -341,10 +341,18 @@ describe('createFetchText', () => {
 })
 
 describe('CI_WORKFLOW_FILE', () => {
-  it('names a workflow that runs when master is pushed', () => {
+  it('names a workflow that runs on version tags or manual dispatch, not routine branch pushes', () => {
     const file = path.join(import.meta.dirname, '..', '.github/workflows', CI_WORKFLOW_FILE)
     assert.ok(existsSync(file), `${file} must exist`)
-    const workflow = load(readFileSync(file, 'utf8')) as { on: { push: { branches: string[] } } }
-    assert.ok(workflow.on.push.branches.includes('master'))
+    const workflow = load(readFileSync(file, 'utf8')) as {
+      on: {
+        workflow_dispatch?: Record<string, unknown>
+        push?: { tags?: string[]; branches?: string[]; 'paths-ignore'?: string[] }
+      }
+    }
+    assert.ok(workflow.on.workflow_dispatch !== undefined)
+    assert.ok(workflow.on.push?.tags?.includes('v*'))
+    assert.equal(workflow.on.push?.branches, undefined)
+    assert.equal(workflow.on.push?.['paths-ignore'], undefined)
   })
 })
